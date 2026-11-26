@@ -90,9 +90,15 @@ export class SideStatusCard {
 
   private async send(): Promise<void> {
     const text = this.text
+    const sendCard = (replyTo: number | undefined) => this.api.sendMessage(this.chat, text, {
+      ...(replyTo === undefined ? {} : { reply_to_message_id: replyTo }), disable_notification: true,
+    })
     try {
-      const sent = await this.api.sendMessage(this.chat, text, {
-        ...(this.replyTo === undefined ? {} : { reply_to_message_id: this.replyTo }), disable_notification: true,
+      const sent = await sendCard(this.replyTo).catch((error: unknown) => {
+        // The owner deleted the message meanwhile: the card goes out without the quote.
+        const description = String(object(error).description ?? (error instanceof Error ? error.message : ''))
+        if (this.replyTo === undefined || !/message to be replied not found|reply message not found/iu.test(description)) throw error
+        return sendCard(undefined)
       })
       this.messageId = sent.message_id
       this.shown = text

@@ -1422,7 +1422,9 @@ async function main(): Promise<void> {
       const waiting = !!task || goalActive || externalQuestion
       startNext()
       if (!waiting) return
-      const notice = () => stopping ? undefined : (message && message.message_id > 0
+      // Built when it is sent: if this message was taken meanwhile, it waits for nothing and gets no notice.
+      const notice = () => stopping || (message && inbox.active?.messages[0]?.message_id === message.message_id)
+        ? undefined : (message && message.message_id > 0
         ? sendStatusReply(queuedNotice(mainSummary().title), message.message_id)
         : send(queuedNotice(mainSummary().title))).catch(() => undefined)
       if (!message || message.message_id <= 0) { void notice(); return }

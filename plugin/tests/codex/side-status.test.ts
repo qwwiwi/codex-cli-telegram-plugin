@@ -86,3 +86,22 @@ test('[R94] a queued message hears «В очереди: возьму после 
   expect(notice).toContain('5 мин')
   expect(notice).toContain('Найди рецепт борща')
 })
+
+test('[R94] the card still appears without the quote when the owner deleted the message', async () => {
+  const calls: Call[] = []
+  const card = new SideStatusCard({
+    async sendMessage(_chat: string, text: string, opts: Record<string, unknown>) {
+      if (opts.reply_to_message_id !== undefined) {
+        throw Object.assign(new Error('Bad Request: message to be replied not found'),
+          { error_code: 400, description: 'Bad Request: message to be replied not found' })
+      }
+      calls.push({ op: 'send', text, opts })
+      return { message_id: 5 }
+    },
+    async editMessageText() { return undefined },
+    async deleteMessage(_chat: string, id: number) { calls.push({ op: 'delete', id }) },
+  }, '1', 80, { editIntervalMs: 10 })
+  card.show(sideThinking)
+  await card.close()
+  expect(calls).toEqual([{ op: 'send', text: sideThinking, opts: { disable_notification: true } }, { op: 'delete', id: 5 }])
+})

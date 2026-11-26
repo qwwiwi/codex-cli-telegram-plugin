@@ -59,10 +59,12 @@ export class CodexInbox {
       if (legacy && first && state.active?.outcome.stage !== 'claimed') {
         state.origins[String(first.message_id)] = agentProvenance('unknown')
       }
-      // A damaged chunk plan is dropped: its receipts then resume with the legacy chunking, the safe default.
+      // A damaged or empty chunk plan is dropped rather than trusted (an empty one would finish the reply without
+      // its text); its receipts then resume like receipts saved without a plan.
       const outcome = state.active?.outcome
       if (outcome?.stage === 'ready' && outcome.textPlan !== undefined &&
-          !(Array.isArray(outcome.textPlan) && outcome.textPlan.every(part => typeof part === 'string'))) {
+          !(Array.isArray(outcome.textPlan) && outcome.textPlan.length > 0 &&
+            outcome.textPlan.every(part => typeof part === 'string'))) {
         delete outcome.textPlan
       }
       if (state.active && (!first || state.origins[String(first.message_id)]?.origin !== 'owner')) {

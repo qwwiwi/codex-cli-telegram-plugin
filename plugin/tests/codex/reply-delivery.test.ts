@@ -81,3 +81,9 @@ test('[R92] a new delivery saves its chunk plan, and a resumed delivery sends th
   const chat = [first[0] ?? '', ...await resume(reloaded)].join('\n')
   for (const index of rows.keys()) expect(rowCount(chat, index)).toBe(1)
 })
+
+test('[R92] an empty saved chunk plan is not trusted: the reply text still goes out', async () => {
+  const { inbox } = savedReady({ rich: 'fallback' }, { textPlan: [] })
+  const chat = (await resume(inbox)).join('\n')
+  for (const index of rows.keys()) expect(rowCount(chat, index)).toBe(1)
+})
