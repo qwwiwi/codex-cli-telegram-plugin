@@ -59,12 +59,18 @@ describe('v0.4 git clean: strict allowlist', () => {
     })
   }
 
-  test('[R17] a dry run or a clean without force plans no snapshot', () => {
-    for (const command of ['git clean -n', 'git clean -fdn', 'git clean --dry-run -fd', 'git clean -d']) {
+  test('[R17] a dry run plans no snapshot', () => {
+    for (const command of ['git clean -n', 'git clean -fdn', 'git clean --dry-run -fd', 'git -c clean.requireForce=false clean -dn']) {
       const result = verdict(command)
       expect(result.deny).toBeUndefined()
       expect(result.plans).toEqual([])
     }
+  })
+
+  test('[R17] modeled global -C options set the clean preview directory', () => {
+    const result = verdict('git -C src -C gen clean -fd')
+    expect(result.deny).toBeUndefined()
+    expect(result.plans).toEqual([{ kind: 'clean', dir: '/work/repo/src/gen', model: model({ dirs: true }) }])
   })
 
   test('[R17] the preview argv is -n, canonical flags, --exclude=<pattern>, --, paths', () => {
@@ -164,6 +170,39 @@ describe('v0.4 git clean: the snapshot is exactly what the real clean deletes', 
       const deleted = before.filter(name => !after.has(name))
       expect(deleted.length).toBeGreaterThan(0)
       expect(savedFiles()).toEqual(deleted)
+    })
+  }
+
+  test('[R17] git clean -d snapshots exactly what it deletes when clean.requireForce is false', () => {
+    git(repo, 'config', 'clean.requireForce', 'false')
+    const before = tree(repo)
+    expect(safetyHook(ctx('git clean -d')).deny).toBeUndefined()
+    const previews = cleanCalls()
+    git(repo, 'clean', '-d')
+    const after = new Set(tree(repo))
+    const deleted = before.filter(name => !after.has(name))
+    expect(deleted).toContain('notes.md')
+    expect(savedFiles()).toEqual(deleted)
+    expect(previews).toEqual([['-n', '-d', '--']])
+  })
+
+  const globalOptions = [
+    'git -c clean.requireForce=false clean -d',
+    'git --work-tree=codex-hooks clean -fd -- src/safety.ts',
+    'git --git-dir .git clean -fd',
+    'git --namespace=other clean -fd',
+    'git --config-env=clean.requireForce=CLEAN_REQUIRE_FORCE clean -d',
+    'git --config-env clean.requireForce=CLEAN_REQUIRE_FORCE clean -d',
+    'git --attr-source HEAD clean -fd',
+    'git -C src --no-pager clean -fd',
+  ]
+  for (const command of globalOptions) {
+    test(`[R17] denies global options before any git clean preview: ${command}`, () => {
+      const { deny } = safetyHook(ctx(command))
+      expect(deny).toBeDefined()
+      expect(deny).toContain('только -C')
+      expect(cleanCalls()).toEqual([])
+      expect(savedFiles()).toEqual([])
     })
   }
 

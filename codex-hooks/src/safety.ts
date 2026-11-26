@@ -185,7 +185,7 @@ function findReason(words: Word[], cwd: string, view: SafetyView, plans: Plan[])
 }
 
 // Global git options that take a separate value.
-const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env', '--super-prefix'])
+const GIT_VALUE_OPTIONS = new Set(['-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix', '--attr-source'])
 
 export function gitArgs(args: string[], cwd: string, home: string): { sub: string | undefined; rest: string[]; dir: string; options: string[] } {
   let i = 1
@@ -194,7 +194,7 @@ export function gitArgs(args: string[], cwd: string, home: string): { sub: strin
   while (i < args.length && (args[i] ?? '').startsWith('-')) {
     const option = args[i] ?? ''
     if (option === '-C') { dir = resolveDir(args[i + 1] ?? '.', dir, home); i += 2; continue }
-    if (GIT_VALUE_OPTIONS.has(option) && option !== '--exec-path') { options.push(option, args[i + 1] ?? ''); i += 2; continue }
+    if (GIT_VALUE_OPTIONS.has(option)) { options.push(option, args[i + 1] ?? ''); i += 2; continue }
     options.push(option)
     i++
   }
@@ -246,8 +246,9 @@ function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[])
     // a word the parser does not know is a deny, never forwarded.
     const clean = parseClean(rest)
     if (typeof clean === 'string') return clean
-    // A dry run deletes nothing; without -f git refuses to clean (clean.requireForce).
-    if (clean.force > 0 && !clean.dryRun) {
+    // Repository config can allow deletion without -f (clean.requireForce=false).
+    if (!clean.dryRun) {
+      if (options.length) return 'git clean: перед clean разрешён только -C <папка>.'
       const { dryRun: _dryRun, ...model } = clean
       plans.push({ kind: 'clean', dir, model })
     }
