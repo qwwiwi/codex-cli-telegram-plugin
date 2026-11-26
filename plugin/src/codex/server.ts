@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 import { Bot } from 'grammy'
 import type { Message } from 'grammy/types'
+import {
+  ACCESS_CALLBACK, accessCommand, AccessController, accessSettings, AccessStore, assertSingleOwnerEnv, inboundRoute,
+} from '../access/index.js'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
 import type { SendMessageOpts, TelegramApi } from '../channel/tools.js'
 import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
@@ -174,6 +177,10 @@ async function main(): Promise<void> {
   const agentName = codexAgentName(process.env.KROT_CODEX_AGENT_NAME, config.memory.agent_label)
   const agentTitle = agentName === 'Codex' ? agentName : agentName + ' · Codex'
   const configuredOwnerId = config.allowed_user_ids[0]
+  // Throws on an unknown KROT_MULTIUSER / KROT_MEMBER_USER_IDS / KROT_START_ID_REPLY value,
+  // and with the flag on when TELEGRAM_ALLOWED_USER_IDS holds more than the owner.
+  const accessEnv = accessSettings(process.env)
+  assertSingleOwnerEnv(config.allowed_user_ids, accessEnv.enabled)
   if (config.allowed_user_ids.length !== 1 || config.allowed_chat_ids.length !== 1
       || configuredOwnerId === undefined || String(config.allowed_chat_ids[0]) !== String(configuredOwnerId)) {
     throw new Error('The pilot requires exactly one owner and that owner’s private chat')
@@ -940,7 +947,8 @@ async function main(): Promise<void> {
 
     // Every enabled command is accepted and listed in /help; Telegram's menu
     // shows only the short list (KROT_MENU_COMMANDS or the default).
-    const buildCommands = () => codexCommandSet(config, !!learning, process.env.KROT_MENU_COMMANDS, log, [], brain.enabled)
+    const accessCommands = accessEnv.enabled ? [{ command: 'users', description: 'доступ: list | add | remove | role | invite' }] : []
+    const buildCommands = () => codexCommandSet(config, !!learning, process.env.KROT_MENU_COMMANDS, log, accessCommands, brain.enabled)
     let commands = buildCommands()
     // Account limits for the HUD: cached for a minute and refreshed in the
     // background, so a slow or failing read never delays or breaks the HUD.
@@ -1018,6 +1026,22 @@ async function main(): Promise<void> {
       remove: id => telegram.deleteMessage(ownerChat, id),
       onError: error => warnError(error, 'Could not remove a queue notice'),
     })
+    // KROT_MULTIUSER=1: the access list, /users and the /start ID reply. Non-owner
+    // messages still never reach Codex; that gate opens in later slices.
+    const access = accessEnv.enabled ? new AccessController({
+      store: new AccessStore({
+        stateDir: paths.root, ownerId: ownerChat, envMembers: accessEnv.envMembers, warn: message => log.warn(message),
+      }),
+      stateDir: paths.root,
+      ownerId: ownerChat,
+      botUsername: () => bot.botInfo.username ?? '',
+      startIdReply: accessEnv.startIdReply,
+      warn: message => log.warn(message),
+      async send(chat, text, keyboard) {
+        if (chat === ownerChat) await hudAnchor.settled()
+        await telegram.sendMessage(chat, text, keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {})
+      },
+    }) : undefined
     let learningRetryAfter = 0
     function runLearning(force = false): void {
       if (brain.enabled || !learning || stopping || !force && Date.now() < learningRetryAfter) return
@@ -2018,6 +2042,14 @@ async function main(): Promise<void> {
       }
       await sendMemory(await brain.memoryCommand({ args: '', ownerPrivateChat: true, callback }))
     })
+    if (access) {
+      bot.callbackQuery(ACCESS_CALLBACK, async ctx => {
+        if (stopping || ctx.from.id !== ownerId || ctx.chat?.type !== 'private' || ctx.chat.id !== ownerId) return
+        const answer = await access.callback(ctx.callbackQuery.data, ctx.from.id, ctx.chat.id)
+          .catch(() => { log.warn('Could not apply an access request'); return 'Не получилось, попробуй ещё раз.' })
+        await ctx.answerCallbackQuery(answer ? { text: answer } : undefined).catch(() => undefined)
+      })
+    }
 
     bot.callbackQuery(APPROVAL_CALLBACK, async ctx => {
       if (ctx.from.id !== ownerId || ctx.chat?.type !== 'private' || ctx.chat.id !== ownerId) return
@@ -2423,6 +2455,16 @@ async function main(): Promise<void> {
     })
     bot.on('message', async ctx => {
       if (stopping) return
+      const route = inboundRoute(ctx.from.id, ownerId, !!access)
+      if (route === 'access' && access) {
+        // Answers only a private /start; nothing from a non-owner reaches Codex in this slice.
+        await access.inbound({
+          chatId: ctx.chat.id, chatType: ctx.chat.type, fromId: ctx.from.id, isBot: ctx.from.is_bot,
+          text: ctx.message.text, firstName: ctx.from.first_name, username: ctx.from.username,
+          forwarded: !!ctx.message.forward_origin,
+        }).catch(() => log.warn('Could not answer a non-owner message'))
+        return
+      }
       if (!isOwnerPrivateChat(ownerId, ctx.from, ctx.chat)) {
         const command = !ctx.message.forward_origin && parseCodexCommand(ctx.message.text, bot.botInfo.username ?? '')
         if (command && command.name === 'memory' && !ctx.from?.is_bot) await ctx.reply(MEMORY_REFUSED).catch(() => undefined)
@@ -2452,7 +2494,9 @@ async function main(): Promise<void> {
         return
       }
       if (command) {
-        if (isChatAction(command.name)) await applyChatAction(command.name, ctx.message, command.args)
+        const accessName = accessCommand(command.name, !!access)
+        if (accessName && access) await access.ownerCommand(accessName, command.args)
+        else if (isChatAction(command.name)) await applyChatAction(command.name, ctx.message, command.args)
         else if (isBuiltInCommand(command.name) ||
             !await enqueueCustomCommand(command.name, command.args, ctx.message.message_id)) {
           await handleCommand(command.name, command.args, ctx.message.message_id)
