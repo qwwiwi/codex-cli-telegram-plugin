@@ -81,7 +81,7 @@ test('[R17] doctor accepts all five managed hooks after removing the user hooks'
     eventName, sourcePath: '/etc/codex/requirements.toml', command: `'/etc/codex/hooks/run' ${eventName}`,
     handlerType: 'command', isManaged: true, source: 'system', enabled: true, trustStatus: 'managed',
   }))
-  expect((await checkHooksPack(paths(), async () => listed)).map(check => check.status)).toEqual(['ok', 'warning'])
+  expect((await checkHooksPack(paths(), async () => listed)).map(check => check.status)).toEqual(['ok', 'info'])
   expect((await checkHooksPack(paths(), async () => listed.slice(1)))[0]?.status).toBe('error')
 })
 
@@ -89,7 +89,7 @@ test('[R17] doctor passes only when every pack hook is trusted', async () => {
   installHooks(paths())
   const hooksFile = join(root, '.codex', 'hooks.json')
   const entries = (status: string) => PACK_EVENTS.map(eventName => ({ eventName, sourcePath: hooksFile, trustStatus: status }))
-  expect((await checkHooksPack(paths(), async () => entries('trusted'))).map(check => check.status)).toEqual(['ok', 'ok', 'warning'])
+  expect((await checkHooksPack(paths(), async () => entries('trusted'))).map(check => check.status)).toEqual(['ok', 'ok', 'info'])
   const untrusted = await checkHooksPack(paths(), async () => entries('untrusted'))
   expect(untrusted[1]?.status).toBe('warning')
   expect(untrusted[1]?.message).toMatch(/довер/)

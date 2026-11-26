@@ -22,7 +22,7 @@ export const HOOKS_CHECK_PREFIX = 'Хуки Codex'
 const ENV_FLAG = /^[ \t]*(?:export[ \t]+)?KROT_CODEX_HOOKS[ \t]*=.*(?:\n|$)/gm
 
 export interface PackPaths { codexHome: string; configFile: string; bun: string; main: string }
-export interface Check { status: 'ok' | 'warning' | 'error'; message: string; blocking?: false }
+export interface Check { status: 'ok' | 'info' | 'warning' | 'error'; message: string; blocking?: false }
 // One hook as Codex lists it (app-server hooks/list): only the fields the doctor reads. `command`
 // is used when the listing carries it; otherwise our handler is found by its position in the event.
 // The managed-hook gate (managedListing) also reads handlerType, isManaged and source.
@@ -142,10 +142,10 @@ function ourTrust(listed: ListedHook[], hooks: Json, paths: PackPaths, events = 
 }
 
 const brainCheck = (installed: boolean): Check => ({
-  status: installed ? 'ok' : 'warning',
-  blocking: false,
+  status: installed ? 'ok' : 'info',
   message: installed ? `${HOOKS_CHECK_PREFIX}: Brain PreCompact установлен и включён.`
-    : `${HOOKS_CHECK_PREFIX}: Brain PreCompact недоступен. Запустите ./install.sh --hooks и выполните напечатанную команду установки или подтвердите доверие к пользовательскому хуку.`,
+    : `${HOOKS_CHECK_PREFIX}: Brain PreCompact недоступен, передача рабочего контекста после сжатия отключена. ` +
+      'Запустите ./install.sh --hooks и выполните напечатанную команду установки или подтвердите доверие к пользовательскому хуку.',
 })
 
 export async function checkHooksPack(paths: PackPaths, listHooks: () => Promise<ListedHook[]>): Promise<Check[]> {

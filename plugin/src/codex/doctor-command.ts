@@ -20,7 +20,7 @@ export interface DoctorReport {
   problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string
   upstreamInfo?: string
   localStatusInfo?: string
-  /** The passed checks of the Codex hooks pack (installed, trusted), shown as a fact line. */
+  /** Passed and informational Codex hook checks, shown as fact lines. */
   hooks?: string
   /** Owner instruction lock facts, including when the check does not apply. */
   ownerInstructions?: string[]
@@ -362,7 +362,7 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
     else if (check.message.startsWith(HOOKS_CHECK_PREFIX)) hooks.push(check.message)
     else if (check.message.startsWith(OWNER_INSTRUCTIONS_CHECK_PREFIX)) (report.ownerInstructions ??= []).push(check.message)
   }
-  if (hooks.length) report.hooks = hooks.join(' ')
+  if (hooks.length) report.hooks = hooks.join('\n')
   await compareWithGitHub(options.repo, options.env, report, options.secrets ?? [])
   const drift = dependencyDrift(join(options.repo, 'plugin'))
   if (drift) report.problems.push(drift)

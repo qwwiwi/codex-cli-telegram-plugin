@@ -102,7 +102,7 @@ test('user install adds the context limit, tracks PreCompact in doctor, and unin
   const brainCheck = async (withCompact: boolean) => (await checkHooksPack(paths, async () => withCompact ? [
     ...listed, { eventName: 'PreCompact', sourcePath: file, command: "'/fixture/bun' '" + paths.main + "' PreCompact", trustStatus: 'trusted' },
   ] : listed)).find(check => check.message.includes('Brain') && check.message.includes('PreCompact'))
-  expect((await brainCheck(false))?.status).toBe('warning')
+  expect((await brainCheck(false))?.status).toBe('info')
   expect((await brainCheck(true))?.status).toBe('ok')
   uninstallHooks(paths, undefined)
   expect(JSON.parse(readFileSync(file, 'utf8')).hooks).toEqual({ PreCompact: [{ hooks: [foreign] }] })

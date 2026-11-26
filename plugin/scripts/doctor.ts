@@ -6,7 +6,7 @@ import { ackReactionMode, parseReactionPalette } from '../src/codex/reactions.js
 import { OWNER_INSTRUCTIONS_CHECK_PREFIX, ownerInstructionChecks, ownerInstructionsHome } from '../src/codex/owner-instructions-lock.js'
 import { CodexRpc, object } from '../src/codex/rpc.js'
 import { unitDrift } from '../src/codex/unit-contract.js'
-import { checkHooksPack, defaultPaths, listedHooks, managedCheck, rulesetCheck, type Check as HookCheck, type ListedHook } from '../../codex-hooks/src/install.js'
+import { checkHooksPack, defaultPaths, listedHooks, managedCheck, rulesetCheck, type Check, type ListedHook } from '../../codex-hooks/src/install.js'
 import type { Runner } from '../../codex-hooks/src/types.js'
 
 // A missing executable or other spawn failure is handled like a failed ruleset probe.
@@ -19,7 +19,6 @@ const spawnRun: Runner = (argv, options) => {
   }
 }
 
-type Check = HookCheck | { status: 'info'; message: string }
 type TelegramMethod = 'getMe' | 'getWebhookInfo'
 type Probes = {
   checkCodex: (env: NodeJS.ProcessEnv, workspace?: string) => Check | Promise<Check>
