@@ -1,0 +1,66 @@
+// Crash-safe file writes for the Brain store: every file is 0600, a replace goes through a temp
+// file in the same directory, fsync and rename, so a reader or a crash sees the old or the new
+// bytes, never a mix.
+
+import { randomBytes } from 'node:crypto'
+import { chmodSync, closeSync, fsyncSync, openSync, renameSync, rmSync, writeSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+
+export const FILE_MODE = 0o600
+export const DIR_MODE = 0o700
+
+export interface AtomicWriteOptions {
+  /** Test seam: runs after the temp file is durable and before the rename. */
+  beforeRename?: () => void
+}
+
+function fsyncDir(dir: string): void {
+  let fd: number | undefined
+  try {
+    fd = openSync(dir, 'r')
+    fsyncSync(fd)
+  } catch {
+    // Some filesystems refuse fsync on a directory; the rename itself is still atomic.
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+/** Replaces `path` with `data` atomically; the result is mode 0600. */
+export function writeFileAtomic(path: string, data: string | Uint8Array, options: AtomicWriteOptions = {}): void {
+  const dir = dirname(path)
+  const temp = join(dir, `.${basename(path)}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`)
+  let fd: number | undefined
+  try {
+    fd = openSync(temp, 'wx', FILE_MODE)
+    writeSync(fd, typeof data === 'string' ? Buffer.from(data, 'utf8') : data)
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = undefined
+    // The process umask cannot widen the mode, but be explicit in case the file system ignores it.
+    chmodSync(temp, FILE_MODE)
+    options.beforeRename?.()
+    renameSync(temp, path)
+  } catch (error) {
+    if (fd !== undefined) closeSync(fd)
+    rmSync(temp, { force: true })
+    throw error
+  }
+  fsyncDir(dir)
+}
+
+/**
+ * Appends one line (a `\n` is added) with a single write on an O_APPEND descriptor, then fsyncs.
+ * Callers that need ordering across processes hold the store lock.
+ */
+export function appendLine(path: string, line: string): void {
+  if (line.includes('\n') || line.includes('\r')) throw new Error('appendLine: the line must not contain a line break')
+  const fd = openSync(path, 'a', FILE_MODE)
+  try {
+    writeSync(fd, Buffer.from(`${line}\n`, 'utf8'))
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  chmodSync(path, FILE_MODE)
+}
