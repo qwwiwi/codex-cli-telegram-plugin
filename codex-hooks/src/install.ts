@@ -203,10 +203,17 @@ export const MANAGED_MARK = '# krotov-plugin codex-hooks: managed hooks'
 export const ETC_CODEX = '/etc/codex'
 const BUNDLE = 'codex-hooks.js'
 const HOOK_TIMEOUT_S = 30
-// The launcher stops bun after this many seconds (and kills it LAUNCHER_KILL_S later), safely
-// below HOOK_TIMEOUT_S, so an overrun ends as a block from the launcher, not as a Codex timeout.
-const LAUNCHER_TIMEOUT_S = 24
-const LAUNCHER_KILL_S = 3
+// The launcher's bridge-uid lookup (find, cat, wc, id) runs under one timeout: stopped after
+// LOOKUP_TIMEOUT_S, killed LOOKUP_KILL_S later; a lookup that does not finish is not 'other'.
+const LOOKUP_TIMEOUT_S = 2
+const LOOKUP_KILL_S = 1
+// The launcher stops bun after this many seconds (and kills it LAUNCHER_KILL_S later). The entry's
+// own PreToolUse deadline (entry.ts HOOK_DEADLINE_MS, 20 s) ends first.
+const LAUNCHER_TIMEOUT_S = 22
+const LAUNCHER_KILL_S = 2
+// The longest a launcher run can take: below HOOK_TIMEOUT_S, so an overrun ends as a block from
+// the launcher, not as a Codex timeout (Codex 0.172 lets the tool run when a hook times out).
+export const LAUNCHER_BUDGET_S = LOOKUP_TIMEOUT_S + LOOKUP_KILL_S + LAUNCHER_TIMEOUT_S + LAUNCHER_KILL_S
 
 const tomlString = (value: string) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 
@@ -219,12 +226,13 @@ const SELF_TEST_TIMEOUT_MS = 15_000
 
 const managedCommand = (managedDir: string, event: HookEvent) => `${quote(`${managedDir}/${LAUNCHER}`)} ${event}`
 
+// One managed handler as requirements.toml carries it, ending with its line break.
+const handlerBlock = (managedDir: string, event: HookEvent) => [`[[hooks.${event}.hooks]]`, 'type = "command"',
+  `command = ${tomlString(managedCommand(managedDir, event))}`, `timeout = ${HOOK_TIMEOUT_S}`, ''].join('\n')
+
 export function managedToml(managedDir: string): string {
   const lines = [MANAGED_MARK, '', '[hooks]', `managed_dir = ${tomlString(managedDir)}`]
-  for (const event of PACK_EVENTS) {
-    lines.push('', `[[hooks.${event}]]`, `[[hooks.${event}.hooks]]`, 'type = "command"',
-      `command = ${tomlString(managedCommand(managedDir, event))}`, `timeout = ${HOOK_TIMEOUT_S}`)
-  }
+  for (const event of PACK_EVENTS) lines.push('', `[[hooks.${event}]]`, handlerBlock(managedDir, event).slice(0, -1))
   return lines.join('\n') + '\n'
 }
 
@@ -235,13 +243,38 @@ export interface LauncherOptions {
   timeoutS?: number
 }
 
+// The answers a PreToolUse run of the bundle may give on exit 0, as dispatch() renders them (one
+// line of JSON.stringify output): allow `{}`, a deny whose reason starts with a visible character
+// (Codex blocks only on a nonblank reason), or extra context. Shell `case` patterns.
+const PRE_TOOL_USE_ANSWERS = [
+  `'{}'`,
+  `'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"'[!\\"[:space:]]*'"}}'`,
+  `'{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"'*'"}}'`,
+]
+
+// The `other` test as one script for `sh -c` (it holds no single quote). The same rule as
+// readBridgeUid: the parent dir, the managed dir and bridge-uid owned by the trusted uid and not
+// group/other-writable (directories, and a regular file under 33 bytes, no symlinks), the file
+// holding 1-10 digits and at most one trailing newline (no other byte, no NUL), a value in
+// 1..4294967294 that differs from the real uid of this process.
+const otherScript = (trustedOwnerUid: number) => [
+  `trusted=$(find "$1" "$2" "$3" -prune \\( -type d -o -type f -size -33c \\) -user ${trustedOwnerUid} ! -perm /022 2>/dev/null | wc -l) || exit 1`,
+  '[ "$trusted" -eq 3 ] || exit 1',
+  'bridge=$(cat "$3") && size=$(wc -c < "$3") && lines=$(wc -l < "$3") && me=$(id -ru) || exit 1',
+  'case $bridge in ""|*[!0-9]*) exit 1;; esac',
+  'case $me in ""|*[!0-9]*) exit 1;; esac',
+  '[ ${#bridge} -le 10 ] && [ "$lines" -le 1 ] && [ $((size - ${#bridge})) -eq "$lines" ] || exit 1',
+  '[ "$bridge" -gt 0 ] && [ "$bridge" -le 4294967294 ] && [ "$bridge" -ne "$me" ]',
+].join('\n')
+
 // Keep the invoking user's paths across the cwd change. Use the managed bun and bunfig, and
 // drop the rest of the caller environment before starting bun. A user a trusted bridge-uid proves
-// is not the bridge gets exit 0 and no output without starting bun at all. For everyone else the
-// launcher fails closed by itself: when bun is missing, crashes, is killed or overruns timeoutS,
-// a PreToolUse run exits 2 with the reason on stderr. The trust test mirrors readBridgeUid
-// (root-owned, not group/other-writable regular file and
-// directories, one positive uid). Other events keep bun's exit code (they fail open).
+// is not the bridge gets exit 0 and no output without starting bun at all; that lookup has its own
+// timeout. For everyone else a PreToolUse run fails closed in the launcher itself: a missing bun,
+// a crash, a kill, an overrun of timeoutS, an exit 0 whose stdout is not one of
+// PRE_TOOL_USE_ANSWERS, or an exit 2 with a blank stderr all become exit 2 with a reason on
+// stderr and nothing on stdout. Other events keep bun's exit code and streams (they fail open).
+// Needs GNU coreutils (timeout, mktemp, cat, wc, id) and findutils (find -perm /022).
 export function launcherScript(managedDir: string,
   { trustedOwnerUid = 0, timeoutS = LAUNCHER_TIMEOUT_S }: LauncherOptions = {}): string {
   const uidFile = `${managedDir}/${BRIDGE_UID_FILE}`
@@ -249,12 +282,10 @@ export function launcherScript(managedDir: string,
     'PATH=/usr/bin:/bin',
     'export PATH',
     'event=${1-}',
+    'T=timeout',
+    '[ -x /usr/bin/timeout ] && T=/usr/bin/timeout',
     'other() {',
-    `  trusted=$(find ${quote(dirname(managedDir))} ${quote(managedDir)} ${quote(uidFile)} -prune \\( -type d -o -type f -size -33c \\) -user ${trustedOwnerUid} ! -perm /022 2>/dev/null | wc -l) || return 1`,
-    '  [ "$trusted" -eq 3 ] || return 1',
-    `  bridge=$(cat ${quote(uidFile)}) && me=$(id -ru) || return 1`,
-    '  case $bridge in ""|*[!0-9]*) return 1;; esac',
-    '  [ "$bridge" -gt 0 ] && [ "$bridge" -ne "$me" ]',
+    `  "$T" -k ${LOOKUP_KILL_S} ${LOOKUP_TIMEOUT_S} /bin/sh -c '${otherScript(trustedOwnerUid)}' sh ${quote(dirname(managedDir))} ${quote(managedDir)} ${quote(uidFile)} </dev/null >/dev/null 2>&1`,
     '}',
     'other && exit 0',
     'fail() {',
@@ -267,14 +298,38 @@ export function launcherScript(managedDir: string,
     'case ${HOME-} in ""|/*) ;; *) HOME="$PWD/$HOME";; esac',
     'case ${CODEX_HOME-} in ""|/*) ;; *) CODEX_HOME="$PWD/$CODEX_HOME";; esac',
     `cd ${quote(managedDir)} || fail "нет каталога хуков" 1`,
-    '/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME-}" CODEX_HOME="${CODEX_HOME-}" TMPDIR=/tmp LANG=C.UTF-8 '
-      + `${MANAGED_DIR_ENV}=${quote(managedDir)} timeout -k ${LAUNCHER_KILL_S} ${timeoutS} ./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$event"`,
+    'hook() {',
+    '  /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME-}" CODEX_HOME="${CODEX_HOME-}" TMPDIR=/tmp LANG=C.UTF-8 '
+      + `${MANAGED_DIR_ENV}=${quote(managedDir)} "$T" -k ${LAUNCHER_KILL_S} ${timeoutS} ./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$event"`,
+    '}',
+    'if [ "$event" != PreToolUse ]; then',
+    '  hook',
+    '  exit "$?"',
+    'fi',
+    'errors=$(mktemp /tmp/codex-hooks-stderr.XXXXXXXXXX) || fail "нет временного файла" 1',
+    'trap \'rm -f "$errors"\' EXIT',
+    'answer=$(hook 2>"$errors")',
     'status=$?',
+    'reason=$(cat "$errors") || reason=',
     'case $status in',
-    '  0|2) exit "$status";;',
-    `  124|137) fail "не ответил за ${timeoutS} с" "$status";;`,
+    '  0) ;;',
+    '  2) case $reason in *[![:space:]]*) printf \'%s\\n\' "$reason" >&2; exit 2;; esac',
+    '     fail "отказ без причины" 2;;',
+    `  124) fail "не ответил за ${timeoutS} с" "$status";;`,
+    `  137) fail "убит или не ответил за ${timeoutS} с" "$status";;`,
     '  *) fail "код выхода $status" "$status";;',
-    'esac', ''].join('\n')
+    'esac',
+    "newline='",
+    "'",
+    'case $answer in *"$newline"*) fail "ответ не в формате хука" 1;; esac',
+    'case $answer in',
+    `  ${PRE_TOOL_USE_ANSWERS.join('|')})`,
+    '    [ -n "$reason" ] && printf \'%s\\n\' "$reason" >&2',
+    '    printf \'%s\\n\' "$answer"',
+    '    exit 0;;',
+    'esac',
+    'fail "ответ не в формате хука" 1',
+    ''].join('\n')
 }
 
 async function buildManagedBundle(paths: PackPaths): Promise<Buffer> {
@@ -401,9 +456,18 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
     || !PACK_EVENTS.every(event => content.includes(`command = ${tomlString(managedCommand(managedDir, event))}`))) {
     return { active: false, why: `${toml} не содержит управляемых хуков пакета` }
   }
+  // The launcher's deadlines are sized for this Codex handler timeout (LAUNCHER_BUDGET_S < it).
+  if (!PACK_EVENTS.every(event => content.includes(handlerBlock(managedDir, event)))) {
+    return { active: false, why: `${toml}: у управляемых хуков нет timeout = ${HOOK_TIMEOUT_S} – перезапусти установщик и строку sudo` }
+  }
   for (const file of [toml, ...[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${managedDir}/${name}`), managedDir, etc]) {
     if (!existsSync(file)) return { active: false, why: `нет ${file}` }
     if (!owned(file)) return { active: false, why: `${file} принадлежит не root или доступен на запись не только root` }
+  }
+  // An older launcher may lack the fail-closed handling this release relies on.
+  const launcher = `${managedDir}/${LAUNCHER}`
+  if (!managedFileMatches(launcher, Buffer.from(launcherScript(managedDir)))) {
+    return { active: false, why: `${launcher}: launcher отличается от текущей версии – перезапусти установщик и строку sudo` }
   }
   const bridge = bridgeScope(managedDir, trust)
   if (!bridge.ok) return { active: false, why: bridge.why }
@@ -537,13 +601,19 @@ export async function installHookPack(paths: PackPaths, listHooks: () => Promise
   let pending = guards
   if (live.active) {
     const managedDir = join(etc, 'hooks')
+    const toml = `${etc}/requirements.toml`
+    let installedToml = ''
+    try { installedToml = readFileSync(toml, 'utf8') } catch { /* guardsActive read it a moment ago */ }
     const current = [
+      // A requirements.toml from a release that still wrote onFailure (Codex 0.172 has no such field).
+      ...(installedToml.includes('onFailure')
+        ? [{ name: 'requirements.toml', mode: '0644', content: Buffer.from(managedToml(managedDir)) }] : []),
       { name: BUNDLE, mode: '0644', content: await buildManagedBundle(paths) },
       { name: LAUNCHER, mode: '0755', content: Buffer.from(launcherScript(managedDir)) },
       { name: BRIDGE_UID_FILE, mode: '0644', content: Buffer.from(bridgeUidContent()) },
     ]
     const commands = current.flatMap(({ name, mode, content }) => {
-      const target = join(managedDir, name)
+      const target = name === 'requirements.toml' ? toml : join(managedDir, name)
       // bridge-uid with the right bytes but a wrong owner, mode or file type is not trusted by
       // the hooks: restage it so the sudo line reinstalls it root-owned.
       const valid = name !== BRIDGE_UID_FILE || bridgeScope(managedDir, trustedOwner).ok

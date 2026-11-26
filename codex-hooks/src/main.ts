@@ -4,8 +4,7 @@
 // or deadline overrun of a PreToolUse run prints a deny, the reason on stderr and exits 2; every
 // other event fails open (exit 0).
 // The process runner lives only here, so the tests (which drive entry.ts) never spawn programs.
-import { hookFailure, runMain, silentFor } from './entry.js'
-import { hookScope } from './scope.js'
+import { runMain } from './entry.js'
 import type { Runner } from './types.js'
 
 const run: Runner = (argv, options) => {
@@ -35,13 +34,16 @@ if (event === 'check') {
     process.exit(2)
   }
 }
-const result = await Bun.stdin.text()
-  .then(stdin => runMain(event, stdin, process.env, run),
-    error => silentFor(event, hookScope(process.env)) ? { stdout: '', code: 0 }
-      : hookFailure(event, 'хук не смог прочитать вызов инструмента', error, process.env))
-// An empty answer (another user's event) prints nothing at all. The process exits as soon as the
-// answer is written: work still pending after a deadline must not hold it until Codex kills it.
+// stdin is read inside runMain, so a PreToolUse deadline also covers a caller that never closes it.
+const readStdin = () => Bun.stdin.text().catch((error: unknown) => {
+  throw new Error(`хук не смог прочитать вызов инструмента: ${error instanceof Error ? error.message : String(error)}`)
+})
+const result = await runMain(event, readStdin, process.env, run)
+// An empty answer (another user's event) prints nothing at all. A PreToolUse process exits as
+// soon as the answer is written: work still pending after its deadline must not hold it until
+// Codex kills it. Other events have no deadline and end on their own once their work is done.
 const write = (stream: NodeJS.WriteStream, text: string) => new Promise<void>(resolve => { stream.write(`${text}\n`, () => resolve()) })
 if (result.stdout) await write(process.stdout, result.stdout)
 if (result.stderr) await write(process.stderr, result.stderr)
-process.exit(result.code)
+if (event === 'PreToolUse') process.exit(result.code)
+process.exitCode = result.code

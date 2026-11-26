@@ -6,9 +6,9 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { runMain } from '../../../codex-hooks/src/entry.js'
-import { guardsActive, launcherScript, managedCheck, managedToml, stageManaged } from '../../../codex-hooks/src/install.js'
-import { BRIDGE_UID_FILE, hookScope } from '../../../codex-hooks/src/scope.js'
+import { runHook, runMain } from '../../../codex-hooks/src/entry.js'
+import { fullAccessGuards, guardsActive, LAUNCHER_BUDGET_S, launcherScript, managedCheck, managedToml, stageManaged } from '../../../codex-hooks/src/install.js'
+import { BRIDGE_UID_FILE, hookScope, readBridgeUid } from '../../../codex-hooks/src/scope.js'
 import type { Runner } from '../../../codex-hooks/src/types.js'
 
 const myUid = process.getuid?.() ?? 1000
@@ -49,6 +49,8 @@ const expectBlocked = (result: ReturnType<typeof launch>) => {
   expect({ code: result.code, signal: result.signal }).toEqual({ code: 2, signal: null })
   // Codex takes the block reason of an exit 2 from stderr; it must not be empty.
   expect(result.stderr).toContain('Заблокировано')
+  // Codex ignores stdout on exit 2; a failure must not leak half an answer there either.
+  expect(result.stdout).toBe('')
 }
 const expectNoOp = (result: ReturnType<typeof launch>) => {
   expect(result).toEqual({ code: 0, signal: null, stdout: '', stderr: '' })
@@ -129,9 +131,6 @@ test('[fail-closed] a PreToolUse hook that overruns the entry deadline is denied
   expect(pre.code).toBe(2)
   expect(JSON.parse(pre.stdout).hookSpecificOutput.permissionDecision).toBe('deny')
   expect(pre.stderr).toBeTruthy()
-  const stop = await runMain('Stop', '{}', { HOME: root }, noProcess, never, () => 'full', 50)
-  expect(stop.code).toBe(0)
-  expect(stop.stdout).toBe('{}')
   expect(await runMain('PreToolUse', '{}', { HOME: root }, noProcess, never, () => 'other', 50)).toEqual({ stdout: '', code: 0 })
 })
 
@@ -157,4 +156,105 @@ test('[fail-closed] doctor accepts the managed TOML without onFailure and never 
   expect(check.message).not.toContain('onFailure')
   const source = readFileSync(join(import.meta.dir, '..', '..', '..', 'codex-hooks', 'src', 'install.ts'), 'utf8')
   expect(source).not.toContain('onFailure = block')
+})
+
+const DENY_JSON = '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"x"}}'
+const shQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
+
+test('[fail-closed] a PreToolUse answer that is not hook JSON of an allowed shape blocks', () => {
+  for (const out of ['', 'partial {', DENY_JSON.slice(0, -2), DENY_JSON.replace('"x"', '""'), DENY_JSON.replace('"x"', '" "'), 'null', '{}\n{}', '{} ']) {
+    expectBlocked(launch(fixture(`#!/bin/sh\nprintf '%s' ${shQuote(out)}\nexit 0\n`, myUid), 'PreToolUse'))
+  }
+  for (const out of ['{}', DENY_JSON, '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"ветка main"}}']) {
+    expect(launch(fixture(`#!/bin/sh\necho ${shQuote(out)}\n`, myUid), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${out}\n`, stderr: '' })
+  }
+})
+
+test('[fail-closed] an exit 2 with a blank stderr still carries a reason, and its stdout is dropped', () => {
+  expectBlocked(launch(fixture('#!/bin/sh\necho "{}"\necho "  " >&2\nexit 2\n', myUid), 'PreToolUse'))
+  expectBlocked(launch(fixture('#!/bin/sh\nexit 2\n', myUid), 'PreToolUse'))
+  expect(launch(fixture(`#!/bin/sh\necho ${shQuote(DENY_JSON)}\necho reason >&2\nexit 2\n`, myUid), 'PreToolUse'))
+    .toEqual({ code: 2, signal: null, stdout: '', stderr: 'reason\n' })
+})
+
+test('[fail-closed] a bun killed by SIGKILL is reported as killed or timed out', () => {
+  expect(launch(fixture(KILLED, myUid), 'PreToolUse').stderr).toContain('убит или не ответил')
+})
+
+test('[fail-closed] the launcher bounds its uid lookup and stays inside the Codex handler timeout', () => {
+  const script = launcherScript(managedDir)
+  expect(script).toMatch(/"\$T" -k 1 2 \/bin\/sh -c '[^']*find[^']*cat[^']*id -ru/)
+  expect(script).toContain('[ -x /usr/bin/timeout ] && T=/usr/bin/timeout')
+  // lookup (2 s + 1 s kill) plus bun (deadline + kill) stays below the 30 s Codex timeout.
+  expect(LAUNCHER_BUDGET_S).toBeLessThan(30)
+})
+
+test('[fail-closed] the launcher shell and readBridgeUid validate bridge-uid identically', () => {
+  const owner = () => true
+  const other = myUid + 1
+  const cases: [string, boolean][] = [
+    [` ${other}\n`, false], [`${other} \n`, false], ['9007199254740992\n', false], [`${4294967296 + other}\n`, false],
+    ['4294967295\n', false], ['0\n', false], ['\n', false], [`${other}\n\n`, false], [`${other}\0\n`, false], [`${other}\n`, true], [`${other}`, true],
+  ]
+  for (const [content, valid] of cases) {
+    const launcher = fixture(CRASH, other)
+    writeFileSync(join(managedDir, BRIDGE_UID_FILE), content)
+    expect({ content, ok: readBridgeUid(managedDir, owner).ok }).toEqual({ content, ok: valid })
+    expect({ content, scope: hookScope({ CODEX_HOOKS_MANAGED_DIR: managedDir }, myUid, owner) }).toEqual({ content, scope: valid ? 'other' : 'safety' })
+    const result = launch(launcher, 'PreToolUse')
+    expect({ content, code: result.code }).toEqual({ content, code: valid ? 0 : 2 })
+    if (valid) expectNoOp(result)
+    else expectBlocked(result)
+  }
+  writeFileSync(join(managedDir, BRIDGE_UID_FILE), '4294967294\n')
+  expect(readBridgeUid(managedDir, owner)).toEqual({ ok: true, uid: 4294967294 })
+})
+
+test('[fail-closed] the entry deadline covers reading stdin', async () => {
+  const stdin = () => new Promise<string>(() => { /* stdin never closes */ })
+  const pre = await runMain('PreToolUse', stdin, { HOME: root }, noProcess, undefined, () => 'full', 50)
+  expect(pre.code).toBe(2)
+  expect(pre.stderr).toBeTruthy()
+})
+
+test('[fail-closed] the entry deadline applies to PreToolUse only: Stop and SessionStart are not cut', async () => {
+  const slow = () => new Promise<string>(resolve => setTimeout(() => resolve('{"systemMessage":"done"}'), 150))
+  for (const event of ['Stop', 'SessionStart']) {
+    expect(await runMain(event, '{}', { HOME: root }, noProcess, slow, () => 'full', 20)).toEqual({ stdout: '{"systemMessage":"done"}', code: 0 })
+  }
+})
+
+test('[fail-closed] an envelope without a usable tool call is denied for the bridge user', async () => {
+  const env = { HOME: root, CODEX_HOOKS_STATE_DIR: join(root, 'state'), CODEX_HOOKS_CONFIG: join(root, 'none.json') }
+  for (const stdin of ['{"tool_name":"","tool_input":{}}', '{"tool_name":"apply_patch","tool_input":null}', '{"tool_name":"apply_patch","tool_input":{"input":5}}',
+    '{"tool_name":"apply_patch","tool_input":{}}', '{"tool_name":"apply_patch","tool_input":"  "}', '{"tool_name":"mcp__x__y"}',
+    '{"tool_name":"mcp__x__y","tool_input":null}', '{"tool_name":"mcp__x__y","tool_input":[1]}', '{"tool_name":"mcp__x__y","tool_input":7}']) {
+    for (const scope of ['full', 'safety'] as const) {
+      const out = JSON.parse(await runHook('PreToolUse', stdin, env, root, noProcess, scope))
+      expect({ stdin, scope, decision: out.hookSpecificOutput?.permissionDecision }).toEqual({ stdin, scope, decision: 'deny' })
+    }
+  }
+  expect(JSON.parse(await runHook('PreToolUse', '{"tool_name":"mcp__x__y","tool_input":{}}', env, root, noProcess, 'safety'))).toEqual({})
+})
+
+test('[fail-closed] an old launcher keeps the guards inactive at install and at bridge start-up', async () => {
+  const etc = join(root, 'etc-codex')
+  writeFileSync(join(etc, 'requirements.toml'), managedToml(managedDir))
+  for (const name of ['codex-hooks.js', 'bun', 'bunfig.toml']) writeFileSync(join(managedDir, name), '')
+  writeFileSync(join(managedDir, BRIDGE_UID_FILE), `${myUid}\n`)
+  chmodSync(join(managedDir, BRIDGE_UID_FILE), 0o644)
+  const owned = () => true
+  const probe = () => ({ ok: true, why: 'ok' })
+  const me = (uid: number) => uid === myUid
+  writeFileSync(join(managedDir, 'run'), '#!/bin/sh\ncd /etc/codex/hooks && exec ./bun ./codex-hooks.js "$1"\n')
+  const old = guardsActive(etc, owned, probe, me)
+  expect(old.active).toBe(false)
+  expect(old.why).toContain('launcher отличается от текущей версии – перезапусти установщик и строку sudo')
+  // The bridge start-up gate (server.ts) goes through fullAccessGuards: no full access either.
+  expect(await fullAccessGuards(etc, async () => [], dir => guardsActive(dir, owned, probe, me))).toEqual(old)
+  writeFileSync(join(managedDir, 'run'), launcherScript(managedDir))
+  expect(guardsActive(etc, owned, probe, me)).toEqual({ active: true, why: 'ok' })
+  // A handler without our 30 s timeout runs with another one: not the guard the launcher was sized for.
+  writeFileSync(join(etc, 'requirements.toml'), managedToml(managedDir).replace(/timeout = 30\n$/, 'timeout = 600\n'))
+  expect(guardsActive(etc, owned, probe, me).active).toBe(false)
 })

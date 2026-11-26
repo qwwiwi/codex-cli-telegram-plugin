@@ -60,11 +60,49 @@ the empty bunfig. It passes the invoker's home variables in a clean environment 
 `TELEGRAM_WORKSPACE_ROOT` are stripped. Managed handlers have a 30-second Codex timeout.
 Codex 0.172 command handlers have no `onFailure` setting: a PreToolUse hook that crashes, exits
 with another code, is killed or times out lets the tool run. So the pack fails closed by itself,
-with the blocking form Codex honours (exit code 2, the reason on stderr):
-- the hook gives up after 20 seconds and denies (deny JSON, reason on stderr, exit 2); a crash
-  inside the hook does the same;
-- the launcher stops bun after 24 seconds (killed 3 seconds later) and turns a missing bun, any
-  exit code other than 0 and 2, a signal or that timeout into exit 2 with a Russian reason on stderr.
+with the blocking form Codex honours (exit code 2, the reason on stderr).
+
+What blocks a PreToolUse call in Codex rust-v0.172.0 (codex-rs/hooks/src/events/pre_tool_use.rs
+204-298, engine/command_runner.rs 292-382, engine/output_parser.rs 121-181):
+
+| Hook result | Codex 0.172 |
+|---|---|
+| exit 2 with a nonblank stderr (stdout ignored) | block, stderr is the reason |
+| exit 2 with a blank stderr | failed: **the tool runs** |
+| exit 0, valid JSON `hookSpecificOutput.permissionDecision: "deny"` with a nonblank `permissionDecisionReason` (or legacy `decision: "block"` + `reason`) | block |
+| exit 0 with `{}`, empty stdout, malformed JSON | **the tool runs** |
+| any other exit code, a signal, a spawn error, a timeout | **the tool runs** |
+| an `onFailure` field | does not exist |
+
+So, for the bridge user's PreToolUse:
+- the hook gives up after 20 seconds and denies (deny JSON, reason on stderr, exit 2); the
+  deadline starts before stdin is read and the scope is resolved; a crash inside the hook does
+  the same. Only PreToolUse has this deadline: SessionStart, UserPromptSubmit, PostToolUse and Stop
+  run to the end within the 30-second Codex timeout and fail open;
+- an envelope the guard cannot judge (no or blank `tool_name`, a `tool_input` that is not an
+  object, apply_patch without a readable nonblank patch, a shell tool without a command) is denied;
+- the launcher stops bun after 22 seconds (killed 2 seconds later) and turns a missing bun, any
+  exit code other than 0 and 2, a signal or that timeout into exit 2 with a Russian reason on
+  stderr and nothing on stdout. It captures bun's stdout and passes an exit 0 only when stdout is
+  exactly one of the pack's answers (`{}`, the deny object with a reason that starts with a
+  visible character, or the additional-context object); empty or other output is exit 2. An exit
+  2 with a blank stderr gets a fallback reason.
+- The `bridge-uid` lookup (`find`, `cat`, `wc`, `id`) runs under its own timeout (2 seconds,
+  killed 1 second later); a lookup that does not finish counts as "cannot tell" (safety guard).
+  The whole launcher stays within 27 seconds, below the 30-second Codex timeout.
+
+What the pack cannot cover: the launcher shell itself killed (out of memory, a signal from
+outside, Codex killing it) ends as a signal, which Codex 0.172 treats as "the tool runs"; and
+synchronous work inside bun cannot be interrupted by the 20-second deadline (the launcher's
+timeout then ends it). A killed launcher may leave its `/tmp/codex-hooks-stderr.*` file behind.
+
+The launcher needs GNU coreutils (`timeout`, `mktemp`, `cat`, `wc`, `id`) and GNU findutils
+(`find -perm /022`); it uses `/usr/bin/timeout` when present. Without `timeout` the launcher cannot
+start bun or prove another user, so it blocks every PreToolUse call, of every user.
+
+`bridge-uid` must hold 1 to 10 digits and at most one trailing newline, nothing else (no spaces,
+no NUL), with a value from 1 to 4294967294; the launcher and the TypeScript reader apply the same
+rule. Anything else means "cannot tell": the safety guard runs.
 
 A user a trusted `bridge-uid` proves is not the bridge gets exit 0 and no output from the
 launcher, which then does not start bun at all. Other events keep failing open. Hook errors report
@@ -72,7 +110,10 @@ the failing operation when available, with recognized secrets redacted.
 
 Codex runs system-layer hooks without a trust step and the agent cannot edit them. The installer
 prints one `sudo install …` line for the owner. For an existing managed installation it stages any
-changed bundle, launcher or `bridge-uid` and prints the replacement command. Run
+changed bundle, launcher or `bridge-uid`, and a `requirements.toml` that still carries the
+`onFailure` field of an earlier release, and prints the replacement command. The guards (and so
+full access, at install and at bridge start-up) count as active only when the installed launcher
+is byte-identical to the current one and every managed handler carries `timeout = 30`. Run
 `./install.sh --hooks` again after the sudo line: it then drops the user-level copy from
 `hooks.json` and, in mode `never`, writes `KROT_CODEX_SANDBOX=danger-full-access` to
 `plugin/.env`. Full access is written only when every managed file and its directory is

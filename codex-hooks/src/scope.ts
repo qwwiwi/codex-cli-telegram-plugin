@@ -6,7 +6,8 @@
 // environment cannot carry a caller's value). bridge-uid is trusted only when it is a small regular
 // file (opened without following a symlink and without blocking, checked on the open descriptor),
 // owned by root and not writable by group or others, in a root-owned directory (and parent) that
-// is no symlink and not writable by group or others, holding one positive uid (never root).
+// is no symlink and not writable by group or others, holding one uid in 1..4294967294 (never
+// root) as 1-10 digits and at most one trailing newline; the launcher's shell test is the same.
 // - full: the real uid of the hook process equals the trusted uid;
 // - other: a trusted bridge-uid proves this user is not the bridge: a pure no-op for every event;
 // - safety: bridge-uid is missing or untrusted, so who the bridge is cannot be told: the
@@ -31,8 +32,12 @@ export function rootOwned(path: string): boolean {
   try { const stat = statSync(path); return stat.uid === 0 && (stat.mode & GROUP_OTHER_WRITE) === 0 } catch { return false }
 }
 
-// A recorded bridge uid: a positive integer; root is never the bridge user.
-const validUid = (uid: number) => Number.isSafeInteger(uid) && uid > 0
+// A recorded bridge uid: 1..4294967294 (uid_t without the -1 "no uid"); root is never the bridge user.
+const MAX_UID = 4_294_967_294
+const validUid = (uid: number) => Number.isSafeInteger(uid) && uid > 0 && uid <= MAX_UID
+// bridge-uid's exact content: 1-10 digits and at most one trailing newline, nothing else (no
+// whitespace, no NUL). The launcher's shell test (install.ts otherScript) applies the same rule.
+const UID_CONTENT = /^[0-9]{1,10}\n?$/
 
 // The content of bridge-uid for the installing process.
 export function bridgeUidContent(uid: number | undefined = process.getuid?.()): string {
@@ -75,9 +80,9 @@ export function readBridgeUid(managedDir: string, trust: OwnerTrust = rootOnly):
     const buffer = Buffer.alloc(MAX_UID_BYTES + 1)
     const read = readSync(fd, buffer, 0, buffer.length, 0)
     if (read > MAX_UID_BYTES) return { ok: false, why: `${file} слишком большой` }
-    const text = buffer.subarray(0, read).toString('utf8').trim()
-    const uid = Number(text)
-    if (!/^\d+$/.test(text) || !validUid(uid)) return { ok: false, why: `${file} не содержит uid пользователя (root не может быть пользователем моста)` }
+    const text = buffer.subarray(0, read).toString('latin1')
+    const uid = Number(text.replace(/\n$/, ''))
+    if (!UID_CONTENT.test(text) || !validUid(uid)) return { ok: false, why: `${file} не содержит uid пользователя (root не может быть пользователем моста)` }
     return { ok: true, uid }
   } catch {
     return { ok: false, why: `${file} не читается` }

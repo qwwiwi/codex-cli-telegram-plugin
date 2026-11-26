@@ -266,6 +266,36 @@ test('[R17] a rerun stages a legacy installed launcher and leaves a stale staged
   expect(messages.some(message => message.startsWith('sudo install '))).toBe(false)
 })
 
+test('[R17] a rerun restages a requirements.toml that still carries onFailure', async () => {
+  const pack = paths()
+  const etc = join(root, 'etc-codex')
+  const oldStage = join(root, 'old-stage')
+  const staging = join(pack.codexHome, 'managed-hooks')
+  await stageManaged(pack, oldStage, etc)
+  installStaged(oldStage, etc)
+  const toml = join(etc, 'requirements.toml')
+  // The previous release put onFailure = "block" under the PreToolUse handler.
+  writeFileSync(toml, managedToml(join(etc, 'hooks')).replace(/(PreToolUse"\ntimeout = 30\n)/, '$1onFailure = "block"\n'))
+  expect(readFileSync(toml, 'utf8')).toContain('onFailure')
+  const listed = PACK_EVENTS.map(eventName => ({
+    eventName, sourcePath: `${etc}/requirements.toml`, command: `'${etc}/hooks/run' ${eventName}`,
+    handlerType: 'command', isManaged: true, source: 'system', enabled: true, trustStatus: 'managed',
+  }))
+  const messages: string[] = []
+  const rerun = () => installHookPack(pack, async () => listed, {
+    etc, inspectGuards: dir => guardsActive(dir, () => true, () => ({ ok: true, why: 'ok' }), me), trustedOwner: me, report: message => messages.push(message),
+  })
+  expect((await rerun()).active).toBe(false)
+  const staged = join(staging, 'requirements.toml')
+  expect(messages.find(message => message.startsWith('sudo install ')))
+    .toBe(`sudo install -D -o root -g root -m 0644 '${staged}' '${toml}'`)
+  expect(readFileSync(staged, 'utf8')).toBe(managedToml(join(etc, 'hooks')))
+  copyFileSync(staged, toml)
+  messages.length = 0
+  expect((await rerun()).active).toBe(true)
+  expect(messages.some(message => message.startsWith('sudo install '))).toBe(false)
+})
+
 describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => {
   test('[R17] staging adds a bun copy, an empty bunfig and a launcher with a clean env and fixed cwd', async () => {
     const staging = join(root, 'staging')
@@ -276,7 +306,7 @@ describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => 
     const launcher = readFileSync(join(staging, 'run'), 'utf8')
     expect(launcher).toStartWith('#!/bin/sh\n')
     expect(launcher).toContain(`cd '${etc}/hooks' || fail `)
-    expect(launcher).toContain('\n/usr/bin/env -i ')
+    expect(launcher).toContain('\nhook() {\n  /usr/bin/env -i ')
     expect(launcher).toContain(`./bun --no-env-file --config=./bunfig.toml ./codex-hooks.js "$event"`)
     expect(readFileSync(join(staging, 'requirements.toml'), 'utf8')).not.toContain(process.execPath)
     for (const name of ['bun', 'bunfig.toml', 'run', 'codex-hooks.js']) expect(staged.command).toContain(`${etc}/hooks/${name}`)

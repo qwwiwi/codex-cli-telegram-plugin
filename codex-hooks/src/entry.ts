@@ -7,6 +7,7 @@ import { AGENT_ENV, DEFAULT_CONFIG, loadConfig, URL_ENV_PREFIX, type HooksConfig
 import { dispatch } from './dispatch.js'
 import { invokingHome } from './home.js'
 import { createGbrain, mcpUrlFromToml, tokenFromEnvFile } from './mcp.js'
+import { patchText } from './pre.js'
 import { hookScope, type Scope } from './scope.js'
 import { knownSecrets, scrub } from './secrets.js'
 import { commandOf, SHELL_TOOLS } from './shell.js'
@@ -52,6 +53,22 @@ function gbrainFrom(env: Record<string, string | undefined>, home: string, codex
   }
 }
 
+// A PreToolUse the guard can judge: an object naming its tool (nonblank tool_name) with a
+// tool_input object (a string only for apply_patch's freeform patch); a shell tool must carry a
+// readable command and apply_patch a nonblank patch text. Anything else is denied, never `{}`.
+function readableToolCall(parsed: unknown): boolean {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+  const { tool_name: tool, tool_input: toolInput } = parsed as Record<string, unknown>
+  if (typeof tool !== 'string' || !tool.trim()) return false
+  const isObject = toolInput !== null && typeof toolInput === 'object' && !Array.isArray(toolInput)
+  if (tool === 'apply_patch') {
+    const patch = patchText(toolInput)
+    return (isObject || typeof toolInput === 'string') && patch !== undefined && patch.trim() !== ''
+  }
+  if (!isObject) return false
+  return !SHELL_TOOLS.has(tool) || commandOf(tool, toolInput) !== undefined
+}
+
 // scope 'other' (a user that is provably not the bridge): nothing at all.
 // scope 'safety' (bridge-uid missing or untrusted): only the PreToolUse safety guard, with
 // the default switchboard, no gbrain and no workspace; every other event answers nothing.
@@ -82,9 +99,7 @@ export async function runHook(eventName: string | undefined, stdin: string,
   let parsed: unknown
   try { parsed = JSON.parse(stdin) } catch { return unreadable() }
   const input = record(parsed)
-  // A PreToolUse must be an object naming its tool; a shell tool must carry a readable command.
-  if (event === 'PreToolUse' && (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) || typeof input.tool_name !== 'string'
-    || (SHELL_TOOLS.has(input.tool_name) && commandOf(input.tool_name, input.tool_input) === undefined))) return unreadable()
+  if (event === 'PreToolUse' && !readableToolCall(parsed)) return unreadable()
   const codexHome = env.CODEX_HOME || join(home, '.codex')
   if (scope === 'safety') {
     const ctx: HookContext = {
@@ -126,9 +141,9 @@ export function hookFailure(eventName: string | undefined, problem: string, erro
 export const silentFor = (eventName: string | undefined, scope: Scope) =>
   scope === 'other' || (scope === 'safety' && eventName !== 'PreToolUse')
 
-// How long the hook may work before it gives up: below the launcher deadline (24 s) and the
-// Codex handler timeout (30 s), so an overrun ends as the hook's own deny, not as a Codex timeout
-// (Codex 0.172 lets the tool run when a PreToolUse hook times out).
+// How long a PreToolUse run may work before it gives up: below the launcher deadline (22 s) and
+// the Codex handler timeout (30 s), so an overrun ends as the hook's own deny, not as a Codex
+// timeout (Codex 0.172 lets the tool run when a PreToolUse hook times out).
 export const HOOK_DEADLINE_MS = 20_000
 
 // Rejects when `work` has not settled within `ms`; the timer never keeps the process alive.
@@ -141,18 +156,27 @@ function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
   return Promise.race([work, deadline]).finally(() => clearTimeout(timer))
 }
 
-// The whole hook process behind one try/catch and a deadline: a crash or an overrun denies a
-// PreToolUse call (stdout deny JSON, reason on stderr, exit 2) and lets every other event through
-// (empty object, exit 0). Outside the bridge user's scope the other events print nothing and
-// touch nothing, before HOME is even resolved.
-export async function runMain(eventName: string | undefined, stdin: string, env: Record<string, string | undefined>,
-  run: Runner, hook: typeof runHook = runHook,
+// The whole hook process behind one try/catch: a crash denies a PreToolUse call (stdout deny
+// JSON, reason on stderr, exit 2) and lets every other event through (empty object, exit 0). A
+// PreToolUse run also has a deadline, started before stdin is read and the scope is resolved
+// (synchronous work cannot be interrupted by it; the launcher's timeout covers that). Other
+// events have none: Codex's 30 s handler timeout bounds them and they fail open. Outside the
+// bridge user's scope the other events print nothing and touch nothing, before HOME is resolved.
+export async function runMain(eventName: string | undefined, stdin: string | (() => Promise<string>),
+  env: Record<string, string | undefined>, run: Runner, hook: typeof runHook = runHook,
   scopeOf: (env: Record<string, string | undefined>) => Scope = hookScope, deadlineMs = HOOK_DEADLINE_MS): Promise<MainResult> {
   let scope: Scope = 'safety'
-  try {
+  const work = async () => {
     scope = scopeOf(env)
-    if (silentFor(eventName, scope)) return { stdout: '', code: 0 }
-    return { stdout: await withDeadline(hook(eventName, stdin, env, invokingHome(env), run, scope), deadlineMs), code: 0 }
+    if (silentFor(eventName, scope)) return undefined
+    const input = typeof stdin === 'string' ? stdin : await stdin()
+    return hook(eventName, input, env, invokingHome(env), run, scope)
+  }
+  try {
+    // Started now, before work() reads stdin or resolves the scope.
+    const answer = await (eventName === 'PreToolUse' ? withDeadline(Promise.resolve().then(work), deadlineMs) : work())
+    if (answer === undefined || silentFor(eventName, scope)) return { stdout: '', code: 0 }
+    return { stdout: answer, code: 0 }
   } catch (error) {
     if (silentFor(eventName, scope)) return { stdout: '', code: 0 }
     return hookFailure(eventName, 'сбой хука Codex', error, env)

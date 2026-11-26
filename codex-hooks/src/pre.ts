@@ -14,15 +14,19 @@ export function shellCommand(ctx: HookContext): string | undefined {
   return typeof tool === 'string' && SHELL_TOOLS.has(tool) ? commandOf(tool, ctx.input.tool_input) : undefined
 }
 
-// The patch text of an apply_patch call (its own tool, or `apply_patch '<patch>'` through a shell).
-function patchOf(ctx: HookContext, command: string | undefined): string | undefined {
-  if (command && /^\s*apply_patch\b/.test(command)) return command
-  if (ctx.input.tool_name !== 'apply_patch') return
-  const input = ctx.input.tool_input
+// The patch text in the tool_input of an apply_patch tool call (freeform string or a field).
+export function patchText(input: unknown): string | undefined {
   if (typeof input === 'string') return input
   const fields = input !== null && typeof input === 'object' ? input as Record<string, unknown> : {}
   const value = fields.input ?? fields.patch ?? fields.command
   return typeof value === 'string' ? value : Array.isArray(value) ? value.filter(part => typeof part === 'string').join('\n') : undefined
+}
+
+// The patch text of an apply_patch call (its own tool, or `apply_patch '<patch>'` through a shell).
+function patchOf(ctx: HookContext, command: string | undefined): string | undefined {
+  if (command && /^\s*apply_patch\b/.test(command)) return command
+  if (ctx.input.tool_name !== 'apply_patch') return
+  return patchText(ctx.input.tool_input)
 }
 
 const merge = (first: Assessment, second: Assessment): Assessment => {
@@ -36,6 +40,8 @@ const compact =(ms: number) => new Date(ms).toISOString().slice(0, 19).replace(/
 export function safetyHook(ctx: HookContext): HookResult {
   const command = shellCommand(ctx)
   const patch = patchOf(ctx, command)
+  // An apply_patch whose patch cannot be read cannot be judged.
+  if (ctx.input.tool_name === 'apply_patch' && !patch?.trim()) return { deny: 'Заблокировано: хук не смог прочитать патч apply_patch.' }
   if (!command && patch === undefined) return {}
   const view = safetyView(ctx)
   const workdir = record(ctx.input.tool_input).workdir
