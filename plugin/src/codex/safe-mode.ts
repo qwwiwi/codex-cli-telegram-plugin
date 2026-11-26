@@ -1,0 +1,129 @@
+// Safe mode (docs/design/self-update-spec.md, S5): after a chain of unhealthy boots the bridge stays
+// up with the Telegram poller and owner commands only. It does not start Codex, recover the inbox,
+// verify the restart handoff or resume goals. The owner is told once per chain; only the owner's
+// /restart leaves safe mode, for one trial boot.
+import { appendFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import type { BootLedger, SafeModeEntry } from './boot-ledger.js'
+
+export type { SafeModeEntry } from './boot-ledger.js'
+
+export interface BootBridgeDeps<T> {
+  ledger: BootLedger
+  boot: { commit: string; invocation: string }
+  sleep: (ms: number) => Promise<void>
+  /** The full bridge: Codex, inbox recovery, handoff, goals. */
+  normal: () => Promise<T>
+  /** The poller and owner commands only. */
+  safe: (entry: SafeModeEntry) => Promise<T>
+  onBackoff?: (ms: number, chain: number) => void
+}
+
+/** Records the boot, applies the S4 backoff, then runs either the normal bridge or safe mode. */
+export async function bootBridge<T>(deps: BootBridgeDeps<T>): Promise<T> {
+  const start = deps.ledger.begin(deps.boot)
+  if (start.delayMs > 0) {
+    deps.onBackoff?.(start.delayMs, start.chain)
+    await deps.sleep(start.delayMs)
+  }
+  const entry = deps.ledger.safeMode()
+  return entry ? deps.safe(entry) : deps.normal()
+}
+
+/** Owner messages received in safe mode: kept in <state>/safe-mode-messages.jsonl, never run. */
+export class SafeModeInbox {
+  private readonly path: string
+  constructor(stateDir: string) {
+    this.path = join(stateDir, 'safe-mode-messages.jsonl')
+  }
+
+  store(record: { messageId: number; text: string; at: number }): boolean {
+    try {
+      appendFileSync(this.path, JSON.stringify(record) + '\n', { mode: 0o600 })
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
+export interface SafeModeDeps {
+  ledger: BootLedger
+  entry: SafeModeEntry
+  send: (text: string) => Promise<unknown>
+  /** Ends the process with exit 75 (planned restart). */
+  restart: () => void
+  /** The /doctor report as chat text. */
+  doctor: () => Promise<string>
+  inbox: SafeModeInbox
+  now?: () => number
+}
+
+const commandsHelp = [
+  'Что можно сделать:',
+  '/status — что случилось',
+  '/doctor — самопроверка',
+  '/restart — попробовать запуститься снова (если снова не получится, я вернусь в безопасный режим)',
+].join('\n')
+
+function reasonText(entry: SafeModeEntry): string {
+  return entry.reason === 'trial'
+    ? 'Пробный запуск после /restart не заработал нормально.'
+    : `Мост запускался ${entry.chain} раза подряд и ни разу не заработал нормально.`
+}
+
+export class SafeMode {
+  readonly entry: SafeModeEntry
+  private restarting = false
+
+  constructor(private readonly deps: SafeModeDeps) {
+    this.entry = deps.entry
+  }
+
+  /** The single owner notice for this chain; the ledger remembers it was sent. */
+  async announce(): Promise<void> {
+    if (!this.entry.notify) return
+    await this.deps.send([
+      '⚠️ Безопасный режим.',
+      reasonText(this.entry) + ' Поэтому агент не запущен и задачи не выполняются, но бот на связи.',
+      '',
+      commandsHelp,
+      '',
+      'Причину падений видно на сервере: journalctl --user -u krotov-telegram.service -n 50',
+    ].join('\n'))
+    this.deps.ledger.noticeSent()
+  }
+
+  /** One owner message in safe mode. */
+  async handle(message: { text: string; messageId: number }): Promise<void> {
+    const command = /^\/([a-z]+)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(message.text.trim())
+    const name = command?.[1]?.toLowerCase()
+    const args = command?.[2]?.trim().toLowerCase() ?? ''
+    if (name === 'restart') {
+      if (this.restarting) return
+      this.restarting = true
+      this.deps.ledger.clearForTrial()
+      await this.deps.send('Перезапускаюсь и пробую запустить агента. Если не получится, вернусь в безопасный режим и напишу.')
+        .catch(() => undefined)
+      this.deps.restart()
+      return
+    }
+    if (name === 'status') {
+      await this.deps.send('⚠️ Безопасный режим. ' + reasonText(this.entry) + '\n\n' + commandsHelp)
+      return
+    }
+    if (name === 'doctor') {
+      await this.deps.send(await this.deps.doctor())
+      return
+    }
+    if (name === 'update' && args === 'rollback') {
+      await this.deps.send('Команда /update rollback пока не поддерживается: откат обновлений ещё не встроен в мост. ' +
+        'Откатить вручную можно на сервере через git. Чтобы просто попробовать снова, отправь /restart.')
+      return
+    }
+    const stored = this.deps.inbox.store({ messageId: message.messageId, text: message.text, at: (this.deps.now ?? Date.now)() })
+    await this.deps.send((stored ? 'Сохранил сообщение, но не выполняю его' : 'Не выполняю сообщение') +
+      ': мост в безопасном режиме, агент не запущен.\n\n' + commandsHelp)
+  }
+}

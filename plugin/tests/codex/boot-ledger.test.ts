@@ -135,3 +135,11 @@ test('[S3] a health mark cancelled at shutdown never fires', () => {
   health.cancel()
   expect(cancelled).toBe(1)
 })
+
+test('[S3] a boot the operator stopped cleanly (exit 0) ends the chain', () => {
+  const state = ledgerOf({ at: T0 }, { at: T0 + 10_000 }, { at: T0 + 20_000 })
+  state.boots[1]!.exit = 0
+  expect(chainLength(state)).toBe(1)
+  state.boots[1]!.exit = 1
+  expect(chainLength(state)).toBe(3)
+})

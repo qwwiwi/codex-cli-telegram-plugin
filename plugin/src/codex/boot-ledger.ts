@@ -21,12 +21,20 @@ const BootSchema = z.object({
   planned: z.boolean(),
   healthyAt: z.number().optional(),
   exit: z.number().int().optional(),
+  // The first boot after the owner's /restart in safe mode (S5).
+  trial: z.boolean().optional(),
 })
 const LedgerSchema = z.object({
   v: z.literal(1),
   boots: z.array(BootSchema),
   clearedAt: z.number().optional(),
+  // Set by /restart in safe mode: the next boot is a trial.
+  trialNext: z.boolean().optional(),
+  // `at` of the first boot of the chain the owner was already told about (one notice per chain).
+  noticedChainAt: z.number().optional(),
 })
+/** Unhealthy boots in a chain that put the bridge into safe mode (S5). */
+export const SAFE_MODE_CHAIN = 3
 export type BootRecord = z.infer<typeof BootSchema>
 export type LedgerState = z.infer<typeof LedgerSchema>
 
@@ -35,15 +43,16 @@ export function emptyLedger(): LedgerState {
 }
 
 /**
- * Trailing boots without a health mark, each within CHAIN_GAP_MS of the next one.
+ * Trailing boots without a health mark or a clean exit 0, each within CHAIN_GAP_MS of the next one.
  * A negative gap (clock moved backwards) keeps the chain; boots before clearedAt do not count.
  */
 export function chainLength(state: LedgerState): number {
   let length = 0
   for (let i = state.boots.length - 1; i >= 0; i--) {
     const boot = state.boots[i]!
-    if (boot.healthyAt !== undefined) break
-    if (state.clearedAt !== undefined && boot.at < state.clearedAt) break
+    // A healthy boot or an operator stop (exit 0) is not part of a crash loop.
+    if (boot.healthyAt !== undefined || boot.exit === 0) break
+    if (state.clearedAt !== undefined && boot.at <= state.clearedAt) break
     const next = state.boots[i + 1]
     if (next && next.at - boot.at > CHAIN_GAP_MS) break
     length++
@@ -105,6 +114,14 @@ export class HealthMark {
   }
 }
 
+export interface SafeModeEntry {
+  /** chain: too many unhealthy boots in a row; trial: the boot after /restart did not get healthy. */
+  reason: 'chain' | 'trial'
+  chain: number
+  /** The owner has not been told about this chain yet. */
+  notify: boolean
+}
+
 export interface BootStart {
   /** Unhealthy boots in the current chain, this one included. */
   chain: number
@@ -138,7 +155,10 @@ export class BootLedger {
     const now = this.now()
     const previous = this.state.boots.at(-1)
     const planned = previous?.exit === 75
-    this.state.boots.push({ at: now, commit: boot.commit, invocation: boot.invocation, planned })
+    const record: BootRecord = { at: now, commit: boot.commit, invocation: boot.invocation, planned }
+    if (this.state.trialNext) record.trial = true
+    delete this.state.trialNext
+    this.state.boots.push(record)
     this.state.boots = this.state.boots.slice(-MAX_BOOTS)
     this.invocation = boot.invocation
     this.write()
@@ -159,6 +179,35 @@ export class BootLedger {
     const boot = this.current()
     if (!boot) return
     boot.exit = code
+    this.write()
+  }
+
+  /**
+   * Whether this boot must run in safe mode (call after begin): a chain of SAFE_MODE_CHAIN unhealthy
+   * boots, or the boot right after an unhealthy trial. notify is false when this chain was already announced.
+   */
+  safeMode(): SafeModeEntry | undefined {
+    const chain = chainLength(this.state)
+    const boots = this.state.boots
+    const previous = boots.at(-2)
+    const trialFailed = previous?.trial === true && previous.healthyAt === undefined
+    if (chain < SAFE_MODE_CHAIN && !trialFailed) return
+    const chainStartedAt = boots[boots.length - chain]!.at
+    return { reason: trialFailed ? 'trial' : 'chain', chain, notify: this.state.noticedChainAt !== chainStartedAt }
+  }
+
+  /** Records that the owner was told about the current chain. */
+  noticeSent(): void {
+    const chain = chainLength(this.state)
+    if (chain === 0) return
+    this.state.noticedChainAt = this.state.boots[this.state.boots.length - chain]!.at
+    this.write()
+  }
+
+  /** The owner's /restart in safe mode: earlier boots stop counting and the next boot is a trial. */
+  clearForTrial(): void {
+    this.state.clearedAt = this.now()
+    this.state.trialNext = true
     this.write()
   }
 

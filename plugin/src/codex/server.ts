@@ -40,7 +40,7 @@ import { CardCleanup } from './card-cleanup.js'
 import { extractAttachments, sendAttachment } from './attachments.js'
 import { formatReminderEnabled, ownerTurn, questionFollowUpTurn, sideOwnerTurn } from './format-reminder.js'
 import { codexAgentName, codexCommandSet, isBuiltInCommand, isStatusQuestion, parseCodexCommand } from './commands.js'
-import { collectDoctorReport, DoctorCommand, runDoctorScript } from './doctor-command.js'
+import { chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
 import {
   directOwnerTask, followUpInstructions, hideContinuationMarker, normalizeChatReply, ownerExecutionTask,
   ownerTaskBlocked, ownerTaskWithdrawn, publicProgress,
@@ -79,6 +79,8 @@ import { sideQuestion, sideReply, sideReplySchema } from './side-reply.js'
 import { SideDeliveries, sideEndNotice } from './side-delivery.js'
 import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
 import { EXIT, exitCodeFor, isKnownStartupError, recordFatal } from './exit-codes.js'
+import { BootLedger, HealthMark } from './boot-ledger.js'
+import { bootBridge, SafeMode, SafeModeInbox, type SafeModeEntry } from './safe-mode.js'
 import { busyNotice, parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle } from './parallel.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
@@ -97,6 +99,21 @@ const autonomyInstructions = 'Для большой задачи составь 
   'Делегируй независимые части нативным субагентам Codex, если инструменты доступны и это помогает задаче. ' +
   'Продолжай работу после промежуточных результатов до проверенного итога или реального блокера. ' +
   'Подтверждения и границы среды остаются обязательными.'
+
+// The ledger of this process, so the exit code can be recorded after main() ends.
+let activeLedger: BootLedger | undefined
+
+/** Short commit of the bridge checkout, or "unknown" outside git. */
+function bridgeCommit(): string {
+  try {
+    const result = Bun.spawnSync(['git', '-C', join(import.meta.dir, '..', '..', '..'), 'rev-parse', '--short', 'HEAD'],
+      { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: 5000 })
+    const commit = result.stdout.toString().trim()
+    return result.exitCode === 0 && /^[0-9a-f]{4,64}$/.test(commit) ? commit : 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
 
 async function main(): Promise<void> {
   if (process.getuid?.() === 0) throw new Error('Run the Codex pilot as a dedicated non-root user')
@@ -180,7 +197,67 @@ async function main(): Promise<void> {
     bufferTtlMs: config.memory.buffer_ttl_ms,
     bufferMaxEntries: config.memory.buffer_max_entries,
   }, log) : undefined
-  const poller = new TelegramPoller({ bot, config, statePaths: paths, log, onUpdate: update => bot.handleUpdate(update) })
+  // Boot ledger (S3-S5): counted after the token lock, so a lock conflict (exit 75) is bounded by systemd alone.
+  const ledger = new BootLedger(paths.root, {
+    onError: (error, action) => warnError(error, 'Boot ledger ' + action + ' failed; restart-loop protection runs blind'),
+  })
+  activeLedger = ledger
+  const health = new HealthMark(() => {
+    ledger.markHealthy()
+    log.info('Bridge boot marked healthy')
+  }, Date.now())
+  const poller = new TelegramPoller({ bot, config, statePaths: paths, log, onUpdate: update => bot.handleUpdate(update),
+    onPollSuccess: () => health.polled() })
+  const safeEntry = await bootBridge<SafeModeEntry | undefined>({
+    ledger, boot: { commit: bridgeCommit(), invocation: process.env.INVOCATION_ID || randomUUID() },
+    sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    onBackoff: (ms, chain) => log.warn('Too many bridge starts in a row; waiting before connecting', { delay_ms: ms, chain }),
+    normal: async () => undefined,
+    safe: async entry => entry,
+  })
+  if (safeEntry) {
+    try {
+      await runSafeMode(safeEntry)
+    } finally {
+      await poller.stop()
+      tokenLock.release(paths)
+    }
+    return
+  }
+
+  // Poller and owner commands only: no Codex, no inbox recovery, no handoff verification, no goals.
+  async function runSafeMode(entry: SafeModeEntry): Promise<void> {
+    const ownerChat = String(ownerId)
+    log.warn('Starting in safe mode', { reason: entry.reason, chain: entry.chain })
+    const bridgeRepo = join(import.meta.dir, '..', '..', '..')
+    const send = (text: string) => reliableTelegram.sendMessage(ownerChat, redactSecrets(text, secrets), {})
+    const safe = new SafeMode({
+      ledger, entry, send,
+      restart: () => {
+        log.info('Owner asked to leave safe mode; restarting for a trial boot')
+        process.exitCode = EXIT.restart
+        void poller.stop()
+      },
+      doctor: async () => formatDoctorReport(await collectDoctorReport({
+        repo: bridgeRepo, env: process.env,
+        doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), process.env),
+        errors: () => errorJournal.recent(),
+      }), chatReportChars),
+      inbox: new SafeModeInbox(paths.root),
+    })
+    bot.on('message', async ctx => {
+      if (String(ctx.chat.id) !== ownerChat || String(ctx.from?.id) !== ownerChat || ctx.message.forward_origin) return
+      const text = ctx.message.text ?? ctx.message.caption ?? ''
+      try {
+        await safe.handle({ text, messageId: ctx.message.message_id })
+      } catch (error) { warnError(error, 'Could not answer the owner in safe mode') }
+    })
+    const stop = () => { void poller.stop() }
+    process.once('SIGINT', stop)
+    process.once('SIGTERM', stop)
+    await safe.announce().catch((error: unknown) => warnError(error, 'Could not send the safe-mode notice'))
+    await poller.start()
+  }
   const statusApi = {
     sendMessage: reliableTelegram.sendMessage,
     editMessageText: reliableTelegram.editMessageText,
@@ -270,6 +347,7 @@ async function main(): Promise<void> {
   function shutdown(): void {
     if (stopping) return
     stopping = true
+    health.cancel()
     learningAbort.abort()
     albums.flushAll()
     clearInterval(outboxTimer)
@@ -524,6 +602,7 @@ async function main(): Promise<void> {
       ...(process.env.KROT_CODEX_MODEL ? { defaultModel: process.env.KROT_CODEX_MODEL } : {}),
     })
     await codex.initialize()
+    health.handshake()
     workerStatusTimer = setInterval(() => {
       if (!stopping) {
         void work.reconcileChildren(child => codex.threadIsIdle(child))
@@ -2323,7 +2402,9 @@ async function main(): Promise<void> {
   }
 }
 
-await main().catch(async (error: unknown) => {
+await main().then(() => {
+  activeLedger?.recordExit(typeof process.exitCode === 'number' ? process.exitCode : EXIT.stop)
+}, async (error: unknown) => {
   // Avoid printing validation payloads or dependency errors containing secrets.
   const safe = error instanceof Error && /^(Run the Codex pilot|The pilot requires|Set absolute|The Codex workspace|Telegram state must|A bot already|This private pilot|A Codex proxy requires|Configured Telegram token)/.test(error.message)
   console.error(safe ? error.message : 'Krot Codex pilot could not start')
@@ -2346,5 +2427,6 @@ await main().catch(async (error: unknown) => {
       },
     })
   }
+  activeLedger?.recordExit(code)
   process.exitCode = code
 })
