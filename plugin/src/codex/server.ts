@@ -124,12 +124,12 @@ import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from '
 import { QueueNotices } from './queue-notice.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
-import { checkPublicProfile, multiuserProblems, runPublicCanary } from './multiuser-readiness.js'
+import { multiuserProblems } from './multiuser-readiness.js'
 import {
-  loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PUBLIC_ROLES,
-  type PreparedHome, type PublicPolicy, type PublicRole,
+  loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PUBLIC_ROLES, type PublicPolicy,
 } from './public-home.js'
-import { PublicLane, PublicRouter, type PublicBackend } from './public-lane.js'
+import { PublicLane, PublicRouter } from './public-lane.js'
+import { doctorPublicRoles, startPublicBackends, type StartedPublicRole } from './public-backends.js'
 import { CodexSession, readSavedMainThread } from './session.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
@@ -947,32 +947,38 @@ async function main(): Promise<void> {
     // KROT_MULTIUSER=1: each public role gets its own app-server and CODEX_HOME built from the
     // allowlist (public-home.ts), never the owner's. Live half of the startup check: a fresh
     // thread of each must report the public profile and reach exactly the allowlist (fail closed).
-    const publicBackends: Partial<Record<PublicRole, PublicBackend & { session: CodexSession }>> = {}
-    const publicHomes: PreparedHome[] = []
+    let publicRoles: StartedPublicRole<CodexSession>[] = []
+    let publicRouter: PublicRouter | undefined
     if (publicRoot && publicPolicy) {
       const ownerCodexHome = process.env.CODEX_HOME || join(process.env.HOME ?? '', '.codex')
-      for (const role of PUBLIC_ROLES) {
-        const prepared = preparePublicHome({ role, policy: publicPolicy, home: join(paths.root, 'codex-public', role), ownerCodexHome })
-        let alive = true
-        const publicSession = new CodexSession({
-          cwd: publicRoot,
-          stateFile: join(prepared.home, 'bridge-thread.json'),
-          env: publicCodexEnv(process.env, prepared.home, prepared.envVars),
-          onWarning: message => log.warn(message),
-          // Per thread too (thread/start config), not only the home's config.toml; guests are never live.
-          publicWebSearch: prepared.webSearch ? 'live' : 'disabled',
-        }, () => {
-          alive = false
-          // Never a fallback to the owner's app-server: this role's messages get «временно недоступно».
-          if (!stopping) log.warn('The ' + role + ' public Codex app-server stopped; ' + role + ' messages are unavailable until a restart')
-        })
-        publicSessions.push(publicSession)
-        await publicSession.initialize()
-        const problem = await checkPublicProfile(publicSession, join(publicRoot, '_probe'), prepared)
-        if (problem) throw new Error('Multi-user mode cannot start (' + role + '): ' + problem)
-        publicBackends[role] = { runner: publicSession, session: publicSession, alive: () => alive && !stopping }
-        publicHomes.push(prepared)
-      }
+      const policy = publicPolicy
+      const started = await startPublicBackends({
+        roles: PUBLIC_ROLES,
+        prepare: role => preparePublicHome({ role, policy, home: join(paths.root, 'codex-public', role), ownerCodexHome }),
+        probeCwd: join(publicRoot, '_probe'),
+        stopping: () => stopping,
+        createSession: (role, prepared, onExit) => {
+          const publicSession = new CodexSession({
+            cwd: publicRoot,
+            stateFile: join(prepared.home, 'bridge-thread.json'),
+            env: publicCodexEnv(process.env, prepared.home, prepared.envVars),
+            onWarning: message => log.warn(message),
+            // Per thread too (thread/start config), not only the home's config.toml; guests are never live.
+            publicWebSearch: prepared.webSearch ? 'live' : 'disabled',
+            // Every newly opened thread is checked against the allowlist before its first turn.
+            publicAllow: prepared,
+          }, () => {
+            onExit()
+            // Never a fallback to the owner's app-server: this role's messages get «временно недоступно».
+            if (!stopping) log.warn('The ' + role + ' public Codex app-server stopped; ' + role + ' messages are unavailable until a restart')
+          })
+          // Pushed before initialize, so a failed start still closes it in shutdown().
+          publicSessions.push(publicSession)
+          return publicSession
+        },
+      })
+      publicRoles = started.roles
+      publicRouter = started.router
     }
     workerStatusTimer = setInterval(() => {
       if (!stopping) {
@@ -1124,7 +1130,7 @@ async function main(): Promise<void> {
     // KROT_MULTIUSER=1: member and guest messages run here, apart from the owner's inbox,
     // on read-only no-shell threads of the role's own app-server; replies are plain text into the origin chat.
     const publicLane = publicRoot ? new PublicLane({
-      root: publicRoot, stateDir: paths.root, maxParallel: parallel.maxParallel, runner: new PublicRouter(publicBackends), secrets,
+      root: publicRoot, stateDir: paths.root, maxParallel: parallel.maxParallel, runner: publicRouter ?? new PublicRouter({}), secrets,
       warn: message => log.warn(message),
       async send(chat, text, opts) { await telegram.sendMessage(chat, text, opts) },
     }) : undefined
@@ -1886,28 +1892,14 @@ async function main(): Promise<void> {
         const report = await collectBridgeDoctorReport(sandbox.fallback, codex.currentThread)
         // KROT_MULTIUSER=1, per role on its own public app-server: what the role may use, a fresh
         // thread must reach exactly the allowlist, and a live turn asked to run `id` must come back NO_SHELL.
+        // A role that fails is quarantined until a restart (public-backends.ts).
         if (publicRoot) {
-          const fix = 'Выключите KROT_MULTIUSER, пока причина не найдена: гостевые потоки должны быть без команд и без чужих инструментов.'
-          report.passes = [...report.passes ?? [], ...publicRolesSummary(publicHomes).map(line => 'ℹ️ ' + line)]
-          for (const prepared of publicHomes) {
-            const label = prepared.role === 'member' ? 'участник' : 'гость'
-            const backend = publicBackends[prepared.role]
-            if (!backend?.alive()) {
-              report.problems.push({ text: '❌ Гостевой Codex (' + label + ') не работает: такие сообщения получают «временно недоступно».',
-                fix: 'Перезапустите мост; если не помогло, проверьте журнал.' })
-              continue
-            }
-            const session = backend.session
-            const problem = await checkPublicProfile(session, join(publicRoot, '_probe'), prepared)
-            if (problem) report.problems.push({ text: '❌ Доступ (' + label + '): ' + problem, fix })
-            else report.passes = [...report.passes ?? [], '✅ Доступ (' + label + '): ровно по списку, без лишних MCP и навыков.']
-            const canaryDir = join(publicRoot, '_canary')
-            mkdirSync(canaryDir, { recursive: true, mode: 0o700 })
-            const canary = await runPublicCanary(session, canaryDir, 120_000)
-            const line = canary.line.replace('Канарейка гостевого профиля', 'Канарейка (' + label + ')')
-            if (canary.ok) report.passes = [...report.passes ?? [], line]
-            else report.problems.push({ text: line, fix })
-          }
+          const roles = await doctorPublicRoles(publicRoles, {
+            probeCwd: join(publicRoot, '_probe'), canaryDir: join(publicRoot, '_canary'), canaryTimeoutMs: 120_000,
+          })
+          report.passes = [...report.passes ?? [],
+            ...publicRolesSummary(publicRoles.map(role => role.prepared)).map(line => 'ℹ️ ' + line), ...roles.passes]
+          report.problems.push(...roles.problems)
         }
         return report
       },

@@ -22,6 +22,7 @@ class FakeRpc {
   private turns = 0
   failResume = false
   appsFail = false
+  skillsReply: Json = { data: [] }
   mcpPages: Array<{ data: Json[]; nextCursor: string | null }> = [{ data: [{ name: 'probe', runtimeStatus: 'disabled' }], nextCursor: null }]
   async initialize(): Promise<void> {}
   request(method: string, params: Json): Promise<Json> {
@@ -36,7 +37,8 @@ class FakeRpc {
       const page = this.mcpPages[cursor ? Number(cursor) : 0]
       return page ? Promise.resolve(page) : Promise.reject(new Error('bad cursor'))
     }
-    if (method === 'skills/list') return Promise.resolve({ data: [] })
+    if (method === 'skills/list') return Promise.resolve(this.skillsReply)
+    if (method === 'config/read') return Promise.resolve({ config: { features: { multi_agent: false } } })
     if (method === 'app/list') {
       return this.appsFail ? Promise.reject(new Error('Codex rejected the request')) : Promise.resolve({ data: [], nextCursor: null })
     }
@@ -54,7 +56,9 @@ interface SessionInternals {
   requestApproval(request: CodexServerRequest): Promise<Json | undefined>
 }
 
-function fixture(rpc: FakeRpc, extra: { publicWebSearch?: 'disabled' | 'live' } = {}) {
+function fixture(rpc: FakeRpc, extra: {
+  publicWebSearch?: 'disabled' | 'live'; publicAllow?: { mcp: string[]; skills: string[]; home: string }
+} = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-public-'))
   dirs.push(cwd)
   const approvals: ApprovalRequest[] = []
@@ -178,6 +182,9 @@ test('S4: the startup probe opens one ephemeral public thread and reads what it 
   expect(rpc.of('mcpServerStatus/list')).toEqual([{ threadId }])
   expect(rpc.of('skills/list')).toEqual([{ cwds: [publicDir], forceReload: true }])
   expect(rpc.of('app/list')).toEqual([{ threadId }])
+  // The effective config of the public home: the probe checks its features (subagents, tools) are off.
+  expect(rpc.of('config/read')).toEqual([{ cwd: publicDir, includeLayers: false }])
+  expect(probe.config).toEqual({ config: { features: { multi_agent: false } } })
   expect(probe.mcp).toEqual({ data: [{ name: 'probe', runtimeStatus: 'disabled' }], nextCursor: null })
   expect(probe.skills).toEqual({ data: [] })
   expect(probe.apps).toEqual({ data: [], nextCursor: null })
@@ -196,6 +203,33 @@ test('S4: the probe follows mcpServerStatus/list nextCursor and joins every page
   expect(rpc.of('mcpServerStatus/list')).toEqual([{ threadId }, { threadId, cursor: '1' }])
   expect((probe.mcp.data as Array<{ name: string }>).map(server => server.name)).toEqual(['docs', 'gbrain'])
   expect(probe.mcp.nextCursor).toBeNull()
+})
+
+test('S4: a refused later mcpServerStatus/list page leaves no list at all, never a partial one', async () => {
+  const rpc = new FakeRpc()
+  rpc.mcpPages = [{ data: [], nextCursor: '7' }]
+  const { session, publicDir } = fixture(rpc)
+  const probe = await session.probePublicProfile(publicDir)
+  expect(rpc.of('mcpServerStatus/list').length).toBe(2)
+  expect(probe.mcp).toEqual({})
+})
+
+test('S4: a fresh public thread whose folder shows skills outside the allowlist never gets a turn', async () => {
+  const rpc = new FakeRpc()
+  const { session, publicDir } = fixture(rpc, { publicAllow: { mcp: [], skills: ['faq'], home: '/state/codex-public/member' } })
+  rpc.skillsReply = { data: [{ cwd: publicDir, errors: [], skills: [
+    { name: 'faq', enabled: true, scope: 'repo', path: join(publicDir, '.agents', 'skills', 'faq', 'SKILL.md') },
+  ] }] }
+  await expect(session.runPublic('a', { cwd: publicDir, instructions: 'x' })).rejects.toThrow('faq')
+  expect(rpc.of('skills/list')).toEqual([{ cwds: [publicDir], forceReload: true }])
+  expect(rpc.of('turn/start')).toEqual([])
+  // The same thread passes once its skills are exactly the home's copies.
+  rpc.skillsReply = { data: [{ cwd: publicDir, errors: [], skills: [
+    { name: 'faq', enabled: true, scope: 'user', path: '/state/codex-public/member/skills/faq/SKILL.md' },
+  ] }] }
+  const run = session.runPublic('b', { cwd: publicDir, instructions: 'x' })
+  await until(() => rpc.of('turn/start').length === 1)
+  void run
 })
 
 test('S4: a refused app/list leaves the probe without an apps answer (the check then fails closed)', async () => {

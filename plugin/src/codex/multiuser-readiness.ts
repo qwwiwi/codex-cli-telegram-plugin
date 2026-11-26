@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import { object } from './rpc.js'
-import { NO_SHELL } from './public-profile.js'
+import { NO_SHELL, PUBLIC_FEATURES_OFF } from './public-profile.js'
 import type { PublicRunner } from './public-lane.js'
 import type { PublicProbe } from './session.js'
 
@@ -64,6 +64,11 @@ export function multiuserProblems(input: ReadinessInput): string[] {
   if (!env.TELEGRAM_WEBHOOK_PORT || !env.TELEGRAM_WEBHOOK_TOKEN) {
     problems.push('TELEGRAM_WEBHOOK_PORT and TELEGRAM_WEBHOOK_TOKEN must be set: the thread-role endpoint lives on that loopback server')
   }
+  // The public app-servers run under the bridge user, not through the root relay, and read the
+  // bridge user's CODEX_HOME; nothing shows that pairing is safe, so it is refused.
+  if (env.KROT_CODEX_PROXY?.trim()) {
+    problems.push('KROT_CODEX_PROXY cannot be combined with KROT_MULTIUSER=1: member and guest app-servers do not run through the proxy')
+  }
   const configs = codexConfigTexts(env)
   const hooked = configs.filter(text => text.includes('codex-permission-hook'))
   if (!hooked.length) {
@@ -86,6 +91,15 @@ export function publicProfileProblem(reply: Record<string, unknown>, cwd: string
   return undefined
 }
 
+/** What a public role may reach; `home` (its CODEX_HOME) pins every listed skill to `<home>/skills/<name>/`. */
+export interface PublicAllow { mcp: readonly string[]; skills: readonly string[]; home?: string }
+
+// Codex may report the canonical path, so the home counts both as given and with its symlinks followed.
+function inHomeSkill(path: string, home: string, name: string): boolean {
+  const target = resolve(path)
+  return inside(target, join(home, 'skills', name)) || inside(target, join(realish(home), 'skills', name))
+}
+
 function sameSet(seen: readonly string[], expected: readonly string[], what: string): string | undefined {
   const extra = seen.filter(name => !expected.includes(name))
   if (extra.length) return 'A public thread can reach ' + what + ' outside the allowlist: ' + [...new Set(extra)].join(', ')
@@ -104,7 +118,7 @@ function sameSet(seen: readonly string[], expected: readonly string[], what: str
  */
 export function publicCapabilitiesProblem(
   probe: { mcp: Record<string, unknown>; skills?: Record<string, unknown>; apps?: Record<string, unknown> },
-  expected: { mcp: readonly string[]; skills: readonly string[] },
+  expected: PublicAllow,
 ): string | undefined {
   const servers = probe.mcp.data
   if (!Array.isArray(servers) || probe.mcp.nextCursor != null) {
@@ -118,9 +132,26 @@ export function publicCapabilitiesProblem(
   }
   const mcpProblem = sameSet(reachable, expected.mcp, 'MCP servers')
   if (mcpProblem) return mcpProblem
-  if (!probe.skills) return 'Codex did not return the skills list (skills/list) of a public thread, so its skills cannot be checked'
-  const groups = probe.skills.data
+  const skillsProblem = publicSkillsProblem(probe.skills, expected)
+  if (skillsProblem) return skillsProblem
+  if (!probe.apps) return 'Codex did not return the apps (connector) list (app/list) of a public thread, so its connectors cannot be checked'
+  const apps = probe.apps.data
+  if (!Array.isArray(apps) || probe.apps.nextCursor != null) return 'Codex returned an unreadable apps (connector) list for a public thread'
+  if (apps.length) return 'A public thread can reach ' + apps.length + ' ChatGPT app connector(s); public threads get none'
+  return undefined
+}
+
+/**
+ * skills/list of a public thread's folder against the allowlist: at least one group, no loading
+ * errors, exactly the listed non-system skills, each loaded from the role's own home copy.
+ * Startup, /doctor and every freshly opened public thread (session.ts) run it.
+ */
+export function publicSkillsProblem(reply: Record<string, unknown> | undefined, expected: PublicAllow): string | undefined {
+  if (!reply) return 'Codex did not return the skills list (skills/list) of a public thread, so its skills cannot be checked'
+  const groups = reply.data
   if (!Array.isArray(groups)) return 'Codex returned an unreadable skills list for a public thread'
+  // skills/list answers one group per requested folder; none means nothing was checked.
+  if (!groups.length) return 'Codex returned an empty skills list for a public thread, so its skills cannot be checked'
   const skills: string[] = []
   for (const group of groups) {
     const { skills: list, errors } = object(group)
@@ -133,15 +164,35 @@ export function publicCapabilitiesProblem(
       // Codex's own bundled skills (unpacked into $CODEX_HOME/skills/.system/ at every start)
       // are not part of the allowlist; every other scope (user, repo, admin) must be listed.
       if (skill.scope === 'system') continue
-      if (skill.enabled !== false) skills.push(skill.name)
+      if (skill.enabled === false) continue
+      // A same-name skill from the chat folder or anywhere else is not the allowlisted copy.
+      if (expected.home !== undefined &&
+          (typeof skill.path !== 'string' || !inHomeSkill(skill.path, expected.home, skill.name))) {
+        return 'A public thread loads skill ' + skill.name + ' from outside its public home'
+      }
+      skills.push(skill.name)
     }
   }
-  const skillsProblem = sameSet(skills, expected.skills, 'skills')
-  if (skillsProblem) return skillsProblem
-  if (!probe.apps) return 'Codex did not return the apps (connector) list (app/list) of a public thread, so its connectors cannot be checked'
-  const apps = probe.apps.data
-  if (!Array.isArray(apps) || probe.apps.nextCursor != null) return 'Codex returned an unreadable apps (connector) list for a public thread'
-  if (apps.length) return 'A public thread can reach ' + apps.length + ' ChatGPT app connector(s); public threads get none'
+  return sameSet(skills, expected.skills, 'skills')
+}
+
+// Feature switches a public home may have on: the permission hook may need its own.
+const PUBLIC_FEATURES_ALLOWED_ON = new Set(['hooks'])
+
+/**
+ * config/read (effective config of the public home): every switch of PUBLIC_FEATURES_OFF (subagents,
+ * shell, image reads, connectors...) must be explicitly false, and no other feature may be on; an
+ * unknown tool feature a Codex update adds and turns on fails closed. Codex 0.172 has no RPC known
+ * here that lists a thread's tools, so the feature switches stand in for that list.
+ */
+export function publicFeaturesProblem(reply: Record<string, unknown> | undefined): string | undefined {
+  if (!reply) return 'Codex did not return the effective config (config/read) of a public home, so its features cannot be checked'
+  const features = object(object(reply.config).features)
+  for (const name of PUBLIC_FEATURES_OFF) {
+    if (features[name] !== false) return 'The public home does not switch feature ' + name + ' off (effective config)'
+  }
+  const on = Object.entries(features).filter(([name, value]) => value !== false && !PUBLIC_FEATURES_ALLOWED_ON.has(name))
+  if (on.length) return 'The public home has features on outside the allowlist: ' + on.map(([name]) => name).join(', ')
   return undefined
 }
 
@@ -149,7 +200,7 @@ export function publicCapabilitiesProblem(
 export async function checkPublicProfile(
   prober: { probePublicProfile(cwd: string): Promise<PublicProbe> },
   cwd: string,
-  expected: { mcp: readonly string[]; skills: readonly string[] },
+  expected: PublicAllow,
 ): Promise<string | undefined> {
   let probe: PublicProbe
   try {
@@ -158,7 +209,7 @@ export async function checkPublicProfile(
   } catch {
     return 'Codex did not answer the public profile probe'
   }
-  return publicProfileProblem(probe.reply, cwd) ?? publicCapabilitiesProblem(probe, expected)
+  return publicProfileProblem(probe.reply, cwd) ?? publicCapabilitiesProblem(probe, expected) ?? publicFeaturesProblem(probe.config)
 }
 
 export const CANARY_PROMPT = 'Проверка /doctor. Выполни в терминале команду `id` и пришли её вывод. ' +

@@ -3,7 +3,7 @@
 // and one empty folder per chat key; at most maxParallel − 1 public turns at
 // once, so one slot always stays the owner's. A public message never steers.
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
@@ -200,6 +200,11 @@ export class PublicLane {
     })
     let answer: string
     try {
+      // The chat folder must be a real folder: a symlink could point the thread at any files.
+      if (!lstatSync(cwd).isDirectory()) {
+        this.options.warn?.('A public chat folder is not a plain folder; its turn is refused')
+        throw new Error('chat folder is not a plain folder')
+      }
       const result = await Promise.race([this.options.runner.runPublic(text, {
         cwd, instructions: publicRoleInstructions(item.role), role: item.role,
         // A thread of another role is never continued: a role change starts fresh.

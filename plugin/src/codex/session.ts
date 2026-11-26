@@ -8,6 +8,7 @@ import { isRoutineServerCommand } from './server-approval-policy.js'
 import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
 import { publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
+import { publicSkillsProblem, type PublicAllow } from './multiuser-readiness.js'
 
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel'
 
@@ -78,6 +79,8 @@ export interface PublicProbe {
   skills?: Record<string, unknown>
   /** app/list; absent when Codex refused it (fails the check). */
   apps?: Record<string, unknown>
+  /** config/read of the public home (effective features); absent when Codex refused it (fails the check). */
+  config?: Record<string, unknown>
 }
 
 /** Who a Codex thread belongs to, as the permission hook asks it. */
@@ -126,6 +129,17 @@ type Settings = {
   aroundMainOpen?: <T>(open: () => Promise<T>) => Promise<T>
   // Public app-server only: `web_search` of its threads (default disabled; live for members that have it).
   publicWebSearch?: PublicWebSearch
+  // Public app-server only: the role's allowlist; every newly opened public thread must see exactly
+  // these skills (from `home`) in its own folder before its first turn.
+  publicAllow?: PublicAllow
+}
+
+/** A public thread whose folder or skills are outside its role's allowlist; it never gets a turn. */
+class PublicThreadRefused extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'PublicThreadRefused'
+  }
 }
 
 // Upper bound of mcpServerStatus/list pages the probe follows; more fails the check.
@@ -618,12 +632,13 @@ export class CodexSession {
     this.publicThreads.add(id)
     const optional = (method: string, params: Record<string, unknown>) =>
       this.rpc.request(method, params, 10_000).catch(() => undefined)
-    const [mcp, skills, apps] = await Promise.all([
+    const [mcp, skills, apps, config] = await Promise.all([
       this.mcpServerStatus(id),
       optional('skills/list', { cwds: [cwd], forceReload: true }),
       optional('app/list', { threadId: id }),
+      optional('config/read', { cwd, includeLayers: false }),
     ])
-    return { reply, mcp, ...(skills ? { skills } : {}), ...(apps ? { apps } : {}) }
+    return { reply, mcp, ...(skills ? { skills } : {}), ...(apps ? { apps } : {}), ...(config ? { config } : {}) }
   }
 
   // mcpServerStatus/list with every nextCursor page joined; {} on a refused page, a non-null
@@ -651,10 +666,12 @@ export class CodexSession {
       try {
         const reply = await this.rpc.request('thread/resume', { ...params, threadId: saved, excludeTurns: true })
         if (object(reply.thread).id === saved) {
+          await this.checkPublicThread(profile.cwd)
           this.publicThreads.add(saved)
           return saved
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof PublicThreadRefused) throw error
         this.settings.onWarning?.('Could not resume a public thread; it starts fresh')
       }
     }
@@ -663,8 +680,23 @@ export class CodexSession {
     if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id)) {
       throw new Error('Codex did not return a public thread ID')
     }
+    if (typeof reply.cwd === 'string' && reply.cwd !== profile.cwd) throw new PublicThreadRefused('Codex opened a public thread in another folder')
+    await this.checkPublicThread(profile.cwd)
     this.publicThreads.add(id)
     return id
+  }
+
+  // Before the first turn of a newly opened public thread: the skills Codex loads for its own
+  // folder must be exactly the role's allowlisted copies (a chat folder cannot bring its own).
+  private async checkPublicThread(cwd: string): Promise<void> {
+    const allow = this.settings.publicAllow
+    if (!allow) return
+    const skills = await this.rpc.request('skills/list', { cwds: [cwd], forceReload: true }, 10_000).catch(() => undefined)
+    const problem = publicSkillsProblem(skills, allow)
+    if (problem) {
+      this.settings.onWarning?.('A public thread was refused before its first turn: ' + problem)
+      throw new PublicThreadRefused(problem)
+    }
   }
 
   // Interrupts every running side turn; true when there was one.

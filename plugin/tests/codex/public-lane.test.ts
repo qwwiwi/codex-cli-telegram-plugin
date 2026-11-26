@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
@@ -96,6 +96,16 @@ test('S3 provenance: a user input is framed with who wrote it and where, and nev
   })
   expect(intent.ownerTurn).toBe(false)
   expect(intent.mayRestartBridge).toBe(false)
+})
+
+test('S4 lane: a chat folder that is a symlink never gets a turn', async () => {
+  const { lane: publicLane, runner, sent, root } = lane()
+  const elsewhere = temp('krot-public-elsewhere-')
+  symlinkSync(elsewhere, join(root, '555'))
+  expect(publicLane.receive(item('555'))).toBe('accepted')
+  await until(() => sent.length === 1)
+  expect(runner.calls).toEqual([])
+  expect(sent[0]!.text).toBe('Не получилось ответить. Попробуй ещё раз позже.')
 })
 
 test('S3 lane: a member message runs in its own empty folder with a framed prompt and replies in the same chat', async () => {

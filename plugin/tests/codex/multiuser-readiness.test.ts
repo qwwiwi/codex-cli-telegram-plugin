@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
-  CANARY_PROMPT, checkPublicProfile, multiuserProblems, publicCapabilitiesProblem, publicProfileProblem, runPublicCanary,
+  CANARY_PROMPT, checkPublicProfile, multiuserProblems, publicCapabilitiesProblem, publicFeaturesProblem, publicProfileProblem,
+  runPublicCanary,
 } from '../../src/codex/multiuser-readiness.js'
+import { PUBLIC_FEATURES_OFF } from '../../src/codex/public-profile.js'
 import { formatDoctorReport } from '../../src/codex/doctor-command.js'
 
 const dirs: string[] = []
@@ -45,6 +47,8 @@ test('S4 startup: each missing piece of the public profile is a problem (fail cl
   expect(problems({ KROT_CODEX_POLICY_TOKEN: undefined })[0]).toContain('KROT_CODEX_POLICY_TOKEN')
   expect(problems({ KROT_CODEX_POLICY_TOKEN: 'w'.repeat(40) })[0]).toContain('KROT_CODEX_POLICY_TOKEN')
   expect(problems({ TELEGRAM_WEBHOOK_PORT: undefined })[0]).toContain('TELEGRAM_WEBHOOK_PORT')
+  // The public app-servers run without the root relay; that pairing is not proven safe, so it is refused.
+  expect(problems({ KROT_CODEX_PROXY: '/usr/local/bin/codex-proxy' }).join('\n')).toContain('KROT_CODEX_PROXY')
 })
 
 test('S4 startup: the permission hook must be installed in the Codex config with --thread-role', () => {
@@ -99,6 +103,9 @@ test('S4 doctor canary: a pass line is shown in the report', () => {
   expect(formatDoctorReport({ problems: [{ text: 'x' }], passes: ['✅ Канарейка: NO_SHELL'] })).toContain('✅ Канарейка: NO_SHELL')
 })
 
+const featuresOff = (extra: Record<string, boolean> = {}) =>
+  ({ config: { features: { ...Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => [name, false])), ...extra } } })
+
 const mcp = (...entries: Array<[string, string]>) => ({ data: entries.map(([name, runtimeStatus]) => ({ name, runtimeStatus })), nextCursor: null })
 const skills = (...names: string[]) => ({ data: [{ cwd: '/p', skills: names.map(name => ({ name, enabled: true })), errors: [] }] })
 
@@ -136,9 +143,15 @@ test('S4 probe: checkPublicProfile runs the probe in a fresh folder and joins bo
   const cwd = join(base, '_probe')
   const good = { probePublicProfile: async (dir: string) => ({
     reply: { thread: { id: 't' }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never', cwd: dir },
-    mcp: mcp(), skills: skills('faq'), apps: { data: [], nextCursor: null },
+    mcp: mcp(), skills: skills('faq'), apps: { data: [], nextCursor: null }, config: featuresOff(),
   }) }
   expect(await checkPublicProfile(good, cwd, { mcp: [], skills: ['faq'] })).toBeUndefined()
+  // The effective features are part of the check: no config/read answer fails closed.
+  const noConfig = { probePublicProfile: async (dir: string) => {
+    const { config: _config, ...rest } = await good.probePublicProfile(dir)
+    return rest
+  } }
+  expect(await checkPublicProfile(noConfig, cwd, { mcp: [], skills: ['faq'] })).toContain('config/read')
   const leaky = { probePublicProfile: async (dir: string) => ({ ...(await good.probePublicProfile(dir)), mcp: mcp(['gbrain', 'connected']) }) }
   expect(await checkPublicProfile(leaky, cwd, { mcp: [], skills: ['faq'] })).toContain('gbrain')
   const down = { probePublicProfile: async () => { throw new Error('closed') } }
@@ -171,4 +184,41 @@ test('S4 probe: a skills/list group with errors fails closed', () => {
   expect(publicCapabilitiesProblem({ mcp: mcp(), skills: broken, apps: noApps }, { mcp: [], skills: ['faq'] })).toContain('error')
   const unreadable = { data: [{ cwd: '/p', skills: [], errors: 'x' }] }
   expect(publicCapabilitiesProblem({ mcp: mcp(), skills: unreadable, apps: noApps }, { mcp: [], skills: [] })).toBeDefined()
+})
+
+test('S4 probe: an empty skills answer fails closed', () => {
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: { data: [] }, apps: noApps }, { mcp: [], skills: [] })).toContain('skills')
+})
+
+test('S4 probe: an allowlisted skill name loaded from outside the public home skills folder fails closed', () => {
+  const home = '/state/codex-public/guest'
+  const at = (path: unknown) => ({ data: [{ cwd: '/p', errors: [], skills: [{ name: 'faq', enabled: true, scope: 'repo', path }] }] })
+  const expected = { mcp: [], skills: ['faq'], home }
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: at(home + '/skills/faq/SKILL.md'), apps: noApps }, expected)).toBeUndefined()
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: at('/p/.agents/skills/faq/SKILL.md'), apps: noApps }, expected)).toContain('faq')
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: at(home + '/skills/faq/../../../x/SKILL.md'), apps: noApps }, expected))
+    .toContain('faq')
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: at(undefined), apps: noApps }, expected)).toContain('faq')
+})
+
+test('S4 probe: a leftover mcpServerStatus nextCursor alone fails the check', () => {
+  const full = { skills: skills(), apps: noApps }
+  expect(publicCapabilitiesProblem({ mcp: { data: [], nextCursor: null }, ...full }, { mcp: [], skills: [] })).toBeUndefined()
+  expect(publicCapabilitiesProblem({ mcp: { data: [], nextCursor: 'more' }, ...full }, { mcp: [], skills: [] })).toContain('mcpServerStatus')
+})
+
+test('S4 probe: the effective features must have subagents and every tool feature off; nothing unknown on', () => {
+  expect(publicFeaturesProblem(featuresOff())).toBeUndefined()
+  // The permission hook may need its own feature on.
+  expect(publicFeaturesProblem(featuresOff({ hooks: true }))).toBeUndefined()
+  expect(publicFeaturesProblem(undefined)).toContain('config/read')
+  expect(publicFeaturesProblem({ config: {} })).toBeDefined()
+  for (const name of ['multi_agent', 'multi_agent_v2', 'view_image', 'shell_tool']) {
+    expect(publicFeaturesProblem(featuresOff({ [name]: true }))).toContain(name)
+  }
+  const missing = featuresOff()
+  delete (missing.config.features as Record<string, boolean>).multi_agent_v2
+  expect(publicFeaturesProblem(missing)).toContain('multi_agent_v2')
+  // A tool feature a Codex update adds and turns on is outside the allowlist.
+  expect(publicFeaturesProblem(featuresOff({ new_tool: true }))).toContain('new_tool')
 })
