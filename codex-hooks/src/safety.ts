@@ -1,6 +1,7 @@
-// Hook 4 (PreToolUse): the safety guard. Blocks destructive shell commands, deletion without a
-// backup and printing secret files to the model. Fails closed: dispatch.ts turns any exception here
-// into a deny, and a probe that cannot answer counts as the unsafe answer.
+// Hook 4 (PreToolUse): the safety guard. Blocks destructive shell commands and printing secret
+// files to the model, and plans the snapshot (snapshot.ts) a recognised deletion or overwrite needs
+// before it may run. Fails closed: dispatch.ts turns any exception here into a deny.
+import type { Plan } from './snapshot.js'
 import { basename, guardedMention, normalizePath, program, readCommand, resolveDir, SHELLS, viaXargs, type SimpleCommand, type Word } from './shell.js'
 
 export interface SafetyView {
@@ -11,18 +12,18 @@ export interface SafetyView {
   branchOf: (dir: string) => string | undefined
   // Probes for the deletion rule. A missing probe or an undefined answer is the unsafe answer.
   exists?: (path: string) => boolean
+  isDir?: (path: string) => boolean
   dirty?: (dir: string) => boolean | undefined
-  ignored?: (path: string) => boolean | undefined
-  // True when a backup receipt younger than BACKUP_WINDOW_MS names exactly this path (or db:<name>).
-  backedUp?: (path: string) => boolean
+  // The path with symlinked ancestors resolved; with `keepLast` the last segment stays as written
+  // (rm removes a link, not its target). Missing: the lexical path.
+  realpath?: (path: string, keepLast: boolean) => string
   toplevelOf?: (dir: string) => string | undefined
   readFile?: (path: string) => string | undefined
-  // System temp directories ($TMPDIR, os.tmpdir()); /tmp and /var/tmp always count.
+  // Scratch temp directories (default /tmp and /var/tmp): deleting below them needs no snapshot.
   tmpDirs?: string[]
   now?: () => number
 }
 
-export const BACKUP_WINDOW_MS = 60 * 60_000
 const PREFIX = 'Заблокировано защитой: '
 const MAIN = new Set(['main', 'master'])
 const FETCHERS = new Set(['curl', 'wget', 'fetch'])
@@ -83,8 +84,18 @@ const under = (path: string, root: string) => path.startsWith(`${root.replace(/\
 
 function tmpRoots(view: SafetyView): string[] {
   const home = view.home ? normalizePath(view.home) : undefined
-  return [...(view.tmpDirs ?? []), '/tmp', '/var/tmp', ...(home ? [`${home}/.cache`, `${home}/.trash`] : [])].filter(Boolean).map(normalizePath)
+  return [...(view.tmpDirs ?? ['/tmp', '/var/tmp']), ...(home ? [`${home}/.cache`] : [])].filter(Boolean).map(normalizePath)
 }
+
+// ~/.trash holds the snapshots: the agent never deletes, overwrites or moves anything out of it.
+function inTrash(path: string, view: SafetyView): boolean {
+  const trash = `${normalizePath(view.home ?? '/nonexistent')}/.trash`
+  return path === trash || under(path, trash)
+}
+
+const TRASH = 'корзина ~/.trash хранит снимки удалённого, её не удаляют и не перезаписывают. Её чистит таймер.'
+
+const real = (view: SafetyView, path: string, keepLast: boolean) => view.realpath ? normalizePath(view.realpath(path, keepLast)) : path
 
 // The root, the home directory or one of its parents, the working directory or one of its
 // parents, a top-level or system directory: never deleted, backup or not.
@@ -104,36 +115,20 @@ function scratch(path: string, view: SafetyView): boolean {
   return path.split('/').some(segment => SCRATCH_DIRS.has(segment))
 }
 
-// The path or one of its parents has a fresh backup receipt.
-function backedUp(path: string, view: SafetyView): boolean {
-  if (!view.backedUp) return false
-  for (let current = path; ; current = current.slice(0, current.lastIndexOf('/')) || '/') {
-    if (view.backedUp(current)) return true
-    if (current === '/') return false
-  }
-}
-
-function backupHint(path: string, view: SafetyView): string {
-  const time = stamp(view)
-  const name = basename(path) || 'root'
-  return `удаление без бэкапа запрещено (${path}). Сначала бэкап: tar czf ~/backups/${name}-${time}.tgz ${path}, потом повтори. `
-    + `Или перенеси в корзину: mkdir -p ~/.trash/${time} && mv ${path} ~/.trash/${time}/`
-}
-
-// The deny reason for deleting `words` (relative to `cwd`), or undefined when every target is
-// scratch, git-ignored or backed up.
-function deletionReason(words: Word[], cwd: string, view: SafetyView): string | undefined {
+// The deny reason for destroying `words` (relative to `cwd`), or undefined with a snapshot plan of
+// `kind` pushed for every target that is not scratch.
+function deletionReason(words: Word[], cwd: string, view: SafetyView, plans: Plan[], kind: 'link' | 'copy'): string | undefined {
   const home = view.home ?? ''
   for (const word of words) {
     const target = targetOf(word, cwd, home)
-    if (!target) return `путь удаления из переменной (${word.text}) не проверить на бэкап. Укажи конкретный путь.`
-    if (catastrophic(target.path, view, cwd, target.glob)) {
+    if (!target) return `путь удаления из переменной (${word.text}) не проверить. Укажи конкретный путь.`
+    const path = real(view, target.path, !target.glob)
+    if (catastrophic(target.path, view, cwd, target.glob) || catastrophic(path, view, cwd, target.glob)) {
       return `удаление корня, домашней папки, рабочей папки или системного каталога (${target.path}). Укажи конкретный вложенный путь.`
     }
-    const probe = target.glob ? `${target.path}/x` : target.path
-    if (scratch(probe, view) || backedUp(target.path, view)) continue
-    if (!target.glob && view.ignored?.(target.path) === true) continue
-    return backupHint(target.path, view)
+    if (inTrash(path, view)) return TRASH
+    if (scratch(target.glob ? `${path}/x` : path, view)) continue
+    plans.push({ kind, path })
   }
   return
 }
@@ -152,7 +147,7 @@ function operands(words: Word[], valueOptions: ReadonlySet<string> = new Set()):
   return out
 }
 
-function findReason(words: Word[], cwd: string, view: SafetyView): string | undefined {
+function findReason(words: Word[], cwd: string, view: SafetyView, plans: Plan[]): string | undefined {
   const args = words.map(word => word.text)
   const exec = args.findIndex(arg => ['-exec', '-execdir', '-ok', '-okdir'].includes(arg))
   const deletes = args.includes('-delete') || (exec >= 0 && ['rm', 'rmdir', 'unlink', 'shred'].includes(basename(args[exec + 1] ?? '')))
@@ -162,17 +157,7 @@ function findReason(words: Word[], cwd: string, view: SafetyView): string | unde
   const starts = words.slice(1, end < 0 ? undefined : end)
   const contents = (starts.length ? starts : [{ text: '.', variable: false, tilde: false }])
     .map(word => ({ ...word, text: `${word.text.replace(/\/+$/, '')}/*` }))
-  return deletionReason(contents, cwd, view)
-}
-
-function repoBackupReason(dir: string, view: SafetyView, what: string): string {
-  const top = view.toplevelOf?.(dir) ?? dir
-  return `${what} в ${top} без бэкапа стирает работу. Сначала бэкап: git stash push -u -m backup-${stamp(view)} `
-    + `(или tar czf ~/backups/${basename(top)}-${stamp(view)}.tgz ${top}), потом повтори.`
-}
-
-function repoBacked(dir: string, view: SafetyView): boolean {
-  return backedUp(normalizePath(view.toplevelOf?.(dir) ?? dir), view)
+  return deletionReason(contents, cwd, view, plans, 'link')
 }
 
 // Global git options that take a separate value.
@@ -192,7 +177,7 @@ export function gitArgs(args: string[], cwd: string, home: string): { sub: strin
   return { sub: args[i], rest: args.slice(i + 1), dir, options }
 }
 
-function gitReason(args: string[], cwd: string, view: SafetyView): string | undefined {
+function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[]): string | undefined {
   const { sub, rest, dir, options } = gitArgs(args, cwd, view.home ?? '')
   if (options.some((option, index) => /^(?:alias\.|--config-env=alias\.)/i.test(option) && (options[index - 1] === '-c' || option.startsWith('--config-env')))
     || options.some((option, index) => option === '--config-env' && /^alias\./i.test(options[index + 1] ?? ''))) {
@@ -218,19 +203,23 @@ function gitReason(args: string[], cwd: string, view: SafetyView): string | unde
   if (sub === 'rebase' && branch && MAIN.has(branch)) {
     return `rebase на ветке ${branch} переписывает историю. Работай в отдельной ветке.`
   }
-  // Commands that throw away uncommitted work: only with a clean tree or a backup.
+  // Commands that throw away uncommitted work: the hook keeps that work as refs/backup/<stamp>.
   const discards = (sub === 'reset' && rest.includes('--hard'))
     || (sub === 'checkout' && (rest.includes('--') || rest.includes('.')) && !rest.some(arg => /^-[bB]$/.test(arg)))
     || (sub === 'restore' && !(rest.includes('--staged') && !rest.includes('--worktree') && !rest.includes('-W')))
-  if (discards && view.dirty?.(dir) !== false && !repoBacked(dir, view)) return repoBackupReason(dir, view, `git ${sub}`)
-  if (sub === 'clean' && (flags(rest).has('f') || flags(rest).has('--force')) && !repoBacked(dir, view)) {
-    return repoBackupReason(dir, view, 'git clean')
+  if (discards) plans.push({ kind: 'stash', dir })
+  if (sub === 'clean' && (flags(rest).has('f') || flags(rest).has('--force'))) {
+    // The dry run lists exactly what the real run removes; -f and -i make no sense with -n.
+    const dry = rest.map(arg => /^-[a-zA-Z]+$/.test(arg) ? `-${arg.slice(1).replace(/[fi]/g, '')}` : arg)
+      .filter(arg => arg !== '-' && arg !== '--force' && arg !== '--interactive')
+    plans.push({ kind: 'clean', dir, args: dry })
   }
   if (sub === 'branch') {
     const set = flags(rest)
-    if ((set.has('D') || ((set.has('d') || set.has('--delete')) && (set.has('f') || set.has('--force')))) && !repoBacked(dir, view)) {
-      const name = operands(rest.map(text => ({ text, variable: false, tilde: false })))[0]?.text ?? '<ветка>'
-      return `удаление ветки без бэкапа. Сначала бэкап: git branch backup/${name}-${stamp(view)} ${name}, потом повтори.`
+    if (set.has('D') || ((set.has('d') || set.has('--delete')) && (set.has('f') || set.has('--force')))) {
+      const names = operands(rest.map(text => ({ text, variable: false, tilde: false }))).map(item => item.text)
+      if (!names.length) return 'удаление ветки без имени ветки. Укажи ветку явно.'
+      for (const name of names) plans.push({ kind: 'branch', dir, name })
     }
   }
   return
@@ -302,7 +291,7 @@ function dbCall(command: SimpleCommand, args: string[], words: Word[], line: str
   return { hosts, viaVariable, database, sql: sql.join('\n'), files }
 }
 
-function sqlReason(command: SimpleCommand, args: string[], words: Word[], line: string, view: SafetyView): string | undefined {
+function sqlReason(command: SimpleCommand, args: string[], words: Word[], line: string, view: SafetyView, plans: Plan[]): string | undefined {
   const name = basename(args[0] ?? '')
   if (!DB_CLIENTS.has(name) || (name === 'supabase' && args[1] !== 'db')) return
   const call = dbCall(command, args, words, line)
@@ -323,12 +312,10 @@ function sqlReason(command: SimpleCommand, args: string[], words: Word[], line: 
   if (remote || !dropSql(sql)) return
   if (name === 'sqlite3' && call.database) {
     const file = call.database.slice(5)
-    return deletionReason([{ text: file, variable: false, tilde: file.startsWith('~') }], command.cwd, view)
+    return deletionReason([{ text: file, variable: false, tilde: file.startsWith('~') }], command.cwd, view, plans, 'copy')
   }
-  if (call.database && view.backedUp?.(`db:${call.database}`)) return
-  const db = call.database ?? '<база>'
-  return `DROP/TRUNCATE без бэкапа базы${call.database ? ` ${db}` : ' (укажи базу через -d)'}. Сначала бэкап: pg_dump -f ~/backups/${db}-${stamp(view)}.sql ${db} `
-    + `(MySQL: mysqldump ${db} > ~/backups/${db}-${stamp(view)}.sql), потом повтори.`
+  return `DROP/TRUNCATE в базе${call.database ? ` ${call.database}` : ''}: в v0.4 хук ещё не умеет сам снять дамп Postgres/MySQL, поэтому это делает владелец. `
+    + `Подготовь дамп (pg_dump -f ~/backups/<база>-${stamp(view)}.sql <база>) и попроси владельца.`
 }
 
 function secretReadReason(args: string[], command: SimpleCommand): string | undefined {
@@ -362,29 +349,61 @@ function decodes(argv: readonly string[] | undefined): boolean {
 // The program behind sudo/doas, or the program itself.
 const shellName = (args: string[]) => basename((ESCALATION.has(basename(args[0] ?? '')) ? program(args.slice(1))[0] : args[0]) ?? '')
 
-function deletionCommandReason(command: SimpleCommand, args: string[], words: Word[], view: SafetyView): string | undefined {
+function deletionCommandReason(command: SimpleCommand, args: string[], words: Word[], view: SafetyView, plans: Plan[]): string | undefined {
   const name = basename(args[0] ?? '')
   const cwd = command.cwd
   if (name === 'rm' || name === 'rmdir' || name === 'unlink' || name === 'shred' || name === 'truncate') {
     // Under xargs the targets come from stdin and the guard cannot see them.
-    if (viaXargs(command.argv)) return 'удаление файлов из списка через xargs не проверить на бэкап. Удаляй конкретные пути.'
+    if (viaXargs(command.argv)) return 'удаление файлов из списка через xargs не проверить. Удаляй конкретные пути.'
     const values = name === 'shred' ? new Set(['-n', '-s', '--iterations', '--size']) : name === 'truncate' ? new Set(['-s', '-r', '--size', '--reference']) : undefined
     const targets = operands(words.slice(1), values)
-    return targets.length ? deletionReason(targets, cwd, view) : undefined
+    // shred and truncate destroy the file in place, so a hardlink would be destroyed too.
+    return targets.length ? deletionReason(targets, cwd, view, plans, name === 'shred' || name === 'truncate' ? 'copy' : 'link') : undefined
   }
-  if (name === 'find') return findReason(words, cwd, view)
+  if (name === 'find') return findReason(words, cwd, view, plans)
+  if (name === 'mv' || name === 'cp') return moveReason(args, words, cwd, view, plans)
   return
 }
 
-function truncationReason(command: SimpleCommand, view: SafetyView): string | undefined {
+// mv/cp onto an existing file destroys the destination: snapshot it. Moving out of ~/.trash is denied.
+function moveReason(args: string[], words: Word[], cwd: string, view: SafetyView, plans: Plan[]): string | undefined {
+  const set = flags(args.slice(1))
+  const home = view.home ?? ''
+  const ops = operands(words.slice(1), new Set(['-t', '--target-directory', '-S', '--suffix']))
+  const option = args.findIndex(arg => arg === '-t' || arg === '--target-directory')
+  const dest = option >= 0 ? words[option + 1] : ops.at(-1)
+  const sources = option >= 0 ? ops : ops.slice(0, -1)
+  if (!dest || !sources.length) return
+  if (basename(args[0] ?? '') === 'mv') {
+    for (const source of sources) {
+      const from = targetOf(source, cwd, home)
+      if (from && inTrash(real(view, from.path, true), view)) return TRASH
+    }
+  }
+  if (set.has('n') || set.has('--no-clobber')) return
+  const to = targetOf(dest, cwd, home)
+  if (!to) return `назначение ${basename(args[0] ?? '')} из переменной (${dest.text}) может затереть файл. Укажи конкретный путь.`
+  if (to.glob) return
+  const destination = real(view, to.path, false)
+  const targets = view.isDir?.(destination) ? sources.map(source => `${destination}/${basename(source.text.replace(/\/+$/, ''))}`) : [destination]
+  for (const target of targets) {
+    if (inTrash(target, view) && view.exists?.(target)) return TRASH
+    if (inTrash(target, view) || scratch(target, view) || !view.exists?.(target)) continue
+    plans.push({ kind: view.isDir?.(target) ? 'link' : 'copy', path: target })
+  }
+  return
+}
+
+function truncationReason(command: SimpleCommand, view: SafetyView, plans: Plan[]): string | undefined {
   for (const write of command.writes) {
     if (write.append || /^\/dev\//.test(write.word.text)) continue
     const target = targetOf(write.word, command.cwd, view.home ?? '')
     if (!target) return `запись в файл из переменной (${write.word.text}) может стереть его. Укажи конкретный путь.`
-    if (target.glob || scratch(target.path, view) || backedUp(target.path, view)) continue
-    if (view.exists && !view.exists(target.path)) continue
-    if (view.ignored?.(target.path) === true) continue
-    return `перезапись существующего файла через > стирает его содержимое: ${backupHint(target.path, view)}`
+    if (target.glob) continue
+    const path = real(view, target.path, false)
+    if (inTrash(path, view)) return TRASH
+    if (scratch(path, view) || (view.exists && !view.exists(path))) continue
+    plans.push({ kind: 'copy', path })
   }
   return
 }
@@ -396,8 +415,29 @@ export function unparsedHint(why: string, mention: string): string {
     + `(${PLAIN_HINT}): без if/for/(...)/{...}/$(...)/bash -c/&.`
 }
 
-// The Russian reason to block `line`, or undefined when the command is allowed.
+// What the guard decides about a line: a Russian deny reason, or the snapshots to make first.
+export interface Assessment { deny?: string; plans: Plan[] }
+
+// The Russian reason to block `line`, or undefined when the command is allowed (snapshots aside).
 export function dangerReason(line: string, view: SafetyView): string | undefined {
+  return assess(line, view).deny
+}
+
+// The files a patch (apply_patch format) deletes or overwrites, as snapshot plans.
+export function assessPatch(patch: string, view: SafetyView): Assessment {
+  const plans: Plan[] = []
+  for (const match of patch.matchAll(/^\*\*\* (Delete File|Update File|Add File|Move to): (.+)$/gm)) {
+    const path = real(view, normalizePath(resolveDir((match[2] ?? '').trim(), view.cwd, view.home ?? '')), match[1] === 'Delete File')
+    if (inTrash(path, view)) return { deny: PREFIX + TRASH, plans: [] }
+    if (scratch(path, view) || (match[1] !== 'Delete File' && view.exists && !view.exists(path))) continue
+    plans.push({ kind: match[1] === 'Delete File' ? 'link' : 'copy', path })
+  }
+  return { plans }
+}
+
+export function assess(line: string, view: SafetyView): Assessment {
+  const plans: Plan[] = []
+  const denied = (reason: string): Assessment => ({ deny: reason, plans: [] })
   let decoded = false
   let fetched = false
   let sourcedSecret = false
@@ -405,7 +445,7 @@ export function dangerReason(line: string, view: SafetyView): string | undefined
   if (reading.unparsed) {
     // Not plain commands: nothing about it can be proven, so only the mention rule decides.
     const mention = guardedMention(line)
-    return mention ? PREFIX + unparsedHint(reading.unparsed, mention) : undefined
+    return mention ? denied(PREFIX + unparsedHint(reading.unparsed, mention)) : { plans }
   }
   for (const command of reading.commands) {
     const args = program(command.argv)
@@ -421,7 +461,7 @@ export function dangerReason(line: string, view: SafetyView): string | undefined
     } else if (wrappers.includes('busybox') && BUSYBOX_DENY.has(name)) reason = `busybox ${name} обходит защиту. Запусти нужную программу напрямую.`
     else if (ESCALATION.has(name)) reason = `${name}: повышение прав. Агент работает без прав администратора; попроси владельца.`
     else if (name === 'eval') reason = 'eval выполняет собранную строку, её нельзя проверить. Запусти команду напрямую.'
-    else if (name === 'git') reason = gitReason(args, command.cwd, view)
+    else if (name === 'git') reason = gitReason(args, command.cwd, view, plans)
     else if (name === 'git-filter-repo') reason = 'переписывание истории git. Это делает только владелец.'
     else if (name === 'gh') reason = ghReason(args)
     else if ((name === 'source' || name === '.') && args.slice(1).some(arg => isSecretPath(arg))) sourcedSecret = true
@@ -442,11 +482,11 @@ export function dangerReason(line: string, view: SafetyView): string | undefined
         reason = 'запуск скачанного скрипта без проверки. Скачай файл, прочитай его и только потом запускай.'
       }
     }
-    reason ??= sqlReason(command, args, words, line, view) ?? deletionCommandReason(command, args, words, view)
-      ?? secretReadReason(args, command) ?? truncationReason(command, view)
-    if (reason) return PREFIX + reason
+    reason ??= sqlReason(command, args, words, line, view, plans) ?? deletionCommandReason(command, args, words, view, plans)
+      ?? secretReadReason(args, command) ?? truncationReason(command, view, plans)
+    if (reason) return denied(PREFIX + reason)
     if (decodes(command.argv.slice(command.argv.length - args.length))) decoded = true
     if (FETCHERS.has(name)) fetched = true
   }
-  return
+  return { plans }
 }

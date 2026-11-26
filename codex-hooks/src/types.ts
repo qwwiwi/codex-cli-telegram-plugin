@@ -1,4 +1,5 @@
 import type { HooksConfig } from './config.js'
+import type { Limits } from './snapshot.js'
 
 export type Json = Record<string, unknown>
 
@@ -44,6 +45,8 @@ export interface HookContext {
   workspace?: string
   // System temp directories that count as scratch for the deletion rule (default os.tmpdir()).
   tmpDirs?: string[]
+  // Snapshot caps (file count, bytes copied); default snapshot.ts DEFAULT_LIMITS.
+  snapshotLimits?: Limits
 }
 
 // What one hook asks for. dispatch.ts merges the results of all hooks of an event into the

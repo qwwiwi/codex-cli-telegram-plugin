@@ -4,7 +4,7 @@
 // context = hookSpecificOutput.additionalContext; Stop continuation = decision "block" + reason.
 import { GBRAIN_HOOKS, type HookId } from './config.js'
 import { briefsAtFirstPrompt, briefsAtStart } from './briefs.js'
-import { activityLogHook, recordBackup, recordCheck, recordTurn, secretWarningHook } from './post.js'
+import { activityLogHook, recordCheck, recordTurn, secretWarningHook } from './post.js'
 import { checkStartHook, gitGateHook, mainBranchEditHook, repoBaselineHook, safetyHook } from './pre.js'
 import { correctionHook, recallHook, subagentNudgeHook } from './prompt.js'
 import { gbrainInboxHook, sessionSanityHook } from './session.js'
@@ -38,7 +38,6 @@ const PLAN: Record<HookEvent, Step[]> = {
   PostToolUse: [
     { id: undefined, hook: recordTurn },
     { id: 'git-gate', hook: recordCheck },
-    { id: 'safety', hook: recordBackup },
     { id: 'secret-warning', hook: secretWarningHook },
     { id: 'activity-log', hook: activityLogHook },
   ],

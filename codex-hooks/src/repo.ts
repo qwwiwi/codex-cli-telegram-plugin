@@ -1,11 +1,11 @@
 // Git and file lookups through the context runner. A runner that cannot start throws: the
 // fail-closed guards rely on that, so these helpers never swallow exceptions.
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import type { GitView } from './git-gate.js'
-import { BACKUP_WINDOW_MS, type SafetyView } from './safety.js'
+import type { SafetyView } from './safety.js'
 import { readState } from './state.js'
-import { record, type HookContext } from './types.js'
+import type { HookContext } from './types.js'
 
 // The trimmed stdout of a git call that exited 0 ('' for empty output), or undefined on any failure.
 export function gitRaw(ctx: HookContext, dir: string, args: string[]): string | undefined {
@@ -54,29 +54,34 @@ export function gitView(ctx: HookContext): GitView {
 
 const MAX_SQL_FILE = 1_000_000
 
+// `path` with its deepest existing ancestor (or, without keepLast, itself) resolved through symlinks.
+export function resolveReal(path: string, keepLast: boolean): string {
+  const cut = path.lastIndexOf('/')
+  let head = keepLast ? path.slice(0, cut) || '/' : path
+  let tail = keepLast ? path.slice(cut) : ''
+  for (;;) {
+    try { return `${realpathSync(head).replace(/\/$/, '')}${tail}` || '/' } catch { /* walk up */ }
+    if (head === '/' || !head) return path
+    const up = head.lastIndexOf('/')
+    tail = `${head.slice(up)}${tail}`
+    head = head.slice(0, up) || '/'
+  }
+}
+
 export function safetyView(ctx: HookContext): SafetyView {
-  const backups = readState(ctx, 'backups')
   return {
     cwd: cwdOf(ctx),
     home: ctx.home,
     branchOf: dir => branchOf(ctx, dir),
     toplevelOf: dir => toplevelOf(ctx, dir),
-    exists: path => existsSync(path),
+    exists: path => { try { lstatSync(path); return true } catch { return false } },
+    isDir: path => { try { return statSync(path).isDirectory() } catch { return false } },
+    realpath: (path, keepLast) => resolveReal(path, keepLast),
     dirty: dir => { const clean = gitRaw(ctx, dir, ['status', '--porcelain', '--untracked-files=no']); return clean === undefined ? undefined : clean !== '' },
-    // check-ignore exits 0 for an ignored path, 1 for a tracked or unignored one; anything else is unknown.
-    ignored: path => {
-      const dir = path.slice(0, path.lastIndexOf('/')) || '/'
-      const code = ctx.run(['git', '-C', existsSync(dir) ? dir : ctx.home, 'check-ignore', '-q', '--', path], { timeoutMs: 3000 }).code
-      return code === 0 ? true : code === 1 ? false : undefined
-    },
-    backedUp: path => {
-      const at = record(backups[path]).at
-      return typeof at === 'number' && ctx.now() - at <= BACKUP_WINDOW_MS
-    },
     readFile: path => {
       try { return statSync(path).size <= MAX_SQL_FILE ? readFileSync(path, 'utf8') : undefined } catch { return }
     },
-    tmpDirs: ctx.tmpDirs ?? [tmpdir()],
+    tmpDirs: ctx.tmpDirs ?? [tmpdir(), '/tmp', '/var/tmp'],
     now: ctx.now,
   }
 }

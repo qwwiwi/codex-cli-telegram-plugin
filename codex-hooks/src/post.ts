@@ -1,14 +1,13 @@
 // PostToolUse: the turn record (always on; Stop hooks read it), the check receipt for the git gate,
-// backup receipts for the deletion rule, 6 secret warning and 7 activity log. Commands are stored
+// 6 secret warning and 7 activity log. Commands are stored
 // only scrubbed (known secret values and token shapes masked).
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { findSecretKinds } from '../../plugin/src/safety/redact.js'
 import { callKey, checkScript, shellCommand } from './pre.js'
 import { cleanTree, cwdOf, gitOut, toplevelOf } from './repo.js'
-import { gitArgs } from './safety.js'
 import { scrub } from './secrets.js'
-import { basename, normalizePath, parseCommand, program, resolveDir, type SimpleCommand, type Word } from './shell.js'
+import { parseCommand } from './shell.js'
 import { prune, readState, updateTurn, writeState } from './state.js'
 import { record, type HookContext, type HookResult } from './types.js'
 
@@ -71,98 +70,6 @@ export function recordCheck(ctx: HookContext): HookResult {
   const checks = readState(ctx, 'checks')
   checks[sha as string] = { at: ctx.now(), repo: top }
   writeState(ctx, 'checks', prune(checks, 200))
-  return {}
-}
-
-const word = (text: string): Word => ({ text, variable: false, tilde: false })
-
-function resolved(item: Word, cwd: string, home: string): string | undefined {
-  return item.variable || /[*?[]/.test(item.text) ? undefined : normalizePath(resolveDir(item.text, cwd, home))
-}
-
-const inside = (path: string | undefined, root: string) => Boolean(path && path.startsWith(`${root}/`))
-
-// Paths (or db:<name>) a successful command backed up, by the command's shape.
-function backedUpBy(ctx: HookContext, command: SimpleCommand): string[] {
-  const args = program(command.argv)
-  const words = command.words.slice(command.argv.length - args.length)
-  const name = basename(args[0] ?? '')
-  const home = normalizePath(ctx.home)
-  const backups = `${home}/backups`
-  let cwd = command.cwd
-  const at = (item: Word | undefined) => item ? resolved(item, cwd, ctx.home) : undefined
-  const operandsOf = () => words.slice(1).filter(item => !item.text.startsWith('-'))
-  if (name === 'tar') {
-    let create = false
-    let dest: string | undefined
-    const sources: string[] = []
-    for (let i = 1; i < words.length; i++) {
-      const text = words[i]?.text ?? ''
-      if (text === '-C' || text === '--directory') { cwd = resolveDir(words[i + 1]?.text ?? '.', cwd, ctx.home); i++; continue }
-      if (text === '--create') { create = true; continue }
-      if (text === '--file' || text.startsWith('--file=')) { dest = text.startsWith('--file=') ? at(word(text.slice(7))) : at(words[++i]); continue }
-      if (text.startsWith('--')) continue
-      if (i === 1 || text.startsWith('-')) {
-        const letters = text.replace(/^-/, '')
-        if (letters.includes('c')) create = true
-        if (letters.includes('f')) dest = at(words[++i])
-        continue
-      }
-      const source = at(words[i])
-      if (source) sources.push(source)
-    }
-    return create && inside(dest, backups) ? sources : []
-  }
-  if (name === 'cp' || name === 'rsync') {
-    const options = words.slice(1).filter(item => item.text.startsWith('-')).map(item => item.text)
-    if (!options.some(option => option === '--archive' || /^-[a-zA-Z]*a/.test(option))) return []
-    const operands = operandsOf()
-    const dest = at(operands.at(-1))
-    return inside(dest, backups) || dest === backups ? operands.slice(0, -1).map(at).filter((path): path is string => Boolean(path)) : []
-  }
-  if (name === 'mv') {
-    const operands = operandsOf()
-    const dest = at(operands.at(-1))
-    return inside(dest, `${home}/.trash`) ? operands.slice(0, -1).map(at).filter((path): path is string => Boolean(path)) : []
-  }
-  if (name === 'pg_dump' || name === 'mysqldump') {
-    let dest = command.writes.filter(write => !write.append).map(write => at(write.word)).at(-1)
-    let database: string | undefined
-    for (let i = 1; i < words.length; i++) {
-      const text = words[i]?.text ?? ''
-      if (text === '-f' || text === '--file' || text === '--result-file' || text === '-r') { dest = at(words[++i]); continue }
-      if (/^--(?:file|result-file)=/.test(text)) { dest = at(word(text.slice(text.indexOf('=') + 1))); continue }
-      if (/^-f./.test(text)) { dest = at(word(text.slice(2))); continue }
-      if (text === '-d' || text === '--dbname') { database = words[++i]?.text; continue }
-      if (text.startsWith('--dbname=')) { database = text.slice(9); continue }
-      if (/^-[hUpPW]$|^--(?:host|port|user|username)$/.test(text)) { i++; continue }
-      if (text.startsWith('-')) continue
-      database ??= text
-    }
-    return database && inside(dest, backups) ? [`db:${database}`] : []
-  }
-  if (name === 'git') {
-    const { sub, rest, dir } = gitArgs(args, command.cwd, ctx.home)
-    const stash = sub === 'stash' && (rest.length === 0 || ['push', 'save'].includes(rest[0] ?? '') || (rest[0] ?? '').startsWith('-'))
-    const branch = sub === 'branch' && (rest.find(arg => !arg.startsWith('-')) ?? '').startsWith('backup/')
-    const top = stash || branch ? toplevelOf(ctx, dir) : undefined
-    return top ? [normalizePath(top)] : []
-  }
-  return []
-}
-
-// After a successful backup command: a receipt per covered path, valid for BACKUP_WINDOW_MS.
-export function recordBackup(ctx: HookContext): HookResult {
-  const command = shellCommand(ctx)
-  if (!command || exitCode(ctx.input.tool_response) !== 0) return {}
-  const commands = parseCommand(command, cwdOf(ctx), ctx.home)
-  // Only a plain `a && b` chain: exit 0 then means every step succeeded.
-  if (commands.some((item, index) => (index === 0 ? item.joinedBy !== '' : item.joinedBy !== '&&'))) return {}
-  const paths = commands.flatMap(item => backedUpBy(ctx, item))
-  if (!paths.length) return {}
-  const backups = readState(ctx, 'backups')
-  for (const path of paths) backups[path] = { at: ctx.now() }
-  writeState(ctx, 'backups', prune(backups, 500))
   return {}
 }
 

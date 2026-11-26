@@ -1,0 +1,145 @@
+// Snapshot-before-delete, made by the PreToolUse hook itself. The safety guard plans what a
+// recognised destructive command would destroy; this module saves it under
+// ~/.trash/<stamp>-<call>/<absolute path> (or as a git ref) and verifies the copy before the command
+// may run. A snapshot that cannot be made or verified is a deny, never a silent pass.
+import { copyFileSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, statSync, symlinkSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import type { Runner } from './types.js'
+
+export type Plan =
+  // Removal (rm, rmdir, unlink, find -delete, git clean, patch delete): a hardlink copy of the tree.
+  | { kind: 'link'; path: string }
+  // In-place destruction (> file, truncate, shred, mv/cp onto a file, patch update): a real copy.
+  | { kind: 'copy'; path: string }
+  // git reset --hard / checkout -- / restore: the uncommitted work as refs/backup/<stamp>.
+  | { kind: 'stash'; dir: string }
+  // git branch -D: the branch tip as refs/backup/branches/<name>-<stamp>.
+  | { kind: 'branch'; dir: string; name: string }
+  // git clean: every path of its own dry-run list, hardlinked.
+  | { kind: 'clean'; dir: string; args: string[] }
+
+export interface Limits { maxFiles: number; maxBytes: number }
+export const DEFAULT_LIMITS: Limits = { maxFiles: 50_000, maxBytes: 256 * 1024 * 1024 }
+
+export interface SnapshotEnv {
+  // ~/.trash/<stamp>-<call>: every saved path goes below it at its absolute path.
+  dir: string
+  stamp: string
+  run: Runner
+  limits: Limits
+}
+
+// A deny reason the guard shows as is; any other error is reported generically.
+export class SnapshotRefused extends Error {}
+
+const exists = (path: string) => { try { lstatSync(path); return true } catch { return false } }
+
+function existingAncestor(path: string): string {
+  let current = path
+  while (!exists(current) && current !== '/') current = dirname(current)
+  return current
+}
+
+// Files (and symlinks) below `path`, `path` itself for a file; throws over the file cap.
+function files(path: string, limits: Limits, found: string[] = []): string[] {
+  const stat = lstatSync(path)
+  if (!stat.isDirectory()) {
+    found.push(path)
+  } else {
+    for (const name of readdirSync(path)) files(join(path, name), limits, found)
+  }
+  if (found.length > limits.maxFiles) throw new SnapshotRefused(`больше ${limits.maxFiles} файлов`)
+  return found
+}
+
+function linkTree(source: string, target: string, limits: Limits): void {
+  const list = files(source, limits)
+  const device = statSync(existingAncestor(target)).dev
+  for (const file of list) {
+    const stat = lstatSync(file)
+    if (!stat.isSymbolicLink() && stat.dev !== device) throw new SnapshotRefused('другая файловая система, жёсткая ссылка невозможна')
+  }
+  if (lstatSync(source).isDirectory()) mkdirSync(target, { recursive: true, mode: 0o700 })
+  for (const file of list) {
+    const destination = target + file.slice(source.length)
+    mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
+    const stat = lstatSync(file)
+    if (stat.isSymbolicLink()) symlinkSync(readlinkSync(file), destination)
+    else linkSync(file, destination)
+  }
+  // Empty directories carry no file but still vanish with rm -r: keep their shape.
+  if (lstatSync(source).isDirectory()) mirrorDirs(source, target)
+  verify(source, target, limits)
+}
+
+function mirrorDirs(source: string, target: string): void {
+  for (const name of readdirSync(source)) {
+    const path = join(source, name)
+    if (lstatSync(path).isDirectory()) {
+      mkdirSync(join(target, name), { recursive: true, mode: 0o700 })
+      mirrorDirs(path, join(target, name))
+    }
+  }
+}
+
+function copyTree(source: string, target: string, limits: Limits): void {
+  const list = files(source, limits)
+  const bytes = list.reduce((sum, file) => sum + lstatSync(file).size, 0)
+  if (bytes > limits.maxBytes) throw new SnapshotRefused(`больше ${Math.round(limits.maxBytes / 1048576)} МБ`)
+  for (const file of list) {
+    const destination = target + file.slice(source.length)
+    mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
+    if (lstatSync(file).isSymbolicLink()) symlinkSync(readlinkSync(file), destination)
+    else copyFileSync(file, destination)
+  }
+  verify(source, target, limits)
+}
+
+// The copy holds the same relative files with the same sizes as the source.
+function verify(source: string, target: string, limits: Limits): void {
+  const shape = (root: string) => files(root, limits).map(file => `${file.slice(root.length)}:${lstatSync(file).size}`).sort().join('\n')
+  if (shape(source) !== shape(target)) throw new Error(`snapshot of ${source} does not match the source`)
+}
+
+function git(env: SnapshotEnv, dir: string, args: string[]): string {
+  const result = env.run(['git', '-C', dir, ...args], { timeoutMs: 10_000 })
+  if (result.code !== 0) throw new Error(`git ${args[0]} failed in ${dir} (exit ${result.code})`)
+  return result.stdout.trim()
+}
+
+const refName = (value: string) => value.replace(/[^\w./-]/g, '_').replace(/\.{2,}/g, '_')
+
+// Makes every planned snapshot; returns what was saved (paths in the trash, refs).
+export function takeSnapshots(plans: readonly Plan[], env: SnapshotEnv): string[] {
+  const saved: string[] = []
+  for (const plan of plans) {
+    if (plan.kind === 'link' || plan.kind === 'copy') {
+      if (!exists(plan.path)) continue
+      const target = join(env.dir, plan.path)
+      if (exists(target)) continue
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
+      if (plan.kind === 'link') linkTree(plan.path, target, env.limits)
+      else copyTree(plan.path, target, env.limits)
+      saved.push(target)
+    } else if (plan.kind === 'stash') {
+      // `stash create` makes the commit without touching the tree; empty output = nothing to lose.
+      const sha = git(env, plan.dir, ['stash', 'create'])
+      if (!sha) continue
+      const ref = `refs/backup/${env.stamp}`
+      git(env, plan.dir, ['update-ref', ref, sha])
+      saved.push(ref)
+    } else if (plan.kind === 'branch') {
+      const sha = git(env, plan.dir, ['rev-parse', '--verify', '--quiet', `refs/heads/${plan.name}`])
+      const ref = `refs/backup/branches/${refName(plan.name)}-${env.stamp}`
+      git(env, plan.dir, ['update-ref', ref, sha])
+      saved.push(ref)
+    } else {
+      const listing = git(env, plan.dir, ['clean', '-n', ...plan.args])
+      const paths = listing.split('\n').map(line => /^Would remove (.+?)\/?$/.exec(line)?.[1]).filter((path): path is string => Boolean(path))
+      for (const path of paths) {
+        saved.push(...takeSnapshots([{ kind: 'link', path: join(plan.dir, path) }], env))
+      }
+    }
+  }
+  return saved
+}

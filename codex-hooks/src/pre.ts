@@ -3,7 +3,8 @@
 import { createHash } from 'node:crypto'
 import { gitGate } from './git-gate.js'
 import { branchOf, cleanTree, cwdOf, gitOut, gitRaw, gitView, safetyView, toplevelOf } from './repo.js'
-import { dangerReason } from './safety.js'
+import { assess, assessPatch, type Assessment } from './safety.js'
+import { DEFAULT_LIMITS, SnapshotRefused, takeSnapshots } from './snapshot.js'
 import { basename, commandOf, normalizePath, parseCommand, program, resolveDir, SHELL_TOOLS } from './shell.js'
 import { prune, readState, readTurn, updateTurn, writeState } from './state.js'
 import type { HookContext, HookResult } from './types.js'
@@ -13,11 +14,44 @@ export function shellCommand(ctx: HookContext): string | undefined {
   return typeof tool === 'string' && SHELL_TOOLS.has(tool) ? commandOf(tool, ctx.input.tool_input) : undefined
 }
 
+// The patch text of an apply_patch call (its own tool, or `apply_patch '<patch>'` through a shell).
+function patchOf(ctx: HookContext, command: string | undefined): string | undefined {
+  if (command && /^\s*apply_patch\b/.test(command)) return command
+  if (ctx.input.tool_name !== 'apply_patch') return
+  const input = ctx.input.tool_input
+  if (typeof input === 'string') return input
+  const fields = input !== null && typeof input === 'object' ? input as Record<string, unknown> : {}
+  const value = fields.input ?? fields.patch ?? fields.command
+  return typeof value === 'string' ? value : Array.isArray(value) ? value.filter(part => typeof part === 'string').join('\n') : undefined
+}
+
+const compact = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')
+
+// The guard's decision, then the snapshots it planned: a snapshot that fails is a deny.
 export function safetyHook(ctx: HookContext): HookResult {
   const command = shellCommand(ctx)
-  if (!command) return {}
-  const reason = dangerReason(command, safetyView(ctx))
-  return reason ? { deny: reason } : {}
+  const patch = patchOf(ctx, command)
+  if (!command && patch === undefined) return {}
+  const view = safetyView(ctx)
+  const verdict: Assessment = patch !== undefined ? assessPatch(patch, view) : assess(command ?? '', view)
+  if (verdict.deny) return { deny: verdict.deny }
+  if (!verdict.plans.length) return {}
+  const id = String(ctx.input.tool_use_id ?? ctx.input.call_id ?? sha256(`${ctx.now()}${command ?? patch}`).slice(0, 12)).replace(/[^\w-]/g, '_').slice(0, 64)
+  const stamp = `${compact(ctx.now())}-${id}`
+  const trash = `${normalizePath(ctx.home)}/.trash`
+  const env = { dir: `${trash}/${stamp}`, stamp, run: ctx.run, limits: ctx.snapshotLimits ?? DEFAULT_LIMITS }
+  for (const plan of verdict.plans) {
+    try {
+      takeSnapshots([plan], env)
+    } catch (error) {
+      const what = 'path' in plan ? plan.path : plan.dir
+      const why = error instanceof SnapshotRefused ? error.message : 'снимок не удалось сделать или проверить'
+      ctx.log(`safety: snapshot of ${what} failed: ${error instanceof Error ? error.message : String(error)}`)
+      const hint = 'path' in plan ? ` Перенеси в корзину сам: mkdir -p ${trash}/${stamp} && mv ${plan.path} ${trash}/${stamp}/, потом повтори.` : ' Сохрани работу сам (git stash push -u или ветка), потом повтори.'
+      return { deny: `Заблокировано защитой: перед удалением хук делает снимок, а для ${what} его сделать нельзя (${why}).${hint}` }
+    }
+  }
+  return {}
 }
 
 export function gitGateHook(ctx: HookContext): HookResult {

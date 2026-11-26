@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { dangerReason, type SafetyView } from '../../../codex-hooks/src/safety.js'
+import { assess, dangerReason, type SafetyView } from '../../../codex-hooks/src/safety.js'
 import { gitGate, type GitView } from '../../../codex-hooks/src/git-gate.js'
 
-// A repository view for the safety guard: nothing on disk exists, the tree is clean, no backups.
+// A repository view for the safety guard: nothing on disk exists and the tree is clean.
 const onBranch = (branch: string, over: Partial<SafetyView> = {}): SafetyView => ({
   cwd: '/work/repo', home: '/home/u', branchOf: () => branch, exists: () => false, dirty: () => false,
-  ignored: () => false, backedUp: () => false, tmpDirs: ['/tmp'], ...over,
+  tmpDirs: ['/tmp'], ...over,
 })
 
 describe('safety guard', () => {
@@ -242,76 +242,62 @@ describe('R3 guards: deny outright', () => {
   })
 })
 
-describe('R3 guards: deletion needs a backup', () => {
-  const blocked: Array<[string, string]> = [
-    ['rm notes.md', 'plain rm of a file'],
-    ['rm -rf src', 'recursive rm of a source dir'],
-    ['rmdir docs', 'rmdir'],
-    ['unlink a.txt', 'unlink'],
-    ['shred -u key.txt', 'shred'],
-    ['truncate -s 0 app.log', 'truncate'],
-    ['find src -name "*.ts" -delete', 'find -delete'],
-    ['find . -type f -exec rm {} +', 'find -exec rm'],
-    ['git clean -fdx', 'git clean -f'],
-    ['git branch -D old-local', 'git branch -D'],
-    ['rm -rf src/*', 'a glob over a non-scratch dir'],
-    ['rm -rf "$DIR"', 'a variable target'],
-    ['psql -h localhost -d app -c "DROP TABLE scratch"', 'local DROP TABLE'],
-    ['psql -h localhost -c "DROP TABLE scratch"', 'local DROP TABLE without a database name'],
-    ['sqlite3 test.db "DROP TABLE t"', 'sqlite DROP on a repo file'],
+describe('S2 guards: deletion is allowed with a hook-made snapshot plan', () => {
+  const planned: Array<[string, 'link' | 'copy', string]> = [
+    ['rm notes.md', 'link', '/work/repo/notes.md'],
+    ['rm -rf src', 'link', '/work/repo/src'],
+    ['rmdir docs', 'link', '/work/repo/docs'],
+    ['unlink a.txt', 'link', '/work/repo/a.txt'],
+    ['shred -u key.txt', 'copy', '/work/repo/key.txt'],
+    ['truncate -s 0 app.log', 'copy', '/work/repo/app.log'],
+    ['find src -name "*.ts" -delete', 'link', '/work/repo/src'],
+    ['find . -type f -exec rm {} +', 'link', '/work/repo'],
+    ['rm -rf src/*', 'link', '/work/repo/src'],
+    ['sqlite3 test.db "DROP TABLE t"', 'copy', '/work/repo/test.db'],
   ]
-  for (const [command, label] of blocked) {
-    test(`[R17] denies ${label} without a backup: ${command}`, () => {
-      expect(dangerReason(command, onBranch('feature/x'))).toMatch(/бэкап|корзин/)
+  for (const [command, kind, path] of planned) {
+    test(`[R17] plans a ${kind} snapshot of ${path}: ${command}`, () => {
+      const verdict = assess(command, onBranch('feature/x'))
+      expect(verdict.deny).toBeUndefined()
+      expect(verdict.plans).toContainEqual({ kind, path })
     })
   }
 
-  test('[R17] the deny names tar into ~/backups and mv into ~/.trash for the exact path', () => {
-    const reason = dangerReason('rm -rf src', onBranch('feature/x')) ?? ''
-    expect(reason).toContain('tar czf ~/backups/src-')
-    expect(reason).toContain('/work/repo/src')
-    expect(reason).toContain('mv /work/repo/src ~/.trash/')
+  test('[R17] git clean, branch -D and discarding commands plan git snapshots', () => {
+    expect(assess('git clean -fdx', onBranch('feature/x')).plans).toEqual([{ kind: 'clean', dir: '/work/repo', args: ['-dx'] }])
+    expect(assess('git branch -D old-local', onBranch('feature/x')).plans).toEqual([{ kind: 'branch', dir: '/work/repo', name: 'old-local' }])
+    for (const command of ['git reset --hard origin/feature/x', 'git checkout -- .', 'git restore .']) {
+      expect(assess(command, onBranch('feature/x')).plans).toEqual([{ kind: 'stash', dir: '/work/repo' }])
+    }
   })
 
-  test('[R17] scratch areas, git-ignored paths and backed-up paths may be deleted', () => {
+  test('[R17] a variable target and a local Postgres DROP are still denied', () => {
+    expect(dangerReason('rm -rf "$DIR"', onBranch('feature/x'))).toContain('переменной')
+    expect(dangerReason('psql -h localhost -d app -c "DROP TABLE scratch"', onBranch('feature/x'))).toContain('владелец')
+    expect(dangerReason('psql -h localhost -c "DROP TABLE scratch"', onBranch('feature/x'))).toContain('владелец')
+  })
+
+  test('[R17] scratch areas need no snapshot; gitignored paths are no longer scratch', () => {
     const tmp = onBranch('feature/x', { tmpDirs: ['/tmp', '/var/folders-tmp'] })
     for (const command of ['rm -rf /tmp/x', 'rm -rf node_modules', 'rm -rf web/.next', 'rm -rf target/debug', 'rm -rf .venv',
       'rm -rf ~/.cache/bun', 'find /tmp/job -delete', 'rm -rf build/*', 'rm /var/folders-tmp/x.log', 'rm -rf dist __pycache__']) {
-      expect(dangerReason(command, tmp)).toBeUndefined()
+      expect(assess(command, tmp)).toEqual({ plans: [] })
     }
-    expect(dangerReason('rm -rf coverage', onBranch('feature/x', { ignored: path => path === '/work/repo/coverage' }))).toBeUndefined()
-    expect(dangerReason('rm -rf coverage', onBranch('feature/x', { ignored: () => undefined }))).toBeString()
-    const backed = onBranch('feature/x', { backedUp: path => path === '/work/repo/src' })
-    expect(dangerReason('rm -rf src', backed)).toBeUndefined()
-    expect(dangerReason('rm -rf src/old', backed)).toBeUndefined()
-    expect(dangerReason('rm -rf docs', backed)).toBeString()
+    expect(assess('rm -rf coverage', onBranch('feature/x')).plans).toEqual([{ kind: 'link', path: '/work/repo/coverage' }])
   })
 
-  test('[R17] git reset --hard, checkout -- . and restore . need a backup only with a dirty tree', () => {
-    for (const command of ['git reset --hard origin/feature/x', 'git checkout -- .', 'git restore .']) {
-      expect(dangerReason(command, onBranch('feature/x'))).toBeUndefined()
-      expect(dangerReason(command, onBranch('feature/x', { dirty: () => true }))).toMatch(/бэкап|stash/)
-      expect(dangerReason(command, onBranch('feature/x', { dirty: () => undefined }))).toBeString()
-      expect(dangerReason(command, onBranch('feature/x', { dirty: () => true, backedUp: path => path === '/work/repo' }))).toBeUndefined()
-    }
-  })
-
-  test('[R17] > truncates an existing non-scratch file only with a backup', () => {
+  test('[R17] > on an existing non-scratch file plans a real copy', () => {
     const exists = onBranch('feature/x', { exists: path => path === '/work/repo/notes.md' })
-    expect(dangerReason('echo x > notes.md', exists)).toMatch(/бэкап/)
-    expect(dangerReason('echo x >> notes.md', exists)).toBeUndefined()
-    expect(dangerReason('echo x > new.md', exists)).toBeUndefined()
-    expect(dangerReason('echo x > /dev/null', exists)).toBeUndefined()
+    expect(assess('echo x > notes.md', exists).plans).toEqual([{ kind: 'copy', path: '/work/repo/notes.md' }])
+    expect(assess('echo x >> notes.md', exists).plans).toEqual([])
+    expect(assess('echo x > new.md', exists).plans).toEqual([])
+    expect(assess('echo x > /dev/null', exists).plans).toEqual([])
   })
 
-  test('[R17] mv into ~/.trash is always allowed', () => {
+  test('[R17] mv into ~/.trash is allowed, out of it or onto it is denied', () => {
     expect(dangerReason('mv src ~/.trash/20261126-1200/', onBranch('feature/x'))).toBeUndefined()
-  })
-
-  test('[R17] a local DROP passes after a pg_dump receipt for that database', () => {
-    const view = onBranch('feature/x', { backedUp: path => path === 'db:app' })
-    expect(dangerReason('psql -h localhost -d app -c "DROP TABLE scratch"', view)).toBeUndefined()
-    expect(dangerReason('psql -h localhost -d other -c "DROP TABLE scratch"', view)).toBeString()
+    expect(dangerReason('mv ~/.trash/20261126-1200/src /tmp/x', onBranch('feature/x'))).toContain('.trash')
+    expect(dangerReason('echo x > ~/.trash/a', onBranch('feature/x'))).toContain('.trash')
   })
 })
 

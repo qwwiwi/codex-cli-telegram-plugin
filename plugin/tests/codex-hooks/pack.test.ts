@@ -256,38 +256,6 @@ describe('UserPromptSubmit', () => {
     }
   })
 
-  test('[R17] a successful backup records a receipt that lets the same path be deleted', async () => {
-    // A repository outside the system temp dir, so nothing in it counts as scratch.
-    const run = repoRun('feature/x', {}, '/work/repo')
-    const at = (event: string, input: Json, options: Parameters<typeof fake>[2] = {}) => fake(event, { cwd: '/work/repo', ...input }, options)
-    const rm = { tool_name: 'Bash', tool_input: { command: 'rm -rf src' } }
-    expect(JSON.stringify(await dispatch(at('PreToolUse', rm, { run }).ctx))).toMatch(/бэкап/)
-    await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'tar czf ~/backups/src-1.tgz src' },
-      tool_response: { exit_code: 1 } }, { run }).ctx)
-    expect(JSON.stringify(await dispatch(at('PreToolUse', rm, { run }).ctx))).toMatch(/бэкап/)
-    await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'tar czf /tmp/src.tgz src' },
-      tool_response: { exit_code: 0 } }, { run }).ctx)
-    expect(JSON.stringify(await dispatch(at('PreToolUse', rm, { run }).ctx))).toMatch(/бэкап/)
-    await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'tar czf ~/backups/src-1.tgz src' },
-      tool_response: { exit_code: 0 } }, { run }).ctx)
-    expect(await dispatch(at('PreToolUse', rm, { run }).ctx)).toEqual({})
-    // 61 minutes later the receipt is stale.
-    const later = Date.parse('2026-11-26T13:01:00Z')
-    expect(JSON.stringify(await dispatch(at('PreToolUse', rm, { run, now: later }).ctx))).toMatch(/бэкап/)
-    for (const command of ['cp -a docs ~/backups/docs-1', 'rsync -a lib/ ~/backups/lib-1/', 'mv old ~/.trash/1/']) {
-      await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command }, tool_response: { exit_code: 0 } }, { run }).ctx)
-    }
-    for (const target of ['docs', 'lib', 'old']) {
-      expect(await dispatch(at('PreToolUse', { tool_name: 'Bash', tool_input: { command: `rm -rf ${target}` } }, { run }).ctx)).toEqual({})
-    }
-    await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'pg_dump -f ~/backups/app.sql app' },
-      tool_response: { exit_code: 0 } }, { run }).ctx)
-    expect(await dispatch(at('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'psql -d app -c "DROP TABLE t"' } }, { run }).ctx)).toEqual({})
-    await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'git stash push -u -m backup' },
-      tool_response: { exit_code: 0 } }, { run }).ctx)
-    expect(await dispatch(at('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'git clean -fd' } }, { run }).ctx)).toEqual({})
-  })
-
   test('[R17] a multi-part research ask nudges toward subagents', async () => {
     const { ctx } = fake('UserPromptSubmit', { prompt: 'Изучи три провайдера и сравни цены параллельно' })
     expect(JSON.stringify(await dispatch(ctx))).toContain('субагент')
