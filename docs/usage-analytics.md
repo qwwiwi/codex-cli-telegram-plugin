@@ -1,6 +1,6 @@
 # Codex usage analytics
 
-Send `/usage` in the private owner chat to see the last seven UTC calendar days, including today. Use `/usage 1` for today or `/usage 30` for a longer view. Today's bucket is partial until midnight UTC. The bridge can keep processing messages while the local report runs. Python 3 is required.
+Send `/usage` in the private owner chat to see the last seven UTC calendar days, including today. Use `/usage 1` for today or `/usage 30` for a longer view. Today's bucket is partial until midnight UTC. The bridge can keep processing messages while the local report runs. Python 3.9 or later is required.
 
 ## Dashboard data
 
