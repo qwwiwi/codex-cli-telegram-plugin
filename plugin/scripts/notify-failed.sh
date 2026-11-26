@@ -5,6 +5,13 @@
 set -euo pipefail
 
 env_file=${1:-"$(dirname -- "$0")/../.env"}
+
+# Exit 78 is a fatal setup error the bridge already reported itself (fatal.json and one message).
+# systemd 251+ passes the failed unit's exit status as MONITOR_EXIT_STATUS.
+if [[ ${MONITOR_EXIT_STATUS:-} == 78 ]]; then
+  echo 'notify-failed: exit 78 was already reported by the bridge; nothing to send'
+  exit 0
+fi
 if [[ ! -r $env_file ]]; then
   echo "notify-failed: cannot read $env_file" >&2
   exit 1

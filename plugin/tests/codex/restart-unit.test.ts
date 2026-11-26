@@ -69,3 +69,12 @@ test('[S2] doctor warns about drift in an existing unit and stays quiet without 
   const current = await runDoctor({}, { ...probes, unitFile: () => readFileSync(example, 'utf8') })
   expect(current.find(check => check.message.includes('перезапуск'))?.status).toBe('ok')
 })
+
+test('[S2] the failure notifier stays silent after exit 78, which the bridge already reported', () => {
+  const { calls } = sandbox('TELEGRAM_BOT_TOKEN=123:abc_DEF-1\nTELEGRAM_ALLOWED_CHAT_IDS=987654321\n')
+  const envFile = join(calls, '..', '.env')
+  const result = Bun.spawnSync(['bash', script, envFile], {
+    env: { PATH: join(calls, '..', 'bin') + ':/usr/bin:/bin', CALLS: calls, MONITOR_EXIT_STATUS: '78' }, stdout: 'pipe', stderr: 'pipe' })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  expect(existsSync(calls)).toBe(false)
+})
