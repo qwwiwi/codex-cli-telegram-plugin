@@ -78,7 +78,10 @@ import { legacyCommand } from './legacy-command.js'
 import { sideQuestion, sideReply, sideReplySchema } from './side-reply.js'
 import { SideDeliveries, sideEndNotice } from './side-delivery.js'
 import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
-import { busyNotice, parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle } from './parallel.js'
+import {
+  busyNotice, parallelSettings, queuedNotice, routeWhileBusy, SideRegistry, sideInstructions, taskTitle,
+} from './parallel.js'
+import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from './side-status.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { CodexSession } from './session.js'
@@ -334,6 +337,8 @@ async function main(): Promise<void> {
     const sides = new SideRegistry()
     // What each Codex thread put in the chat through its tools: a side turn that answered that way ends silently.
     const sideDeliveries = new SideDeliveries()
+    // Status cards of running owner side turns, by side thread: they show that side thread's progress.
+    const sideCards = new Map<string, SideStatusCard>()
     let mainStartedAt = 0
     let milestoneThread = ''
     let lastNativePlan: { turnId: string; pending: boolean } | undefined
@@ -382,6 +387,10 @@ async function main(): Promise<void> {
       },
       onActivity: (event, thread) => {
         work.receive(event, thread)
+        const sideThread = event.params.threadId
+        const card = typeof sideThread === 'string' ? sideCards.get(sideThread) : undefined
+        const line = card ? sideActivityLine(event, secrets) : undefined
+        if (card && line) card.show(sideThinking + '\n' + line)
         if (!thread || event.params.threadId !== thread) return
         if (controls.mirror && event.method === 'item/commandExecution/outputDelta' &&
             typeof event.params.delta === 'string' && typeof event.params.itemId === 'string') {
@@ -586,6 +595,12 @@ async function main(): Promise<void> {
     const send = async (text: string): Promise<void> => {
       await hudAnchor.settled()
       await telegram.sendMessage(ownerChat, text, {})
+    }
+    // A status line about one owner message (queued): a silent reply to it, so it is no extra ping.
+    const sendStatusReply = async (text: string, replyTo: number): Promise<void> => {
+      await hudAnchor.settled()
+      await withoutDeletedQuote(id => telegram.sendMessage(ownerChat, text,
+        { ...(id === undefined ? {} : { reply_to_message_id: id }), disable_notification: true }), replyTo > 0 ? replyTo : undefined)
     }
     let learningRetryAfter = 0
     function runLearning(force = false): void {
@@ -1407,8 +1422,9 @@ async function main(): Promise<void> {
       const waiting = !!task || goalActive || externalQuestion
       startNext()
       if (!waiting) return
-      const notice = () => stopping ? undefined :
-        send('Сообщение в очереди. Возьму его после текущей задачи.').catch(() => undefined)
+      const notice = () => stopping ? undefined : (message && message.message_id > 0
+        ? sendStatusReply(queuedNotice(mainSummary().title), message.message_id)
+        : send(queuedNotice(mainSummary().title))).catch(() => undefined)
       if (!message || message.message_id <= 0) { void notice(); return }
       void watcher.maybeAutoReply({ chatId: ownerChat, messageId: message.message_id }).then(result => {
         if (!result.replied && result.reason !== 'debounced') void notice()
@@ -1497,6 +1513,12 @@ async function main(): Promise<void> {
       const settleSide = () => {
         try { inbox.finishSide(id) } catch (error) { warnError(error, 'Could not clear a finished parallel turn') }
       }
+      // The owner sees at once that the message went to a parallel turn, not to the queue: a silent reply card,
+      // updated with the side turn's progress and removed once its answer is delivered or it ended.
+      const card = agent || id <= 0 ? undefined : new SideStatusCard(telegram, ownerChat, id,
+        { onError: (error, text) => warnError(error, text, { area: 'side-turn', messageId: id }) })
+      card?.show(sideFirstStage(message))
+      let cardThread: string | undefined
       void (async () => {
         let started = false
         // `thread` set: Codex accepted the turn, keep it as a side job; unset: drop the follow-up.
@@ -1526,8 +1548,13 @@ async function main(): Promise<void> {
             ? [sideInstructions(mainSummary(), provenance), input.text].filter(Boolean).join('\n\n')
             : sideOwnerTurn(formatReminderOn,
               [sideInstructions(mainSummary(), provenance), agentChatInstructions, chatContext([message]), input.text])
+          card?.show(sideThinking)
           const result = await codex.runSide(prompt, agent ? [] : input.images, reuse, thread => {
             sides.attach(id, thread)
+            if (card) {
+              cardThread = thread
+              sideCards.set(thread, card)
+            }
             release(thread)
           }, { untrusted: agent })
           if (stopping) return
@@ -1565,7 +1592,10 @@ async function main(): Promise<void> {
           // On shutdown the side job stays saved for recovery after the restart.
           if (!stopping) settleSide()
           sides.end(id)
+          if (cardThread !== undefined && sideCards.get(cardThread) === card) sideCards.delete(cardThread)
           sideDone()
+          // The answer (or the notice) is in the chat now: the status card goes away.
+          await card?.close()
         }
       })().catch((error: unknown) => warnError(error, 'Could not finish a parallel Codex turn'))
       return true
@@ -1583,7 +1613,7 @@ async function main(): Promise<void> {
         if (hudReady) hudAnchor.ownerMessage()
         startNext()
         if (inbox.active?.messages[0]?.message_id !== message.message_id) {
-          await send(busyNotice(mainSummary(), sides.titles, parallel.maxParallel))
+          await sendStatusReply(busyNotice(mainSummary(), sides.titles, parallel.maxParallel), message.message_id)
         }
       } catch (error) {
         warnError(error, 'Could not queue an owner message', { messageId: message.message_id })
