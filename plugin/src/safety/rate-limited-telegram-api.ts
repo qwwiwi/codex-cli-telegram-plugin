@@ -342,6 +342,24 @@ export function createRateLimitedTelegramApi(
     ((ms: number): Promise<void> =>
       ms <= 0 ? Promise.resolve() : new Promise((r) => setTimeout(r, ms)))
 
+  // A sleep that `signal` cuts short with SendCancelledError. The real timer is
+  // cleared on abort: a cancelled wait must not keep the process alive.
+  function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+    if (opts.sleep !== undefined || signal === undefined || ms <= 0) return unlessCancelled(sleep(ms), signal)
+    if (signal.aborted) return Promise.reject(new SendCancelledError())
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => {
+        clearTimeout(timer)
+        reject(new SendCancelledError())
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
   // One JSON line per outbound call. Append-only, best-effort: a logging
   // failure must never break delivery, so every error is swallowed. Written
   // synchronously — the volume is tens of lines a minute, and a crash must
@@ -448,7 +466,7 @@ export function createRateLimitedTelegramApi(
         }
         return t - startedAt
       }
-      await unlessCancelled(sleep(w), signal)
+      await pause(w, signal)
     }
   }
 
@@ -522,7 +540,7 @@ export function createRateLimitedTelegramApi(
           wait_ms: waitTotalMs,
         })
         try {
-          await unlessCancelled(sleep(waitTotalMs), signal)
+          await pause(waitTotalMs, signal)
         } catch {
           // Cancelled during the backoff: report the 429 that stopped it.
           break
@@ -806,9 +824,11 @@ export function createRateLimitedTelegramApi(
       text: string,
       sendOpts: SendMessageOpts,
     ): Promise<{ message_id: number }> {
-      // The signal is this layer's business (see enqueueSend); it never travels on.
-      const { signal, releaseQueueInFlight, ownerReply, ...rest } = sendOpts
-      return enqueueSend(chatId, () => raw.sendMessage(chatId, text, rest), 'sendMessage', 0, signal,
+      // The signal is this layer's business (see enqueueSend); it travels on to the
+      // transport only with abortInFlight, to cancel the HTTP request itself.
+      const { signal, releaseQueueInFlight, ownerReply, abortInFlight, ...rest } = sendOpts
+      const wire = abortInFlight === true && signal !== undefined ? { ...rest, signal } : rest
+      return enqueueSend(chatId, () => raw.sendMessage(chatId, text, wire), 'sendMessage', 0, signal,
         releaseQueueInFlight === true, ownerReply === true ? 'reply' : 'send')
     },
 

@@ -35,8 +35,9 @@ export function createTelegramStack(options: {
   return { safeTelegram, reliableTelegram }
 }
 
-// The owner-chat send of the restart notices: redacted, cancelled by `signal` (see RestartNotices).
+// The owner-chat send of the restart notices: redacted; `signal` cancels it wherever it is (queued,
+// waiting for rate capacity, in a 429 backoff or on the wire), so nothing it started outlives the abort.
 export function ownerNoticeSender(api: TelegramApi, ownerChat: string, secrets: ReadonlyArray<string>):
   (text: string, signal: AbortSignal) => Promise<unknown> {
-  return (text, signal) => api.sendMessage(ownerChat, redactSecrets(text, secrets), { signal })
+  return (text, signal) => api.sendMessage(ownerChat, redactSecrets(text, secrets), { signal, abortInFlight: true })
 }
