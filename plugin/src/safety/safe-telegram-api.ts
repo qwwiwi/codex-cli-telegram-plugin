@@ -144,7 +144,8 @@ export function createSafeTelegramApi(
       // ctx — even after redaction it may carry sensitive context the
       // caller didn't whitelist.
       log.warn('telegram html downgrade', { reason: validated.reason ?? 'unknown' })
-      return { text: validated.text, parseMode: undefined }
+      // Decoding entities could reassemble a secret written as numeric entities.
+      return { text: redactSecrets(validated.text, extraSecrets), parseMode: undefined }
     }
     return { text: validated.text, parseMode }
   }

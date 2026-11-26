@@ -6,7 +6,7 @@ import type { Message } from 'grammy/types'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
 import { createTelegramApi, type TelegramApi } from '../channel/tools.js'
 import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
-import { splitMessage } from '../format/chunk.js'
+import { htmlToPlainText, splitMessage } from '../format/chunk.js'
 import { splitLongBlock } from '../format/paragraphs.js'
 import { isTelegramHtmlParseError, markdownToTelegramHtml } from '../format/html.js'
 import { createLogger } from '../log.js'
@@ -674,7 +674,7 @@ async function main(): Promise<void> {
               try { return await telegram.sendMessage(ownerChat, part, { ...options, parse_mode: 'HTML' }) }
               catch (error) {
                 if (!isTelegramHtmlParseError(error)) throw error
-                return telegram.sendMessage(ownerChat, part, options)
+                return telegram.sendMessage(ownerChat, htmlToPlainText(part), options)
               }
             }, index === 0 ? replyTo : undefined))
           if (result.value) {
@@ -719,7 +719,7 @@ async function main(): Promise<void> {
             outbox.enqueue(ownerChat, redactSecrets(part, secrets), options, retryAfter, index === 0 ? question : undefined)
           } else {
             if (!isTelegramHtmlParseError(error)) throw error
-            const sent = await telegram.sendMessage(ownerChat, part, index === 0 ? quote : {})
+            const sent = await telegram.sendMessage(ownerChat, htmlToPlainText(part), index === 0 ? quote : {})
             agentChat.remember(sent.message_id, true, true)
             onSent?.(sent.message_id)
             if (index === 0) await recordQuestion(sent.message_id)
