@@ -8,6 +8,9 @@ import { CodexInbox } from '../../src/codex/inbox.js'
 import { queuedNotice } from '../../src/codex/parallel.js'
 import { ownerProvenance } from '../../src/codex/provenance.js'
 import { QueueNotices } from '../../src/codex/queue-notice.js'
+import { createLogger } from '../../src/log.js'
+import { createRateLimitedTelegramApi } from '../../src/safety/rate-limited-telegram-api.js'
+import { fakeTelegramChat, settledWithin } from './fake-telegram-chat.js'
 
 const owner = { id: 100, is_bot: false as const, first_name: 'Owner' }
 const chat = { id: owner.id, type: 'private' as const, first_name: owner.first_name }
@@ -96,4 +99,39 @@ test('[R94] a message picked up while its notice is still being sent gets the no
     await removing
     expect(calls).toEqual([{ op: 'send', text: 'В очереди', replyTo: 2 }, { op: 'delete', id: 501 }])
   } finally { cleanup() }
+})
+
+test('[R94] a notice still queued behind an earlier send is cancelled on pickup and never reaches Telegram', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krot-queue-notice-'))
+  try {
+    const inbox = new CodexInbox(root, owner.id)
+    const chat = fakeTelegramChat()
+    const api = createRateLimitedTelegramApi(chat.raw, createLogger('queue-notice-test'), { jitterMaxMs: 0 })
+    const removed: number[] = []
+    const notices = new QueueNotices({
+      settled: async () => undefined,
+      isQueued: id => inbox.isQueued(id),
+      send: (text, replyTo, signal) => api.sendMessage(String(owner.id), text,
+        { reply_to_message_id: replyTo, disable_notification: true, signal }),
+      remove: async id => { removed.push(id); await api.deleteMessage(String(owner.id), id) },
+    })
+    inbox.receive(message(1), ownerProvenance)
+    inbox.receive(message(2), ownerProvenance)
+    inbox.take()
+    // An earlier send holds the chat's FIFO; the notice queues behind it.
+    chat.hold('earlier')
+    const earlier = api.sendMessage(String(owner.id), 'earlier', {})
+    const pending = notices.notify(2, 'В очереди')
+    await Bun.sleep(1)
+    inbox.finish(1)
+    inbox.take()
+    const removing = notices.pickedUp(2)
+    chat.releaseAll()
+    await earlier
+    expect(await settledWithin(pending, 100)).toBe('resolved')
+    await removing
+    // The notice never left the process: no send slot spent, nothing to delete.
+    expect(chat.rawCalls).toEqual(['earlier'])
+    expect(removed).toEqual([])
+  } finally { rmSync(root, { force: true, recursive: true }) }
 })

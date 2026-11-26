@@ -598,12 +598,13 @@ async function main(): Promise<void> {
       await telegram.sendMessage(ownerChat, text, {})
     }
     // The «В очереди» line about one queued owner message: a silent reply to it, so it is no extra ping. Sent only if
-    // the message still waits once the HUD card landed; deleted when the main turn picks the message up.
+    // the message still waits once the HUD card landed; on pickup a still-queued send is cancelled through the rate
+    // limiter's signal, a sent one deleted.
     const queueNotices = new QueueNotices({
       settled: () => hudAnchor.settled(),
       isQueued: id => inbox.isQueued(id),
-      send: (text, replyTo) => withoutDeletedQuote(id => telegram.sendMessage(ownerChat, text,
-        { ...(id === undefined ? {} : { reply_to_message_id: id }), disable_notification: true }), replyTo),
+      send: (text, replyTo, signal) => withoutDeletedQuote(id => telegram.sendMessage(ownerChat, text,
+        { ...(id === undefined ? {} : { reply_to_message_id: id }), disable_notification: true, signal }), replyTo),
       remove: id => telegram.deleteMessage(ownerChat, id),
       onError: error => warnError(error, 'Could not remove a queue notice'),
     })
