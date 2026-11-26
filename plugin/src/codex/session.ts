@@ -585,6 +585,16 @@ export class CodexSession {
     return 'unknown'
   }
 
+  /** Startup check: opens an ephemeral public thread and returns Codex's reply (sandbox, approvalPolicy, cwd). */
+  async probePublicProfile(cwd: string): Promise<Record<string, unknown>> {
+    const reply = await this.rpc.request('thread/start', {
+      ...publicThreadParams(cwd, 'Проверка профиля.'), ephemeral: true,
+    })
+    const id = object(reply.thread).id
+    if (typeof id === 'string' && id) this.publicThreads.add(id)
+    return reply
+  }
+
   private async openPublicThread(profile: PublicTurnProfile): Promise<string> {
     const params = publicThreadParams(profile.cwd, profile.instructions)
     const saved = profile.threadId

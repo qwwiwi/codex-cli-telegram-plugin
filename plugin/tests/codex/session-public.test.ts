@@ -138,6 +138,18 @@ test('S3: a saved public thread is resumed with the same profile; a lost one sta
   expect((await second).threadId).toBe(threadId)
 })
 
+test('S4: the startup probe opens one ephemeral public thread and returns what Codex applied', async () => {
+  const rpc = new FakeRpc()
+  const { session, publicDir } = fixture(rpc)
+  const reply = await session.probePublicProfile(publicDir)
+  expect(reply.thread).toBeDefined()
+  const start = rpc.of('thread/start')[0]!
+  expect(start).toMatchObject({ cwd: publicDir, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true })
+  expect(start.config).toEqual(expect.objectContaining(PUBLIC_THREAD_CONFIG))
+  expect(rpc.of('turn/start')).toEqual([])
+  expect(session.threadRole(String((reply.thread as { id: string }).id))).toBe('public')
+})
+
 test('S4: thread roles: main is owner, public is public, an unseen thread is unknown', async () => {
   const rpc = new FakeRpc()
   const { session, complete, publicDir } = fixture(rpc)

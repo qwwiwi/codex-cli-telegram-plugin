@@ -37,6 +37,8 @@ export interface DoctorReport {
   boot?: string
   /** A fact line about <state>/fatal.json, the record of the last stop on a configuration error (S11). */
   fatal?: string
+  /** Live checks that passed, shown as their own lines (the multi-user canary). */
+  passes?: string[]
 }
 
 // A time a state file holds as an invalid date or one out of the Date range is shown as unavailable, not thrown.
@@ -469,6 +471,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
     report.codexPrevious ?? '',
     report.boot ?? '',
     report.fatal ?? '',
+    ...report.passes ?? [],
   ].filter(Boolean)
   if (!report.problems.length) return ['🩺 Доктор: всё в порядке.', ...facts].join('\n')
   const head = [`🩺 Доктор нашёл проблемы: ${report.problems.length}.`, '']

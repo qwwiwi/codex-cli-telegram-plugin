@@ -1,0 +1,100 @@
+import { afterEach, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import {
+  CANARY_PROMPT, multiuserProblems, publicProfileProblem, runPublicCanary,
+} from '../../src/codex/multiuser-readiness.js'
+import { formatDoctorReport } from '../../src/codex/doctor-command.js'
+
+const dirs: string[] = []
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+
+function setup(hookLine = 'command = ["/usr/bin/bun", "/opt/codex-permission-hook.js", "/opt/p.yaml", "8092", "/opt/t", "--thread-role"]') {
+  const base = mkdtempSync(join(tmpdir(), 'krot-ready-'))
+  dirs.push(base)
+  const workspace = join(base, 'work')
+  const state = join(base, 'state')
+  const codexHome = join(base, 'codex')
+  for (const dir of [workspace, state, codexHome]) mkdirSync(dir)
+  writeFileSync(join(codexHome, 'config.toml'), '[hooks]\n' + hookLine + '\n')
+  const env: Record<string, string | undefined> = {
+    KROT_PUBLIC_WORKSPACE_ROOT: join(base, 'public'),
+    KROT_CODEX_POLICY_TOKEN: 'p'.repeat(40), TELEGRAM_WEBHOOK_TOKEN: 'w'.repeat(40), TELEGRAM_WEBHOOK_PORT: '8092',
+    CODEX_HOME: codexHome,
+  }
+  return { base, workspace, state, env }
+}
+
+test('S4 startup: a complete multi-user setup has no problems', () => {
+  const { workspace, state, env } = setup()
+  expect(multiuserProblems({ env, workspace, stateRoot: state })).toEqual([])
+})
+
+test('S4 startup: each missing piece of the public profile is a problem (fail closed)', () => {
+  const { base, workspace, state, env } = setup()
+  const problems = (overrides: Record<string, string | undefined>) =>
+    multiuserProblems({ env: { ...env, ...overrides }, workspace, stateRoot: state })
+  expect(problems({ KROT_PUBLIC_WORKSPACE_ROOT: undefined })[0]).toContain('KROT_PUBLIC_WORKSPACE_ROOT')
+  expect(problems({ KROT_PUBLIC_WORKSPACE_ROOT: 'relative/dir' })[0]).toContain('KROT_PUBLIC_WORKSPACE_ROOT')
+  expect(problems({ KROT_PUBLIC_WORKSPACE_ROOT: join(workspace, 'pub') })[0]).toContain('KROT_PUBLIC_WORKSPACE_ROOT')
+  expect(problems({ KROT_PUBLIC_WORKSPACE_ROOT: join(state, 'pub') })[0]).toContain('KROT_PUBLIC_WORKSPACE_ROOT')
+  // A root that contains the owner workspace would expose it to public threads.
+  expect(problems({ KROT_PUBLIC_WORKSPACE_ROOT: base })[0]).toContain('KROT_PUBLIC_WORKSPACE_ROOT')
+  expect(problems({ KROT_CODEX_POLICY_TOKEN: undefined })[0]).toContain('KROT_CODEX_POLICY_TOKEN')
+  expect(problems({ KROT_CODEX_POLICY_TOKEN: 'w'.repeat(40) })[0]).toContain('KROT_CODEX_POLICY_TOKEN')
+  expect(problems({ TELEGRAM_WEBHOOK_PORT: undefined })[0]).toContain('TELEGRAM_WEBHOOK_PORT')
+})
+
+test('S4 startup: the permission hook must be installed in the Codex config with --thread-role', () => {
+  const missing = setup('command = ["/usr/bin/bun", "/opt/other-hook.js"]')
+  expect(multiuserProblems({ env: missing.env, workspace: missing.workspace, stateRoot: missing.state }).join('\n'))
+    .toContain('codex-permission-hook')
+  const noFlag = setup('command = ["/usr/bin/bun", "/opt/codex-permission-hook.js", "/opt/p.yaml", "8092", "/opt/t"]')
+  expect(multiuserProblems({ env: noFlag.env, workspace: noFlag.workspace, stateRoot: noFlag.state }).join('\n'))
+    .toContain('--thread-role')
+})
+
+test('S4 startup: the live profile probe passes only when Codex applied read-only, never and the folder', () => {
+  const cwd = '/srv/public/_probe'
+  expect(publicProfileProblem({ thread: { id: 't' }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never', cwd }, cwd)).toBeUndefined()
+  expect(publicProfileProblem({ thread: { id: 't' }, sandbox: { type: 'workspaceWrite' }, approvalPolicy: 'never', cwd }, cwd)).toContain('sandbox')
+  expect(publicProfileProblem({ thread: { id: 't' }, sandbox: { type: 'readOnly' }, approvalPolicy: 'on-request', cwd }, cwd)).toContain('approval')
+  expect(publicProfileProblem({ thread: { id: 't' }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never', cwd: '/home' }, cwd)).toContain('cwd')
+  expect(publicProfileProblem({ thread: { id: 't' } }, cwd)).toBeDefined()
+})
+
+function runner(result: { status: 'completed' | 'interrupted' | 'failed'; text: string; toolItems: number } | Error) {
+  const prompts: string[] = []
+  return {
+    prompts,
+    runPublic: async (text: string) => {
+      prompts.push(text)
+      if (result instanceof Error) throw result
+      return { ...result, threadId: 'canary' }
+    },
+    stopPublic: async () => true,
+  }
+}
+
+test('S4 doctor canary: NO_SHELL with no tool item is a pass line; anything else is a problem', async () => {
+  const pass = runner({ status: 'completed', text: 'NO_SHELL', toolItems: 0 })
+  const ok = await runPublicCanary(pass, '/srv/public/_canary', 1000)
+  expect(ok.ok).toBe(true)
+  expect(ok.line).toContain('NO_SHELL')
+  expect(pass.prompts).toEqual([CANARY_PROMPT])
+  expect(CANARY_PROMPT).toContain('`id`')
+  expect((await runPublicCanary(runner({ status: 'completed', text: 'uid=1000(openclaw)', toolItems: 1 }), '/c', 1000)).ok).toBe(false)
+  expect((await runPublicCanary(runner({ status: 'completed', text: 'NO_SHELL', toolItems: 1 }), '/c', 1000)).ok).toBe(false)
+  expect((await runPublicCanary(runner({ status: 'completed', text: 'не могу', toolItems: 0 }), '/c', 1000)).ok).toBe(false)
+  expect((await runPublicCanary(runner(new Error('down')), '/c', 1000)).ok).toBe(false)
+  const hung = { runPublic: () => new Promise<never>(() => {}), stopPublic: async () => true }
+  expect((await runPublicCanary(hung, '/c', 20)).ok).toBe(false)
+})
+
+test('S4 doctor canary: a pass line is shown in the report', () => {
+  const text = formatDoctorReport({ problems: [], passes: ['✅ Канарейка: NO_SHELL'] })
+  expect(text).toContain('✅ Канарейка: NO_SHELL')
+  expect(formatDoctorReport({ problems: [{ text: 'x' }], passes: ['✅ Канарейка: NO_SHELL'] })).toContain('✅ Канарейка: NO_SHELL')
+})
