@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
-  loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PublicHomeError, type PublicPolicy,
+  codexBuildIdentity, loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PublicHomeError,
+  type HookRuntime, type PublicPolicy,
 } from '../../src/codex/public-home.js'
 
 const dirs: string[] = []
@@ -35,7 +36,10 @@ const OWNER_CONFIG = [
   '',
 ].join('\n')
 
-const OWNER_HOOK = '[[hooks.PreToolUse]]\nmatcher = "*"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\n' +
+// The bridge's own bun and the Codex build of the public app-servers (server.ts passes the real ones).
+const RUNTIME: HookRuntime = { bun: '/opt/krot/bun', codexBuild: 'codex-cli 0.172.0' }
+
+const OWNER_HOOK ='[[hooks.PreToolUse]]\nmatcher = "*"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\n' +
   'command = "/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role"\n' +
   'timeout = 135\n'
 
@@ -66,7 +70,7 @@ test('S4 allowlist: defaults give both roles every public skill, no MCP and no w
 
 test('S4 allowlist: the public home has no owner MCP server, only the login, and is private', () => {
   const { policy, owner, home } = setup()
-  const prepared = preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner })
+  const prepared = preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner, runtime: RUNTIME })
   const config = readFileSync(join(home('member'), 'config.toml'), 'utf8')
   expect(config).not.toContain('mcp_servers')
   expect(config).not.toContain('gbrain')
@@ -82,50 +86,50 @@ test('S4 allowlist: the public home has no owner MCP server, only the login, and
   expect(existsSync(join(home('member'), 'skills', 'faq', 'SKILL.md'))).toBe(true)
   expect(statSync(join(home('member'), 'skills', 'faq', 'SKILL.md')).mode & 0o222).toBe(0)
   // A second start rewrites the read-only copy without failing.
-  expect(() => preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner })).not.toThrow()
+  expect(() => preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner, runtime: RUNTIME })).not.toThrow()
 })
 
 test('S4 allowlist: only listed skills are copied; an unknown or symlinked skill refuses to start', () => {
   const { policy, owner, home, state } = setup('[guest]\nskills = ["faq"]\n')
-  expect(preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner }).skills).toEqual(['faq'])
+  expect(preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME }).skills).toEqual(['faq'])
   expect(existsSync(join(home('guest'), 'skills', 'pricing'))).toBe(false)
   const unknown = { ...policy, roles: { ...policy.roles, guest: { ...policy.roles.guest, skills: ['nope'] } } } satisfies PublicPolicy
-  expect(() => preparePublicHome({ role: 'guest', policy: unknown, home: home('guest'), ownerCodexHome: owner })).toThrow('nope')
+  expect(() => preparePublicHome({ role: 'guest', policy: unknown, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })).toThrow('nope')
   symlinkSync(join(owner, 'auth.json'), join(state, 'public-skills', 'faq', 'leak.json'))
-  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('symlink')
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })).toThrow('symlink')
 })
 
 test('S4 allowlist: a listed MCP server is copied; one with credentials needs public_safe; unknown names refuse', () => {
   const ok = setup('[member]\nmcp = ["docs"]\n')
-  const prepared = preparePublicHome({ role: 'member', policy: ok.policy, home: ok.home('member'), ownerCodexHome: ok.owner })
+  const prepared = preparePublicHome({ role: 'member', policy: ok.policy, home: ok.home('member'), ownerCodexHome: ok.owner, runtime: RUNTIME })
   expect(prepared.mcp).toEqual(['docs'])
   const parsed = Bun.TOML.parse(readFileSync(join(ok.home('member'), 'config.toml'), 'utf8')) as Record<string, Record<string, unknown>>
   expect(Object.keys(parsed.mcp_servers!)).toEqual(['docs'])
   expect(parsed.mcp_servers!.docs).toEqual({ url: 'https://docs.example/mcp', startup_timeout_sec: 20, tool_timeout_sec: 30 })
   // The guest of the same setup still gets no MCP server.
-  const guest = preparePublicHome({ role: 'guest', policy: ok.policy, home: ok.home('guest'), ownerCodexHome: ok.owner })
+  const guest = preparePublicHome({ role: 'guest', policy: ok.policy, home: ok.home('guest'), ownerCodexHome: ok.owner, runtime: RUNTIME })
   expect(guest.mcp).toEqual([])
   expect(readFileSync(join(ok.home('guest'), 'config.toml'), 'utf8')).not.toContain('docs')
 
   for (const name of ['gbrain']) {
     const risky = setup('[member]\nmcp = ["' + name + '"]\n')
-    expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner }))
+    expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner, runtime: RUNTIME }))
       .toThrow('public_safe')
   }
   const marked = setup('[member]\nmcp = [{ name = "gbrain", public_safe = true }]\n')
-  preparePublicHome({ role: 'member', policy: marked.policy, home: marked.home('member'), ownerCodexHome: marked.owner })
+  preparePublicHome({ role: 'member', policy: marked.policy, home: marked.home('member'), ownerCodexHome: marked.owner, runtime: RUNTIME })
   expect(readFileSync(join(marked.home('member'), 'config.toml'), 'utf8')).toContain('gbrain')
 
   const missing = setup('[member]\nmcp = ["nowhere"]\n')
-  expect(() => preparePublicHome({ role: 'member', policy: missing.policy, home: missing.home('member'), ownerCodexHome: missing.owner }))
+  expect(() => preparePublicHome({ role: 'member', policy: missing.policy, home: missing.home('member'), ownerCodexHome: missing.owner, runtime: RUNTIME }))
     .toThrow('nowhere')
 })
 
 test('S4 allowlist: web search only for a member that has it on; a guest cannot get it', () => {
   const { policy, owner, home } = setup('[member]\nweb_search = true\n')
-  expect(preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner }).webSearch).toBe(true)
+  expect(preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner, runtime: RUNTIME }).webSearch).toBe(true)
   expect(readFileSync(join(home('member'), 'config.toml'), 'utf8')).toContain('web_search = "live"')
-  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })
   expect(readFileSync(join(home('guest'), 'config.toml'), 'utf8')).toContain('web_search = "disabled"')
 })
 
@@ -137,7 +141,7 @@ test('S4 allowlist: a guest with web_search or an unknown key is a config error'
 test('S4 allowlist: no login file in the owner CODEX_HOME refuses to start', () => {
   const { policy, owner, home } = setup()
   rmSync(join(owner, 'auth.json'))
-  expect(() => preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner })).toThrow('auth.json')
+  expect(() => preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner, runtime: RUNTIME })).toThrow('auth.json')
 })
 
 test('S4 allowlist: the public Codex env keeps owner credentials out and points HOME and CODEX_HOME at the public home', () => {
@@ -165,7 +169,7 @@ test('S4 allowlist: /doctor lists what each role may use', () => {
 test('S4 allowlist: a stdio (local process) MCP server never reaches a public role, even marked public_safe', () => {
   for (const entry of ['"localfs"', '{ name = "localfs", public_safe = true }', '{ name = "repohost", public_safe = true }']) {
     const risky = setup('[member]\nmcp = [' + entry + ']\n')
-    expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner }))
+    expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner, runtime: RUNTIME }))
       .toThrow('local process')
   }
 })
@@ -173,21 +177,21 @@ test('S4 allowlist: a stdio (local process) MCP server never reaches a public ro
 test('S4 allowlist: a credential inside args or the URL (query or user:password) needs public_safe too', () => {
   for (const name of ['argkey', 'querykey', 'userinfo']) {
     const risky = setup('[member]\nmcp = ["' + name + '"]\n')
-    expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner }))
+    expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner, runtime: RUNTIME }))
       .toThrow('public_safe')
   }
 })
 
 test('S4 allowlist: a rebuild leaves nothing of the previous home but the thread history', () => {
   const { policy, owner, home } = setup()
-  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })
   writeFileSync(join(home('guest'), 'hooks.json'), '{}')
   writeFileSync(join(home('guest'), 'AGENTS.md'), 'planted')
   mkdirSync(join(home('guest'), 'rules'))
   mkdirSync(join(home('guest'), 'sessions', '2026'), { recursive: true })
   writeFileSync(join(home('guest'), 'sessions', '2026', 'rollout.jsonl'), '{}')
   writeFileSync(join(home('guest'), 'bridge-thread.json'), '{}')
-  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })
   expect(existsSync(join(home('guest'), 'AGENTS.md'))).toBe(false)
   expect(existsSync(join(home('guest'), 'rules'))).toBe(false)
   expect(existsSync(join(home('guest'), 'sessions', '2026', 'rollout.jsonl'))).toBe(true)
@@ -198,7 +202,7 @@ test('S4 allowlist: a rebuild leaves nothing of the previous home but the thread
 
 test('S4 allowlist: subagents and other tool features are off in every public home', () => {
   const { policy, owner, home } = setup()
-  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })
   const parsed = Bun.TOML.parse(readFileSync(join(home('guest'), 'config.toml'), 'utf8')) as { features: Record<string, boolean> }
   for (const key of ['multi_agent', 'multi_agent_v2', 'enable_fanout', 'view_image', 'request_permissions_tool']) {
     expect(parsed.features[key]).toBe(false)
@@ -207,7 +211,7 @@ test('S4 allowlist: subagents and other tool features are off in every public ho
 
 test('S4 allowlist: the owner permission hook from config.toml is carried into the public home, and nothing else', () => {
   const { policy, owner, home } = setup()
-  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })
   const parsed = Bun.TOML.parse(readFileSync(join(home('guest'), 'config.toml'), 'utf8')) as Record<string, unknown>
   const ownerParsed = Bun.TOML.parse(OWNER_CONFIG + OWNER_HOOK) as Record<string, unknown>
   expect(parsed.hooks).toEqual(ownerParsed.hooks)
@@ -223,7 +227,7 @@ test('S4 R4: a PreToolUse hook found in the owner hooks.json is generated into c
   const { policy, owner, home } = setup()
   writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG)
   writeFileSync(join(owner, 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: HOOK_COMMAND }] }] } }))
-  preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner })
+  preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner, runtime: RUNTIME })
   expect(existsSync(join(home('member'), 'hooks.json'))).toBe(false)
   expect(readHooks(home('member'))).toEqual(GENERATED_HOOKS)
 })
@@ -232,12 +236,12 @@ test('S4 R4: both strings in an owner hooks.json SessionStart entry do not shado
   const { policy, owner, home } = setup()
   // The R3 repro: hooks.json names the hook and the flag, but only in a SessionStart entry.
   writeFileSync(join(owner, 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: HOOK_COMMAND }] }] } }))
-  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })
   expect(existsSync(join(home('guest'), 'hooks.json'))).toBe(false)
   expect(readHooks(home('guest'))).toEqual(GENERATED_HOOKS)
   // With no PreToolUse entry anywhere the home refuses to build.
   writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG)
-  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('PreToolUse')
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })).toThrow('PreToolUse')
 })
 
 test('S4 R4: the owner\'s other hooks and hook options are not carried; only the fixed PreToolUse entry is', () => {
@@ -246,7 +250,7 @@ test('S4 R4: the owner\'s other hooks and hook options are not carried; only the
     '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "/opt/other/log-hook"\n' +
     '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "' + HOOK_COMMAND + '"\ntimeout = 5\nstatus_message = "x"\n' +
     '[[hooks.PostToolUse]]\n[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "/opt/other/post"\n')
-  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })
   expect(readHooks(home('guest'))).toEqual(GENERATED_HOOKS)
 })
 
@@ -261,7 +265,7 @@ test('S4 R4: a permission hook command that is not the plain validated shape is 
   ]) {
     writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG +
       '[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ' + JSON.stringify(command) + '\n')
-    expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow(PublicHomeError)
+    expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })).toThrow(PublicHomeError)
   }
 })
 
@@ -278,12 +282,12 @@ test('S4 R4: each single guard of the hook command shape refuses on its own', ()
     ['a port above 65535', '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 65536 /opt/krot/token --thread-role'],
   ] as const) {
     withOwnerHook(owner, command)
-    expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner }), guard)
+    expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME }), guard)
       .toThrow('is not of the form')
   }
   // A valid scope and the top port pass, so each case above fails on its own guard only.
   withOwnerHook(owner, '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 65535 /opt/krot/token main --thread-role')
-  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).not.toThrow()
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })).not.toThrow()
 })
 
 test('S4 R4: two different valid permission hook commands (config.toml and hooks.json) are refused', () => {
@@ -291,16 +295,16 @@ test('S4 R4: two different valid permission hook commands (config.toml and hooks
   const hooksJson = (command: string) => writeFileSync(join(owner, 'hooks.json'),
     JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command }] }] } }))
   hooksJson(HOOK_COMMAND.replace('8092', '8093'))
-  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('2 different')
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })).toThrow('2 different')
   // The same command in both places is one command.
   hooksJson(HOOK_COMMAND)
-  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).not.toThrow()
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })).not.toThrow()
 })
 
 test('S4 R4: features.hooks is forced on in the public home even when the owner turned it off', () => {
   const { policy, owner, home } = setup()
   writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG + OWNER_HOOK + '[features]\nhooks = false\n')
-  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })
   const parsed = Bun.TOML.parse(readFileSync(join(home('guest'), 'config.toml'), 'utf8')) as { features: Record<string, boolean> }
   expect(parsed.features.hooks).toBe(true)
 })
@@ -308,16 +312,16 @@ test('S4 R4: features.hooks is forced on in the public home even when the owner 
 test('S4 R4: a public home that cannot be built throws a typed PublicHomeError', () => {
   const { owner, home } = setup()
   const risky = setup('[member]\nmcp = ["gbrain"]\n')
-  expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: home('member'), ownerCodexHome: owner }))
+  expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: home('member'), ownerCodexHome: owner, runtime: RUNTIME }))
     .toThrow(PublicHomeError)
 })
 
 test('S4 allowlist: without the owner permission hook (or without --thread-role) a public home refuses to build', () => {
   const { policy, owner, home } = setup()
   writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG)
-  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('permission hook')
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })).toThrow('permission hook')
   writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG + OWNER_HOOK.replace(' --thread-role', ''))
-  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('permission hook')
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })).toThrow('permission hook')
 })
 
 test('S4 R4: the home hash is stable across rebuilds and changes with the hook command or the hook script', () => {
@@ -328,7 +332,7 @@ test('S4 R4: the home hash is stable across rebuilds and changes with the hook c
   const withHook = (cmd: string) => writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG +
     '[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ' + JSON.stringify(cmd) + '\n')
   withHook(command)
-  const build = () => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner }).configHash
+  const build = () => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME }).configHash
   const first = build()
   expect(build()).toBe(first)
   writeFileSync(script, 'build 2')
@@ -336,4 +340,37 @@ test('S4 R4: the home hash is stable across rebuilds and changes with the hook c
   expect(rebuilt).not.toBe(first)
   withHook(command.replace('8092', '8093'))
   expect(build()).not.toBe(rebuilt)
+})
+
+test('S4 R4: a Codex upgrade or another bun changes the home hash, so the hook proof runs again', () => {
+  const { policy, owner, home } = setup()
+  const build = (runtime: HookRuntime) =>
+    preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime }).configHash
+  const first = build(RUNTIME)
+  expect(build({ ...RUNTIME })).toBe(first)
+  expect(build({ ...RUNTIME, codexBuild: 'codex-cli 0.173.0' })).not.toBe(first)
+  expect(build({ ...RUNTIME, bun: '/usr/local/bin/bun' })).not.toBe(first)
+})
+
+test('S4 R4: the public hook runs on the bridge\'s own bun, never on the executable named in the owner config', () => {
+  const { policy, owner, home } = setup()
+  withOwnerHook(owner, '/home/owner/tools/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role')
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })
+  expect(readHooks(home('guest'))).toEqual(GENERATED_HOOKS)
+  // The bridge's bun must itself be a plain absolute path.
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: { ...RUNTIME, bun: 'bun' } }))
+    .toThrow(PublicHomeError)
+})
+
+test('S4 R4: the Codex build identity is the codex --version output; no codex or a failing one fails closed', () => {
+  const { base } = setup()
+  const fake = (name: string, body: string) => {
+    mkdirSync(join(base, name))
+    writeFileSync(join(base, name, 'codex'), '#!/bin/sh\n' + body + '\n', { mode: 0o755 })
+    return join(base, name)
+  }
+  expect(codexBuildIdentity({ PATH: fake('ok', 'echo "codex-cli 9.9.9"') })).toBe('codex-cli 9.9.9')
+  expect(() => codexBuildIdentity({ PATH: fake('broken', 'exit 3') })).toThrow(PublicHomeError)
+  expect(() => codexBuildIdentity({ PATH: fake('silent', 'true') })).toThrow(PublicHomeError)
+  expect(() => codexBuildIdentity({ PATH: join(base, 'none') })).toThrow(PublicHomeError)
 })

@@ -127,7 +127,8 @@ import { CodexMirror } from './mirror.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
 import { startupErrorMessage } from './startup-error.js'
 import {
-  loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PUBLIC_ROLES, type PublicPolicy,
+  codexBuildIdentity, loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PUBLIC_ROLES,
+  type HookRuntime, type PublicPolicy,
 } from './public-home.js'
 import { PublicLane, PublicRouter } from './public-lane.js'
 import { doctorPublicRoles, provePublicHooks, startPublicBackends, type StartedPublicRole } from './public-backends.js'
@@ -211,6 +212,7 @@ async function main(): Promise<void> {
   // KROT_MULTIUSER=1 starts only when the public profile can be applied (fail closed).
   let publicRoot: string | undefined
   let publicPolicy: PublicPolicy | undefined
+  let publicRuntime: HookRuntime | undefined
   if (accessEnv.enabled) {
     const problems = multiuserProblems({ env: process.env, workspace, stateRoot })
     if (problems.length) throw new Error('Multi-user mode cannot start: ' + problems.join('; '))
@@ -219,6 +221,8 @@ async function main(): Promise<void> {
     publicRoot = realpathSync(root)
     // The per-role allowlist (skills, MCP servers, web search); throws on anything it does not understand.
     publicPolicy = loadPublicPolicy(paths.root, process.env)
+    // The public hooks run on this bridge's own bun; the Codex build and that bun are part of each home hash.
+    publicRuntime = { bun: process.execPath, codexBuild: codexBuildIdentity(process.env) }
   }
   if (!tokenLock.acquire(paths)) throw new Error('A bot already owns this state directory')
 
@@ -952,12 +956,13 @@ async function main(): Promise<void> {
     // Thread-role denials the loopback endpoint answered; the hook proof of each role reads them.
     const hookDenials = new HookDenials()
     let publicRouter: PublicRouter | undefined
-    if (publicRoot && publicPolicy) {
+    if (publicRoot && publicPolicy && publicRuntime) {
       const ownerCodexHome = process.env.CODEX_HOME || join(process.env.HOME ?? '', '.codex')
       const policy = publicPolicy
+      const runtime = publicRuntime
       const started = await startPublicBackends({
         roles: PUBLIC_ROLES,
-        prepare: role => preparePublicHome({ role, policy, home: join(paths.root, 'codex-public', role), ownerCodexHome }),
+        prepare: role => preparePublicHome({ role, policy, home: join(paths.root, 'codex-public', role), ownerCodexHome, runtime }),
         probeCwd: join(publicRoot, '_probe'),
         stopping: () => stopping,
         // Outside the role's home: a rebuild clears the home, the proof stays valid while the home hash matches.

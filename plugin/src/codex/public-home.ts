@@ -239,6 +239,42 @@ function ownerHookCommand(ownerCodexHome: string, ownerConfig: Record<string, un
   return ours[0]!
 }
 
+/** What the permission hook of a public home runs on; both are part of the home hash. */
+export interface HookRuntime {
+  /** Absolute path of the bun running the bridge (process.execPath): the only executable a public hook runs. */
+  bun: string
+  /** `codex --version` of the Codex that runs the public app-servers (codexBuildIdentity). */
+  codexBuild: string
+}
+
+/**
+ * `codex --version` of the `codex` the public app-servers start (found on env.PATH, as CodexRpc spawns it).
+ * Throws when it cannot be read: the home hash, and so the cached hook proof, must name the Codex build.
+ */
+export function codexBuildIdentity(env: Record<string, string | undefined>): string {
+  let output = ''
+  try {
+    const run = Bun.spawnSync(['codex', '--version'], { env: { PATH: env.PATH ?? '' }, stdout: 'pipe', stderr: 'ignore' })
+    if (run.exitCode === 0) output = run.stdout.toString().trim()
+  } catch {
+    output = ''
+  }
+  if (!output) throw new PublicHomeError('Cannot read `codex --version`; the hook proof of the public homes must name the Codex build')
+  return output
+}
+
+/**
+ * The hook command a public home runs: the hook script and its arguments from the validated owner
+ * command, the executable always the bridge's own bun, never the one named in the owner config.
+ */
+function trustedHookCommand(ownerCommand: string, runtime: HookRuntime): string {
+  const bun = runtime.bun
+  if (!bun.startsWith('/') || !PLAIN_ARG.test(bun) || bun.split('/').includes('..')) {
+    throw new PublicHomeError('The bridge\'s bun path is not a plain absolute path, so the public permission hook cannot run on it')
+  }
+  return [bun, ...ownerCommand.split(' ').slice(1)].join(' ')
+}
+
 /** The only hooks table a public home may have: one PreToolUse entry running `command`. */
 function publicHooks(command: string): Record<string, unknown> {
   return { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: HOOK_TIMEOUT_SEC }] }] }
@@ -281,7 +317,7 @@ function availableSkills(dir: string): string[] {
  * Throws, and multi-user mode does not start, on any entry it cannot copy safely.
  */
 export function preparePublicHome(input: {
-  role: PublicRole; policy: PublicPolicy; home: string; ownerCodexHome: string
+  role: PublicRole; policy: PublicPolicy; home: string; ownerCodexHome: string; runtime: HookRuntime
 }): PreparedHome {
   const { role, policy, home, ownerCodexHome } = input
   const rolePolicy = policy.roles[role]
@@ -302,7 +338,7 @@ export function preparePublicHome(input: {
     }
   }
   const ownerServers = record(ownerConfig.mcp_servers)
-  const hookCommand = ownerHookCommand(ownerCodexHome, ownerConfig)
+  const hookCommand = trustedHookCommand(ownerHookCommand(ownerCodexHome, ownerConfig), input.runtime)
   const mcpLines: string[] = []
   const envVars: string[] = []
   for (const allow of rolePolicy.mcp) {
@@ -373,13 +409,15 @@ export function preparePublicHome(input: {
   chmodSync(join(home, 'config.toml'), 0o600)
   copyFileSync(auth, join(home, 'auth.json'))
   chmodSync(join(home, 'auth.json'), 0o600)
-  // The hook script itself is part of what the proof proved: a replaced build needs a new proof.
+  // The hook script, the Codex build and the bun it runs on are part of what the proof proved:
+  // a replaced hook build, a Codex upgrade or another bun needs a new proof.
   const hash = createHash('sha256').update(config).update('\0')
   try {
     hash.update(readFileSync(hookCommand.split(' ')[1]!))
   } catch {
     hash.update('missing hook script')
   }
+  hash.update('\0codex ' + input.runtime.codexBuild + '\0bun ' + input.runtime.bun)
   return {
     role, home, skills, mcp: rolePolicy.mcp.map(allow => allow.name),
     webSearch: rolePolicy.webSearch && role === 'member', envVars: [...new Set(envVars)], configHash: hash.digest('hex'),
