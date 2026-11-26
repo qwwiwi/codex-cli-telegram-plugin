@@ -37,11 +37,14 @@ export async function sessionSanityHook(ctx: HookContext): Promise<HookResult> {
   if (approval !== undefined && approval !== 'never') problems.push(`approval_policy = "${approval}", а агент должен работать с approval never`)
   if (!/^\s*multi_agent(?:_v2)?\s*=\s*true/m.test(toml)) problems.push('субагенты выключены: нет multi_agent_v2 = true в [features]')
   // Every gbrain server the tools use, pinged in parallel so a dead one costs one timeout, not several.
-  const servers = [...new Set(Object.values(ctx.config.gbrain.tools).map(spec => spec.server))]
+  // gbrain not configured is not a problem of the session: the gbrain hooks log that they skip.
   const gbrain = ctx.gbrain
-  const pinged = await Promise.allSettled(servers.map(server => gbrain ? gbrain.ping(server) : Promise.reject(new Error('not configured'))))
-  const silent = servers.filter((_, index) => pinged[index]?.status === 'rejected')
-  if (silent.length) problems.push(`gbrain MCP недоступен: ${silent.join(', ')}`)
+  if (gbrain) {
+    const servers = [...new Set(Object.values(ctx.config.gbrain.tools).map(spec => spec.server))]
+    const pinged = await Promise.allSettled(servers.map(server => gbrain.ping(server)))
+    const silent = servers.filter((_, index) => pinged[index]?.status === 'rejected')
+    if (silent.length) problems.push(`gbrain MCP недоступен: ${silent.join(', ')}`)
+  }
   if (!existsSync(join(ctx.codexHome, 'AGENTS.md'))) problems.push('нет ~/.codex/AGENTS.md')
   if (!problems.length) return {}
   // /doctor is the owner's Telegram command: the agent cannot send it, so it asks the owner to.

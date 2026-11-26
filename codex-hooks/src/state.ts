@@ -1,4 +1,4 @@
-// Small JSON files under the state directory (default ~/.local/state/tyrande). Each hook process
+// Small JSON files under the state directory (default ~/.local/state/krotov-plugin/codex-hooks). Each hook process
 // is short-lived, so everything a later hook needs (the turn's commands, check receipts, which
 // reminders already fired) lives here. Writes go through a temp file and a rename.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'

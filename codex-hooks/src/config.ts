@@ -1,6 +1,7 @@
-// The pack's switchboard: one JSON file (default ~/.config/tyrande/codex-hooks.json, override with
-// TYRANDE_HOOKS_CONFIG) turns each hook on or off, names the gbrain tools and the MCP server each one
-// lives on, and maps those servers to URLs. A missing or broken file means the defaults: every hook on.
+// The pack's switchboard: one JSON file (default ~/.config/krotov-plugin/codex-hooks.json, override
+// with CODEX_HOOKS_CONFIG) turns each hook on or off, names the agent, the gbrain tools and the MCP
+// server each one lives on, and may map those servers to URLs. A missing or broken file means the
+// defaults: every hook on and no gbrain (the pack ships no endpoint and no agent id).
 import { readFileSync } from 'node:fs'
 import { record, type Json } from './types.js'
 
@@ -24,16 +25,31 @@ export const HOOK_IDS = [
 
 export type HookId = typeof HOOK_IDS[number]
 
+// The hooks that talk to gbrain: they skip when gbrain is not configured (no agent id or no URL).
+export const GBRAIN_HOOKS: readonly HookId[] = ['gbrain-inbox', 'recall', 'turn-summary']
+
+// Env names that may stand in for the switchboard; env wins over the file.
+export const AGENT_ENV = 'CODEX_HOOKS_AGENT_ID'
+export const URL_ENV_PREFIX ='CODEX_HOOKS_GBRAIN_URL_'
+
+// CODEX_HOOKS_GBRAIN_URL_<SERVER>: the server name upper-cased, any character other than A-Z0-9 as _.
+export function urlEnvName(server: string): string {
+  return URL_ENV_PREFIX + server.toUpperCase().replace(/[^A-Z0-9]/g, '_')
+}
+
 // One gbrain tool call: the MCP server it lives on (a key of gbrain.urls, or an [mcp_servers.<server>]
 // entry of $CODEX_HOME/config.toml), the tool name and its fixed arguments.
 export interface ToolSpec { server: string; name: string; arguments: Json }
 
 export interface HooksConfig {
   enabled: Record<HookId, boolean>
-  agent: string
+  // The gbrain agent id (task assignee, heartbeat sender). Unset: the gbrain hooks skip.
+  agent: string | undefined
   gbrain: {
-    // MCP endpoint of each gbrain server. A server missing here is looked up in config.toml.
+    // Explicit MCP endpoint of a gbrain server. A server missing here is looked up in config.toml.
     urls: Record<string, string>
+    // KEY=value file with GBRAIN_BEARER (or GBRAIN_API_KEY / GBRAIN_TOKEN); a leading ~ is the home dir.
+    envFile: string
     timeoutMs: number
     tools: { inbox: ToolSpec; tasks: ToolSpec; heartbeat: ToolSpec; recall: ToolSpec; turnSummary: ToolSpec }
   }
@@ -42,27 +58,28 @@ export interface HooksConfig {
   activityMaxBytes: number
 }
 
-// gbrain servers, tool names and arguments as the live gbrain MCP servers expose them (checked
-// against their tools/list). agent_heartbeat takes status "online" or "busy" and an optional note;
-// the turn-summary hook puts the summary into the note.
+// gbrain servers, tool names and arguments as gbrain MCP servers expose them. agent_heartbeat takes
+// status "online" or "busy" and an optional note; the turn-summary hook puts the summary into the
+// note. The configured agent id goes into the task assignee and the heartbeat agent.
+function defaultTools(agent: string | undefined): HooksConfig['gbrain']['tools'] {
+  const heartbeat = () => ({ ...(agent ? { agent } : {}), status: 'online' })
+  return {
+    inbox: { server: 'swarm', name: 'list_my_pending', arguments: {} },
+    tasks: { server: 'tasks', name: 'task_list', arguments: agent ? { assignee: agent } : {} },
+    heartbeat: { server: 'tasks', name: 'agent_heartbeat', arguments: heartbeat() },
+    recall: { server: 'recall', name: 'recall', arguments: { limit: 5 } },
+    turnSummary: { server: 'tasks', name: 'agent_heartbeat', arguments: heartbeat() },
+  }
+}
+
 export const DEFAULT_CONFIG: HooksConfig = {
   enabled: Object.fromEntries(HOOK_IDS.map(id => [id, true])) as Record<HookId, boolean>,
-  agent: 'tyrande',
+  agent: undefined,
   gbrain: {
-    urls: {
-      swarm: 'https://mcp.orgrimmar.xyz/swarm/mcp',
-      tasks: 'https://mcp.orgrimmar.xyz/task/mcp',
-      recall: 'https://mcp.orgrimmar.xyz/recall/mcp',
-      memory: 'https://mcp.orgrimmar.xyz/memory/mcp',
-    },
+    urls: {},
+    envFile: '~/.secrets/gbrain.env',
     timeoutMs: 3000,
-    tools: {
-      inbox: { server: 'swarm', name: 'list_my_pending', arguments: {} },
-      tasks: { server: 'tasks', name: 'task_list', arguments: { assignee: 'tyrande' } },
-      heartbeat: { server: 'tasks', name: 'agent_heartbeat', arguments: { agent: 'tyrande', status: 'online' } },
-      recall: { server: 'recall', name: 'recall', arguments: { limit: 5 } },
-      turnSummary: { server: 'tasks', name: 'agent_heartbeat', arguments: { agent: 'tyrande', status: 'online' } },
-    },
+    tools: defaultTools(undefined),
   },
   briefRoots: ['~/workspace', '~/projects'],
   prAgeHours: 2,
@@ -78,39 +95,50 @@ function toolSpec(value: unknown, fallback: ToolSpec): ToolSpec {
   }
 }
 
-export function loadConfig(path: string, log: (message: string) => void = () => undefined): HooksConfig {
-  let file: Json
+const isUrl = (value: unknown): value is string => typeof value === 'string' && /^https?:\/\//.test(value)
+const nonEmpty = (value: unknown): string | undefined => typeof value === 'string' && value.trim() ? value.trim() : undefined
+
+export function loadConfig(path: string, log: (message: string) => void = () => undefined,
+  env: Record<string, string | undefined> = {}): HooksConfig {
+  let file: Json = {}
   try {
     file = record(JSON.parse(readFileSync(path, 'utf8')))
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') log(`config ${path} unreadable, using defaults`)
-    return DEFAULT_CONFIG
   }
   const enabled = { ...DEFAULT_CONFIG.enabled }
   for (const [id, on] of Object.entries(record(file.enabled))) {
     if ((HOOK_IDS as readonly string[]).includes(id) && typeof on === 'boolean') enabled[id as HookId] = on
   }
+  const agent = nonEmpty(env[AGENT_ENV]) ?? nonEmpty(file.agent)
   const gbrain = record(file.gbrain)
   const tools = record(gbrain.tools)
-  const base = DEFAULT_CONFIG.gbrain.tools
+  const base = defaultTools(agent)
   const number = (value: unknown, fallback: number) => typeof value === 'number' && value > 0 ? value : fallback
-  const urls = { ...DEFAULT_CONFIG.gbrain.urls }
+  const specs = {
+    inbox: toolSpec(tools.inbox, base.inbox),
+    tasks: toolSpec(tools.tasks, base.tasks),
+    heartbeat: toolSpec(tools.heartbeat, base.heartbeat),
+    recall: toolSpec(tools.recall, base.recall),
+    turnSummary: toolSpec(tools.turnSummary, base.turnSummary),
+  }
+  const urls: Record<string, string> = {}
   for (const [server, url] of Object.entries(record(gbrain.urls))) {
-    if (typeof url === 'string' && /^https?:\/\//.test(url)) urls[server] = url
+    if (isUrl(url)) urls[server] = url
+  }
+  // An env URL can only be found for a server the tools use: the env name does not map back to a name.
+  for (const server of new Set(Object.values(specs).map(spec => spec.server))) {
+    const url = env[urlEnvName(server)]
+    if (isUrl(url)) urls[server] = url
   }
   return {
     enabled,
-    agent: typeof file.agent === 'string' && file.agent ? file.agent : DEFAULT_CONFIG.agent,
+    agent,
     gbrain: {
       urls,
+      envFile: nonEmpty(gbrain.envFile) ?? DEFAULT_CONFIG.gbrain.envFile,
       timeoutMs: number(gbrain.timeoutMs, DEFAULT_CONFIG.gbrain.timeoutMs),
-      tools: {
-        inbox: toolSpec(tools.inbox, base.inbox),
-        tasks: toolSpec(tools.tasks, base.tasks),
-        heartbeat: toolSpec(tools.heartbeat, base.heartbeat),
-        recall: toolSpec(tools.recall, base.recall),
-        turnSummary: toolSpec(tools.turnSummary, base.turnSummary),
-      },
+      tools: specs,
     },
     briefRoots: Array.isArray(file.briefRoots) && file.briefRoots.every(root => typeof root === 'string')
       ? file.briefRoots as string[] : DEFAULT_CONFIG.briefRoots,

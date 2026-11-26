@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { checkHooksPack, installHooks, PACK_EVENTS } from '../../../codex-hooks/src/install.js'
+import { checkHooksPack, defaultPaths, installHooks, PACK_EVENTS } from '../../../codex-hooks/src/install.js'
 
 let root = ''
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-install-')) })
@@ -10,7 +10,7 @@ afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
 const paths = () => ({
   codexHome: join(root, '.codex'),
-  configFile: join(root, '.config', 'tyrande', 'codex-hooks.json'),
+  configFile: join(root, '.config', 'krotov-plugin', 'codex-hooks.json'),
   bun: '/usr/local/bin/bun',
   main: join(import.meta.dir, '..', '..', '..', 'codex-hooks', 'src', 'main.ts'),
 })
@@ -33,10 +33,15 @@ test('[R17] the installer registers every event and keeps foreign hooks', () => 
 })
 
 test('[R17] the installer keeps an existing switchboard file', () => {
-  mkdirSync(join(root, '.config', 'tyrande'), { recursive: true })
+  mkdirSync(join(root, '.config', 'krotov-plugin'), { recursive: true })
   writeFileSync(paths().configFile, JSON.stringify({ enabled: { recall: false } }))
   installHooks(paths())
   expect(JSON.parse(readFileSync(paths().configFile, 'utf8')).enabled.recall).toBe(false)
+})
+
+test('[R17] the switches file defaults to the plugin config dir and CODEX_HOOKS_CONFIG overrides it', () => {
+  expect(defaultPaths({ HOME: root }).configFile).toBe(join(root, '.config', 'krotov-plugin', 'codex-hooks.json'))
+  expect(defaultPaths({ HOME: root, CODEX_HOOKS_CONFIG: '/x/hooks.json' }).configFile).toBe('/x/hooks.json')
 })
 
 test('[R17] doctor reports a missing pack as an error', async () => {

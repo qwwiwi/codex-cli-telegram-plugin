@@ -2,7 +2,7 @@
 // gbrain client, parse stdin, dispatch, render. Separate so tests can drive it with a fake runner.
 import { appendFileSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs'
 import { join } from 'node:path'
-import { loadConfig, type HooksConfig } from './config.js'
+import { AGENT_ENV, loadConfig, URL_ENV_PREFIX, type HooksConfig } from './config.js'
 import { dispatch } from './dispatch.js'
 import { createGbrain, mcpUrlFromToml, tokenFromEnvFile } from './mcp.js'
 import { record, type Gbrain, type HookContext, type HookEvent, type McpClient, type Runner } from './types.js'
@@ -13,33 +13,43 @@ function readText(path: string): string | undefined {
   try { return readFileSync(path, 'utf8') } catch { return }
 }
 
-// One MCP client per gbrain server, made on first use. The URL comes from the switchboard
+const expandHome = (path: string, home: string) => path === '~' ? home : path.startsWith('~/') ? join(home, path.slice(2)) : path
+
+// One MCP client per gbrain server, made on first use. The URL comes from the switchboard or env
 // (gbrain.urls), else from the [mcp_servers.<server>] entry of config.toml; every server gets the
-// same key.
+// same key. gbrain is off (with the reason) without an agent id or without any server URL.
 function gbrainFrom(env: Record<string, string | undefined>, home: string, codexHome: string,
-  gbrain: HooksConfig['gbrain']): Gbrain {
-  const token = env.GBRAIN_BEARER ?? env.GBRAIN_API_KEY ?? tokenFromEnvFile(readText(join(home, '.secrets', 'gbrain.env')) ?? '')
-  let toml: string | undefined
+  config: HooksConfig, configFile: string): { gbrain: Gbrain } | { off: string } {
+  const gbrain = config.gbrain
+  if (!config.agent) return { off: `no agent id (set "agent" in ${configFile} or ${AGENT_ENV})` }
+  const toml = readText(join(codexHome, 'config.toml')) ?? ''
+  const urlOf = (server: string) => Object.hasOwn(gbrain.urls, server) ? gbrain.urls[server] : mcpUrlFromToml(toml, server)
+  const servers = [...new Set(Object.values(gbrain.tools).map(spec => spec.server))]
+  if (!servers.some(urlOf)) {
+    return { off: `no gbrain server URL for ${servers.join(', ')} (set gbrain.urls in ${configFile}, ${URL_ENV_PREFIX}<SERVER> or [mcp_servers.<server>] url in ${join(codexHome, 'config.toml')})` }
+  }
+  const token = env.GBRAIN_BEARER ?? env.GBRAIN_API_KEY ?? tokenFromEnvFile(readText(expandHome(gbrain.envFile, home)) ?? '')
   const clients = new Map<string, McpClient>()
   const client = (server: string): McpClient => {
     const known = clients.get(server)
     if (known) return known
-    toml ??= readText(join(codexHome, 'config.toml')) ?? ''
-    const url = Object.hasOwn(gbrain.urls, server) ? gbrain.urls[server] : mcpUrlFromToml(toml, server)
+    const url = urlOf(server)
     if (!url) throw new Error(`gbrain server ${server} has no URL`)
     const made = createGbrain(url, token, gbrain.timeoutMs)
     clients.set(server, made)
     return made
   }
   return {
-    call: async (server, tool, args) => client(server).call(tool, args),
-    ping: async server => client(server).ping(),
+    gbrain: {
+      call: async (server, tool, args) => client(server).call(tool, args),
+      ping: async server => client(server).ping(),
+    },
   }
 }
 
 export async function runHook(eventName: string | undefined, stdin: string,
   env: Record<string, string | undefined>, home: string, run: Runner): Promise<string> {
-  const stateDir = env.TYRANDE_STATE_DIR ?? join(env.XDG_STATE_HOME ?? join(home, '.local', 'state'), 'tyrande')
+  const stateDir = env.CODEX_HOOKS_STATE_DIR ?? join(env.XDG_STATE_HOME ?? join(home, '.local', 'state'), 'krotov-plugin', 'codex-hooks')
   const logFile = join(stateDir, 'hooks.log')
   const log = (message: string) => {
     try {
@@ -63,13 +73,14 @@ export async function runHook(eventName: string | undefined, stdin: string,
         permissionDecisionReason: 'Заблокировано: хук не смог прочитать вызов инструмента.' } })
       : '{}'
   }
-  const configFile = env.TYRANDE_HOOKS_CONFIG ?? join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'tyrande', 'codex-hooks.json')
-  const config = loadConfig(configFile, log)
+  const configFile = env.CODEX_HOOKS_CONFIG ?? join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'krotov-plugin', 'codex-hooks.json')
+  const config = loadConfig(configFile, log, env)
   const codexHome = env.CODEX_HOME ?? join(home, '.codex')
+  const brain = gbrainFrom(env, home, codexHome, config, configFile)
   const ctx: HookContext = {
     event, input, config, home, codexHome, stateDir, run, log,
     now: () => Date.now(),
-    gbrain: gbrainFrom(env, home, codexHome, config.gbrain),
+    ...('gbrain' in brain ? { gbrain: brain.gbrain } : { gbrain: undefined, gbrainOff: brain.off }),
   }
   return JSON.stringify(await dispatch(ctx))
 }

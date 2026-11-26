@@ -152,7 +152,7 @@ An autonomous agent gets no approval cards, so the optional hooks pack in [`code
 - **Session start and each owner message:** gbrain inbox, tasks and memory recall, active briefs, a config sanity check, a nudge to record corrections in `learning/` and to split big asks between subagents.
 - **End of a turn:** returns the turn once if it claims «готово» without a test, leaves uncommitted or unpushed work, or has open PRs older than two hours; then sends a turn summary to gbrain.
 
-Every hook can be switched off in `~/.config/tyrande/codex-hooks.json`. Codex runs new hooks only after you trust them: open `codex` once in a terminal as the bridge user and confirm; `bun run doctor` shows whether the hooks are registered and trusted.
+Every hook can be switched off in `~/.config/krotov-plugin/codex-hooks.json`. The gbrain hooks need your agent id and the addresses of your gbrain MCP servers (from that file, env or the `[mcp_servers]` entries of the Codex `config.toml`, see [codex-hooks/README.md](codex-hooks/README.md)); without them they skip. Codex runs new hooks only after you trust them: open `codex` once in a terminal as the bridge user and confirm; `bun run doctor` shows whether the hooks are registered and trusted.
 
 ## Parallel answers
 

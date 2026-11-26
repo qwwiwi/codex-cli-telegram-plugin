@@ -7,7 +7,7 @@ checks at the end of a turn. Bun scripts, no dependencies beyond the bridge's ow
 Install: `./install.sh --hooks` (on by default for a fresh install in mode `never`; `--no-hooks`
 skips it), or directly `bun codex-hooks/src/install.ts`. The installer writes the five event
 entries into `$CODEX_HOME/hooks.json` (keeping hooks of other tools), creates the switchboard
-`~/.config/tyrande/codex-hooks.json` if it is missing and sets `KROT_CODEX_HOOKS=1` in
+`~/.config/krotov-plugin/codex-hooks.json` if it is missing and sets `KROT_CODEX_HOOKS=1` in
 `plugin/.env`, so `bun run doctor` checks the pack.
 
 **Trust step.** Codex runs a new or changed hook only after its trust is persisted. After
@@ -16,9 +16,9 @@ then reports them as trusted. The installer does not write the trust record itse
 
 ## The hooks
 
-Each hook can be switched off in `~/.config/tyrande/codex-hooks.json` (`"enabled": {"recall": false}`).
+Each hook can be switched off in `~/.config/krotov-plugin/codex-hooks.json` (`"enabled": {"recall": false}`).
 A broken or missing file means all hooks on. Network hooks have a short timeout (gbrain 3 s,
-`gh` 8 s) and fail open with a line in `~/.local/state/tyrande/hooks.log`. The two guards fail
+`gh` 8 s) and fail open with a line in `~/.local/state/krotov-plugin/codex-hooks/hooks.log`. The two guards fail
 closed: if they crash, the tool call is denied.
 
 | # | id | Event | What it does |
@@ -33,7 +33,7 @@ closed: if they crash, the tool call is denied.
 | 5 | `git-gate` | PreToolUse | denies a push to main/master, a push or `gh pr merge` without a green `scripts/check.sh` receipt for the commit, a merge without `--match-head-commit`; a repo without `scripts/check.sh` is reported, not blocked |
 | 14a | `main-branch-edit` | PreToolUse | editing a repo that is on main: reminds to branch, once per repo per turn |
 | 6 | `secret-warning` | PostToolUse | a token-shaped secret in tool output (the bridge redactor's shapes, `findSecretKinds`): tells the model not to repeat it |
-| 7 | `activity-log` | PostToolUse | one JSON line per tool call (tool, cwd, redacted command, exit code; never the output) in `~/.local/state/tyrande/activity.jsonl`, rotated to `.1` at 5 MB |
+| 7 | `activity-log` | PostToolUse | one JSON line per tool call (tool, cwd, redacted command, exit code; never the output) in `~/.local/state/krotov-plugin/codex-hooks/activity.jsonl`, rotated to `.1` at 5 MB |
 | 8 | `hanging-prs` | Stop | own open PRs (`gh search prs --author @me`) older than 2 h: finish or merge; at most once per 2 h |
 | 9 | `done-evidence` | Stop | «готово / сделано / done» while the turn ran tools but no test or check command: return for evidence |
 | 14b | `dirty-repo` | Stop | a repo touched this turn has uncommitted changes or unpushed commits: commit, push, open a PR |
@@ -42,24 +42,56 @@ closed: if they crash, the tool call is denied.
 Stop returns at most once per turn and never while `stop_hook_active` is set, so a hook cannot
 loop the agent. The check receipt is written by PostToolUse when a command running `check.sh`
 finishes with exit code 0: the HEAD commit of that repo is recorded in
-`~/.local/state/tyrande/checks.json`.
+`~/.local/state/krotov-plugin/codex-hooks/checks.json`.
 
-gbrain is several MCP servers; each tool in `gbrain.tools` names its `server`. The defaults, checked
-against the live servers' `tools/list`:
+### gbrain
+
+The three gbrain hooks (`gbrain-inbox`, `recall`, `turn-summary`) and the gbrain part of
+`session-sanity` need two things the pack does not ship: your agent id and the address of your
+gbrain MCP servers. Without either, they skip and write one line to `hooks.log`
+(`gbrain hooks skipped: ...`); every other hook works as usual.
+
+- **Agent id:** `"agent"` in the switchboard, or the env variable `CODEX_HOOKS_AGENT_ID` (env wins).
+- **Server addresses:** gbrain is several MCP servers; each tool in `gbrain.tools` names its
+  `server` (defaults `swarm`, `tasks`, `recall`). A server's URL is taken, in this order, from the
+  env variable `CODEX_HOOKS_GBRAIN_URL_<SERVER>` (the name upper-cased, other characters as `_`),
+  from `gbrain.urls` in the switchboard, or from the `url` of the `[mcp_servers.<server>]` entry in
+  `$CODEX_HOME/config.toml`. So if Codex already knows your gbrain servers under these names,
+  nothing else is needed.
+- **Key:** `GBRAIN_BEARER` / `GBRAIN_API_KEY` from the environment, else read from the file named by
+  `gbrain.envFile` (default `~/.secrets/gbrain.env`, a `GBRAIN_BEARER=...` line). The same key goes
+  to every server, only as the `Authorization` header; it is never printed or logged.
+
+A switchboard with gbrain set up (example addresses):
+
+```json
+{
+  "agent": "my-agent",
+  "gbrain": {
+    "urls": {
+      "swarm": "https://gbrain.example.com/swarm/mcp",
+      "tasks": "https://gbrain.example.com/task/mcp",
+      "recall": "https://gbrain.example.com/recall/mcp"
+    },
+    "envFile": "~/.secrets/gbrain.env"
+  }
+}
+```
+
+The tools and arguments the hooks call by default (`<agent>` is the configured agent id):
 
 | Hook | Server | Tool and arguments |
 |---|---|---|
 | `gbrain-inbox` | `swarm` | `list_my_pending` (no arguments) |
-| `gbrain-inbox` | `tasks` | `task_list {assignee: "tyrande"}`, then `agent_heartbeat {agent: "tyrande", status: "online"}` |
+| `gbrain-inbox` | `tasks` | `task_list {assignee: <agent>}`, then `agent_heartbeat {agent: <agent>, status: "online"}` |
 | `recall` | `recall` | `recall {query, limit: 5}` |
-| `turn-summary` | `tasks` | `agent_heartbeat {agent: "tyrande", status: "online", note: <summary>}` |
+| `turn-summary` | `tasks` | `agent_heartbeat {agent: <agent>, status: "online", note: <summary>}` |
 
-`agent_heartbeat` accepts `status` `online` or `busy` and an optional `note`. A server's URL comes
-from `gbrain.urls` in the switchboard (defaults: `swarm`, `tasks`, `recall`, `memory` at
-`https://mcp.orgrimmar.xyz/{swarm,task,recall,memory}/mcp`); a server missing there is looked up in
-the `[mcp_servers.<server>]` entry of `$CODEX_HOME/config.toml`. The key comes from `GBRAIN_BEARER` /
-`GBRAIN_API_KEY` or `~/.secrets/gbrain.env` and is the same for every server. It is only sent as
-the `Authorization` header and never printed.
+`agent_heartbeat` accepts `status` `online` or `busy` and an optional `note`. A tool's `server`,
+`name` and `arguments` can be changed in `gbrain.tools` of the switchboard.
+
+Other env overrides: `CODEX_HOOKS_CONFIG` (path of the switchboard) and `CODEX_HOOKS_STATE_DIR`
+(state directory, default `~/.local/state/krotov-plugin/codex-hooks`).
 
 Doctor (`bun run doctor`, and the `/doctor` command in the chat) checks the pack when
 `KROT_CODEX_HOOKS=1`: hooks registered for every event and trusted by Codex. `/doctor` lists a

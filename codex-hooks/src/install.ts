@@ -89,15 +89,16 @@ export function defaultPaths(env: Record<string, string | undefined>): PackPaths
   const home = env.HOME ?? homedir()
   return {
     codexHome: env.CODEX_HOME ?? join(home, '.codex'),
-    configFile: env.TYRANDE_HOOKS_CONFIG ?? join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'tyrande', 'codex-hooks.json'),
+    configFile: env.CODEX_HOOKS_CONFIG ?? join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'krotov-plugin', 'codex-hooks.json'),
     bun: process.execPath,
     main: join(import.meta.dir, 'main.ts'),
   }
 }
 
 if (import.meta.main) {
-  const result = installHooks(defaultPaths(process.env))
+  const paths = defaultPaths(process.env)
+  const result = installHooks(paths)
   console.log(`Хуки Codex записаны в ${result.hooksFile}.`)
-  if (result.configWritten) console.log('Создан файл переключателей хуков ~/.config/tyrande/codex-hooks.json (все включены).')
+  if (result.configWritten) console.log(`Создан файл переключателей хуков ${paths.configFile} (все включены). Хуки gbrain заработают, когда вы впишете туда agent и адреса серверов gbrain.`)
   console.log('Codex выполнит хуки только после подтверждения доверия: откройте codex в терминале и подтвердите хуки.')
 }

@@ -33,7 +33,9 @@ export interface HookContext {
   stateDir: string
   now: () => number
   run: Runner
+  // undefined when gbrain is not configured; gbrainOff then says what is missing.
   gbrain: Gbrain | undefined
+  gbrainOff?: string
   log: (message: string) => void
 }
 

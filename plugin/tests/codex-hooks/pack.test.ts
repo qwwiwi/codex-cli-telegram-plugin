@@ -8,6 +8,9 @@ import { dispatch } from '../../../codex-hooks/src/dispatch.js'
 import type { Gbrain, HookContext, Json, Runner } from '../../../codex-hooks/src/types.js'
 
 const SHA = 'c'.repeat(40)
+const AGENT = 'agent-a'
+// The switchboard as the tests run it: defaults plus an agent id (the pack ships none).
+const BASE = loadConfig(join(tmpdir(), 'codex-hooks-no-such-config.json'), () => undefined, { CODEX_HOOKS_AGENT_ID: AGENT })
 const GITHUB_TOKEN = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
 
 let root = ''
@@ -21,6 +24,8 @@ function fake(event: string, input: Json, options: {
   gbrain?: (tool: string, args: Json, server: string) => Promise<string>
   // Servers that do not answer the MCP handshake (the others do when `gbrain` is set).
   offline?: string[]
+  // gbrain not configured: ctx.gbrain is undefined and this is the reason.
+  gbrainOff?: string
   config?: Partial<HooksConfig>
   now?: number
 } = {}): Fake {
@@ -50,13 +55,14 @@ function fake(event: string, input: Json, options: {
   const ctx: HookContext = {
     event: event as HookContext['event'],
     input: { hook_event_name: event, session_id: 's1', turn_id: 't1', cwd: join(root, 'repo'), ...input },
-    config: { ...DEFAULT_CONFIG, ...options.config },
+    config: { ...BASE, ...options.config },
     home: root,
     codexHome: join(root, '.codex'),
     stateDir,
     now: () => options.now ?? Date.parse('2026-11-26T12:00:00Z'),
     run,
-    gbrain,
+    gbrain: options.gbrainOff === undefined ? gbrain : undefined,
+    ...(options.gbrainOff === undefined ? {} : { gbrainOff: options.gbrainOff }),
     log: message => logs.push(message),
   }
   return { ctx, logs, calls, pings, argvs }
@@ -226,9 +232,25 @@ describe('SessionStart', () => {
     expect(out).toContain('задача 7')
     expect(calls).toEqual([
       ['swarm', 'list_my_pending', {}],
-      ['tasks', 'task_list', { assignee: 'tyrande' }],
-      ['tasks', 'agent_heartbeat', { agent: 'tyrande', status: 'online' }],
+      ['tasks', 'task_list', { assignee: AGENT }],
+      ['tasks', 'agent_heartbeat', { agent: AGENT, status: 'online' }],
     ])
+  })
+
+  test('[R17] without gbrain configured the gbrain hooks skip with one log line and session sanity stays quiet about it', async () => {
+    mkdirSync(join(root, '.codex'), { recursive: true })
+    writeFileSync(join(root, '.codex', 'config.toml'), 'model = "gpt-5"\napproval_policy = "never"\n[features]\nmulti_agent_v2 = true\n')
+    writeFileSync(join(root, '.codex', 'AGENTS.md'), '# profile\n')
+    const { ctx, logs, calls, pings } = fake('SessionStart', { source: 'startup' }, {
+      gbrainOff: 'no agent id', config: { enabled: { ...DEFAULT_CONFIG.enabled, 'active-briefs': false } },
+    })
+    expect(await dispatch(ctx)).toEqual({})
+    expect(calls).toEqual([])
+    expect(pings).toEqual([])
+    expect(logs).toEqual(['gbrain hooks skipped: no agent id'])
+    const stop = fake('Stop', { last_assistant_message: 'ok', stop_hook_active: false }, { gbrainOff: 'no agent id' })
+    expect(await dispatch(stop.ctx)).toEqual({})
+    expect(stop.logs.filter(line => line.includes('gbrain'))).toEqual(['gbrain hooks skipped: no agent id'])
   })
 
   test('[R17] session sanity reports config problems and asks the owner to run /doctor', async () => {
@@ -316,7 +338,7 @@ describe('Stop', () => {
     expect(calls).toHaveLength(1)
     const [server, tool, args] = calls[0]!
     expect([server, tool]).toEqual(['tasks', 'agent_heartbeat'])
-    expect(args).toMatchObject({ agent: 'tyrande', status: 'online' })
+    expect(args).toMatchObject({ agent: AGENT, status: 'online' })
     expect(Object.keys(args).sort()).toEqual(['agent', 'note', 'status'])
     expect(String(args.note)).toContain('Итог')
     expect(JSON.stringify(calls)).not.toContain(GITHUB_TOKEN)
@@ -324,20 +346,41 @@ describe('Stop', () => {
 })
 
 describe('config', () => {
-  test('[R17] the gbrain tool defaults match the live gbrain MCP servers', () => {
+  test('[R17] the defaults carry no gbrain endpoint and no agent id', () => {
+    expect(DEFAULT_CONFIG.agent).toBeUndefined()
+    expect(DEFAULT_CONFIG.gbrain.urls).toEqual({})
+    expect(JSON.stringify(DEFAULT_CONFIG)).not.toMatch(/https?:\/\//)
     expect(DEFAULT_CONFIG.gbrain.tools).toEqual({
       inbox: { server: 'swarm', name: 'list_my_pending', arguments: {} },
-      tasks: { server: 'tasks', name: 'task_list', arguments: { assignee: 'tyrande' } },
-      heartbeat: { server: 'tasks', name: 'agent_heartbeat', arguments: { agent: 'tyrande', status: 'online' } },
+      tasks: { server: 'tasks', name: 'task_list', arguments: {} },
+      heartbeat: { server: 'tasks', name: 'agent_heartbeat', arguments: { status: 'online' } },
       recall: { server: 'recall', name: 'recall', arguments: { limit: 5 } },
-      turnSummary: { server: 'tasks', name: 'agent_heartbeat', arguments: { agent: 'tyrande', status: 'online' } },
+      turnSummary: { server: 'tasks', name: 'agent_heartbeat', arguments: { status: 'online' } },
     })
-    expect(DEFAULT_CONFIG.gbrain.urls).toEqual({
-      swarm: 'https://mcp.orgrimmar.xyz/swarm/mcp',
-      tasks: 'https://mcp.orgrimmar.xyz/task/mcp',
-      recall: 'https://mcp.orgrimmar.xyz/recall/mcp',
-      memory: 'https://mcp.orgrimmar.xyz/memory/mcp',
-    })
+  })
+
+  test('[R17] the agent id comes from the switches file or CODEX_HOOKS_AGENT_ID and fills the task and heartbeat arguments', () => {
+    const file = join(root, 'hooks.json')
+    writeFileSync(file, JSON.stringify({ agent: 'from-file' }))
+    const fromFile = loadConfig(file)
+    expect(fromFile.agent).toBe('from-file')
+    expect(fromFile.gbrain.tools.tasks.arguments).toEqual({ assignee: 'from-file' })
+    expect(fromFile.gbrain.tools.heartbeat.arguments).toEqual({ agent: 'from-file', status: 'online' })
+    expect(fromFile.gbrain.tools.turnSummary.arguments).toEqual({ agent: 'from-file', status: 'online' })
+    const fromEnv = loadConfig(file, () => undefined, { CODEX_HOOKS_AGENT_ID: 'from-env' })
+    expect(fromEnv.agent).toBe('from-env')
+    expect(fromEnv.gbrain.tools.tasks.arguments).toEqual({ assignee: 'from-env' })
+    expect(loadConfig(join(root, 'missing.json'), () => undefined, { CODEX_HOOKS_AGENT_ID: 'only-env' }).agent).toBe('only-env')
+  })
+
+  test('[R17] explicit server URLs come from the switches file and CODEX_HOOKS_GBRAIN_URL_<SERVER> (env wins), and the key file path from the switches file', () => {
+    const file = join(root, 'hooks.json')
+    writeFileSync(file, JSON.stringify({ gbrain: { urls: { swarm: 'https://swarm.example.com/mcp', tasks: 'https://file.example.com/mcp' },
+      tools: { recall: { server: 'my-brain' } }, envFile: '~/keys/brain.env' } }))
+    const config = loadConfig(file, () => undefined, { CODEX_HOOKS_GBRAIN_URL_TASKS: 'https://env.example.com/mcp', CODEX_HOOKS_GBRAIN_URL_MY_BRAIN: 'https://brain.example.com/mcp' })
+    expect(config.gbrain.urls).toEqual({ swarm: 'https://swarm.example.com/mcp', tasks: 'https://env.example.com/mcp', 'my-brain': 'https://brain.example.com/mcp' })
+    expect(config.gbrain.envFile).toBe('~/keys/brain.env')
+    expect(DEFAULT_CONFIG.gbrain.envFile).toBe('~/.secrets/gbrain.env')
   })
 
   test('[R17] a switchboard file can move a tool to another server and add its URL', () => {
@@ -349,7 +392,7 @@ describe('config', () => {
     const config = loadConfig(file)
     expect(config.gbrain.tools.recall).toEqual({ server: 'extra', name: 'search', arguments: { limit: 5 } })
     expect(config.gbrain.tools.inbox).toEqual(DEFAULT_CONFIG.gbrain.tools.inbox)
-    expect(config.gbrain.urls).toMatchObject({ recall: 'https://recall.example/mcp', extra: 'https://extra.example/mcp', swarm: 'https://mcp.orgrimmar.xyz/swarm/mcp' })
+    expect(config.gbrain.urls).toEqual({ recall: 'https://recall.example/mcp', extra: 'https://extra.example/mcp' })
   })
 
   test('[R17] every hook is on by default and a file can switch one off', () => {

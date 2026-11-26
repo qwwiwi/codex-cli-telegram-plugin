@@ -2,7 +2,7 @@
 // Output shapes follow the schemas embedded in Codex CLI 0.172.0 (see codex-hooks/README.md):
 // PreToolUse deny = hookSpecificOutput.permissionDecision "deny" + permissionDecisionReason;
 // context = hookSpecificOutput.additionalContext; Stop continuation = decision "block" + reason.
-import type { HookId } from './config.js'
+import { GBRAIN_HOOKS, type HookId } from './config.js'
 import { briefsAtFirstPrompt, briefsAtStart } from './briefs.js'
 import { activityLogHook, recordCheck, recordTurn, secretWarningHook } from './post.js'
 import { gitGateHook, mainBranchEditHook, safetyHook } from './pre.js'
@@ -46,10 +46,18 @@ const PLAN: Record<HookEvent, Step[]> = {
   ],
 }
 
+// Contexts that already logged the gbrain skip: one line per hook process, not one per hook.
+const gbrainSkipLogged = new WeakSet<HookContext>()
+
 async function runSteps(ctx: HookContext, steps: Step[]): Promise<HookResult[]> {
   const results: HookResult[] = []
   for (const step of steps) {
     if (step.id && !ctx.config.enabled[step.id]) continue
+    if (step.id && GBRAIN_HOOKS.includes(step.id) && !ctx.gbrain) {
+      if (!gbrainSkipLogged.has(ctx)) ctx.log(`gbrain hooks skipped: ${ctx.gbrainOff ?? 'gbrain is not configured'}`)
+      gbrainSkipLogged.add(ctx)
+      continue
+    }
     try {
       results.push(await step.hook(ctx))
     } catch (error) {
