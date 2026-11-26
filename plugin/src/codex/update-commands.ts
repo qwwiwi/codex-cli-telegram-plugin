@@ -1,7 +1,7 @@
 // Owner commands /restart and /update [check | rollback | codex [check]] (docs/design/self-update-spec.md, S6 and S9).
 // Every answer goes to the owner before the restart; the restart itself is the caller's: it
 // records the intent (restart-intent.ts) and exits 75, so systemd starts the bridge again.
-import type { CodexCheck, CodexApply } from './codex-update.js'
+import type { CodexCheck, CodexApply, CodexRollback } from './codex-update.js'
 import type { RestartAdmission, RestartIntent } from './restart-intent.js'
 import { refusedRestartText } from './restart-intent.js'
 import type { ApplyResult, RollbackResult, UpdateCheck } from './self-update.js'
@@ -21,6 +21,7 @@ export interface UpdateCommandDeps {
   codexUpdate: {
     check(): Promise<CodexCheck>
     apply(check: Extract<CodexCheck, { kind: 'newer' }>): Promise<CodexApply>
+    rollback(): CodexRollback
   } | undefined
   /** True while the boot after /update has not reached the health mark: a restart now would roll it back. */
   trialPending?: () => boolean
@@ -66,7 +67,8 @@ export class UpdateCommands {
     if (name === 'update' && words.length > 0 && !['codex', 'кодекс', 'rollback', 'check'].includes(words[0]!)) {
       // Unknown subcommand: help only; the reservation of a running command stays untouched.
       await this.deps.send('/update — обновить мост\n/update check — только показать обновления\n' +
-        '/update rollback — вернуть версию до последнего /update\n/update codex — обновить Codex')
+        '/update rollback — вернуть версию до последнего /update\n/update codex — обновить Codex\n' +
+        '/update codex rollback — вернуть Codex до последнего /update codex')
       return true
     }
     if (this.reserved) {
@@ -87,7 +89,8 @@ export class UpdateCommands {
         // The owner asked for it: no wait for idle (a /restart often ends a stuck turn).
         await this.notify('Перезапускаюсь. Вернусь через 10–20 секунд.')
         restarting = await this.restart('restart', messageId, undefined, false)
-      } else if (words[0] === 'codex' || words[0] === 'кодекс') restarting = await this.codex(words[1] === 'check', messageId)
+      } else if ((words[0] === 'codex' || words[0] === 'кодекс') && words[1] === 'rollback') restarting = await this.codexRollback(messageId)
+      else if (words[0] === 'codex' || words[0] === 'кодекс') restarting = await this.codex(words[1] === 'check', messageId)
       else if (words[0] === 'rollback') restarting = await this.rollback(messageId)
       else restarting = await this.update(words[0] === 'check', messageId)
     } finally {
@@ -163,6 +166,25 @@ export class UpdateCommands {
     }
     await this.notify('Вернул версию ' + short(result.to) + ' (была ' + short(result.from) + '). Перезапускаюсь.')
     return this.restart('rollback', messageId, result.to)
+  }
+
+  private async codexRollback(messageId: number | undefined): Promise<boolean> {
+    const codex = this.deps.codexUpdate
+    if (!codex) {
+      await this.deps.send('Откат Codex из чата недоступен: этот мост работает с Codex сервера через root relay.')
+      return false
+    }
+    if (this.deps.busy()) {
+      await this.deps.send(busyText)
+      return false
+    }
+    const result = codex.rollback()
+    if (!result.ok) {
+      await this.deps.send(result.text)
+      return false
+    }
+    await this.notify('Вернул Codex ' + result.to + ' (был ' + result.from + '). Перезапускаюсь.')
+    return this.restart('codex', messageId)
   }
 
   private async codex(checkOnly: boolean, messageId: number | undefined): Promise<boolean> {

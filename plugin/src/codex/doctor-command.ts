@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { redactSecrets } from '../safety/redact.js'
 import type { ErrorEntry, ErrorSummary } from './error-log.js'
 import type { PendingUpdate } from './self-update.js'
+import type { CodexUpdateRecord } from './codex-update.js'
 
 // The /doctor Telegram command: the doctor script's self-check plus a comparison of the installed
 // bridge with its GitHub repository and the recent entries of the bridge's error journal. Read-only:
@@ -16,6 +17,8 @@ export interface DoctorReport {
   problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string
   /** A fact line when the error journal has nothing for the last 7 days. */
   errorJournal?: string
+  /** A fact line: the Codex version the last /update codex replaced, kept for /update codex rollback. */
+  codexPrevious?: string
 }
 
 const errorLineMax = 220
@@ -187,6 +190,19 @@ export interface DoctorOptions {
   errors?: () => ErrorSummary
   /** The /update trial record (S9); reading it must not throw. */
   pendingUpdate?: () => Promise<PendingUpdate | undefined>
+  /** The /update codex record (<state>/codex-update.json); reading it must not throw. */
+  codexUpdate?: () => CodexUpdateRecord | undefined
+}
+
+/** The /update codex record as a /doctor fact (finished) or problem (cut off and not repaired). */
+export function codexUpdateLine(record: CodexUpdateRecord): { fact: string } | { problem: DoctorProblem } {
+  if (record.phase === 'done') {
+    return { fact: `Прежняя версия Codex ${record.previous} сохранена после /update codex (сейчас ${record.target}); вернуть: /update codex rollback.` }
+  }
+  return { problem: {
+    text: `Обновление Codex ${record.previous} → ${record.target} прервалось (этап ${record.phase}).`,
+    fix: 'Перезапустите мост (/restart): при запуске он вернёт целую версию. Если не поможет, на сервере: npm install -g @openai/codex@' + record.previous,
+  } }
 }
 
 /** An unfinished or failed /update as a /doctor problem (S11). */
@@ -285,6 +301,13 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   }
   const pending = await options.pendingUpdate?.().catch(() => undefined)
   if (pending && pending.phase !== 'rolled_back') report.problems.push(pendingUpdateProblem(pending))
+  let codexRecord: CodexUpdateRecord | undefined
+  try { codexRecord = options.codexUpdate?.() } catch { codexRecord = undefined }
+  if (codexRecord) {
+    const line = codexUpdateLine(codexRecord)
+    if ('fact' in line) report.codexPrevious = line.fact
+    else report.problems.push(line.problem)
+  }
   const errors = options.errors?.()
   if (errors && errors.week > 0) report.problems.push(errorJournalProblem(errors))
   else if (errors) report.errorJournal = `Журнал ошибок моста: за 7 дней ошибок нет (${errors.path}).`
@@ -327,6 +350,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
     report.commit ? `Версия моста: ${report.commit}` + (report.upstream ? ` (сравнение с ${report.upstream}).` : '.') : '',
     report.codexVersion ? `Codex CLI: ${report.codexVersion}.` : '',
     report.errorJournal ?? '',
+    report.codexPrevious ?? '',
   ].filter(Boolean)
   if (!report.problems.length) return ['🩺 Доктор: всё в порядке.', ...facts].join('\n')
   const head = [`🩺 Доктор нашёл проблемы: ${report.problems.length}.`, '']

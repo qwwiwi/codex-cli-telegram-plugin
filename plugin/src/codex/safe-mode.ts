@@ -98,6 +98,8 @@ export interface SafeModeDeps {
   inbox: SafeModeInbox
   /** /update rollback (S9): returns the checkout to the commit before the last /update. */
   rollback?: () => Promise<{ ok: boolean; text: string }>
+  /** /update codex rollback: puts back the Codex the last /update codex replaced. */
+  codexRollback?: () => { ok: boolean; text: string }
   now?: () => number
 }
 
@@ -107,6 +109,7 @@ const commandsHelp = [
   '/doctor — самопроверка',
   '/restart — попробовать запуститься снова (если снова не получится, я вернусь в безопасный режим)',
   '/update rollback — вернуть версию до последнего /update',
+  '/update codex rollback — вернуть Codex до последнего /update codex',
 ].join('\n')
 
 function reasonText(entry: SafeModeEntry): string {
@@ -157,6 +160,19 @@ export class SafeMode {
     }
     if (name === 'doctor') {
       await this.deps.send(await this.deps.doctor())
+      return
+    }
+    if (name === 'update' && args === 'codex rollback' && this.deps.codexRollback) {
+      if (this.restarting) return
+      const result = this.deps.codexRollback()
+      if (!result.ok) {
+        await this.deps.send(result.text)
+        return
+      }
+      this.restarting = true
+      this.deps.ledger.clearForTrial()
+      await this.deps.send(result.text + ' Перезапускаюсь.').catch(() => undefined)
+      this.deps.restart()
       return
     }
     if (name === 'update' && args === 'rollback' && this.deps.rollback) {

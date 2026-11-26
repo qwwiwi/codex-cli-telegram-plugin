@@ -2,13 +2,14 @@
 //
 // Installed vs latest (`codex --version`, `npm view @openai/codex version`), the changelog of
 // the versions in between (the OpenAI docs changelog, then the GitHub release notes, then a
-// link), then `npm install -g --prefix <user prefix> @openai/codex@<latest>`. The new binary
-// must pass an App Server handshake and answer model/list; otherwise the previous version is
-// installed again. The caller then restarts the bridge (exit 75): the bridge's App Server is a
+// link), then `npm install -g --prefix <stage> @openai/codex@<latest>` into a staging prefix next
+// to the user prefix. The staged binary must pass an App Server handshake and answer model/list;
+// only then is it switched in, and the previous package is kept for /update codex rollback. The
+// active Codex is never a half-written install. The caller then restarts the bridge (exit 75): the bridge's App Server is a
 // child that cannot be swapped under a running session, and model/list is read live on every
 // /cc → Модель, so the new models show as soon as the bridge is back.
 // Network access goes through the injected fetchText, so tests never touch the network.
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, sep } from 'node:path'
 
 import type { Runner } from './self-update.js'
@@ -90,15 +91,18 @@ export function releaseNotesSince(json: string, installed: string, latest: strin
   return joinSections(sections)
 }
 
-export type CodexProbe = () => Promise<{ ok: true; models: string[] } | { ok: false; detail: string }>
+/** An App Server handshake plus model/list with the given codex binary. */
+export type CodexProbe = (codex: string) => Promise<{ ok: true; models: string[] } | { ok: false; detail: string }>
 
 export interface CodexUpdateOptions {
   run: Runner
   /** GET a URL as text; undefined when it fails. */
   fetchText: (url: string) => Promise<string | undefined>
-  /** An App Server handshake plus model/list with the installed binary. */
+  /** An App Server handshake plus model/list with the staged binary. */
   probe: CodexProbe
   home: string
+  /** The bridge state directory: <state>/codex-update.json records every step on disk. */
+  stateDir: string
   /** The codex binary the bridge runs (from PATH). */
   codexPath: () => string | undefined
 }
@@ -164,27 +168,155 @@ export class CodexUpdate {
       { cwd: this.options.home, timeoutMs: 600_000 })
   }
 
-  /** Installs `latest`; a failed install, version check or handshake puts `installed` back. */
+  /**
+   * Installs `latest` into a separate staging prefix, checks its version and an App Server handshake
+   * there, and only then swaps the package directory into the active prefix (two renames on one file
+   * system). The previous package stays next to it for /update codex rollback. Each step is written to
+   * <state>/codex-update.json first, so an interrupted update is repaired at the next start
+   * (recoverCodexUpdate) and the active Codex is never a half-written npm install.
+   */
   async apply(check: Extract<CodexCheck, { kind: 'newer' }>): Promise<CodexApply> {
     if (this.busy) return { ok: false, stage: 'install', detail: 'Обновление Codex уже идёт.', restored: true }
     this.busy = true
+    const dirs = codexDirs(check.prefix)
+    const record: CodexUpdateRecord = { v: 1, phase: 'staging', previous: check.installed, target: check.latest, prefix: check.prefix, at: Date.now() }
+    const untouched = (stage: 'install' | 'version' | 'handshake', detail: string): CodexApply => {
+      rmSync(dirs.stage, { recursive: true, force: true })
+      removeCodexRecord(this.options.stateDir)
+      return { ok: false, stage, detail, restored: true }
+    }
     try {
-      const failure = async (stage: 'install' | 'version' | 'handshake', detail: string): Promise<CodexApply> => {
-        const back = await this.install(check.prefix, check.installed)
-        const restored = back.code === 0 && (await this.options.probe()).ok
-        return { ok: false, stage, detail, restored }
-      }
-      const install = await this.install(check.prefix, check.latest)
-      if (install.code !== 0) return failure('install', clip(install.stderr, 400))
+      writeCodexRecord(this.options.stateDir, record)
+      rmSync(dirs.stage, { recursive: true, force: true })
+      const install = await this.install(dirs.stage, check.latest)
+      if (install.code !== 0 || !existsSync(dirs.stagedPackage)) return untouched('install', clip(install.stderr, 400))
+      const staged = await this.installedVersion(dirs.stagedBin)
+      if (staged !== check.latest) return untouched('version', 'codex --version показывает ' + (staged ?? 'ошибку'))
+      const probe = await this.options.probe(dirs.stagedBin)
+      if (!probe.ok) return untouched('handshake', probe.detail)
+      // Switch: the active package moves aside (kept for rollback), the staged one takes its place.
+      // A stale kept package goes first, so under phase=switching `previous` is always the one just replaced.
+      rmSync(dirs.previous, { recursive: true, force: true })
+      writeCodexRecord(this.options.stateDir, { ...record, phase: 'switching' })
+      renameSync(dirs.active, dirs.previous)
+      renameSync(dirs.stagedPackage, dirs.active)
+      rmSync(dirs.stage, { recursive: true, force: true })
       const codex = this.options.codexPath()
       const now = codex ? await this.installedVersion(codex) : undefined
-      if (now !== check.latest) return failure('version', 'codex --version показывает ' + (now ?? 'ошибку'))
-      const probe = await this.options.probe()
-      if (!probe.ok) return failure('handshake', probe.detail)
+      if (now !== check.latest) {
+        swapBack(dirs)
+        removeCodexRecord(this.options.stateDir)
+        return { ok: false, stage: 'version', detail: 'после переключения codex --version показывает ' + (now ?? 'ошибку'), restored: true }
+      }
+      writeCodexRecord(this.options.stateDir, { ...record, phase: 'done' })
       return { ok: true, from: check.installed, to: check.latest, models: probe.models }
+    } catch (error) {
+      const restored = recoverCodexUpdate(this.options.stateDir) !== 'failed'
+      return { ok: false, stage: 'install', detail: error instanceof Error ? error.message : String(error), restored }
     } finally {
       this.busy = false
     }
+  }
+
+  /** /update codex rollback: puts back the Codex that the last /update codex replaced. */
+  rollback(): CodexRollback {
+    return codexRollback(this.options.stateDir)
+  }
+}
+
+export type CodexRollback = { ok: true; from: string; to: string } | { ok: false; text: string }
+
+/** Puts back the Codex the last /update codex replaced (also from safe mode, where CodexUpdate is not built). */
+export function codexRollback(stateDir: string): CodexRollback {
+  const record = readCodexRecord(stateDir)
+  if (record?.phase !== 'done' || !existsSync(codexDirs(record.prefix).previous)) {
+    return { ok: false, text: 'Нечего откатывать: прежняя версия Codex не сохранилась.' }
+  }
+  try {
+    swapBack(codexDirs(record.prefix))
+  } catch (error) {
+    return { ok: false, text: 'Не удалось вернуть прежний Codex: ' + (error instanceof Error ? error.message : String(error)) }
+  }
+  removeCodexRecord(stateDir)
+  return { ok: true, from: record.target, to: record.previous }
+}
+
+export interface CodexUpdateRecord {
+  v: 1
+  /** staging: npm writes only the stage; switching: the renames run; done: previous kept for rollback. */
+  phase: 'staging' | 'switching' | 'done'
+  previous: string
+  target: string
+  prefix: string
+  at: number
+}
+
+const CODEX_RECORD = 'codex-update.json'
+
+function codexDirs(prefix: string) {
+  const stage = join(prefix, '.krotov-codex-stage')
+  return {
+    stage,
+    stagedPackage: join(stage, 'lib', 'node_modules', '@openai', 'codex'),
+    stagedBin: join(stage, 'bin', 'codex'),
+    active: join(prefix, 'lib', 'node_modules', '@openai', 'codex'),
+    previous: join(prefix, '.krotov-codex-previous'),
+  }
+}
+
+/** Puts the kept previous package back as the active one; the replaced one is dropped. */
+function swapBack(dirs: ReturnType<typeof codexDirs>): void {
+  rmSync(dirs.active, { recursive: true, force: true })
+  renameSync(dirs.previous, dirs.active)
+}
+
+export function readCodexRecord(stateDir: string): CodexUpdateRecord | undefined {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(join(stateDir, CODEX_RECORD), 'utf8'))
+    if (typeof raw !== 'object' || raw === null) return
+    const record = raw as Record<string, unknown>
+    if (record.v !== 1 || !['staging', 'switching', 'done'].includes(String(record.phase))) return
+    if (typeof record.previous !== 'string' || typeof record.target !== 'string' || typeof record.prefix !== 'string') return
+    return { v: 1, phase: record.phase as CodexUpdateRecord['phase'], previous: record.previous, target: record.target,
+      prefix: record.prefix, at: typeof record.at === 'number' ? record.at : 0 }
+  } catch {
+    return undefined
+  }
+}
+
+function writeCodexRecord(stateDir: string, record: CodexUpdateRecord): void {
+  const path = join(stateDir, CODEX_RECORD)
+  writeFileSync(path + '.tmp', JSON.stringify(record) + '\n', { mode: 0o600 })
+  renameSync(path + '.tmp', path)
+}
+
+function removeCodexRecord(stateDir: string): void {
+  rmSync(join(stateDir, CODEX_RECORD), { force: true })
+}
+
+/**
+ * At startup, before Codex runs (normal and safe mode): finishes what an interrupted /update codex left.
+ * staging: the active Codex was never touched, the stage is dropped. switching: when the active package
+ * is missing, the kept previous one goes back. Returns what happened, or undefined when there was nothing.
+ */
+export function recoverCodexUpdate(stateDir: string): 'cleaned' | 'restored' | 'failed' | undefined {
+  const record = readCodexRecord(stateDir)
+  if (!record || record.phase === 'done') return undefined
+  const dirs = codexDirs(record.prefix)
+  try {
+    rmSync(dirs.stage, { recursive: true, force: true })
+    if (record.phase === 'switching' && !existsSync(dirs.active)) {
+      if (!existsSync(dirs.previous)) return 'failed'
+      renameSync(dirs.previous, dirs.active)
+      removeCodexRecord(stateDir)
+      return 'restored'
+    }
+    // The switch finished (or never started): the active package is whole.
+    if (record.phase === 'switching') writeCodexRecord(stateDir, { ...record, phase: 'done' })
+    else removeCodexRecord(stateDir)
+    return 'cleaned'
+  } catch {
+    return 'failed'
   }
 }
 

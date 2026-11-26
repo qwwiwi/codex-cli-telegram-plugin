@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { CodexUpdate, compareVersions, changelogSince, CHANGELOG_URL, RELEASES_URL } from '../../src/codex/codex-update.js'
+import { CodexUpdate, compareVersions, changelogSince, CHANGELOG_URL, readCodexRecord, recoverCodexUpdate, RELEASES_URL } from '../../src/codex/codex-update.js'
 import type { Runner } from '../../src/codex/self-update.js'
 
 const temporary: string[] = []
@@ -16,8 +16,10 @@ function home() {
   const prefix = join(root, '.npm-global')
   mkdirSync(join(prefix, 'bin'), { recursive: true })
   mkdirSync(join(prefix, 'lib', 'node_modules', '@openai', 'codex'), { recursive: true })
+  writeFileSync(join(prefix, 'lib', 'node_modules', '@openai', 'codex', 'VERSION'), '0.47.0')
   writeFileSync(join(prefix, 'bin', 'codex'), '')
-  return { root, prefix, codex: join(prefix, 'bin', 'codex') }
+  const active = () => readFileSync(join(prefix, 'lib', 'node_modules', '@openai', 'codex', 'VERSION'), 'utf8')
+  return { root, prefix, codex: join(prefix, 'bin', 'codex'), stage: join(prefix, '.krotov-codex-stage'), active }
 }
 
 const changelogMd = [
@@ -45,7 +47,16 @@ function fake(options: { installed?: string[]; latest?: string; installCodes?: n
     calls.push([command, ...args].join(' '))
     if (args[0] === '--version') return { code: 0, stdout: versions.shift() ?? 'codex-cli 0.48.0', stderr: '' }
     if (args[0] === 'view') return { code: 0, stdout: (options.latest ?? '0.48.0') + '\n', stderr: '' }
-    if (args[0] === 'install') return { code: installs.shift() ?? 0, stdout: '', stderr: 'npm ERR! network' }
+    if (args[0] === 'install') {
+      // npm install -g --prefix <dir> @openai/codex@<version>: writes the package into <dir>.
+      const code = installs.shift() ?? 0
+      if (code === 0) {
+        const pkg = join(args[3]!, 'lib', 'node_modules', '@openai', 'codex')
+        mkdirSync(pkg, { recursive: true })
+        writeFileSync(join(pkg, 'VERSION'), args[4]!.split('@').at(-1)!)
+      }
+      return { code, stdout: '', stderr: 'npm ERR! network' }
+    }
     return { code: 1, stdout: '', stderr: 'unexpected' }
   }
   const fetched: string[] = []
@@ -75,14 +86,60 @@ test('[S9c] the changelog shows only versions newer than the installed one up to
 test('[S9c] /update codex shows installed vs latest, installs into the user prefix, checks the handshake and lists models', async () => {
   const box = home()
   const { run, calls, fetchText, probe } = fake()
-  const update = new CodexUpdate({ run, fetchText, probe, home: box.root, codexPath: () => box.codex })
+  const update = new CodexUpdate({ run, fetchText, probe, home: box.root, stateDir: box.root, codexPath: () => box.codex })
   const status = await update.check()
   expect(status).toMatchObject({ kind: 'newer', installed: '0.47.0', latest: '0.48.0' })
   if (status.kind !== 'newer') throw new Error('no update')
   expect(status.changelog).toContain('gpt-next')
   const result = await update.apply(status)
   expect(result).toEqual({ ok: true, from: '0.47.0', to: '0.48.0', models: ['gpt-5', 'gpt-next'] })
-  expect(calls).toContain(`npm install -g --prefix ${box.prefix} @openai/codex@0.48.0`)
+  // Staged next to the active prefix, never written over it; switched in after the handshake.
+  expect(calls).toContain(`npm install -g --prefix ${box.stage} @openai/codex@0.48.0`)
+  expect(calls).not.toContain(`npm install -g --prefix ${box.prefix} @openai/codex@0.48.0`)
+  expect(box.active()).toBe('0.48.0')
+  expect(existsSync(box.stage)).toBe(false)
+  expect(readCodexRecord(box.root)).toMatchObject({ phase: 'done', previous: '0.47.0', target: '0.48.0' })
+  // /update codex rollback puts the kept package back.
+  expect(update.rollback()).toEqual({ ok: true, from: '0.48.0', to: '0.47.0' })
+  expect(box.active()).toBe('0.47.0')
+  expect(readCodexRecord(box.root)).toBeUndefined()
+  expect(update.rollback()).toMatchObject({ ok: false })
+})
+
+test('[S9c] the previous Codex version is on disk before npm starts', async () => {
+  const box = home()
+  const base = fake()
+  let seen: unknown
+  const run: Runner = async (command, args, options) => {
+    if (args[0] === 'install') seen = readCodexRecord(box.root)
+    return base.run(command, args, options)
+  }
+  const update = new CodexUpdate({ ...base, run, home: box.root, stateDir: box.root, codexPath: () => box.codex })
+  const status = await update.check()
+  if (status.kind !== 'newer') throw new Error('no update')
+  await update.apply(status)
+  expect(seen).toMatchObject({ phase: 'staging', previous: '0.47.0', target: '0.48.0', prefix: box.prefix })
+})
+
+test('[S9c] a bridge killed during the staged install or the switch leaves a whole Codex after the next start', () => {
+  const box = home()
+  const record = { v: 1, previous: '0.47.0', target: '0.48.0', prefix: box.prefix, at: 1 }
+  // Killed while npm wrote the stage: the active Codex was never touched.
+  mkdirSync(join(box.stage, 'lib'), { recursive: true })
+  writeFileSync(join(box.root, 'codex-update.json'), JSON.stringify({ ...record, phase: 'staging' }))
+  expect(recoverCodexUpdate(box.root)).toBe('cleaned')
+  expect(existsSync(box.stage)).toBe(false)
+  expect(box.active()).toBe('0.47.0')
+  expect(readCodexRecord(box.root)).toBeUndefined()
+  // Killed between the two renames: the active package is missing, the kept one goes back.
+  const active = join(box.prefix, 'lib', 'node_modules', '@openai', 'codex')
+  const previous = join(box.prefix, '.krotov-codex-previous')
+  mkdirSync(previous)
+  writeFileSync(join(previous, 'VERSION'), '0.47.0')
+  rmSync(active, { recursive: true })
+  writeFileSync(join(box.root, 'codex-update.json'), JSON.stringify({ ...record, phase: 'switching' }))
+  expect(recoverCodexUpdate(box.root)).toBe('restored')
+  expect(box.active()).toBe('0.47.0')
 })
 
 test('[S9c] the GitHub release notes are the fallback, then a link when neither source answers', async () => {
@@ -92,35 +149,38 @@ test('[S9c] the GitHub release notes are the fallback, then a link when neither 
     { tag_name: 'rust-v0.47.0', body: 'old' },
   ])
   const withReleases = fake({ docs: undefined, releases })
-  const status = await new CodexUpdate({ ...withReleases, home: box.root, codexPath: () => box.codex }).check()
+  const status = await new CodexUpdate({ ...withReleases, home: box.root, stateDir: box.root, codexPath: () => box.codex }).check()
   expect(withReleases.fetched).toEqual([CHANGELOG_URL, RELEASES_URL])
   expect(status.kind === 'newer' && status.changelog).toContain('Release body with gpt-next')
   const offline = fake({ docs: undefined, releases: undefined })
-  const bare = await new CodexUpdate({ ...offline, home: box.root, codexPath: () => box.codex }).check()
+  const bare = await new CodexUpdate({ ...offline, home: box.root, stateDir: box.root, codexPath: () => box.codex }).check()
   expect(bare.kind === 'newer' && bare.changelog).toContain('https://developers.openai.com/codex/changelog')
 })
 
-test('[S9c] a failed handshake after the install puts the previous version back', async () => {
+test('[S9c] a failed handshake of the staged Codex leaves the active one untouched', async () => {
   const box = home()
-  const { run, calls, fetchText, probe } = fake({ probe: [false, true] })
-  const update = new CodexUpdate({ run, fetchText, probe, home: box.root, codexPath: () => box.codex })
+  const { run, calls, fetchText } = fake()
+  const probed: string[] = []
+  const probe = async (codex: string) => { probed.push(codex); return { ok: false as const, detail: 'handshake failed' } }
+  const update = new CodexUpdate({ run, fetchText, probe, home: box.root, stateDir: box.root, codexPath: () => box.codex })
   const status = await update.check()
   if (status.kind !== 'newer') throw new Error('no update')
   const result = await update.apply(status)
   expect(result).toMatchObject({ ok: false, stage: 'handshake', restored: true })
-  expect(calls.filter(call => call.startsWith('npm install'))).toEqual([
-    `npm install -g --prefix ${box.prefix} @openai/codex@0.48.0`,
-    `npm install -g --prefix ${box.prefix} @openai/codex@0.47.0`,
-  ])
+  expect(probed).toEqual([join(box.stage, 'bin', 'codex')])
+  expect(calls.filter(call => call.startsWith('npm install'))).toEqual([`npm install -g --prefix ${box.stage} @openai/codex@0.48.0`])
+  expect(box.active()).toBe('0.47.0')
+  expect(existsSync(box.stage)).toBe(false)
+  expect(readCodexRecord(box.root)).toBeUndefined()
 })
 
 test('[S9c] an up-to-date Codex and a Codex outside the home npm prefix change nothing', async () => {
   const box = home()
   const current = fake({ installed: ['codex-cli 0.48.0'] })
-  expect(await new CodexUpdate({ ...current, home: box.root, codexPath: () => box.codex }).check())
+  expect(await new CodexUpdate({ ...current, home: box.root, stateDir: box.root, codexPath: () => box.codex }).check())
     .toMatchObject({ kind: 'current', installed: '0.48.0' })
   const system = fake()
-  const outside = await new CodexUpdate({ ...system, home: box.root, codexPath: () => '/usr/local/bin/codex' }).check()
+  const outside = await new CodexUpdate({ ...system, home: box.root, stateDir: box.root, codexPath: () => '/usr/local/bin/codex' }).check()
   expect(outside).toMatchObject({ kind: 'refused' })
   expect(system.calls.some(call => call.startsWith('npm install'))).toBe(false)
 })

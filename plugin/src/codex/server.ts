@@ -83,7 +83,7 @@ import { BootLedger, HealthMark } from './boot-ledger.js'
 import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, type SafeModeEntry } from './safe-mode.js'
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
 import { GUARD_FILE, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
-import { CodexUpdate, fetchTextOrUndefined, findOnPath } from './codex-update.js'
+import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodexRecord, recoverCodexUpdate } from './codex-update.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
 import { armShutdownWatchdog, armStartupWatchdog } from './watchdogs.js'
 import { busyNotice, parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle } from './parallel.js'
@@ -287,6 +287,17 @@ async function main(): Promise<void> {
       log.info('Trial boot of an update', { from: report.from, to: report.to })
     }
   } catch (error) { warnError(error, 'Could not read the update record') }
+  // An /update codex cut off by a kill: finish it before anything runs Codex (normal and safe mode).
+  const codexRecovery = recoverCodexUpdate(paths.root)
+  if (codexRecovery) {
+    log.warn('Finished an interrupted Codex update', { result: codexRecovery })
+    if (codexRecovery !== 'cleaned') {
+      void sendOwner(codexRecovery === 'restored'
+        ? '⚠️ Обновление Codex прервалось, я вернул прежнюю версию Codex. Бот работает как раньше.'
+        : '⚠️ Обновление Codex прервалось, и вернуть прежнюю версию не удалось. На сервере: npm install -g @openai/codex@latest')
+        .catch((error: unknown) => warnError(error, 'Could not send the Codex update notice'))
+    }
+  }
   if (safeEntry) {
     try {
       await runSafeMode(safeEntry)
@@ -326,7 +337,12 @@ async function main(): Promise<void> {
         doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), process.env),
         errors: () => errorJournal.recent(),
         pendingUpdate: () => selfUpdate.pending(),
+        codexUpdate: () => readCodexRecord(paths.root),
       }), chatReportChars),
+      codexRollback: () => {
+        const result = codexRollback(paths.root)
+        return result.ok ? { ok: true, text: 'Вернул Codex ' + result.to + ' (был ' + result.from + ').' } : result
+      },
       inbox: new SafeModeInbox(paths.root),
     })
     bot.on('message', async ctx => {
@@ -726,11 +742,11 @@ async function main(): Promise<void> {
       trialPending: () => trialPending,
       selfUpdate,
       codexUpdate: proxy ? undefined : new CodexUpdate({
-        run: runCommand, fetchText: fetchTextOrUndefined, home: process.env.HOME ?? workspace,
+        run: runCommand, fetchText: fetchTextOrUndefined, home: process.env.HOME ?? workspace, stateDir: paths.root,
         codexPath: () => findOnPath('codex', process.env.PATH),
-        // A separate short-lived App Server of the newly installed binary: handshake plus model/list.
-        probe: async () => {
-          const rpc = new CodexRpc(workspace, codexEnv, () => undefined, () => undefined)
+        // A separate short-lived App Server of the staged binary: handshake plus model/list.
+        probe: async codexBin => {
+          const rpc = new CodexRpc(workspace, codexEnv, () => undefined, () => undefined, [codexBin, 'app-server', '--listen', 'stdio://'])
           try {
             await rpc.initialize()
             const reply = await rpc.request('model/list', { limit: 100, includeHidden: false })
@@ -1390,6 +1406,7 @@ async function main(): Promise<void> {
         doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), process.env),
         errors: () => errorJournal.recent(),
         pendingUpdate: () => selfUpdate.pending(),
+        codexUpdate: () => readCodexRecord(paths.root),
       }),
       send, repo: bridgeRepo, selfRestart: selfRestartEnabled, secrets,
     })

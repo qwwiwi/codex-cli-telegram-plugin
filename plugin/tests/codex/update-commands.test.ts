@@ -22,6 +22,7 @@ function harness(overrides: Partial<UpdateCommandDeps> = {}) {
     codexUpdate: {
       check: async () => codexPlan,
       apply: async () => { events.push('codex-apply'); return { ok: true, from: '0.47.0', to: '0.48.0', models: ['gpt-5', 'gpt-next'] } },
+      rollback: () => { events.push('codex-rollback'); return { ok: true, from: '0.48.0', to: '0.47.0' } },
     },
     ...overrides,
   }
@@ -93,7 +94,8 @@ test('[S9c] /update codex shows installed vs latest and the changelog, updates a
 
 test('[S9c] a Codex update that was rolled back does not restart; behind the root relay it is refused', async () => {
   const h = harness({ codexUpdate: { check: async () => codexPlan,
-    apply: async () => ({ ok: false, stage: 'handshake', detail: 'no answer', restored: true }) } })
+    apply: async () => ({ ok: false, stage: 'handshake', detail: 'no answer', restored: true }),
+    rollback: () => ({ ok: false, text: 'nothing' }) } })
   await h.commands.handle('update', 'codex', 9)
   expect(h.events.some(event => event.startsWith('restart'))).toBe(false)
   expect(h.sent.at(-1)).toContain('0.47.0')
@@ -189,4 +191,11 @@ test('[S9] a failed update releases the reservation and lets the queued turns st
   await h.commands.handle('update', '', 7)
   expect(h.commands.maintenance()).toBe(false)
   expect(idle).toBe(1)
+})
+
+test('[S9c] /update codex rollback puts the kept Codex back and restarts', async () => {
+  const h = harness()
+  await h.commands.handle('update', 'codex rollback', 12)
+  expect(h.events).toEqual(['codex-rollback', 'send', 'restart:codex:12'])
+  expect(h.sent[0]).toContain('0.47.0')
 })
