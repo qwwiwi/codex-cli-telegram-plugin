@@ -83,6 +83,7 @@ import { TurnAdmission } from './turn-admission.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
 import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, type SafeModeEntry } from './safe-mode.js'
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
+import { RestartNotices } from './restart-notice.js'
 import { GUARD_FILE, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
 import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodexRecord, recoverCodexUpdate, stagedCodexProbe } from './codex-update.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
@@ -220,8 +221,13 @@ async function main(): Promise<void> {
   activeLedger = ledger
   // Assigned after the backoff sleep, so the 120 s of uptime count from the real start.
   let healthMark: HealthMark | undefined
+  // Owner restart notices: the "back" notice goes out after the first successful poll (bot verified).
+  let restartNotices: RestartNotices | undefined
   const poller = new TelegramPoller({ bot, config, statePaths: paths, log, onUpdate: update => bot.handleUpdate(update),
-    onPollSuccess: () => healthMark?.polled() })
+    onPollSuccess: () => {
+      healthMark?.polled()
+      void restartNotices?.back()
+    } })
   const safeEntry = await bootBridge<SafeModeEntry | undefined>({
     ledger, boot: { commit: bridgeCommit(), invocation: process.env.INVOCATION_ID || randomUUID() },
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
@@ -231,6 +237,13 @@ async function main(): Promise<void> {
   })
   const bridgeRepo = join(import.meta.dir, '..', '..', '..')
   const sendOwner = (text: string) => reliableTelegram.sendMessage(String(ownerId), redactSecrets(text, secrets), {})
+  restartNotices = new RestartNotices({
+    stateDir: paths.root,
+    send: (text, signal) => reliableTelegram.sendMessage(String(ownerId), redactSecrets(text, secrets), { signal }),
+    onError: (error, action) => warnError(error, 'Restart notice ' + action + ' failed'),
+  })
+  restartNotices.boot({ crashed: ledger.previousCrashed(), safe: safeEntry !== undefined })
+  const notices = restartNotices
   // S9: /update, /update rollback and the trial-boot record shared with plugin/scripts/boot-guard.sh.
   const guardCopy = join(paths.root, GUARD_FILE)
   const selfUpdate = new SelfUpdate({
@@ -461,6 +474,8 @@ async function main(): Promise<void> {
   let cancelMedia: (() => void) | undefined
   let mirror: CodexMirror | undefined
   const learningAbort = new AbortController()
+  // The owner's "restarting" notice of a planned stop; awaited (bounded) before the process ends.
+  let stopNotice: Promise<void> | undefined
   function shutdown(): void {
     if (stopping) return
     stopping = true
@@ -487,7 +502,11 @@ async function main(): Promise<void> {
     void poller.stop()
   }
   process.once('SIGINT', shutdown)
-  process.once('SIGTERM', shutdown)
+  process.once('SIGTERM', () => {
+    // systemd's graceful stop or restart; a stop already under way (a crash) is not announced.
+    if (!stopping) stopNotice ??= notices.stopping()
+    shutdown()
+  })
 
   try {
     const ownerChat = String(ownerId)
@@ -565,6 +584,7 @@ async function main(): Promise<void> {
       }
       log.info('Restarting bridge', { kind })
       process.exitCode = EXIT.restart
+      if (!stopping) stopNotice ??= notices.stopping()
       shutdown()
       return admitted
     }
@@ -2646,6 +2666,7 @@ async function main(): Promise<void> {
   } finally {
     shutdown()
     await poller.stop()
+    await stopNotice
     await task
     await flushing
     await work.close()

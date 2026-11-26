@@ -237,6 +237,17 @@ export class BootLedger {
     this.write()
   }
 
+  /**
+   * The previous boot ran healthy and then ended with an unplanned exit code (not 0, not 75); call after
+   * begin. A boot without a recorded exit (kill, host reboot) is not counted, nor is a crash before the
+   * health mark: that one belongs to a restart chain, which the safe-mode notice reports once.
+   */
+  previousCrashed(): boolean {
+    const previous = this.state.boots.at(-2)
+    return previous !== undefined && previous.healthyAt !== undefined && previous.exit !== undefined &&
+      previous.exit !== 0 && previous.exit !== 75
+  }
+
   /** Marks the current boot as a safe-mode boot. */
   markSafe(): void {
     const boot = this.current()
