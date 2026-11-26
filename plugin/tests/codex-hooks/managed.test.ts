@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadConfig } from '../../../codex-hooks/src/config.js'
 import { activateFullAccess, guardsActive, installHookPack, installHooks, launcherScript, managedCheck, managedToml, PACK_EVENTS, selfTest, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
+import { printDoctorChecks } from '../../scripts/doctor.js'
 
 let root = ''
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-managed-')) })
@@ -184,7 +185,7 @@ test('[R17] a rerun stages an active older managed bundle and accepts the instal
   expect(messages.some(message => message.startsWith('sudo install '))).toBe(false)
 })
 
-test('[R17] doctor flags legacy installed and staged launchers with the reinstall instruction', () => {
+test('[R17] doctor flags only a legacy installed launcher with the reinstall instruction', () => {
   const { codexHome } = paths()
   const etc = join(root, 'etc-codex')
   const managedDir = join(etc, 'hooks')
@@ -200,7 +201,7 @@ test('[R17] doctor flags legacy installed and staged launchers with the reinstal
   writeFileSync(installed, legacy)
   writeFileSync(staged, launcherScript(managedDir))
 
-  const installedCheck = managedCheck(etc, codexHome)
+  const installedCheck = managedCheck(etc)
   expect(installedCheck.status).toBe('error')
   expect(installedCheck.message).toContain(installed)
   expect(installedCheck.message).toContain('./install.sh --hooks')
@@ -209,16 +210,27 @@ test('[R17] doctor flags legacy installed and staged launchers with the reinstal
 
   writeFileSync(installed, launcherScript(managedDir))
   writeFileSync(staged, legacy)
-  const stagedCheck = managedCheck(etc, codexHome)
-  expect(stagedCheck.status).toBe('error')
-  expect(stagedCheck.message).toContain(staged)
+  const stagedCheck = managedCheck(etc)
+  expect(stagedCheck.status).not.toBe('error')
+  expect(stagedCheck.message).not.toContain(staged)
   expect(readFileSync(staged, 'utf8')).toBe(legacy)
-
-  writeFileSync(staged, launcherScript(managedDir))
-  expect(managedCheck(etc, codexHome).status).not.toBe('error')
 })
 
-test('[R17] a rerun stages a legacy launcher even when the installed bundle matches', async () => {
+test('[R17] doctor reports installed launcher drift as a non-blocking error', () => {
+  const etc = join(root, 'etc-codex')
+  mkdirSync(join(etc, 'hooks'), { recursive: true })
+  writeFileSync(join(etc, 'hooks', 'run'), '#!/bin/sh\n')
+
+  const drift = managedCheck(etc)
+  expect(drift).toMatchObject({ status: 'error', blocking: false })
+  const lines: string[] = []
+  const log = (line: string) => { lines.push(line) }
+  expect(printDoctorChecks([drift], log)).toBe(0)
+  expect(lines[0]).toBe(`[ОШИБКА] ${drift.message}`)
+  expect(printDoctorChecks([drift, { status: 'error', message: 'Blocking error' }], log)).toBe(1)
+})
+
+test('[R17] a rerun stages a legacy installed launcher and leaves a stale staged copy alone', async () => {
   const pack = paths()
   const etc = join(root, 'etc-codex')
   const oldStage = join(root, 'old-stage')
@@ -244,7 +256,7 @@ test('[R17] a rerun stages a legacy launcher even when the installed bundle matc
   writeFileSync(staged, '#!/bin/sh\n')
   messages.length = 0
   expect((await rerun()).active).toBe(true)
-  expect(readFileSync(staged, 'utf8')).toBe(readFileSync(installed, 'utf8'))
+  expect(readFileSync(staged, 'utf8')).toBe('#!/bin/sh\n')
   expect(messages.some(message => message.startsWith('sudo install '))).toBe(false)
 })
 

@@ -6,7 +6,7 @@ import { ackReactionMode, parseReactionPalette } from '../src/codex/reactions.js
 import { OWNER_INSTRUCTIONS_CHECK_PREFIX, ownerInstructionChecks, ownerInstructionsHome } from '../src/codex/owner-instructions-lock.js'
 import { CodexRpc, object } from '../src/codex/rpc.js'
 import { unitDrift } from '../src/codex/unit-contract.js'
-import { checkHooksPack, defaultPaths, listedHooks, managedCheck, rulesetCheck, type ListedHook } from '../../codex-hooks/src/install.js'
+import { checkHooksPack, defaultPaths, listedHooks, managedCheck, rulesetCheck, type Check as HookCheck, type ListedHook } from '../../codex-hooks/src/install.js'
 import type { Runner } from '../../codex-hooks/src/types.js'
 
 // A missing executable or other spawn failure is handled like a failed ruleset probe.
@@ -19,7 +19,7 @@ const spawnRun: Runner = (argv, options) => {
   }
 }
 
-type Check = { status: 'ok' | 'info' | 'warning' | 'error'; message: string }
+type Check = HookCheck | { status: 'info'; message: string }
 type TelegramMethod = 'getMe' | 'getWebhookInfo'
 type Probes = {
   checkCodex: (env: NodeJS.ProcessEnv, workspace?: string) => Check | Promise<Check>
@@ -237,11 +237,10 @@ export async function runDoctor(
   }
   if (env.KROT_CODEX_HOOKS === '1') {
     const list = probes.listHooks ?? listHooksViaAppServer
-    const paths = defaultPaths(env)
-    checks.push(...await checkHooksPack(paths,
+    checks.push(...await checkHooksPack(defaultPaths(env),
       () => workspace ? list(env, workspace) : Promise.reject(new Error('no workspace'))))
     // main is protected by GitHub, not by the hooks: warn when the workspace repo has no ruleset.
-    checks.push(probes.managedCheck?.() ?? managedCheck(undefined, paths.codexHome))
+    checks.push((probes.managedCheck ?? managedCheck)())
     const ruleset = workspace ? rulesetCheck(spawnRun, workspace) : undefined
     if (ruleset) checks.push(ruleset)
   }
@@ -277,11 +276,14 @@ export async function runDoctor(
   return checks
 }
 
-if (import.meta.main) {
+export function printDoctorChecks(checks: readonly Check[], log = console.log): number {
   const labels = { ok: 'OK', info: 'ИНФО', warning: 'ВНИМАНИЕ', error: 'ОШИБКА' }
-  const checks = await runDoctor(process.env)
-  for (const check of checks) console.log(`[${labels[check.status]}] ${check.message}`)
+  for (const check of checks) log(`[${labels[check.status]}] ${check.message}`)
   const errors = checks.filter(check => check.status === 'error').length
-  console.log(errors ? `Ошибок: ${errors}. Исправьте их и запустите doctor ещё раз.` : 'Проверка пройдена. Первый ответ проверьте в личном чате бота.')
-  process.exitCode = errors ? 1 : 0
+  log(errors ? `Ошибок: ${errors}. Исправьте их и запустите doctor ещё раз.` : 'Проверка пройдена. Первый ответ проверьте в личном чате бота.')
+  return checks.some(check => check.status === 'error' && check.blocking !== false) ? 1 : 0
+}
+
+if (import.meta.main) {
+  process.exitCode = printDoctorChecks(await runDoctor(process.env))
 }

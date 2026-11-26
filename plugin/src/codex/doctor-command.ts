@@ -19,6 +19,7 @@ export interface DoctorProblem { text: string; fix?: string }
 export interface DoctorReport {
   problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string
   upstreamInfo?: string
+  localStatusInfo?: string
   /** The passed checks of the Codex hooks pack (installed, trusted), shown as a fact line. */
   hooks?: string
   /** Owner instruction lock facts, including when the check does not apply. */
@@ -276,8 +277,8 @@ export function pendingUpdateProblem(pending: PendingUpdate): DoctorProblem {
 
 async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report: DoctorReport,
   secrets: readonly string[]): Promise<void> {
-  const gitEnv = safeEnv({ GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' })
-  const git = (args: string[], timeout = 15_000) => run(['git', '-c', 'core.fsmonitor=false', ...args], repo, timeout, gitEnv)
+  const gitEnv = safeEnv({ GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', LC_ALL: 'C' })
+  const git = (args: string[], timeout = 15_000) => run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', ...args], repo, timeout, gitEnv)
   const head = await git(['rev-parse', 'HEAD'])
   if (head.code !== 0) {
     report.problems.push({
@@ -289,7 +290,14 @@ async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report
   const headId = head.stdout.trim()
   const short = await git(['rev-parse', '--short', headId])
   report.commit = short.code === 0 ? short.stdout.trim() : headId
-  await compareRemote(git, env, report, headId)
+  const partial = await git(['config', '--get-regexp', '^(extensions\\.partialclone|remote\\..*\\.promisor)$'])
+  const fullClone = partial.code === 1
+  await compareRemote(git, env, report, headId, fullClone)
+  // The equivalent global option is a capability check for Git versions that honor GIT_NO_LAZY_FETCH.
+  if (!fullClone && (await git(['--no-lazy-fetch', '--version'])).code !== 0) {
+    report.localStatusInfo = 'Проверка локальных изменений пропущена: эта версия Git не отключает ленивую загрузку объектов в частичном клоне.'
+    return
+  }
   // Local edits are checked even when the remote cannot be reached or is misconfigured.
   const status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal'])
   const edits = status.code === 0 ? localEdits(status.stdout, secrets) : undefined
@@ -298,7 +306,7 @@ async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report
 
 type Git = (args: string[], timeout?: number) => Promise<{ code: number; stdout: string }>
 
-async function compareRemote(git: Git, env: DoctorOptions['env'], report: DoctorReport, headId: string): Promise<void> {
+async function compareRemote(git: Git, env: DoctorOptions['env'], report: DoctorReport, headId: string, fullClone: boolean): Promise<void> {
   const remotes = (await git(['remote'])).stdout.split('\n').map(line => line.trim())
   const remote = env.KROT_UPDATE_REMOTE?.trim() || (remotes.includes('public') ? 'public' : 'origin')
   const branch = env.KROT_UPDATE_BRANCH?.trim() || 'main'
@@ -312,8 +320,10 @@ async function compareRemote(git: Git, env: DoctorOptions['env'], report: Doctor
   const source = `${remote}/${branch}`
   const ref = `refs/heads/${branch}`
   const remoteHead = await git(['ls-remote', '--exit-code', '--refs', '--', remote, ref], 30_000)
-  const [remoteId, remoteRef] = remoteHead.stdout.trim().split('\t')
-  if (remoteHead.code !== 0 || remoteRef !== ref || !remoteId || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(remoteId)) {
+  // ls-remote can also match refs that end with the requested ref.
+  const remoteId = remoteHead.stdout.split('\n').map(row => row.split('\t'))
+    .find(([id, name]) => name === ref && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id ?? ''))?.[0]
+  if (remoteHead.code !== 0 || !remoteId) {
     // The remote URL may carry credentials: name the remote, never its URL or git's message.
     report.upstreamInfo = `Не удалось получить версию моста с GitHub (${source}). Сравнение пропущено.`
     return
@@ -321,8 +331,7 @@ async function compareRemote(git: Git, env: DoctorOptions['env'], report: Doctor
   report.upstream = source
   if (headId === remoteId) return
   // A history walk in a partial clone can lazily fetch missing objects, including on older Git.
-  const partial = await git(['config', '--get-regexp', '^(extensions\.partialclone|remote\..*\.promisor)$'])
-  const counts = partial.code === 1 ? await git(['rev-list', '--left-right', '--count', `${headId}...${remoteId}`]) : undefined
+  const counts = fullClone ? await git(['rev-list', '--left-right', '--count', `${headId}...${remoteId}`]) : undefined
   const match = counts?.code === 0 ? /^(\d+)\s+(\d+)$/.exec(counts.stdout.trim()) : null
   const update = 'В папке моста выполните ./update.sh --dry-run, затем ./update.sh. Перезапустите мост, когда бот свободен.'
   if (!match) {
@@ -428,6 +437,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
   const facts = [
     report.commit ? `Версия моста: ${report.commit}` + (report.upstream ? ` (сравнение с ${report.upstream}).` : '.') : '',
     report.upstreamInfo ?? '',
+    report.localStatusInfo ?? '',
     report.codexVersion ? `Codex CLI: ${report.codexVersion}.` : '',
     report.hooks ?? '',
     ...(report.ownerInstructions ?? []),

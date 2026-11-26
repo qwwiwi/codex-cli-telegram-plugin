@@ -18,7 +18,7 @@ export const HOOKS_CHECK_PREFIX = 'Хуки Codex'
 const ENV_FLAG = /^[ \t]*(?:export[ \t]+)?KROT_CODEX_HOOKS[ \t]*=.*(?:\n|$)/gm
 
 export interface PackPaths { codexHome: string; configFile: string; bun: string; main: string }
-export interface Check { status: 'ok' | 'warning' | 'error'; message: string }
+export interface Check { status: 'ok' | 'warning' | 'error'; message: string; blocking?: false }
 // One hook as Codex lists it (app-server hooks/list): only the fields the doctor reads. `command`
 // is used when the listing carries it; otherwise our handler is found by its position in the event.
 // The managed-hook gate (managedListing) also reads handlerType, isManaged and source.
@@ -410,14 +410,11 @@ export function activateFullAccess(envFile: string, guards: { active: boolean })
   return true
 }
 
-export function managedCheck(etc = ETC_CODEX, codexHome?: string): Check {
+export function managedCheck(etc = ETC_CODEX): Check {
   const managedDir = join(etc, 'hooks')
-  const expected = Buffer.from(launcherScript(managedDir))
-  const launchers = [join(managedDir, LAUNCHER)]
-  if (codexHome) launchers.push(join(codexHome, 'managed-hooks', LAUNCHER))
-  const stale = launchers.filter(file => existsSync(file) && !managedFileMatches(file, expected))
-  if (stale.length) {
-    return { status: 'error', message: `${HOOKS_CHECK_PREFIX}: launcher отличается от текущей версии (${stale.join(', ')}). Запустите ./install.sh --hooks, затем выполните строку sudo install, если установщик её напечатает.` }
+  const launcher = join(managedDir, LAUNCHER)
+  if (existsSync(launcher) && !managedFileMatches(launcher, Buffer.from(launcherScript(managedDir)))) {
+    return { status: 'error', blocking: false, message: `${HOOKS_CHECK_PREFIX}: launcher отличается от текущей версии (${launcher}). Запустите ./install.sh --hooks, затем выполните строку sudo install, если установщик её напечатает.` }
   }
   const guards = guardsActive(etc)
   return guards.active
@@ -462,11 +459,8 @@ export async function installHookPack(paths: PackPaths, listHooks: () => Promise
     ]
     const commands = current.flatMap(({ name, mode, content }) => {
       const target = join(managedDir, name)
+      if (managedFileMatches(target, content)) return []
       const source = join(staging, name)
-      if (managedFileMatches(target, content)) {
-        if (name === LAUNCHER && existsSync(source) && !managedFileMatches(source, content)) writeAtomic(source, content)
-        return []
-      }
       writeAtomic(source, content)
       return [installManagedFile(mode, source, target)]
     })

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -86,6 +86,51 @@ test('[R21] doctor compares a new upstream commit without modifying any .git fil
   expect(gitSnapshot(dotGit)).toEqual(before)
   expect(report.upstream).toBe('public/main')
   expect(formatDoctorReport(report)).toContain('отличается от GitHub')
+})
+
+test('[R21] doctor adds no objects for a staged inexact rename with a missing promisor blob', async () => {
+  const { root, repo, remote } = fixture()
+  const original = Array.from({ length: 40 }, (_, index) => `original line ${index}\n`).join('')
+  writeFileSync(join(repo, 'before.txt'), original)
+  git(repo, 'add', 'before.txt')
+  git(repo, 'commit', '--quiet', '-m', 'add rename source')
+  git(remote, 'fetch', '--quiet', repo, 'main:main')
+  const blob = git(repo, 'rev-parse', 'HEAD:before.txt')
+
+  renameSync(join(repo, 'before.txt'), join(repo, 'after.txt'))
+  writeFileSync(join(repo, 'after.txt'), original.replace('line 0', 'changed line 0'))
+  git(repo, 'add', '-A')
+  git(repo, 'config', 'status.renames', 'true')
+  expect(git(repo, 'status', '--porcelain')).toBe('R  before.txt -> after.txt')
+  git(repo, 'config', 'remote.public.promisor', 'true')
+  const objects = join(repo, '.git', 'objects')
+  renameSync(join(objects, blob.slice(0, 2), blob.slice(2)), join(root, 'missing-blob'))
+  const before = gitSnapshot(objects)
+
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion })
+
+  expect(gitSnapshot(objects)).toEqual(before)
+  expect(report.upstream).toBe('public/main')
+  if (Bun.spawnSync(['git', '--no-lazy-fetch', '--version'], { stdout: 'ignore', stderr: 'ignore' }).exitCode !== 0) {
+    expect(formatDoctorReport(report)).toContain('Проверка локальных изменений пропущена')
+    expect(report.problems).toEqual([])
+  }
+})
+
+test('[R21] doctor selects the exact remote ref among suffix matches', async () => {
+  const { repo, remote, seed } = fixture()
+  writeFileSync(join(seed, 'nested.txt'), 'nested branch only\n')
+  git(seed, 'add', 'nested.txt')
+  git(seed, 'commit', '--quiet', '-m', 'advance nested branch')
+  git(remote, 'fetch', '--quiet', seed, 'main:refs/heads/topic/refs/heads/main')
+  expect(git(repo, 'ls-remote', '--refs', 'public', 'refs/heads/main').split('\n').map(row => row.split('\t')[1]))
+    .toEqual(['refs/heads/main', 'refs/heads/topic/refs/heads/main'])
+
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion })
+
+  expect(report.upstream).toBe('public/main')
+  expect(report.upstreamInfo).toBeUndefined()
+  expect(report.problems).toEqual([])
 })
 
 test('[R21] doctor reports a clean installation that matches GitHub as all right', async () => {
