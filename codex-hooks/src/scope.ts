@@ -19,6 +19,19 @@ import { dirname, join } from 'node:path'
 export const MANAGED_DIR_ENV = 'CODEX_HOOKS_MANAGED_DIR'
 export const BRIDGE_UID_FILE = 'bridge-uid'
 
+// The contract between the bundle and the managed launcher for a PreToolUse run. The launcher
+// starts the bundle with VERDICT_ARG after the event; the bundle then answers
+// - a deny: exit DENY_EXIT (a code nothing else in the run uses), the bare reason on stdout;
+// - an allow: exit 0 with an empty stdout or exactly `{}`;
+// - an allow with context: exit 0 with one line, CONTEXT_PREFIX + text + CONTEXT_SUFFIX, where
+//   the text holds no `"`, no line break and no backslash except as `\uXXXX`, so a shell can see
+//   that the line has no other key.
+// The launcher never forwards a deny as JSON: it answers exit 2 with its own stderr line.
+export const VERDICT_ARG = 'launcher-verdict'
+export const DENY_EXIT = 3
+export const CONTEXT_PREFIX = '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"'
+export const CONTEXT_SUFFIX = '"}}'
+
 export type Scope = 'full' | 'safety' | 'other'
 // Whether a file owner counts as trusted; production trusts root only (tests inject their own uid).
 export type OwnerTrust = (ownerUid: number) => boolean

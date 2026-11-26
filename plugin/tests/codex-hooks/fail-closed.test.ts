@@ -6,8 +6,8 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { runHook, runMain } from '../../../codex-hooks/src/entry.js'
-import { fullAccessGuards, guardsActive, LAUNCHER_BUDGET_S, launcherScript, managedCheck, managedToml, stageManaged } from '../../../codex-hooks/src/install.js'
+import { launcherVerdict, runHook, runMain } from '../../../codex-hooks/src/entry.js'
+import { BLOCK_PREFIX, fullAccessGuards, guardsActive, LAUNCHER_BUDGET_S, launcherScript, managedCheck, managedToml, stageManaged } from '../../../codex-hooks/src/install.js'
 import { BRIDGE_UID_FILE, hookScope, readBridgeUid } from '../../../codex-hooks/src/scope.js'
 import type { Runner } from '../../../codex-hooks/src/types.js'
 
@@ -26,7 +26,7 @@ beforeEach(() => {
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
 // A managed dir whose launcher trusts the test runner as the owner of bridge-uid, with a fake bun.
-function fixture(bun: string | undefined, bridgeUid: number, options: { timeoutS?: number; trustedOwnerUid?: number } = {}): string {
+function fixture(bun: string | undefined, bridgeUid: number, options: { timeoutS?: number; judgeTimeoutS?: number; trustedOwnerUid?: number } = {}): string {
   writeFileSync(join(managedDir, BRIDGE_UID_FILE), `${bridgeUid}\n`)
   chmodSync(join(managedDir, BRIDGE_UID_FILE), 0o644)
   if (bun !== undefined) {
@@ -34,7 +34,8 @@ function fixture(bun: string | undefined, bridgeUid: number, options: { timeoutS
     chmodSync(join(managedDir, 'bun'), 0o755)
   }
   const launcher = join(managedDir, 'run')
-  writeFileSync(launcher, launcherScript(managedDir, { trustedOwnerUid: options.trustedOwnerUid ?? myUid, ...(options.timeoutS ? { timeoutS: options.timeoutS } : {}) }))
+  writeFileSync(launcher, launcherScript(managedDir, { trustedOwnerUid: options.trustedOwnerUid ?? myUid, ...(options.timeoutS ? { timeoutS: options.timeoutS } : {}),
+    ...(options.judgeTimeoutS ? { judgeTimeoutS: options.judgeTimeoutS } : {}) }))
   chmodSync(launcher, 0o755)
   return launcher
 }
@@ -48,7 +49,8 @@ const launch = (launcher: string, event: string, stdin = '{}') => {
 const expectBlocked = (result: ReturnType<typeof launch>) => {
   expect({ code: result.code, signal: result.signal }).toEqual({ code: 2, signal: null })
   // Codex takes the block reason of an exit 2 from stderr; it must not be empty.
-  expect(result.stderr).toContain('Заблокировано')
+  expect(result.stderr).toStartWith(BLOCK_PREFIX)
+  expect(result.stderr.slice(BLOCK_PREFIX.length)).toMatch(/^\S.*\n$/)
   // Codex ignores stdout on exit 2; a failure must not leak half an answer there either.
   expect(result.stdout).toBe('')
 }
@@ -90,12 +92,21 @@ test('[fail-closed] an untrusted bridge-uid cannot make the bridge look like ano
   expectBlocked(launch(join(managedDir, 'run'), 'PreToolUse'))
 })
 
-test('[fail-closed] a working bun passes through unchanged', () => {
-  const ok = '#!/bin/sh\necho \'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"x"}}\'\n'
-  expect(launch(fixture(ok, myUid), 'PreToolUse')).toMatchObject({ code: 0, stdout: expect.stringContaining('"deny"') })
-  const denied = '#!/bin/sh\necho reason >&2\nexit 2\n'
-  expect(launch(fixture(denied, myUid), 'PreToolUse')).toMatchObject({ code: 2, stderr: 'reason\n' })
+test('[fail-closed] the launcher answers a bundle deny (exit 3) itself and passes only an allow', () => {
+  const denied = '#!/bin/sh\necho "rm -rf / запрещён"\necho noise >&2\nexit 3\n'
+  expect(launch(fixture(denied, myUid), 'PreToolUse'))
+    .toEqual({ code: 2, signal: null, stdout: '', stderr: `${BLOCK_PREFIX}rm -rf / запрещён\n` })
+  expect(launch(fixture('#!/bin/sh\necho "{}"\necho noise >&2\n', myUid), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: '{}\n', stderr: '' })
+  expect(launch(fixture('#!/bin/sh\nexit 0\n', myUid), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: '', stderr: '' })
+  // Other events are not judged: bun's exit code and streams pass as they are.
   expect(launch(fixture('#!/bin/sh\necho "{}"\n', myUid), 'Stop')).toMatchObject({ code: 0, stdout: '{}\n' })
+  expect(launch(fixture('#!/bin/sh\necho x\nexit 3\n', myUid), 'Stop')).toMatchObject({ code: 3, stdout: 'x\n' })
+})
+
+test('[fail-closed] the launcher starts the bundle in verdict mode for PreToolUse only', () => {
+  const args = '#!/bin/sh\necho "$*"\nexit 3\n'
+  expect(launch(fixture(args, myUid), 'PreToolUse').stderr).toBe(`${BLOCK_PREFIX}--no-env-file --config=./bunfig.toml ./codex-hooks.js PreToolUse launcher-verdict\n`)
+  expect(launch(fixture(args, myUid), 'Stop').stdout).toBe('--no-env-file --config=./bunfig.toml ./codex-hooks.js Stop\n')
 })
 
 test('[fail-closed] a crash of a non-PreToolUse event of the bridge user stays fail-open', () => {
@@ -113,8 +124,25 @@ test('[fail-closed] garbage stdin through the real launcher and bundle blocks Pr
   chmodSync(join(etc, 'hooks', 'bun'), 0o755)
   chmodSync(join(etc, 'hooks', 'run'), 0o755)
   const result = launch(join(etc, 'hooks', 'run'), 'PreToolUse', 'not json at all')
-  expect(result.code === 0 || result.code === 2).toBe(true)
-  expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe('deny')
+  expectBlocked(result)
+  expect(result.stderr).toContain('хук не смог прочитать вызов инструмента')
+}, 30_000)
+
+test('[fail-closed] the real bundle behind the real launcher blocks rm -rf / with exit 2 and lets ls run', async () => {
+  const staging = join(root, 'staging')
+  const etc = join(root, 'etc-e2e')
+  await stageManaged({ codexHome: join(root, '.codex'), configFile: join(root, 'x.json'), bun: process.execPath,
+    main: join(import.meta.dir, '..', '..', '..', 'codex-hooks', 'src', 'main.ts') }, staging, etc)
+  mkdirSync(join(etc, 'hooks'), { recursive: true })
+  for (const name of ['codex-hooks.js', 'bun', 'bunfig.toml', 'run', BRIDGE_UID_FILE]) copyFileSync(join(staging, name), join(etc, 'hooks', name))
+  chmodSync(join(etc, 'hooks', 'bun'), 0o755)
+  chmodSync(join(etc, 'hooks', 'run'), 0o755)
+  const call = (command: string) => JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 's', turn_id: 't', cwd: root,
+    tool_name: 'shell', tool_input: { command }, tool_use_id: 'u' })
+  const deny = launch(join(etc, 'hooks', 'run'), 'PreToolUse', call('rm -rf /'))
+  expectBlocked(deny)
+  expect(deny.stderr).not.toContain('hookSpecificOutput')
+  expect(launch(join(etc, 'hooks', 'run'), 'PreToolUse', call('ls'))).toEqual({ code: 0, signal: null, stdout: '{}\n', stderr: '' })
 }, 30_000)
 
 test('[fail-closed] garbage stdin of another user is a pure no-op in the entry', async () => {
@@ -161,20 +189,134 @@ test('[fail-closed] doctor accepts the managed TOML without onFailure and never 
 const DENY_JSON = '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"x"}}'
 const shQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
 
-test('[fail-closed] a PreToolUse answer that is not hook JSON of an allowed shape blocks', () => {
-  for (const out of ['', 'partial {', DENY_JSON.slice(0, -2), DENY_JSON.replace('"x"', '""'), DENY_JSON.replace('"x"', '" "'), 'null', '{}\n{}', '{} ']) {
-    expectBlocked(launch(fixture(`#!/bin/sh\nprintf '%s' ${shQuote(out)}\nexit 0\n`, myUid), 'PreToolUse'))
-  }
-  for (const out of ['{}', DENY_JSON, '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"ветка main"}}']) {
-    expect(launch(fixture(`#!/bin/sh\necho ${shQuote(out)}\n`, myUid), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${out}\n`, stderr: '' })
+const CONTEXT_JSON = '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"ветка main\\u000aне для правок"}}'
+// A fake bun that prints `out` (printf %b: \\NNN is an octal byte) and exits with `code`.
+const answers = (out: string, code = 0, raw = false) =>
+  fixture(`#!/bin/sh\nprintf '%b' ${shQuote(raw ? out : out.replace(/\\/g, '\\\\'))}\nexit ${code}\n`, myUid)
+
+test('[fail-closed] no JSON that is or could be a deny passes at exit 0: the launcher blocks it', () => {
+  const nbsp = DENY_JSON.replace('"x"', '"\u00a0"')
+  for (const out of [DENY_JSON, `${DENY_JSON}\n`, nbsp, DENY_JSON.replace('"x"', '"\\n"'), DENY_JSON.replace('"x"', '""'), DENY_JSON.slice(0, -2),
+    `{}${DENY_JSON}`, `{}\n${DENY_JSON}\n`, `${DENY_JSON}{}`, '{"decision":"block","reason":"x"}', 'partial {', 'null', '{} ', ' {}', '{}\n\n', '{}\n{}',
+    // The context shape with a quote, a non-\u escape or a second line in its text is not the known allow shape.
+    CONTEXT_JSON.replace('main', 'main","permissionDecision":"deny","permissionDecisionReason":"x'), CONTEXT_JSON.replace('main', 'ma\\"in'),
+    CONTEXT_JSON.replace('main', 'ma\\\\in'), CONTEXT_JSON.replace('правок', 'правок\\'), `${CONTEXT_JSON}\n${CONTEXT_JSON}`, CONTEXT_JSON.replace('main', 'ma\nin')]) {
+    const result = launch(answers(out), 'PreToolUse')
+    expect({ out, code: result.code, stdout: result.stdout }).toEqual({ out, code: 2, stdout: '' })
+    expectBlocked(result)
+    expect(result.stderr).not.toContain('permissionDecision')
   }
 })
 
-test('[fail-closed] an exit 2 with a blank stderr still carries a reason, and its stdout is dropped', () => {
-  expectBlocked(launch(fixture('#!/bin/sh\necho "{}"\necho "  " >&2\nexit 2\n', myUid), 'PreToolUse'))
-  expectBlocked(launch(fixture('#!/bin/sh\nexit 2\n', myUid), 'PreToolUse'))
-  expect(launch(fixture(`#!/bin/sh\necho ${shQuote(DENY_JSON)}\necho reason >&2\nexit 2\n`, myUid), 'PreToolUse'))
-    .toEqual({ code: 2, signal: null, stdout: '', stderr: 'reason\n' })
+test('[fail-closed] the launcher passes the context line only in its known allow shape', () => {
+  expect(launch(answers(`${CONTEXT_JSON}\n`), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${CONTEXT_JSON}\n`, stderr: '' })
+  expect(JSON.parse(CONTEXT_JSON).hookSpecificOutput.additionalContext).toBe('ветка main\nне для правок')
+})
+
+test('[fail-closed] a deny whose reason has no visible character still blocks, with a fallback reason', () => {
+  for (const reason of ['', '\n', '\n\n\n', ' \t ', '\u00a0', '\u00a0\u00a0\n', '\u2003\u3000\u2028\ufeff', '\\001\\033']) {
+    const result = launch(answers(reason, 3, true), 'PreToolUse')
+    expect({ reason, ...result }).toEqual({ reason, code: 2, signal: null, stdout: '', stderr: `${BLOCK_PREFIX}причина не указана\n` })
+  }
+})
+
+test('[fail-closed] control characters are stripped from the reason and it stays one line', () => {
+  // A reason of Cyrillic letters alone is visible (no ASCII in it).
+  expect(launch(answers('запрещено\n', 3, true), 'PreToolUse').stderr).toBe(`${BLOCK_PREFIX}запрещено\n`)
+  expect(launch(answers('первая\\033[31m строка\n\nвторая\\001\n', 3, true), 'PreToolUse').stderr).toBe(`${BLOCK_PREFIX}первая[31m строка  вторая\n`)
+})
+
+test('[fail-closed] every exit code but 0 and 3 blocks with the cause, whatever the bundle printed', () => {
+  for (const code of [1, 2, 4, 10, 124, 137, 255]) {
+    const result = launch(fixture(`#!/bin/sh\necho "{}"\necho reason >&2\nexit ${code}\n`, myUid), 'PreToolUse')
+    expect({ code, exit: result.code, stdout: result.stdout }).toEqual({ code, exit: 2, stdout: '' })
+    expectBlocked(result)
+    expect(result.stderr).not.toContain('reason')
+  }
+  expect(launch(fixture('#!/bin/sh\nexit 2\n', myUid), 'PreToolUse').stderr).toContain('код выхода 2')
+})
+
+test('[fail-closed] an oversized answer or reason is never read whole: the launcher stays bounded', () => {
+  const flood = (code: number) => `#!/bin/sh\nhead -c 20000000 /dev/zero | tr '\\0' x\nhead -c 20000000 /dev/zero | tr '\\0' y >&2\nexit ${code}\n`
+  for (const code of [0, 2, 3]) {
+    const result = launch(fixture(flood(code), myUid), 'PreToolUse')
+    expectBlocked(result)
+    expect(result.stderr.length).toBeLessThan(10_000)
+  }
+}, 30_000)
+
+test('[fail-closed] everything after the uid lookup runs under one watchdog inside the Codex timeout', () => {
+  const script = launcherScript(managedDir)
+  // The judge (bun, the capped read of its answer, the verdict) is this launcher run again under timeout.
+  expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' PreToolUse judge`)
+  expect(script.indexOf(`'${managedDir}/run' PreToolUse judge`)).toBeLessThan(script.indexOf('mktemp'))
+  // The bundle's output is never read through an unbounded command substitution.
+  expect(script).not.toMatch(/\$\(hook\b|\$\(cat "\$(?:out|errors)"/)
+  expect(LAUNCHER_BUDGET_S).toBe(29)
+})
+
+test('[fail-closed] a judge that outlives its watchdog blocks', () => {
+  // bun ignores TERM and its own timeout is longer than the judge's: only the outer watchdog ends the run.
+  const launcher = fixture('#!/bin/sh\ntrap "" TERM\nsleep 6\necho "{}"\n', myUid, { timeoutS: 30, judgeTimeoutS: 1 })
+  const started = Date.now()
+  const result = launch(launcher, 'PreToolUse')
+  expectBlocked(result)
+  expect(result.stderr).toContain('не ответил')
+  expect(Date.now() - started).toBeLessThan(5_000)
+}, 30_000)
+
+test('[fail-closed] the bundle in verdict mode answers a deny with exit 3 and the bare reason', () => {
+  const deny = (reason: string) => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } })
+  expect(launcherVerdict({ stdout: deny('Заблокировано: rm -rf /'), code: 0 })).toEqual({ stdout: 'Заблокировано: rm -rf /', code: 3 })
+  // The crash/deadline form (deny JSON, exit 2) and a deny that also carries context are denies too.
+  expect(launcherVerdict({ stdout: deny('сбой'), code: 2, stderr: 'сбой' })).toEqual({ stdout: 'сбой', code: 3 })
+  expect(launcherVerdict({ stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'x', additionalContext: 'c' } }), code: 0 }))
+    .toEqual({ stdout: 'x', code: 3 })
+  expect(launcherVerdict({ stdout: deny(''), code: 0 }).code).toBe(3)
+  expect(launcherVerdict({ stdout: '{}', code: 0 })).toEqual({ stdout: '{}', code: 0 })
+  expect(launcherVerdict({ stdout: '', code: 0 })).toEqual({ stdout: '', code: 0 })
+  // Anything the bundle does not know as an allow is a deny: it never guesses.
+  for (const stdout of ['not json', 'null', '[]', '{"decision":"block","reason":"x"}', '{"hookSpecificOutput":{"permissionDecision":"allow"}}',
+    '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":7}}', '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"c"},"continue":false}']) {
+    expect({ stdout, code: launcherVerdict({ stdout, code: 0 }).code }).toEqual({ stdout, code: 3 })
+  }
+  expect(launcherVerdict({ stdout: '{}', code: 1 }).code).toBe(3)
+})
+
+test('[fail-closed] the bundle in verdict mode renders context as the one line the launcher can check', () => {
+  const context = 'ветка "main"\nпуть C:\\x\t\u007f конец\\'
+  const line = launcherVerdict({ stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } }), code: 0 })
+  expect(line.code).toBe(0)
+  expect(JSON.parse(line.stdout)).toEqual({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } })
+  const text = line.stdout.slice('{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"'.length, -'"}}'.length)
+  expect(text).not.toMatch(/["\n]|\\(?!u[0-9a-f]{4})/)
+  expect(launch(answers(`${line.stdout}\n`), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${line.stdout}\n`, stderr: '' })
+})
+
+test('[fail-closed] requirements.toml counts only when it is exactly the generated file', () => {
+  const etc = join(root, 'etc-codex')
+  for (const name of ['codex-hooks.js', 'bun', 'bunfig.toml']) writeFileSync(join(managedDir, name), '')
+  writeFileSync(join(managedDir, 'run'), launcherScript(managedDir))
+  writeFileSync(join(managedDir, BRIDGE_UID_FILE), `${myUid}\n`)
+  chmodSync(join(managedDir, BRIDGE_UID_FILE), 0o644)
+  const active = (toml: string) => {
+    writeFileSync(join(etc, 'requirements.toml'), toml)
+    return guardsActive(etc, () => true, () => ({ ok: true, why: 'ok' }), uid => uid === myUid)
+  }
+  const good = managedToml(managedDir)
+  expect(active(good)).toEqual({ active: true, why: 'ok' })
+  const block = `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "'${managedDir}/run' PreToolUse"\ntimeout = 30\n`
+  expect(good).toContain(block)
+  // The real PreToolUse handler has timeout = 1; the expected block survives only as string data.
+  const hidden = `${good.replace(block, block.replace('timeout = 30', 'timeout = 1'))}\n[notes]\nold = '''\n${block}'''\n`
+  expect(hidden).toContain(block)
+  const fooled = active(hidden)
+  expect(fooled.active).toBe(false)
+  expect(fooled.why).toContain('requirements.toml')
+  for (const toml of [good.replace(block, `${block}timeout = 1\n`), good.replace(block, block.replace('timeout = 30', 'timeout = 30_0')),
+    `${good}${block}`, `${good}\n[[hooks.PreToolUse]]\n${block.replace('timeout = 30', 'timeout = 1')}`, good.replace('timeout = 30', 'timeout = 3'), `${good}# x\n`]) {
+    expect({ toml, active: active(toml).active }).toEqual({ toml, active: false })
+  }
 })
 
 test('[fail-closed] a bun killed by SIGKILL is reported as killed or timed out', () => {
@@ -185,7 +327,7 @@ test('[fail-closed] the launcher bounds its uid lookup and stays inside the Code
   const script = launcherScript(managedDir)
   expect(script).toMatch(/"\$T" -k 1 2 \/bin\/sh -c '[^']*find[^']*cat[^']*id -ru/)
   expect(script).toContain('[ -x /usr/bin/timeout ] && T=/usr/bin/timeout')
-  // lookup (2 s + 1 s kill) plus bun (deadline + kill) stays below the 30 s Codex timeout.
+  // lookup (2 s + 1 s kill) plus the judge (25 s + 1 s kill, bun's 22 s + 2 s inside it) stays below the 30 s Codex timeout.
   expect(LAUNCHER_BUDGET_S).toBeLessThan(30)
 })
 

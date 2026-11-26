@@ -140,13 +140,19 @@ test('[R17] the same managed launcher protects each invoker’s Codex home', asy
   const decision = (env: Record<string, string>, target: string) => {
     const result = Bun.spawnSync([join(etc, 'hooks', 'run'), 'PreToolUse'], {
       cwd: root,
-      env,
+      env, stdout: 'pipe', stderr: 'pipe',
       stdin: Buffer.from(JSON.stringify({
         hook_event_name: 'PreToolUse', cwd: root, tool_name: 'shell', tool_input: { command: `echo x > "${target}"` },
       })),
     })
-    expect(result.exitCode).toBe(0)
-    return JSON.parse(result.stdout.toString()).hookSpecificOutput?.permissionDecision
+    // The launcher answers a deny itself: exit 2, the reason on stderr, nothing on stdout.
+    if (result.exitCode === 2) {
+      expect(result.stdout.toString()).toBe('')
+      expect(result.stderr.toString()).toStartWith('Заблокировано защитой Тиранды: ')
+      return 'deny'
+    }
+    expect({ code: result.exitCode, stdout: result.stdout.toString() }).toEqual({ code: 0, stdout: '{}\n' })
+    return undefined
   }
   expect(decision({ HOME: workerHome, CODEX_HOME: workerCodexHome }, join(workerCodexHome, 'AGENTS.md'))).toBe('deny')
   expect(decision({ HOME: workerHome, CODEX_HOME: workerCodexHome }, join(installerCodexHome, 'AGENTS.md'))).toBeUndefined()
@@ -286,9 +292,10 @@ test('[R17] a rerun restages a requirements.toml that still carries onFailure', 
     etc, inspectGuards: dir => guardsActive(dir, () => true, () => ({ ok: true, why: 'ok' }), me), trustedOwner: me, report: message => messages.push(message),
   })
   expect((await rerun()).active).toBe(false)
+  // A requirements.toml that is not exactly the generated one is no active guard: the whole pack is staged again.
   const staged = join(staging, 'requirements.toml')
   expect(messages.find(message => message.startsWith('sudo install ')))
-    .toBe(`sudo install -D -o root -g root -m 0644 '${staged}' '${toml}'`)
+    .toStartWith(`sudo install -D -o root -g root -m 0644 '${staged}' '${toml}' && `)
   expect(readFileSync(staged, 'utf8')).toBe(managedToml(join(etc, 'hooks')))
   copyFileSync(staged, toml)
   messages.length = 0
@@ -340,6 +347,8 @@ describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => 
     ['a non-zero exit', '#!/bin/sh\nexit 1\n'],
     ['malformed output', '#!/bin/sh\necho not-json\n'],
     ['a hook that allows everything', '#!/bin/sh\necho {}\n'],
+    ['a deny as JSON at exit 0 (the launcher must answer exit 2 itself)', `#!/bin/sh\nif grep -q "rm -rf"; then echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"x"}}'; else echo {}; fi\n`],
+    ['an exit 2 without the launcher prefix', '#!/bin/sh\ngrep -q "rm -rf" && { echo no >&2; exit 2; }\necho {}\n'],
     ['a timeout', '#!/bin/sh\nsleep 5\n'],
   ]
   for (const [what, script] of broken) {
@@ -364,7 +373,8 @@ describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => 
     await stageManaged(paths(), staging, etc)
     installStaged(staging, etc)
     const launcher = join(etc, 'hooks', 'run')
-    writeFileSync(launcher, `#!/bin/sh\nexec '${process.execPath}' '${etc}/hooks/codex-hooks.js' "$1"\n`)
+    // It keeps the verdict contract (exit 3 becomes exit 2 with the prefix) but not the fixed cwd and clean env.
+    writeFileSync(launcher, `#!/bin/sh\nreason=$('${process.execPath}' '${etc}/hooks/codex-hooks.js' "$1" launcher-verdict)\n[ $? -eq 0 ] && exit 0\necho "Заблокировано защитой Тиранды: $reason" >&2\nexit 2\n`)
     chmodSync(launcher, 0o755)
     const probe = selfTest(etc)
     expect(probe.ok).toBe(false)

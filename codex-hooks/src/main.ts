@@ -3,8 +3,11 @@
 // Reads the hook input JSON on stdin and prints the output JSON on stdout. Fails closed: any crash
 // or deadline overrun of a PreToolUse run prints a deny, the reason on stderr and exits 2; every
 // other event fails open (exit 0).
+// The managed launcher runs `<bundle> PreToolUse launcher-verdict` instead: a deny is then exit 3
+// with the bare reason on stdout and no JSON (the contract in scope.ts); the launcher answers Codex.
 // The process runner lives only here, so the tests (which drive entry.ts) never spawn programs.
-import { runMain } from './entry.js'
+import { launcherVerdict, runMain } from './entry.js'
+import { VERDICT_ARG } from './scope.js'
 import type { Runner } from './types.js'
 
 const run: Runner = (argv, options) => {
@@ -38,7 +41,8 @@ if (event === 'check') {
 const readStdin = () => Bun.stdin.text().catch((error: unknown) => {
   throw new Error(`хук не смог прочитать вызов инструмента: ${error instanceof Error ? error.message : String(error)}`)
 })
-const result = await runMain(event, readStdin, process.env, run)
+const answer = await runMain(event, readStdin, process.env, run)
+const result = event === 'PreToolUse' && process.argv[3] === VERDICT_ARG ? launcherVerdict(answer) : answer
 // An empty answer (another user's event) prints nothing at all. A PreToolUse process exits as
 // soon as the answer is written: work still pending after its deadline must not hold it until
 // Codex kills it. Other events have no deadline and end on their own once their work is done.
