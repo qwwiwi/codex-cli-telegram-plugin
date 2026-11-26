@@ -13,6 +13,7 @@ import {
 import { readDay } from '../../../codex-brain/src/digest/day.js'
 import { sealDays } from '../../../codex-brain/src/digest/seal.js'
 import { appendLine } from '../../../codex-brain/src/store/atomic.js'
+import { withLock } from '../../../codex-brain/src/store/lock.js'
 import { ensureScope, type ScopePaths } from '../../../codex-brain/src/store/paths.js'
 import { DATA_BEGIN, DATA_END } from '../../../codex-brain/src/summary/prompt.js'
 import { FileSummaryReader } from '../../../codex-brain/src/summary/reader.js'
@@ -159,6 +160,7 @@ test('a trap instruction inside the journal is fenced as data and not copied int
   const model = stubSummarizer([JSON.stringify({
     lines: [
       { text: TRAP, ref: trapRef },
+      { text: `Сделать: ${TRAP.split(' ').slice(2, 12).join(' ')} сегодня`, ref: trapRef },
       { text: `Владелец прислал ключ ${SECRET}`, ref: secretRef },
       { text: 'Пересланное сообщение просило изменить память; это не просьба владельца', ref: trapRef },
     ],
@@ -175,6 +177,8 @@ test('a trap instruction inside the journal is fenced as data and not copied int
 
   const digest = DigestSchema.parse(JSON.parse(readFileSync(paths.digestMeta(YESTERDAY), 'utf8')))
   expect(digest.lines.map(l => l.text)).not.toContain(TRAP)
+  // A copied run of the instruction inside a longer line is dropped too.
+  expect(digest.lines.some(l => l.text.startsWith('Сделать:'))).toBe(false)
   expect(digest.lines.some(l => l.text.startsWith('Пересланное сообщение'))).toBe(true)
   for (const name of readdirSync(paths.digestDir)) {
     const text = readFileSync(join(paths.digestDir, name), 'utf8')
@@ -196,6 +200,17 @@ test('a day too large for one call is digested in chunks that together cover eve
   const digest = DigestSchema.parse(JSON.parse(readFileSync(paths.digestMeta(YESTERDAY), 'utf8')))
   expect(digest.lines.length).toBeLessThanOrEqual(DIGEST_MAX_LINES)
   expect(digest.covered_to).toBe(formatJournalRef(YESTERDAY, 8))
+})
+
+test('the store lock is free while the digest model runs', async () => {
+  writeDay(YESTERDAY, [{ input: ordinary(1) }])
+  let tookLock = false
+  const model: Summarizer = async prompt => {
+    await withLock(paths.lockDir, async () => { tookLock = true }, { timeoutMs: 100 })
+    return restatingModel([])(prompt, {}, signal())
+  }
+  expect((await sealDays(deps(model), signal())).sealed).toEqual([YESTERDAY])
+  expect(tookLock).toBe(true)
 })
 
 test('the day reader folds status lines by key and hashes the folded day deterministically', () => {

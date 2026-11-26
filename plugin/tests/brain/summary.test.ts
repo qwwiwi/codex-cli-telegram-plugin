@@ -12,6 +12,7 @@ import {
   parseSummaryLine, type Summarizer, SummarizerStateSchema, type SummaryLine,
 } from '../../../codex-brain/src/contract.js'
 import { appendLine } from '../../../codex-brain/src/store/atomic.js'
+import { withLock } from '../../../codex-brain/src/store/lock.js'
 import { ensureScope, homePaths, type ScopePaths } from '../../../codex-brain/src/store/paths.js'
 import { createBrainJobs } from '../../../codex-brain/src/summary/jobs.js'
 import { DATA_BEGIN, DATA_END } from '../../../codex-brain/src/summary/prompt.js'
@@ -232,6 +233,30 @@ test('lines with a foreign ref, a blank text or more than one line are dropped; 
   expect(lines.map(line => line.ref)).toEqual([a])
   for (const file of [paths.recentSummary, paths.evicted]) expect(readFileSync(file, 'utf8')).not.toContain(SECRET)
   expect(statSync(paths.recentSummary).mode & 0o777).toBe(0o600)
+})
+
+test('the store lock is free while the summary model runs', async () => {
+  const ref = await exchange('chat:1', ordinary(1))
+  evict(ref)
+  let tookLock = false
+  const model: Summarizer = async () => {
+    await withLock(paths.lockDir, async () => { tookLock = true }, { timeoutMs: 100 })
+    return JSON.stringify({ lines: [{ kind: 'fact', text: 'Разговор о погоде', ref }] })
+  }
+  expect(await runRollingSummary(deps(model), signal(), true)).toMatchObject({ summarized: 1 })
+  expect(tookLock).toBe(true)
+})
+
+test('a copied run of eight words inside a longer line is a fragment too', async () => {
+  const ref = await exchange('chat:1', ordinary(1))
+  evict(ref)
+  const copied = ordinary(1).split(' ').slice(1, 10).join(' ')
+  const model = stubSummarizer([JSON.stringify({ lines: [
+    { kind: 'fact', text: `Владелец спросил: ${copied}`, ref },
+    { kind: 'fact', text: 'Владелец спросил про погоду на выходные', ref },
+  ] })])
+  await runRollingSummary(deps(model), signal(), true)
+  expect(summaryLines().map(line => line.text)).toEqual(['Владелец спросил про погоду на выходные'])
 })
 
 test('the summary reader returns what the job published, oldest first', async () => {

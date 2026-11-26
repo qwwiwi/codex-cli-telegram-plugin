@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import {
   type Day, DigestSchema, formatJournalRef, type JournalLine, JournalLineSchema, type Summarizer,
 } from '../../../codex-brain/src/contract.js'
-import { readArchive } from '../../../codex-brain/src/digest/archive.js'
+import { archiveMonth, readArchive } from '../../../codex-brain/src/digest/archive.js'
 import { readDay } from '../../../codex-brain/src/digest/day.js'
 import { sealDays } from '../../../codex-brain/src/digest/seal.js'
 import { packTar, unpackTar } from '../../../codex-brain/src/digest/tar.js'
@@ -173,6 +173,29 @@ test('a month archive whose checksum does not match is reported and left alone, 
   expect(readFileSync(paths.archive(MONTH), 'utf8')).toBe('corrupted')
   expect(report.errors.join(' ')).toContain(MONTH)
   expect(existsSync(paths.journal(OLD_B))).toBe(true)
+})
+
+test('two overlapping archive runs of one month never lose a day', async () => {
+  writeDay(OLD_A, 1)
+  writeDay(OLD_B, 1)
+  const bytesA = readFileSync(paths.journal(OLD_A))
+  const bytesB = readFileSync(paths.journal(OLD_B))
+  // Run B started from the empty archive; run A archives OLD_A and removes its plain file meanwhile.
+  const outer = archiveMonth(paths, MONTH, [OLD_B], {
+    lockTimeoutMs: 1000,
+    hooks: { beforeVerify: async () => { await archiveMonth(paths, MONTH, [OLD_A], { lockTimeoutMs: 1000 }) } },
+  })
+  await expect(outer).rejects.toThrow(MONTH)
+  const names = readArchive(paths, MONTH).map(e => e.name)
+  expect(names).toContain(`${OLD_A}.jsonl`)
+  // OLD_B was not archived by the failed run, so its plain file stays; nothing is lost.
+  expect(existsSync(paths.journal(OLD_B))).toBe(true)
+  expect(readFileSync(paths.journal(OLD_B))).toEqual(bytesB)
+  expect(sha(readArchive(paths, MONTH).find(e => e.name === `${OLD_A}.jsonl`)?.data ?? '')).toBe(sha(bytesA))
+  // The next run adds it.
+  await archiveMonth(paths, MONTH, [OLD_B], { lockTimeoutMs: 1000 })
+  expect(readArchive(paths, MONTH).map(e => e.name)).toEqual([`${OLD_A}.jsonl`, `${OLD_B}.jsonl`])
+  expect(existsSync(paths.journal(OLD_B))).toBe(false)
 })
 
 test('tar round trip keeps names and bytes', () => {

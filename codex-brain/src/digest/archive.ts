@@ -9,7 +9,7 @@
 // crash leaves either a matching checksum or none (a missing checksum is accepted when the gzip
 // and tar structure read back cleanly, since gzip carries its own CRC).
 
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { gunzipSync, gzipSync } from 'node:zlib'
 
@@ -30,7 +30,7 @@ export class ArchiveError extends Error {
 
 export interface ArchiveHooks {
   /** Test seam: runs after the new archive is written and before it is read back. */
-  beforeVerify?: (path: string) => void
+  beforeVerify?: (path: string) => void | Promise<void>
 }
 
 export const sha256 = (bytes: Uint8Array | string): string => createHash('sha256').update(bytes).digest('hex')
@@ -64,14 +64,25 @@ function decode(month: Month, bytes: Uint8Array): ArchiveEntry[] {
  * `ArchiveError` when the checksum file does not match or the archive cannot be decoded.
  */
 export function readArchive(paths: ScopePaths, month: Month): ArchiveEntry[] {
+  return loadArchive(paths, month).entries
+}
+
+/** Hash of the archive bytes on disk, or null when there is no archive. */
+function archiveHash(paths: ScopePaths, month: Month): string | null {
   const path = paths.archive(month)
-  if (!existsSync(path)) return []
+  return existsSync(path) ? sha256(readFileSync(path)) : null
+}
+
+function loadArchive(paths: ScopePaths, month: Month): { entries: ArchiveEntry[]; hash: string | null } {
+  const path = paths.archive(month)
+  if (!existsSync(path)) return { entries: [], hash: null }
   const bytes = readFileSync(path)
+  const hash = sha256(bytes)
   const checksumPath = paths.archiveChecksum(month)
-  if (existsSync(checksumPath) && readFileSync(checksumPath, 'utf8') !== checksumLine(month, sha256(bytes))) {
+  if (existsSync(checksumPath) && readFileSync(checksumPath, 'utf8') !== checksumLine(month, hash)) {
     throw new ArchiveError(month, 'checksum does not match; left untouched for a manual check')
   }
-  return decode(month, bytes)
+  return { entries: decode(month, bytes), hash }
 }
 
 /** Archive entries of one day, ordered by revision. */
@@ -86,9 +97,14 @@ export function dayEntries(entries: readonly ArchiveEntry[], day: Day): ArchiveE
 /**
  * Moves the plain journal files of `days` (all in `month`) into the month archive. Throws
  * `ArchiveError` and keeps every plain file when anything fails before the read-back passed.
+ *
+ * The new archive is built and verified outside the store lock; the swap and the plain-file
+ * removal run under it, and only if the archive is still the one this run started from. Another
+ * run (bridge timer and `brain digest` at once) that replaced it meanwhile makes this run fail
+ * with every plain file kept, instead of renaming an archive that lacks the other run's days.
  */
 export async function archiveMonth(paths: ScopePaths, month: Month, days: readonly Day[], options: { hooks?: ArchiveHooks; lockTimeoutMs: number }): Promise<void> {
-  const existing = readArchive(paths, month)
+  const { entries: existing, hash: startHash } = loadArchive(paths, month)
   const entries: ArchiveEntry[] = [...existing]
   const toRemove: { day: Day; hash: string }[] = []
   for (const day of days) {
@@ -107,30 +123,33 @@ export async function archiveMonth(paths: ScopePaths, month: Month, days: readon
   if (toRemove.length === 0) return
 
   const target = paths.archive(month)
-  if (entries.length > existing.length) {
-    const staging = `${target}.new`
-    writeFileAtomic(staging, gzipSync(packTar(entries)))
-    try {
-      options.hooks?.beforeVerify?.(staging)
-      const written = readFileSync(staging)
+  const staging = entries.length > existing.length ? `${target}.new-${process.pid}-${randomBytes(6).toString('hex')}` : null
+  try {
+    let written: Uint8Array | null = null
+    if (staging !== null) {
+      writeFileAtomic(staging, gzipSync(packTar(entries)))
+      await options.hooks?.beforeVerify?.(staging)
+      written = readFileSync(staging)
       const back = decode(month, written)
       const same = back.length === entries.length && back.every((entry, i) => entry.name === entries[i]?.name && sha256(entry.data) === sha256(entries[i]?.data ?? new Uint8Array()))
       if (!same) throw new ArchiveError(month, 'read-back does not match the journal files')
-      rmSync(paths.archiveChecksum(month), { force: true })
-      renameSync(staging, target)
-      writeFileAtomic(paths.archiveChecksum(month), checksumLine(month, sha256(written)))
-    } catch (error) {
-      rmSync(staging, { force: true })
-      if (error instanceof ArchiveError) throw error
-      throw new ArchiveError(month, error instanceof Error ? error.message : String(error))
     }
+    await withLock(paths.lockDir, async () => {
+      if (archiveHash(paths, month) !== startHash) throw new ArchiveError(month, 'changed by another run meanwhile; plain files kept, retried next run')
+      if (staging !== null && written !== null) {
+        rmSync(paths.archiveChecksum(month), { force: true })
+        renameSync(staging, target)
+        writeFileAtomic(paths.archiveChecksum(month), checksumLine(month, sha256(written)))
+      }
+      // Remove a plain file only if it still holds the archived bytes: a late append keeps it.
+      for (const { day, hash } of toRemove) {
+        const plain = paths.journal(day)
+        if (existsSync(plain) && sha256(readFileSync(plain)) === hash) rmSync(plain)
+      }
+    }, { timeoutMs: options.lockTimeoutMs })
+  } catch (error) {
+    if (staging !== null) rmSync(staging, { force: true })
+    if (error instanceof ArchiveError) throw error
+    throw new ArchiveError(month, error instanceof Error ? error.message : String(error))
   }
-
-  // Remove a plain file only if it still holds the archived bytes: a late append keeps it.
-  await withLock(paths.lockDir, async () => {
-    for (const { day, hash } of toRemove) {
-      const plain = paths.journal(day)
-      if (existsSync(plain) && sha256(readFileSync(plain)) === hash) rmSync(plain)
-    }
-  }, { timeoutMs: options.lockTimeoutMs })
 }

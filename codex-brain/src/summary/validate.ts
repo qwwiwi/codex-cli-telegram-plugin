@@ -31,13 +31,19 @@ export function cleanLineText(raw: unknown): string | null {
 const normalize = (text: string): string => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
 
 /**
- * True when `text` is a run of at least `VERBATIM_MIN_WORDS` words copied from one of `sources`:
- * a cut fragment of a message (A2) or a repeated instruction from the journal (spec §9).
+ * True when `text` contains a run of at least `VERBATIM_MIN_WORDS` consecutive words copied from
+ * one of `sources`, also inside a longer line: a cut fragment of a message (A2) or a repeated
+ * instruction from the journal (spec §9).
  */
 export function isVerbatimFragment(text: string, sources: readonly string[]): boolean {
-  const needle = normalize(text)
-  if (needle.split(' ').length < VERBATIM_MIN_WORDS) return false
-  return sources.some(source => ` ${normalize(source)} `.includes(` ${needle} `))
+  const words = normalize(text).split(' ')
+  if (words.length < VERBATIM_MIN_WORDS) return false
+  const haystacks = sources.map(source => ` ${normalize(source)} `)
+  for (let i = 0; i + VERBATIM_MIN_WORDS <= words.length; i++) {
+    const run = ` ${words.slice(i, i + VERBATIM_MIN_WORDS).join(' ')} `
+    if (haystacks.some(haystack => haystack.includes(run))) return true
+  }
+  return false
 }
 
 /** The ref when it is well-formed and one of `allowed`; else null. */
