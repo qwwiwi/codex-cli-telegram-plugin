@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, relative } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
 import { Bot } from 'grammy'
 import type { Message } from 'grammy/types'
 import {
@@ -124,6 +124,8 @@ import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from '
 import { QueueNotices } from './queue-notice.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
+import { multiuserProblems, publicProfileProblem, runPublicCanary } from './multiuser-readiness.js'
+import { PublicLane } from './public-lane.js'
 import { CodexSession, readSavedMainThread } from './session.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
@@ -200,6 +202,15 @@ async function main(): Promise<void> {
   if (!stateRelativeToWorkspace || (!isAbsolute(stateRelativeToWorkspace)
       && stateRelativeToWorkspace.split(/[\\/]/)[0] !== '..')) {
     throw new Error('Telegram state must be outside the Codex workspace')
+  }
+  // KROT_MULTIUSER=1 starts only when the public profile can be applied (fail closed).
+  let publicRoot: string | undefined
+  if (accessEnv.enabled) {
+    const problems = multiuserProblems({ env: process.env, workspace, stateRoot })
+    if (problems.length) throw new Error('Multi-user mode cannot start: ' + problems.join('; '))
+    const root = resolvePath(process.env.KROT_PUBLIC_WORKSPACE_ROOT!.trim())
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+    publicRoot = realpathSync(root)
   }
   if (!tokenLock.acquire(paths)) throw new Error('A bot already owns this state directory')
 
@@ -923,6 +934,13 @@ async function main(): Promise<void> {
       await brain.start()
       syncBrainQuestions()
     }
+    // Live half of the startup check: Codex must report the public profile as applied.
+    if (publicRoot) {
+      const probe = join(publicRoot, '_probe')
+      mkdirSync(probe, { recursive: true, mode: 0o700 })
+      const problem = publicProfileProblem(await codex.probePublicProfile(probe), probe)
+      if (problem) throw new Error('Multi-user mode cannot start: ' + problem)
+    }
     workerStatusTimer = setInterval(() => {
       if (!stopping) {
         void work.reconcileChildren(child => codex.threadIsIdle(child))
@@ -1035,7 +1053,7 @@ async function main(): Promise<void> {
       onError: error => warnError(error, 'Could not remove a queue notice'),
     })
     // KROT_MULTIUSER=1: the access list, /users and the /start ID reply. Non-owner
-    // messages still never reach Codex; that gate opens in later slices.
+    // messages reach Codex only through the public lane below.
     const accessStore = accessEnv.enabled ? new AccessStore({
       stateDir: paths.root, ownerId: ownerChat, envMembers: accessEnv.envMembers, warn: message => log.warn(message),
     }) : undefined
@@ -1070,6 +1088,13 @@ async function main(): Promise<void> {
       groupSweepTimer = setInterval(sweepGroups, 3_600_000)
       groupSweepTimer.unref()
     }
+    // KROT_MULTIUSER=1: member and guest messages run here, apart from the owner's inbox,
+    // on read-only no-shell threads; replies are plain text into the origin chat.
+    const publicLane = publicRoot ? new PublicLane({
+      root: publicRoot, stateDir: paths.root, maxParallel: parallel.maxParallel, runner: codex, secrets,
+      warn: message => log.warn(message),
+      async send(chat, text, opts) { await telegram.sendMessage(chat, text, opts) },
+    }) : undefined
     let learningRetryAfter = 0
     function runLearning(force = false): void {
       if (brain.enabled || !learning || stopping || !force && Date.now() < learningRetryAfter) return
@@ -1824,7 +1849,21 @@ async function main(): Promise<void> {
 
     const usage = usageCommand(days => collectUsage(bridgeRepo, paths.root, days), send)
     const doctor = new DoctorCommand({
-      collect: () => collectBridgeDoctorReport(sandbox.fallback, codex.currentThread),
+      collect: async () => {
+        const report = await collectBridgeDoctorReport(sandbox.fallback, codex.currentThread)
+        // KROT_MULTIUSER=1: a live public-profile turn asked to run `id` must come back NO_SHELL.
+        if (publicRoot) {
+          const canaryDir = join(publicRoot, '_canary')
+          mkdirSync(canaryDir, { recursive: true, mode: 0o700 })
+          const canary = await runPublicCanary(codex, canaryDir, 120_000)
+          if (canary.ok) report.passes = [...report.passes ?? [], canary.line]
+          else {
+            report.problems.push({ text: canary.line,
+              fix: 'Выключите KROT_MULTIUSER, пока причина не найдена: гостевые потоки должны быть без команд.' })
+          }
+        }
+        return report
+      },
       send, repo: bridgeRepo, selfRestart: selfRestartEnabled, secrets,
     })
 
@@ -2534,10 +2573,26 @@ async function main(): Promise<void> {
           return
         }
         if (decision.kind === 'placeholder') {
-          // Until isolated sessions exist (S3), a non-owner thread never reaches Codex.
-          const placeholder = placeholderReply(decision)
-          await telegram.sendMessage(placeholder.chatId, placeholder.text, placeholder.opts)
-            .catch(() => log.warn('Could not send the non-owner placeholder'))
+          // A member or guest thread: the public lane, never the owner's inbox.
+          const { opts } = placeholderReply(decision)
+          const text = (message.text ?? message.caption)?.trim()
+          if (!publicLane || !text) {
+            await telegram.sendMessage(String(decision.chatId), 'Пока я понимаю только текстовые сообщения.', opts)
+              .catch(() => log.warn('Could not answer a non-owner message'))
+            return
+          }
+          const outcome = publicLane.receive({
+            chatKey: decision.chatKey, chatId: decision.chatId, chatType: ctx.chat.type,
+            ...('title' in ctx.chat && ctx.chat.title ? { chatTitle: ctx.chat.title } : {}),
+            replyTo: decision.replyTo, ...(decision.threadId !== undefined ? { threadId: decision.threadId } : {}),
+            role: decision.role, userId: String(ctx.from.id),
+            senderName: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' '),
+            text,
+          })
+          if (outcome === 'full') {
+            await telegram.sendMessage(String(decision.chatId), 'Очередь этого чата заполнена, напиши позже.', opts)
+              .catch(() => log.warn('Could not answer a non-owner message'))
+          } else if (outcome !== 'accepted') log.warn('A non-owner message was not queued', { outcome })
           return
         }
       }
@@ -3197,12 +3252,17 @@ async function main(): Promise<void> {
         }, ownerProvenance)
         if (outcome === 'accepted') startNext()
         return outcome
-      }, approvals && policyToken && /^[a-z0-9_-]{32,128}$/i.test(policyToken) && policyToken !== env.TELEGRAM_WEBHOOK_TOKEN
+      }, (approvals || accessEnv.enabled) && policyToken && /^[a-z0-9_-]{32,128}$/i.test(policyToken) &&
+        policyToken !== env.TELEGRAM_WEBHOOK_TOKEN
         ? {
           token: policyToken,
-          request: request => stopping ? Promise.resolve('decline')
+          // Without approval cards (approval mode never) a confirm-tier call is declined, as before.
+          request: request => stopping || !approvals ? Promise.resolve('decline')
             : session ? session.requestPolicyApproval(request) : approvals.request(request),
-          ...(config.permission_gate.enabled ? { legacy: {
+          // The permission hook's --thread-role check (KROT_MULTIUSER=1 needs it; see multiuser-readiness.ts).
+          threadRole: threadId => session && !stopping ? session.threadRole(threadId) : 'unknown',
+          multiuser: accessEnv.enabled,
+          ...(approvals && config.permission_gate.enabled ? { legacy: {
             timeoutMs: config.permission_gate.timeout_ms,
             request: (request, signal) => stopping ? Promise.resolve('decline') : approvals.request(request, signal),
           } } : {}),
@@ -3298,7 +3358,7 @@ await main().then(() => {
   activeLedger?.recordExit(code)
 }, async (error: unknown) => {
   // Avoid printing validation payloads or dependency errors containing secrets.
-  const safe = error instanceof Error && /^(Run the Codex pilot|The pilot requires|Set absolute|The Codex workspace|Telegram state must|A bot already|This private pilot|A Codex proxy requires|Configured Telegram token)/.test(error.message)
+  const safe = error instanceof Error && /^(Run the Codex pilot|The pilot requires|Set absolute|The Codex workspace|Telegram state must|A bot already|This private pilot|A Codex proxy requires|Configured Telegram token|Multi-user mode cannot start)/.test(error.message)
   console.error(safe ? error.message : 'Krot Codex pilot could not start')
   // A fatal configuration error on the trial boot of an /update is the update's fault: exit 1, so
   // systemd starts again and the boot guard rolls back at once (outcome=crash), instead of exit 78,

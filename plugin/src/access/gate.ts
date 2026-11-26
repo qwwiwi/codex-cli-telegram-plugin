@@ -55,7 +55,7 @@ export type GateDecision =
   | { kind: 'owner' }
   /** The S1 access controller (a stranger's private message, a listed user's /start). */
   | { kind: 'access' }
-  /** A non-owner thread; until isolated sessions exist it gets a placeholder and never reaches Codex. */
+  /** A non-owner thread: the public lane (S3), never the owner's inbox. The kind keeps its S2 name. */
   | { kind: 'placeholder'; role: StoredRole; chatKey: string; chatId: number; replyTo: number; threadId?: number }
   | { kind: 'drop'; reason: GateDropReason }
 
