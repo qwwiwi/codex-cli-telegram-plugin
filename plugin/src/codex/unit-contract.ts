@@ -18,10 +18,13 @@ export function unitDrift(text: string): string[] {
   const all = text.split('\n').map(line => line.trim())
   const lines = new Set(all)
   const missing = UNIT_RESTART_LINES.filter(line => !lines.has(line))
-  return all.some(line => bootGuard.test(line)) ? missing : [...missing, BOOT_GUARD_LINE]
+  return all.some(line => bootGuard.test(line) && !guardInCheckout.test(line)) ? missing : [...missing, BOOT_GUARD_LINE]
 }
 
 // S9: the bash boot guard runs before every start; the "-" keeps a guard error from blocking the start.
-// Its path depends on the checkout, so drift is reported with this placeholder line.
-export const BOOT_GUARD_LINE = 'ExecStartPre=-/bin/bash "<plugin>/scripts/boot-guard.sh"'
-const bootGuard = /^ExecStartPre=-\S*bash\s+"?[^"]*\/scripts\/boot-guard\.sh"?$/
+// It must be the copy in the state directory: a guard inside the checkout can be deleted or broken by
+// the very update it should roll back, so a unit that runs plugin/scripts/boot-guard.sh is drift too.
+// Its path depends on the install, so drift is reported with this placeholder line.
+export const BOOT_GUARD_LINE = 'ExecStartPre=-/bin/bash "<state>/boot-guard.sh"'
+const bootGuard = /^ExecStartPre=-\S*bash\s+"?[^"]*\/boot-guard\.sh"?$/
+const guardInCheckout = /\/scripts\/boot-guard\.sh"?$/

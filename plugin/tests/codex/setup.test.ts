@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import { type ApprovalEnv, resolveApprovalSetup } from '../../src/codex/approval-mode.js'
-import { unitDrift } from '../../src/codex/unit-contract.js'
+import { BOOT_GUARD_LINE, unitDrift } from '../../src/codex/unit-contract.js'
 import { loadConfig } from '../../src/config.js'
 
 const source = resolve(import.meta.dir, '../../..')
@@ -266,7 +266,31 @@ test('[S2] install writes a unit that ends restart loops and a one-message failu
   expect(failed).toContain(join(repo, 'plugin/scripts/notify-failed.sh'))
   expect(failed).not.toContain('bun')
   // S9: the bash boot guard runs before every start and never blocks it.
-  expect(unit.split('\n')).toContain('ExecStartPre=-/bin/bash "' + join(repo, 'plugin/scripts/boot-guard.sh') + '"')
+  // It is the copy in the state directory, outside the checkout an update could change.
+  const guard = join(realpathSync(join(home, '.local/state/krotov-plugin')), 'boot-guard.sh')
+  expect(unit.split('\n')).toContain('ExecStartPre=-/bin/bash "' + guard + '"')
+  expect(readFileSync(guard, 'utf8')).toBe(readFileSync(join(repo, 'plugin/scripts/boot-guard.sh'), 'utf8'))
   // The guard's rollback reinstalls dependencies inside the start; the default 90 s can cut it off.
   expect(unit.split('\n')).toContain('TimeoutStartSec=300')
+})
+
+test('[S2] a rerun migrates a unit an earlier installer generated and leaves a custom unit untouched', () => {
+  const { repo, env, home } = checkout()
+  expect(command(repo, env, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321').code).toBe(0)
+  const unitFile = join(home, '.config/systemd/user/krotov-telegram.service')
+  const current = readFileSync(unitFile, 'utf8')
+  // The v0.3.2 unit before this change ran the guard from inside the checkout.
+  const legacy = current.split('\n').map(line => line.startsWith('ExecStartPre=')
+    ? 'ExecStartPre=-/bin/bash "' + join(repo, 'plugin/scripts/boot-guard.sh') + '"' : line).join('\n')
+  writeFileSync(unitFile, legacy)
+  expect(unitDrift(legacy)).toEqual([BOOT_GUARD_LINE])
+  const rerun = command(repo, env, 'bash', './install.sh', '--non-interactive')
+  expect(rerun.code, rerun.text).toBe(0)
+  expect(readFileSync(unitFile, 'utf8')).toBe(current)
+  expect(readFileSync(unitFile + '.bak', 'utf8')).toBe(legacy)
+  // A unit the owner edited is theirs: kept as it is.
+  const custom = legacy + '# my own line\n'
+  writeFileSync(unitFile, custom)
+  expect(command(repo, env, 'bash', './install.sh', '--non-interactive').code).toBe(0)
+  expect(readFileSync(unitFile, 'utf8')).toBe(custom)
 })

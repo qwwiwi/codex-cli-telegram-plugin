@@ -229,6 +229,37 @@ unit_escape() {
   printf '%s' "${text//\"/\\\"}"
 }
 
+# The unit runs a copy of the boot guard kept outside the checkout, so an update that deletes or
+# breaks plugin/scripts/boot-guard.sh can still be rolled back; the bridge refreshes it after a healthy update.
+# The bridge reads its state directory from plugin/.env; on a rerun that is the one to use.
+env_state=$(sed -n 's/^TELEGRAM_STATE_DIR="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$env_file" | tail -n 1)
+if [[ -n $env_state ]]; then state=$env_state; fi
+[[ -d $state ]] || setup_fail "Нет папки состояния $state из plugin/.env."
+guard_copy=$state/boot-guard.sh
+install -m 600 -- "$plugin_dir/scripts/boot-guard.sh" "$guard_copy.tmp"
+mv -f -- "$guard_copy.tmp" "$guard_copy"
+echo "Скопировал проверку запуска в $guard_copy."
+
+# The units earlier installers generated for this same checkout: such a unit is ours and is replaced
+# by the current contract; any other existing unit is the owner's and stays untouched.
+write_legacy_units() {
+  local path_line exec_line
+  path_line=$(printf 'Environment="PATH=%s"' "$(unit_escape "$(dirname -- "$setup_bun"):$(dirname -- "$(command -v codex)"):/usr/local/bin:/usr/bin:/bin")")
+  exec_line=$(printf 'ExecStart="%s" run start' "$(unit_escape "$setup_bun")")
+  # Before v0.3.2: no restart contract at all.
+  printf '%s\n' '[Unit]' 'Description=Krotov Plugin Telegram bridge for Codex' '[Service]' 'Type=simple' \
+    "WorkingDirectory=${plugin_dir//%/%%}" "$path_line" "$exec_line" \
+    'Restart=on-failure' 'RestartSec=10s' 'UMask=0077' '[Install]' 'WantedBy=default.target' > "$1"
+  # v0.3.2 before this change: the guard ran from inside the checkout.
+  printf '%s\n' '[Unit]' 'Description=Krotov Plugin Telegram bridge for Codex' \
+    'StartLimitIntervalSec=300' 'StartLimitBurst=6' "OnFailure=$failed_unit_name" '[Service]' 'Type=simple' \
+    "WorkingDirectory=${plugin_dir//%/%%}" "$path_line" \
+    "$(printf 'ExecStartPre=-/bin/bash "%s"' "$(unit_escape "$plugin_dir/scripts/boot-guard.sh")")" \
+    'TimeoutStartSec=300' "$exec_line" \
+    'Restart=on-failure' 'RestartSec=10s' 'RestartForceExitStatus=75' 'SuccessExitStatus=75' \
+    'RestartPreventExitStatus=78' 'TimeoutStopSec=90' 'UMask=0077' '[Install]' 'WantedBy=default.target' > "$2"
+}
+
 # Keep the user service on the exact checkout, including paths with spaces.
 install -d -- "$unit_dir"
 tmp_unit=$(mktemp "$unit_dir/.krotov-telegram.XXXXXXXX")
@@ -240,7 +271,7 @@ tmp_unit=$(mktemp "$unit_dir/.krotov-telegram.XXXXXXXX")
   printf 'WorkingDirectory=%s\n' "${plugin_dir//%/%%}"
   printf 'Environment="PATH=%s"\n' "$(unit_escape "$(dirname -- "$setup_bun"):$(dirname -- "$(command -v codex)"):/usr/local/bin:/usr/bin:/bin")"
   # Rolls back a /update whose trial boot never became healthy (plugin/scripts/boot-guard.sh).
-  printf 'ExecStartPre=-/bin/bash "%s"\n' "$(unit_escape "$plugin_dir/scripts/boot-guard.sh")"
+  printf 'ExecStartPre=-/bin/bash "%s"\n' "$(unit_escape "$guard_copy")"
   # The guard's rollback runs bun install inside the start; the default 90 s can cut it off.
   printf '%s\n' 'TimeoutStartSec=300'
   printf 'ExecStart="%s" run start\n' "$(unit_escape "$setup_bun")"
@@ -257,8 +288,21 @@ chmod 644 -- "$tmp_failed_unit"
 mv -f -- "$tmp_failed_unit" "$unit_dir/$failed_unit_name"
 tmp_failed_unit=''
 chmod 644 -- "$tmp_unit"
+legacy_old=$(mktemp "$unit_dir/.krotov-telegram-legacy.XXXXXXXX")
+legacy_guard=$(mktemp "$unit_dir/.krotov-telegram-legacy.XXXXXXXX")
+write_legacy_units "$legacy_old" "$legacy_guard"
+legacy=0
+if [[ -f $unit_file && ! -L $unit_file ]] && { cmp -s -- "$legacy_old" "$unit_file" || cmp -s -- "$legacy_guard" "$unit_file"; }; then
+  legacy=1
+fi
+rm -f -- "$legacy_old" "$legacy_guard"
 if [[ ! -e $unit_file && ! -L $unit_file ]]; then
   ln -- "$tmp_unit" "$unit_file" || setup_fail 'Не удалось создать файл службы.'
+elif (( legacy )); then
+  cp -f -- "$unit_file" "$unit_file.bak"
+  mv -f -- "$tmp_unit" "$unit_file"
+  tmp_unit=''
+  printf 'Обновил файл службы %s до нового порядка перезапусков (прежний сохранён в %s.bak).\n' "$unit_file" "$unit_file"
 elif [[ -L $unit_file ]] || ! cmp -s -- "$tmp_unit" "$unit_file"; then
   printf 'Сохранил существующий файл службы %s.\n' "$unit_file"
   (( ! start )) || setup_fail 'Для автозапуска сначала проверь существующий файл службы и путь к этой копии.'

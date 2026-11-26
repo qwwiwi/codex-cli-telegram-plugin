@@ -61,8 +61,10 @@ test('[S9] unit drift reports a unit that does not run the boot guard before eac
   const without = unit.split('\n').filter(line => !line.startsWith('ExecStartPre=')).join('\n')
   expect(unitDrift(without)).toEqual([BOOT_GUARD_LINE])
   // A guard whose failure would block the start does not count: it must carry the "-" prefix.
-  expect(unitDrift(without + '\nExecStartPre=/bin/bash /x/plugin/scripts/boot-guard.sh\n')).toEqual([BOOT_GUARD_LINE])
-  expect(unitDrift(without + '\nExecStartPre=-/bin/bash "/my dir/plugin/scripts/boot-guard.sh"\n')).toEqual([])
+  expect(unitDrift(without + '\nExecStartPre=/bin/bash "/my state/boot-guard.sh"\n')).toEqual([BOOT_GUARD_LINE])
+  expect(unitDrift(without + '\nExecStartPre=-/bin/bash "/my state/boot-guard.sh"\n')).toEqual([])
+  // The guard inside the checkout can be deleted or broken by the update it should roll back.
+  expect(unitDrift(without + '\nExecStartPre=-/bin/bash "/my dir/plugin/scripts/boot-guard.sh"\n')).toEqual([BOOT_GUARD_LINE])
 })
 
 test('[S2] doctor warns about drift in an existing unit and stays quiet without one', async () => {
