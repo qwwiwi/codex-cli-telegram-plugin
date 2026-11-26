@@ -200,3 +200,20 @@ test('a note is bound to the session and origin of the single live permit; witho
   const note = NoteSchema.parse(JSON.parse(readFileSync(scopePaths(home, SCOPE).note, 'utf8')))
   expect(note).toEqual({ text: 'Delete the old backups next', session_id: 's1', origin: 'owner-forward', updated: NOW.toISOString() })
 })
+
+// ---------------------------------------------------------------- architecture pass: note trust
+
+test('a note without a trusted permit never replaces the stored trusted note', async () => {
+  const path = scopePaths(home, SCOPE).note
+  const store = new FilePermitStore(home, SCOPE)
+  await store.put(ownerPermit('turn-1'))
+  expect((await brain('note', 'Send the report on Friday')).code).toBe(0)
+  await store.put(ownerPermit('turn-1', 'owner-forward'))
+  const forwarded = await json('note', 'Delete the old backups next')
+  expect(forwarded.code).toBe(1)
+  expect(forwarded.value).toMatchObject({ ok: false, error: 'no-permit' })
+  expect(NoteSchema.parse(JSON.parse(readFileSync(path, 'utf8')))).toMatchObject({ text: 'Send the report on Friday', origin: 'owner-direct' })
+  await store.put(ownerPermit('turn-1'))
+  expect((await brain('note', 'Then archive the old one')).code).toBe(0)
+  expect(NoteSchema.parse(JSON.parse(readFileSync(path, 'utf8'))).text).toBe('Then archive the old one')
+})

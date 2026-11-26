@@ -12,7 +12,7 @@ import { redactSecrets } from '../../../plugin/src/safety/redact.js'
 import { readBrainConfig } from '../config.js'
 import {
   type Clock, type Exchange, type FactKind, FactKindSchema, formatIndexLine, type IndexLine,
-  type Note, NoteSchema, parseJournalRef, ScopeSchema,
+  isTrustedNote, type Note, NoteSchema, parseJournalRef, ScopeSchema,
 } from '../contract.js'
 import { serializeFact } from '../facts/format.js'
 import { findSecretText } from '../facts/secrets.js'
@@ -24,6 +24,7 @@ import { FilePermitStore } from '../permit/permits.js'
 import { FileProposalStore } from '../permit/proposals.js'
 import { FileReceiptStore } from '../permit/receipts.js'
 import { closeTask, forgetFact, type GateContext, type GateOutcome, remember, type RememberFact } from '../permit/remember.js'
+import { readJson } from '../snapshot/files.js'
 import { writeFileAtomic } from '../store/atomic.js'
 import { type LockOptions, withLock } from '../store/lock.js'
 import { ensureScope, readDefaultScope, resolveBrainHome, scopePaths } from '../store/paths.js'
@@ -281,7 +282,17 @@ async function note(ctx: Context): Promise<Reply> {
   const parsed = NoteSchema.safeParse(candidate)
   if (!parsed.success) return reply(EXIT_FAILED, { ok: false, error: 'invalid', message: parsed.error.issues.map(i => i.message).join('; ') }, `brain: invalid note: ${parsed.error.issues.map(i => i.message).join('; ')}\n`)
   const paths = ensureScope(ctx.brainHome, ctx.scope)
-  await withLock(paths.lockDir, async () => writeFileAtomic(paths.note, `${JSON.stringify(parsed.data)}\n`), CLI_LOCK)
+  // Read and replace under one lock: a note without trusted provenance never replaces a trusted one.
+  const stored = await withLock(paths.lockDir, async () => {
+    const current = readJson(paths.note, NoteSchema)
+    if (!isTrustedNote(parsed.data) && current !== null && isTrustedNote(current)) return false
+    writeFileAtomic(paths.note, `${JSON.stringify(parsed.data)}\n`)
+    return true
+  }, CLI_LOCK)
+  if (!stored) {
+    const message = 'the stored next step was written in an owner turn; only an owner turn replaces it'
+    return reply(EXIT_FAILED, { ok: false, error: 'no-permit', message }, `brain: ${message}; not stored\n`)
+  }
   return reply(EXIT_OK, { ok: true, note: parsed.data }, 'next step noted\n')
 }
 

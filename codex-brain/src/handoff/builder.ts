@@ -14,7 +14,7 @@ import { readBrainConfig } from '../config.js'
 import {
   type BrainConfig, type Clock, compareIndexLines, type Exchange, type FactReader, type Handoff, type HandoffBuilder,
   HANDOFF_HISTORY_KEEP, HANDOFF_TAIL_ENTRIES, type HandoffRequest, HandoffSchema, type IndexLine, type JournalReader,
-  NOTE_MAX, NoteSchema, OpenQuestionsSchema, PlanStateSchema, type PlanStep, PromptCaptureSchema, type Scope, type SessionRegistry,
+  isTrustedNote, NOTE_MAX, NoteSchema, OpenQuestionsSchema, PlanStateSchema, type PlanStep, PromptCaptureSchema, type Scope, type SessionRegistry,
   TRUSTED_ORIGINS,
 } from '../contract.js'
 import { readJson, readStoredSnapshot } from '../snapshot/index.js'
@@ -80,9 +80,10 @@ export function createHandoffBuilder(options: HandoffBuilderOptions): HandoffBui
     const questionState = readJson(paths.questions, OpenQuestionsSchema)
     const questions = questionState?.session_id === sessionId ? questionState.questions.map(oneLine).filter(q => q !== '') : []
     const noteState = readJson(paths.note, NoteSchema)
-    // Only a note written in a turn of this session with a trusted origin (a forwarded turn's
-    // note, or one bound to no session, never becomes the owner's next step).
-    const note = noteState !== null && noteState.session_id === sessionId && (noteState.origin === undefined || TRUSTED_ORIGINS.includes(noteState.origin)) ? noteState : null
+    // Only a note with explicit trusted provenance: written in a turn of this session whose origin
+    // is recorded and trusted (a forwarded turn's note, one bound to no session, or one with no
+    // origin never becomes the owner's next step).
+    const note = noteState !== null && isTrustedNote(noteState) && noteState.session_id === sessionId ? noteState : null
     const noteText = note === null ? '' : oneLine(note.text)
 
     const [priority, activeLines, manifest] = await Promise.all([facts.priority(), facts.list(), facts.manifest()])

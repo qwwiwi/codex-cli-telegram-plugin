@@ -464,6 +464,10 @@ export const NoteSchema = z.object({
 }).strict()
 export type Note = z.infer<typeof NoteSchema>
 
+/** Explicit trusted provenance: the note names its session and a trusted origin (no origin = untrusted). */
+export const isTrustedNote = (note: Note): boolean =>
+  note.session_id !== undefined && note.origin !== undefined && TRUSTED_ORIGINS.includes(note.origin)
+
 // ---------------------------------------------------------------- summaries and digest (A2, §9)
 
 /** Kinds of owner memory: a summary line of these kinds restates what the owner wrote. */
