@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadConfig } from '../../../codex-hooks/src/config.js'
-import { activateFullAccess, guardsActive, installHooks, managedToml, selfTest, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
+import { activateFullAccess, guardsActive, installHookPack, installHooks, managedToml, PACK_EVENTS, selfTest, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
 
 let root = ''
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-managed-')) })
@@ -101,6 +101,42 @@ function installStaged(staging: string, etc: string): void {
   chmodSync(join(etc, 'hooks', 'bun'), 0o755)
   chmodSync(join(etc, 'hooks', 'run'), 0o755)
 }
+
+test('[R17] a rerun stages an active older managed bundle and accepts the installed replacement', async () => {
+  const pack = paths()
+  const etc = join(root, 'etc-codex')
+  const staging = join(pack.codexHome, 'managed-hooks')
+  const oldStage = join(root, 'old-stage')
+  const bundle = 'codex-hooks.js'
+  await stageManaged(pack, oldStage, etc, root)
+  installStaged(oldStage, etc)
+  const installed = join(etc, 'hooks', bundle)
+  const releaseBytes = readFileSync(installed)
+  writeFileSync(installed, Buffer.concat([releaseBytes, Buffer.from('\n// Simulated older revision\n')]))
+  const inspectGuards = (dir: string) => guardsActive(dir, () => true)
+  expect(inspectGuards(etc).active).toBe(true)
+  const listed = PACK_EVENTS.map(eventName => ({
+    eventName, sourcePath: `${etc}/requirements.toml`, command: `'${etc}/hooks/run' ${eventName}`,
+    handlerType: 'command', isManaged: true, source: 'system', enabled: true, trustStatus: 'managed',
+  }))
+  const messages: string[] = []
+  const rerun = () => installHookPack(pack, async () => listed, {
+    etc, inspectGuards, report: message => messages.push(message),
+  })
+
+  const pending = await rerun()
+  expect(existsSync(join(staging, bundle))).toBe(true)
+  expect(readFileSync(join(staging, bundle)).equals(releaseBytes)).toBe(true)
+  expect(messages.find(message => message.startsWith('sudo install ')))
+    .toBe(`sudo install -D -o root -g root -m 0644 '${join(staging, bundle)}' '${installed}'`)
+  expect(pending.active).toBe(false)
+  expect(existsSync(join(pack.codexHome, 'hooks.json'))).toBe(false)
+
+  copyFileSync(join(staging, bundle), installed)
+  messages.length = 0
+  expect((await rerun()).active).toBe(true)
+  expect(messages.some(message => message.startsWith('sudo install '))).toBe(false)
+})
 
 describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => {
   test('[R17] staging adds a bun copy, an empty bunfig and a launcher with a clean env and fixed cwd', async () => {

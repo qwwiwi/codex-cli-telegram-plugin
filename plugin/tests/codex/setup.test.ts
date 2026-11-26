@@ -35,11 +35,13 @@ function checkout() {
   const env = {
     PATH: bin + ':/usr/bin:/bin', HOME: home, XDG_CONFIG_HOME: join(home, '.config'),
     XDG_STATE_HOME: join(home, '.local/state'), TELEGRAM_BOT_TOKEN: token, SETUP_CALLS: join(root, 'calls'),
+    SETUP_REAL_BUN: process.execPath,
     GIT_AUTHOR_NAME: 'Setup test', GIT_AUTHOR_EMAIL: 'test@example.test',
     GIT_COMMITTER_NAME: 'Setup test', GIT_COMMITTER_EMAIL: 'test@example.test',
   }
   const stub = (name: string, body: string) => writeFileSync(join(bin, name), '#!/usr/bin/env bash\n' + body + '\n', { mode: 0o700 })
   stub('bun', `printf 'bun %s\\n' "$*" >> "$SETUP_CALLS"
+if [[ "$1" == --no-env-file && "$2" == --env-file=* && "$3" == -e ]]; then exec "$SETUP_REAL_BUN" "$@"; fi
 if [[ "$*" == *' test' && -f broken ]]; then exit 8; fi
 if [[ "$*" == *'run doctor' && -v FAIL_DOCTOR ]]; then exit 9; fi
 if [[ "$*" == --env-file* && "$1" != --env-file=* ]]; then exit 13; fi`)
@@ -190,6 +192,39 @@ test('[R17] every install sets up the Codex hooks pack unless --no-hooks; full a
   // An existing install gets the pack by default too.
   expect(command(optedOut.repo, optedOut.env, 'bash', './install.sh').code).toBe(0)
   expect(hooksOn(optedOut.repo)).toBe(true)
+  expect(readFileSync(optedOut.env.SETUP_CALLS, 'utf8')).toContain('--full-access')
+})
+
+for (const mode of ['standard', 'risky']) {
+  test(`[R01/R17] rerunning the installer in saved ${mode} mode does not request full access`, () => {
+    const { repo, env } = checkout()
+    const fresh = command(repo, env, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321',
+      '--approval-mode', mode)
+    expect(fresh.code, fresh.text).toBe(0)
+    writeFileSync(env.SETUP_CALLS, '')
+    const rerun = command(repo, env, 'bash', './install.sh', '--non-interactive')
+    expect(rerun.code, rerun.text).toBe(0)
+    expect(approvalEnv(join(repo, 'plugin/.env')).KROT_CODEX_APPROVAL_MODE).toBe(mode)
+    const hooksCall = readFileSync(env.SETUP_CALLS, 'utf8').split('\n').find(line => line.includes('codex-hooks/src/install.ts'))
+    expect(hooksCall).toBeDefined()
+    expect(hooksCall).not.toContain('--full-access')
+  })
+}
+
+test('[R17] a saved workspace-write sandbox stays in place on an autonomous rerun', () => {
+  const { repo, env } = checkout()
+  const fresh = command(repo, env, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321')
+  expect(fresh.code, fresh.text).toBe(0)
+  const file = join(repo, 'plugin/.env')
+  const saved = readFileSync(file, 'utf8') + 'export KROT_CODEX_SANDBOX = "workspace-write" # owner preference\n'
+  writeFileSync(file, saved)
+  writeFileSync(env.SETUP_CALLS, '')
+  const rerun = command(repo, env, 'bash', './install.sh', '--non-interactive')
+  expect(rerun.code, rerun.text).toBe(0)
+  expect(readFileSync(file, 'utf8') === saved).toBe(true)
+  const hooksCall = readFileSync(env.SETUP_CALLS, 'utf8').split('\n').find(line => line.includes('codex-hooks/src/install.ts'))
+  expect(hooksCall).toBeDefined()
+  expect(hooksCall).not.toContain('--full-access')
 })
 
 test('[R18] the generated agent profile explains subagents and parallel side threads', () => {

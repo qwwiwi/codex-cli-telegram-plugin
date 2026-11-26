@@ -238,7 +238,16 @@ if [[ -z $hooks ]]; then hooks=1; fi
 if [[ $hooks == 1 ]]; then
   printf '%s\n' 'Устанавливаю хуки Codex.'
   hooks_args=(--env-file "$env_file")
-  if [[ ${approval_mode:-never} == never ]]; then hooks_args+=(--full-access); fi
+  full_access=0
+  if [[ $approval_mode == never ]]; then
+    full_access=1
+  elif [[ -z $approval_mode ]]; then
+    full_access=$("$setup_bun" --no-env-file --env-file="$env_file" -e '
+      const { KROT_CODEX_APPROVAL_MODE: mode, KROT_CODEX_SANDBOX: sandbox } = process.env;
+      if (mode === "never" && (sandbox === undefined || sandbox === "danger-full-access")) process.stdout.write("1");
+    ')
+  fi
+  if [[ $full_access == 1 ]]; then hooks_args+=(--full-access); fi
   "$setup_bun" --no-env-file run "$setup_repo/codex-hooks/src/install.ts" "${hooks_args[@]}" ||
     setup_fail 'Не удалось записать хуки Codex. Проверь права на ~/.codex.'
   if ! grep -qx 'KROT_CODEX_HOOKS=1' "$env_file"; then

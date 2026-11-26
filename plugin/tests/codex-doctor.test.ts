@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -42,6 +42,8 @@ async function checkInstallation(options: { botId?: number; webhook?: string; om
       ...options.env,
     }, {
       checkCodex: () => ({ status: 'ok', message: 'Codex CLI готов' }),
+      listHooks: async () => [],
+      managedCheck: () => ({ status: 'ok', message: 'Managed hooks fixture' }),
       telegram: async (method) => {
         calls.push(method)
         if (options.networkError) throw new Error(token)
@@ -159,4 +161,20 @@ test('[R17] doctor checks the Codex hooks pack only when KROT_CODEX_HOOKS=1', as
   const { checks } = await checkInstallation({ env: { KROT_CODEX_HOOKS: '1', CODEX_HOME: codexHome } })
   expect(hooksCheck(checks)?.status).toBe('error')
   expect(hooksCheck(checks)?.message).toContain('--hooks')
+})
+
+test('[R17] doctor warns and completes the other checks when gh is missing', async () => {
+  const spawn = Bun.spawnSync
+  const probe = spyOn(Bun, 'spawnSync').mockImplementation(argv => {
+    if (Array.isArray(argv) && argv[0] === 'git') return spawn(['/bin/printf', '%s\n', import.meta.dir])
+    throw Object.assign(new Error('gh executable is missing'), { code: 'ENOENT' })
+  })
+  try {
+    const { checks, calls } = await checkInstallation({ env: { KROT_CODEX_HOOKS: '1' } })
+    expect(probe.mock.calls.at(-1)?.[0]).toEqual(['gh', 'api', 'repos/{owner}/{repo}/rules/branches/main'])
+    expect(checks.find(check => check.message.includes('(gh api)'))?.status).toBe('warning')
+    expect(calls).toEqual(['getMe', 'getWebhookInfo'])
+  } finally {
+    probe.mockRestore()
+  }
 })

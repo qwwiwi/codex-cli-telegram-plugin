@@ -50,6 +50,17 @@ test('[R17] doctor reports a missing pack as an error', async () => {
   expect(checks[0]?.message).toContain('--hooks')
 })
 
+test('[R17] doctor accepts all five managed hooks after removing the user hooks', async () => {
+  installHooks(paths())
+  uninstallHooks(paths(), undefined)
+  const listed = PACK_EVENTS.map(eventName => ({
+    eventName, sourcePath: '/etc/codex/requirements.toml', command: `'/etc/codex/hooks/run' ${eventName}`,
+    handlerType: 'command', isManaged: true, source: 'system', enabled: true, trustStatus: 'managed',
+  }))
+  expect((await checkHooksPack(paths(), async () => listed)).map(check => check.status)).toEqual(['ok'])
+  expect((await checkHooksPack(paths(), async () => listed.slice(1)))[0]?.status).toBe('error')
+})
+
 test('[R17] doctor passes only when every pack hook is trusted', async () => {
   installHooks(paths())
   const hooksFile = join(root, '.codex', 'hooks.json')

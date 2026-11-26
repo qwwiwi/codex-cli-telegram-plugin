@@ -29,7 +29,7 @@ export interface ListedHook {
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
 export const packCommand = (paths: PackPaths, event: HookEvent) => `${quote(paths.bun)} ${quote(paths.main)} ${event}`
 
-function writeAtomic(file: string, content: string): void {
+function writeAtomic(file: string, content: string | Uint8Array): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   const temp = `${file}.${process.pid}.tmp`
   writeFileSync(temp, content, { mode: 0o600 })
@@ -135,6 +135,12 @@ function ourTrust(listed: ListedHook[], hooks: Json, paths: PackPaths): boolean 
 }
 
 export async function checkHooksPack(paths: PackPaths, listHooks: () => Promise<ListedHook[]>): Promise<Check[]> {
+  let listed: ListedHook[] | undefined
+  try { listed = await listHooks() } catch { /* report unavailable trust below */ }
+  if (listed && managedListing(listed).ok) {
+    return [{ status: 'ok', message: `${HOOKS_CHECK_PREFIX}: Codex загрузил управляемые хуки для всех ${PACK_EVENTS.length} событий.` }]
+  }
+
   const hooksFile = join(paths.codexHome, 'hooks.json')
   let registered: string[] = []
   let hooks: Json = {}
@@ -147,13 +153,10 @@ export async function checkHooksPack(paths: PackPaths, listHooks: () => Promise<
     return [{ status: 'error', message: `${HOOKS_CHECK_PREFIX} не установлены или устарели в ${hooksFile}. Запустите ./install.sh --hooks.` }]
   }
   const present: Check = { status: 'ok', message: `${HOOKS_CHECK_PREFIX} зарегистрированы для ${PACK_EVENTS.length} событий.` }
-  let listed: ListedHook[]
-  try {
-    listed = (await listHooks()).filter(hook => hook.sourcePath === hooksFile)
-  } catch {
+  if (!listed) {
     return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: не удалось проверить доверие к ним через Codex App Server. Запустите codex и подтвердите хуки, затем повторите /doctor.` }]
   }
-  if (ourTrust(listed, hooks, paths)) {
+  if (ourTrust(listed.filter(hook => hook.sourcePath === hooksFile), hooks, paths)) {
     return [present, { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: Codex им доверяет, они выполняются.` }]
   }
   return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: Codex ещё не доверяет им, поэтому они не выполняются. Откройте codex в терминале под пользователем моста, подтвердите доверие к хукам и повторите /doctor.` }]
@@ -228,19 +231,30 @@ export function launcherScript(managedDir: string, home: string, codexHome: stri
       + `./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$1"`, ''].join('\n')
 }
 
-// Writes requirements.toml, the one-file bundle of the pack, a copy of the bun binary, an empty
-// bunfig.toml and the launcher to `staging`, and returns the one line the owner runs to install
-// them root-owned. Never runs sudo itself.
+async function buildManagedBundle(paths: PackPaths): Promise<Buffer> {
+  const built = await Bun.build({ entrypoints: [paths.main], root: dirname(paths.main), target: 'bun', naming: BUNDLE })
+  const bundle = built.outputs[0]
+  if (!built.success || !bundle) throw new Error(`could not bundle the hooks pack: ${built.logs.map(log => String(log)).join('; ')}`)
+  return Buffer.from(await bundle.arrayBuffer())
+}
+
+function managedBundleMatches(etc: string, bundle: Buffer): boolean {
+  try { return readFileSync(join(etc, 'hooks', BUNDLE)).equals(bundle) } catch { return false }
+}
+
+const installManagedFile = (mode: string, source: string, target: string) =>
+  `sudo install -D -o root -g root -m ${mode} ${quote(source)} ${quote(target)}`
+
+// Writes the managed files to staging and returns the command the owner can run to install them.
 export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_CODEX, home = process.env.HOME ?? homedir()): Promise<{ command: string; existing: boolean }> {
-  mkdirSync(staging, { recursive: true, mode: 0o700 })
+  const bundle = await buildManagedBundle(paths)
   const managedDir = `${etc}/hooks`
-  const built = await Bun.build({ entrypoints: [paths.main], target: 'bun', outdir: staging, naming: BUNDLE })
-  if (!built.success) throw new Error(`could not bundle the hooks pack: ${built.logs.map(log => String(log)).join('; ')}`)
+  writeAtomic(join(staging, BUNDLE), bundle)
   writeAtomic(join(staging, 'requirements.toml'), managedToml(managedDir))
   copyFileSync(paths.bun, join(staging, MANAGED_BUN))
   writeAtomic(join(staging, MANAGED_BUNFIG), '')
   writeAtomic(join(staging, LAUNCHER), launcherScript(managedDir, home, paths.codexHome))
-  const put = (mode: string, name: string, target: string) => `sudo install -D -o root -g root -m ${mode} ${quote(join(staging, name))} ${quote(target)}`
+  const put = (mode: string, name: string, target: string) => installManagedFile(mode, join(staging, name), target)
   const command = [
     put('0644', 'requirements.toml', `${etc}/requirements.toml`),
     put('0644', BUNDLE, `${managedDir}/${BUNDLE}`),
@@ -411,6 +425,44 @@ export function defaultPaths(env: Record<string, string | undefined>): PackPaths
   }
 }
 
+export async function installHookPack(paths: PackPaths, listHooks: () => Promise<ListedHook[]>,
+  { etc = ETC_CODEX, inspectGuards = guardsActive, report = console.log } = {}): Promise<{ active: boolean; why: string }> {
+  const live = inspectGuards(etc)
+  const guards = live.active ? await fullAccessGuards(etc, listHooks, () => live) : live
+  if (guards.active) {
+    // The managed copy runs: a user-level copy would run every hook twice.
+    uninstallHooks(paths, undefined)
+    report(`Защита работает как управляемые хуки в ${etc}; пользовательские хуки пакета убраны из hooks.json.`)
+  } else if (live.active) {
+    // Installed root-owned, but Codex does not show it: the user-level hooks keep guarding.
+    const result = installHooks(paths)
+    report(`Управляемые хуки в ${etc} установлены, но ${guards.why}. Хуки Codex остаются в ${result.hooksFile}. Проверьте версию Codex и повторите ./install.sh --hooks.`)
+  } else {
+    const result = installHooks(paths)
+    report(`Хуки Codex записаны в ${result.hooksFile}.`)
+    if (result.configWritten) report(`Создан файл переключателей хуков ${paths.configFile} (все включены). Хуки gbrain заработают, когда вы впишете туда agent и адреса серверов gbrain.`)
+  }
+  const staging = join(paths.codexHome, 'managed-hooks')
+  let pending = guards
+  if (live.active) {
+    const bundle = await buildManagedBundle(paths)
+    if (managedBundleMatches(etc, bundle)) return guards
+    const stagedBundle = join(staging, BUNDLE)
+    writeAtomic(stagedBundle, bundle)
+    const stale = `управляемый пакет в ${etc} отличается от текущей версии`
+    report(`Обновите защиту от root одной командой: ${stale}.`)
+    report(installManagedFile('0644', stagedBundle, join(etc, 'hooks', BUNDLE)))
+    pending = { active: false, why: stale }
+  } else {
+    const staged = await stageManaged(paths, staging, etc)
+    report('Чтобы агент не мог отключить защиту, установите её от root одной командой:')
+    report(staged.command)
+    if (staged.existing) report(`Внимание: ${etc}/requirements.toml уже есть, команда его заменит. Если там ваши настройки, перенесите их в новый файл.`)
+  }
+  report('Потом снова запустите ./install.sh --hooks: полный доступ агенту включится только после этого.')
+  return pending
+}
+
 if (import.meta.main) {
   const paths = defaultPaths(process.env)
   const flag = (name: string) => { const index = process.argv.indexOf(name); return index >= 0 ? process.argv[index + 1] : undefined }
@@ -421,29 +473,10 @@ if (import.meta.main) {
     if (result.envChanged) console.log(`KROT_CODEX_HOOKS и полный доступ убраны из ${envFile}. Перезапустите мост: он перестанет проверять хуки и будет работать в песочнице workspace-write.`)
     if (existsSync(`${ETC_CODEX}/requirements.toml`)) console.log(`Управляемые хуки в ${ETC_CODEX} удаляет владелец: sudo rm ${[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${ETC_CODEX}/hooks/${name}`).join(' ')} и наш блок в ${ETC_CODEX}/requirements.toml.`)
   } else {
-    const live = guardsActive()
     // Codex's own listing proves it loaded the managed handlers; the bridge's app-server client
     // asks it (loaded lazily: plugin/scripts/doctor.ts imports this module too).
     const codexHooks = async () => (await import('../../plugin/scripts/doctor.js')).listHooksViaAppServer(process.env, process.env.HOME ?? homedir())
-    const guards = live.active ? await fullAccessGuards(ETC_CODEX, codexHooks, () => live) : live
-    if (guards.active) {
-      // The managed copy runs: a user-level copy would run every hook twice.
-      uninstallHooks(paths, undefined)
-      console.log(`Защита работает как управляемые хуки в ${ETC_CODEX}; пользовательские хуки пакета убраны из hooks.json.`)
-    } else if (live.active) {
-      // Installed root-owned, but Codex does not show it: the user-level hooks keep guarding.
-      const result = installHooks(paths)
-      console.log(`Управляемые хуки в ${ETC_CODEX} установлены, но ${guards.why}. Хуки Codex остаются в ${result.hooksFile}. Проверьте версию Codex и повторите ./install.sh --hooks.`)
-    } else {
-      const result = installHooks(paths)
-      console.log(`Хуки Codex записаны в ${result.hooksFile}.`)
-      if (result.configWritten) console.log(`Создан файл переключателей хуков ${paths.configFile} (все включены). Хуки gbrain заработают, когда вы впишете туда agent и адреса серверов gbrain.`)
-      const staged = await stageManaged(paths, join(paths.codexHome, 'managed-hooks'))
-      console.log('Чтобы агент не мог отключить защиту, установите её от root одной командой:')
-      console.log(staged.command)
-      if (staged.existing) console.log(`Внимание: ${ETC_CODEX}/requirements.toml уже есть, команда его заменит. Если там ваши настройки, перенесите их в новый файл.`)
-      console.log('Потом снова запустите ./install.sh --hooks: полный доступ агенту включится только после этого.')
-    }
+    const guards = await installHookPack(paths, codexHooks)
     if (process.argv.includes('--full-access')) {
       console.log(activateFullAccess(envFile, guards)
         ? `Полный доступ (KROT_CODEX_SANDBOX=danger-full-access) записан в ${envFile}: защита активна.`

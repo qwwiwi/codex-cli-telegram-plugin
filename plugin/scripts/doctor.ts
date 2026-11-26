@@ -8,10 +8,14 @@ import { unitDrift } from '../src/codex/unit-contract.js'
 import { checkHooksPack, defaultPaths, listedHooks, managedCheck, rulesetCheck, type ListedHook } from '../../codex-hooks/src/install.js'
 import type { Runner } from '../../codex-hooks/src/types.js'
 
-// A plain process runner for the ruleset probe (git, gh); never throws for a non-zero exit.
+// A missing executable or other spawn failure is handled like a failed ruleset probe.
 const spawnRun: Runner = (argv, options) => {
-  const result = Bun.spawnSync([...argv], { ...(options.cwd ? { cwd: options.cwd } : {}), stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: options.timeoutMs })
-  return { code: result.exitCode, stdout: result.stdout.toString() }
+  try {
+    const result = Bun.spawnSync([...argv], { ...(options.cwd ? { cwd: options.cwd } : {}), stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: options.timeoutMs })
+    return { code: result.exitCode, stdout: result.stdout.toString() }
+  } catch {
+    return { code: null, stdout: '' }
+  }
 }
 
 type Check = { status: 'ok' | 'warning' | 'error'; message: string }
