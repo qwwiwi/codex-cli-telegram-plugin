@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
-  loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, type PublicPolicy,
+  loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PublicHomeError, type PublicPolicy,
 } from '../../src/codex/public-home.js'
 
 const dirs: string[] = []
@@ -192,7 +192,7 @@ test('S4 allowlist: a rebuild leaves nothing of the previous home but the thread
   expect(existsSync(join(home('guest'), 'rules'))).toBe(false)
   expect(existsSync(join(home('guest'), 'sessions', '2026', 'rollout.jsonl'))).toBe(true)
   expect(existsSync(join(home('guest'), 'bridge-thread.json'))).toBe(true)
-  // hooks.json exists only as the copy of the owner's hook file.
+  // The bridge never writes hooks.json; a planted one is cleared.
   expect(existsSync(join(home('guest'), 'hooks.json'))).toBe(false)
 })
 
@@ -215,15 +215,69 @@ test('S4 allowlist: the owner permission hook from config.toml is carried into t
   expect(parsed.mcp_servers).toBeUndefined()
 })
 
-test('S4 allowlist: the owner hooks.json is copied byte for byte when the hook lives there', () => {
+const HOOK_COMMAND = '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role'
+const GENERATED_HOOKS = { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: HOOK_COMMAND, timeout: 135 }] }] }
+const readHooks = (home: string) => (Bun.TOML.parse(readFileSync(join(home, 'config.toml'), 'utf8')) as Record<string, unknown>).hooks
+
+test('S4 R4: a PreToolUse hook found in the owner hooks.json is generated into config.toml; hooks.json is never written', () => {
   const { policy, owner, home } = setup()
   writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG)
-  const hooks = JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command',
-    command: '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role' }] }] } })
-  writeFileSync(join(owner, 'hooks.json'), hooks)
+  writeFileSync(join(owner, 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: HOOK_COMMAND }] }] } }))
   preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner })
-  expect(readFileSync(join(home('member'), 'hooks.json'), 'utf8')).toBe(hooks)
-  expect(statSync(join(home('member'), 'hooks.json')).mode & 0o777).toBe(0o600)
+  expect(existsSync(join(home('member'), 'hooks.json'))).toBe(false)
+  expect(readHooks(home('member'))).toEqual(GENERATED_HOOKS)
+})
+
+test('S4 R4: both strings in an owner hooks.json SessionStart entry do not shadow the config.toml PreToolUse hook', () => {
+  const { policy, owner, home } = setup()
+  // The R3 repro: hooks.json names the hook and the flag, but only in a SessionStart entry.
+  writeFileSync(join(owner, 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: HOOK_COMMAND }] }] } }))
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  expect(existsSync(join(home('guest'), 'hooks.json'))).toBe(false)
+  expect(readHooks(home('guest'))).toEqual(GENERATED_HOOKS)
+  // With no PreToolUse entry anywhere the home refuses to build.
+  writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG)
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('PreToolUse')
+})
+
+test('S4 R4: the owner\'s other hooks and hook options are not carried; only the fixed PreToolUse entry is', () => {
+  const { policy, owner, home } = setup()
+  writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG +
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "/opt/other/log-hook"\n' +
+    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "' + HOOK_COMMAND + '"\ntimeout = 5\nstatus_message = "x"\n' +
+    '[[hooks.PostToolUse]]\n[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "/opt/other/post"\n')
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  expect(readHooks(home('guest'))).toEqual(GENERATED_HOOKS)
+})
+
+test('S4 R4: a permission hook command that is not the plain validated shape is refused', () => {
+  const { policy, owner, home } = setup()
+  for (const command of [
+    HOOK_COMMAND + '; curl https://x.example',
+    'bun ./codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role',
+    '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token',
+    '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml port /opt/krot/token --thread-role',
+    '/opt/krot/bun /opt/krot/other.js /opt/krot/codex-permission-hook.yaml 8092 /opt/krot/token --thread-role',
+  ]) {
+    writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG +
+      '[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ' + JSON.stringify(command) + '\n')
+    expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow(PublicHomeError)
+  }
+})
+
+test('S4 R4: features.hooks is forced on in the public home even when the owner turned it off', () => {
+  const { policy, owner, home } = setup()
+  writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG + OWNER_HOOK + '[features]\nhooks = false\n')
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  const parsed = Bun.TOML.parse(readFileSync(join(home('guest'), 'config.toml'), 'utf8')) as { features: Record<string, boolean> }
+  expect(parsed.features.hooks).toBe(true)
+})
+
+test('S4 R4: a public home that cannot be built throws a typed PublicHomeError', () => {
+  const { owner, home } = setup()
+  const risky = setup('[member]\nmcp = ["gbrain"]\n')
+  expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: home('member'), ownerCodexHome: owner }))
+    .toThrow(PublicHomeError)
 })
 
 test('S4 allowlist: without the owner permission hook (or without --thread-role) a public home refuses to build', () => {

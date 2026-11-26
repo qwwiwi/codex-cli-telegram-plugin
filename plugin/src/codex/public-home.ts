@@ -6,8 +6,10 @@
 // skills listed for the role (copied read-only from the owner-chosen
 // public-skills folder), the MCP servers listed for the role (copied from
 // the owner's config.toml; URL servers only, a local stdio process would run as
-// the bridge user) and the owner's PreToolUse permission hook (--thread-role,
-// the second layer). Nothing else of the owner's Codex config reaches it; only
+// the bridge user) and one PreToolUse entry the bridge writes itself for the
+// permission hook (--thread-role, the second layer; only the validated command
+// is taken from the owner's config, with features.hooks forced on). Nothing else
+// of the owner's Codex config reaches it, no other owner hook either; only
 // auth.json (the ChatGPT login) is copied. The owner's own servers (gbrain,
 // GitHub, anything with credentials) are never copied unless listed, and a
 // listed entry that carries credentials (in keys, args or the url) needs
@@ -30,6 +32,17 @@ import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 
 import { PUBLIC_FEATURES_OFF } from './public-profile.js'
+
+/**
+ * A public home could not be built or checked. Its message names files, roles, servers and
+ * skills only, never a value, so startup prints it as is (server.ts) instead of a generic line.
+ */
+export class PublicHomeError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'PublicHomeError'
+  }
+}
 
 export type PublicRole = 'member' | 'guest'
 export const PUBLIC_ROLES: readonly PublicRole[] = ['member', 'guest']
@@ -83,15 +96,15 @@ export function loadPublicPolicy(stateRoot: string, env: Record<string, string |
     try {
       raw = Bun.TOML.parse(readFileSync(path, 'utf8'))
     } catch {
-      throw new Error('The public allowlist ' + path + ' is missing or is not valid TOML')
+      throw new PublicHomeError('The public allowlist ' + path + ' is missing or is not valid TOML')
     }
   }
   const parsed = fileSchema.safeParse(raw)
   if (!parsed.success) {
-    throw new Error('The public allowlist ' + path + ' is invalid: ' +
+    throw new PublicHomeError('The public allowlist ' + path + ' is invalid: ' +
       parsed.error.issues.map(issue => issue.path.join('.') + ' ' + issue.message).join('; '))
   }
-  if (parsed.data.guest.web_search) throw new Error('web_search is for members only; remove it from [guest]')
+  if (parsed.data.guest.web_search) throw new PublicHomeError('web_search is for members only; remove it from [guest]')
   const role = (input: z.infer<typeof roleSchema>): RolePolicy => ({
     skills: input.skills,
     mcp: input.mcp.map(entry => typeof entry === 'string' ? { name: entry, publicSafe: false } : { name: entry.name, publicSafe: entry.public_safe }),
@@ -116,7 +129,7 @@ function tomlValue(value: unknown): string {
   if (value !== null && typeof value === 'object') {
     return '{ ' + Object.entries(value).map(([key, item]) => tomlKey(key) + ' = ' + tomlValue(item)).join(', ') + ' }'
   }
-  throw new Error('An MCP server entry holds a value the bridge cannot copy')
+  throw new PublicHomeError('An MCP server entry holds a value the bridge cannot copy')
 }
 
 // A credential-looking string value: a secret word, a known token prefix or a long opaque token.
@@ -150,30 +163,82 @@ function clearHome(home: string): void {
 
 const HOOK_MARK = 'codex-permission-hook'
 const HOOK_ROLE_FLAG = '--thread-role'
+// The hook's own timeout (docs/claude-compatibility.md): longer than its 125 s approval wait.
+const HOOK_TIMEOUT_SEC = 135
+// One plain argument: no quotes, spaces, `;`, `$`, pipes or anything else a shell would act on.
+const PLAIN_ARG = /^[A-Za-z0-9_./@+=:-]+$/u
+const HOOK_SCRIPT = /^codex-permission-hook\.(js|ts)$/u
 
 /**
- * The owner's PreToolUse permission hook, carried into every public home as the second layer
- * (it denies every tool call of a member or guest thread). Copied, never written by hand: hooks.json
- * byte for byte, or only the top-level `hooks` table of config.toml. Throws when there is none with --thread-role.
+ * The permission hook command, when it has exactly the shape the bridge runs:
+ * `<abs bun> <abs .../codex-permission-hook.js|ts> <abs policy> <port> <abs token file> [scope] --thread-role`.
  */
-function ownerHook(ownerCodexHome: string, ownerConfig: Record<string, unknown>):
-  { hooksJson?: string; configLines: string[] } {
+function validHookCommand(command: string): boolean {
+  const args = command.split(' ')
+  if (args.length !== 6 && args.length !== 7) return false
+  if (!args.every(arg => PLAIN_ARG.test(arg))) return false
+  const [bin, script, policy, port, token] = args as [string, string, string, string, string]
+  const absolute = (path: string) => path.startsWith('/') && !path.split('/').includes('..')
+  if (![bin, script, policy, token].every(absolute)) return false
+  if (!HOOK_SCRIPT.test(script.slice(script.lastIndexOf('/') + 1))) return false
+  const portNumber = Number(port)
+  if (!/^\d{1,5}$/u.test(port) || portNumber < 1 || portNumber > 65535) return false
+  if (args.length === 7 && !NAME.test(args[5]!)) return false
+  return args[args.length - 1] === HOOK_ROLE_FLAG
+}
+
+// Command strings of every PreToolUse handler of one hooks table; other events are ignored.
+function preToolUseCommands(hooks: unknown): string[] {
+  const groups = record(hooks).PreToolUse
+  if (!Array.isArray(groups)) return []
+  return groups.flatMap(group => {
+    const handlers = record(group).hooks
+    return Array.isArray(handlers) ? handlers.map(record)
+      .filter(handler => handler.type === 'command' && typeof handler.command === 'string')
+      .map(handler => handler.command as string) : []
+  })
+}
+
+/**
+ * The PreToolUse entry of every public home (the second layer: it denies every tool call of a member
+ * or guest thread). Written by the bridge, never copied: only the validated command of the owner's
+ * codex-permission-hook PreToolUse handler (hooks.json or config.toml) is taken; the matcher, timeout and
+ * every other owner hook are fixed or left out, and no hooks.json is written. Throws when there is
+ * not exactly one such command, or one of them has another shape.
+ */
+function ownerHookCommand(ownerCodexHome: string, ownerConfig: Record<string, unknown>): string {
+  const commands = preToolUseCommands(ownerConfig.hooks)
   const hooksJsonPath = join(ownerCodexHome, 'hooks.json')
   if (existsSync(hooksJsonPath)) {
-    const text = readFileSync(hooksJsonPath, 'utf8')
-    if (text.includes(HOOK_MARK) && text.includes(HOOK_ROLE_FLAG)) return { hooksJson: text, configLines: [] }
-  }
-  const hooks = ownerConfig.hooks
-  const flat = hooks === undefined ? '' : JSON.stringify(hooks)
-  if (flat.includes(HOOK_MARK) && flat.includes(HOOK_ROLE_FLAG)) {
-    const line = 'hooks = ' + tomlValue(hooks)
-    if (!Bun.deepEquals(record(Bun.TOML.parse(line)).hooks, hooks)) {
-      throw new Error('The permission hook of the owner Codex config cannot be copied into the public home unchanged')
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(readFileSync(hooksJsonPath, 'utf8'))
+    } catch {
+      throw new PublicHomeError('Cannot read the owner Codex hooks file ' + hooksJsonPath)
     }
-    return { configLines: [line] }
+    commands.push(...preToolUseCommands(record(parsed).hooks))
   }
-  throw new Error('The owner Codex config (config.toml or hooks.json) has no ' + HOOK_MARK + ' permission hook with ' +
-    HOOK_ROLE_FLAG + '; public homes carry it as the second layer, so multi-user mode cannot start')
+  const ours = [...new Set(commands.filter(command => command.includes(HOOK_MARK)))]
+  const invalid = ours.filter(command => !validHookCommand(command))
+  if (invalid.length) {
+    throw new PublicHomeError('The ' + HOOK_MARK + ' PreToolUse command of the owner Codex config is not of the form ' +
+      '"/abs/bun /abs/codex-permission-hook.js /abs/policy.yaml <port> /abs/token-file [scope] --thread-role" ' +
+      '(plain arguments, nothing else); public homes run only that permission hook')
+  }
+  if (ours.length > 1) {
+    throw new PublicHomeError('The owner Codex config has ' + ours.length + ' different ' + HOOK_MARK +
+      ' PreToolUse commands; keep one so the public homes get the permission hook the owner runs')
+  }
+  if (!ours.length) {
+    throw new PublicHomeError('The owner Codex config (config.toml or hooks.json) has no PreToolUse ' + HOOK_MARK +
+      ' permission hook with ' + HOOK_ROLE_FLAG + '; public homes carry it as the second layer, so multi-user mode cannot start')
+  }
+  return ours[0]!
+}
+
+/** The only hooks table a public home may have: one PreToolUse entry running `command`. */
+function publicHooks(command: string): Record<string, unknown> {
+  return { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: HOOK_TIMEOUT_SEC }] }] }
 }
 
 // Variable names a copied server reads from the environment (public_safe entries only).
@@ -188,7 +253,7 @@ function envVarNames(entry: Record<string, unknown>): string[] {
 // Copies a skill folder read-only (files 0444; folders stay 0700 so a plain rm still works); a symlink could point anywhere, so it refuses to start.
 function copySkill(source: string, target: string): void {
   const stat = lstatSync(source)
-  if (stat.isSymbolicLink()) throw new Error('Public skill file ' + source + ' is a symlink; copy the real file instead')
+  if (stat.isSymbolicLink()) throw new PublicHomeError('Public skill file ' + source + ' is a symlink; copy the real file instead')
   if (stat.isDirectory()) {
     mkdirSync(target, { mode: 0o700 })
     for (const entry of readdirSync(source)) copySkill(join(source, entry), join(target, entry))
@@ -196,7 +261,7 @@ function copySkill(source: string, target: string): void {
     copyFileSync(source, target)
     chmodSync(target, 0o444)
   } else {
-    throw new Error('Public skill file ' + source + ' is not a regular file')
+    throw new PublicHomeError('Public skill file ' + source + ' is not a regular file')
   }
 }
 
@@ -221,7 +286,7 @@ export function preparePublicHome(input: {
   const available = availableSkills(policy.skillsDir)
   const skills = rolePolicy.skills === 'all' ? available : [...new Set(rolePolicy.skills)]
   for (const skill of skills) {
-    if (!available.includes(skill)) throw new Error('Public skill "' + skill + '" for ' + role + ' is not in ' + policy.skillsDir)
+    if (!available.includes(skill)) throw new PublicHomeError('Public skill "' + skill + '" for ' + role + ' is not in ' + policy.skillsDir)
   }
   // MCP: only listed servers of the owner's config.toml, credentials only when marked public_safe.
   const ownerConfigPath = join(ownerCodexHome, 'config.toml')
@@ -230,19 +295,17 @@ export function preparePublicHome(input: {
     try {
       ownerConfig = record(Bun.TOML.parse(readFileSync(ownerConfigPath, 'utf8')))
     } catch {
-      throw new Error('Cannot read the owner Codex config ' + ownerConfigPath)
+      throw new PublicHomeError('Cannot read the owner Codex config ' + ownerConfigPath)
     }
   }
   const ownerServers = record(ownerConfig.mcp_servers)
-  const hook = ownerHook(ownerCodexHome, ownerConfig)
-  // Copied as the owner set it, so the hook runs in the public home exactly as it does in the owner's.
-  const hooksFeature = record(ownerConfig.features).hooks
+  const hookCommand = ownerHookCommand(ownerCodexHome, ownerConfig)
   const mcpLines: string[] = []
   const envVars: string[] = []
   for (const allow of rolePolicy.mcp) {
     const entry = ownerServers[allow.name]
     if (entry === undefined || Object.keys(record(entry)).length === 0) {
-      throw new Error('MCP server "' + allow.name + '" for ' + role + ' is not defined in ' + ownerConfigPath)
+      throw new PublicHomeError('MCP server "' + allow.name + '" for ' + role + ' is not defined in ' + ownerConfigPath)
     }
     const server = record(entry)
     // A local (stdio) server runs as the bridge user and could read every owner file; public roles get URL servers only.
@@ -253,11 +316,11 @@ export function preparePublicHome(input: {
       url = undefined
     }
     if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) {
-      throw new Error('MCP server "' + allow.name + '" for ' + role + ' is a local process (stdio) server or has no http(s) url; ' +
+      throw new PublicHomeError('MCP server "' + allow.name + '" for ' + role + ' is a local process (stdio) server or has no http(s) url; ' +
         'it would run as the bridge user with access to the owner files, so public roles get only URL servers')
     }
     if (carriesCredentials(server, url) && !allow.publicSafe) {
-      throw new Error('MCP server "' + allow.name + '" carries credentials (env, headers, a bearer token, a key in args or the url); ' +
+      throw new PublicHomeError('MCP server "' + allow.name + '" carries credentials (env, headers, a bearer token, a key in args or the url); ' +
         'mark it { name = "' + allow.name + '", public_safe = true } in the public allowlist to give it to ' + role)
     }
     envVars.push(...envVarNames(server))
@@ -265,7 +328,7 @@ export function preparePublicHome(input: {
       ...Object.entries(server).map(([key, value]) => tomlKey(key) + ' = ' + tomlValue(value)))
   }
   const auth = join(ownerCodexHome, 'auth.json')
-  if (!existsSync(auth)) throw new Error('The owner CODEX_HOME has no auth.json (the ChatGPT login file); the public Codex cannot log in')
+  if (!existsSync(auth)) throw new PublicHomeError('The owner CODEX_HOME has no auth.json (the ChatGPT login file); the public Codex cannot log in')
 
   mkdirSync(dirname(home), { recursive: true, mode: 0o700 })
   mkdirSync(home, { recursive: true, mode: 0o700 })
@@ -279,22 +342,32 @@ export function preparePublicHome(input: {
     '# Written by the Telegram bridge at every start: the Codex home of ' + role + ' threads. Do not edit;',
     '# change public-access.toml instead.',
     'web_search = ' + JSON.stringify(rolePolicy.webSearch && role === 'member' ? 'live' : 'disabled'),
-    '# The owner PreToolUse permission hook (--thread-role): denies every tool call of these threads.',
-    ...hook.configLines,
     '',
     '[features]',
     ...PUBLIC_FEATURES_OFF.map(feature => feature + ' = false'),
-    ...typeof hooksFeature === 'boolean' ? ['hooks = ' + String(hooksFeature)] : [],
+    // Forced on whatever the owner set: the permission hook below must run (the startup probe checks it).
+    'hooks = true',
     '',
     '# Account (ChatGPT) connectors off for every app, on top of features.apps = false.',
     '[apps._default]',
     'enabled = false',
+    '',
+    '# The permission hook (--thread-role), written by the bridge: denies every tool call of these threads.',
+    '[[hooks.PreToolUse]]',
+    'matcher = "*"',
+    '[[hooks.PreToolUse.hooks]]',
+    'type = "command"',
+    'command = ' + JSON.stringify(hookCommand),
+    'timeout = ' + HOOK_TIMEOUT_SEC,
     ...mcpLines,
     '',
   ].join('\n')
+  const written = record(Bun.TOML.parse(config))
+  if (!Bun.deepEquals(written.hooks, publicHooks(hookCommand)) || record(written.features).hooks !== true) {
+    throw new PublicHomeError('The bridge could not write the permission hook of the ' + role + ' home exactly')
+  }
   writeFileSync(join(home, 'config.toml'), config, { mode: 0o600 })
   chmodSync(join(home, 'config.toml'), 0o600)
-  if (hook.hooksJson !== undefined) writeFileSync(join(home, 'hooks.json'), hook.hooksJson, { mode: 0o600 })
   copyFileSync(auth, join(home, 'auth.json'))
   chmodSync(join(home, 'auth.json'), 0o600)
   return {

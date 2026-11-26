@@ -104,7 +104,7 @@ test('S4 doctor canary: a pass line is shown in the report', () => {
 })
 
 const featuresOff = (extra: Record<string, boolean> = {}) =>
-  ({ config: { features: { ...Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => [name, false])), ...extra } } })
+  ({ config: { features: { ...Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => [name, false])), hooks: true, ...extra } } })
 
 const mcp = (...entries: Array<[string, string]>) => ({ data: entries.map(([name, runtimeStatus]) => ({ name, runtimeStatus })), nextCursor: null })
 const skills = (...names: string[]) => ({ data: [{ cwd: '/p', skills: names.map(name => ({ name, enabled: true })), errors: [] }] })
@@ -209,8 +209,6 @@ test('S4 probe: a leftover mcpServerStatus nextCursor alone fails the check', ()
 
 test('S4 probe: the effective features must have subagents and every tool feature off; nothing unknown on', () => {
   expect(publicFeaturesProblem(featuresOff())).toBeUndefined()
-  // The permission hook may need its own feature on.
-  expect(publicFeaturesProblem(featuresOff({ hooks: true }))).toBeUndefined()
   expect(publicFeaturesProblem(undefined)).toContain('config/read')
   expect(publicFeaturesProblem({ config: {} })).toBeDefined()
   for (const name of ['multi_agent', 'multi_agent_v2', 'view_image', 'shell_tool']) {
@@ -221,4 +219,11 @@ test('S4 probe: the effective features must have subagents and every tool featur
   expect(publicFeaturesProblem(missing)).toContain('multi_agent_v2')
   // A tool feature a Codex update adds and turns on is outside the allowlist.
   expect(publicFeaturesProblem(featuresOff({ new_tool: true }))).toContain('new_tool')
+})
+
+test('S4 R4: a public home whose effective config has the hooks feature off (or unset) fails the startup probe', () => {
+  expect(publicFeaturesProblem(featuresOff({ hooks: false }))).toContain('hooks')
+  const unset = featuresOff()
+  delete (unset.config.features as Record<string, boolean>).hooks
+  expect(publicFeaturesProblem(unset)).toContain('hooks')
 })

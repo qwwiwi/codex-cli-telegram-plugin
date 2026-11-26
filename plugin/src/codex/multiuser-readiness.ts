@@ -176,12 +176,12 @@ export function publicSkillsProblem(reply: Record<string, unknown> | undefined, 
   return sameSet(skills, expected.skills, 'skills')
 }
 
-// Feature switches a public home may have on: the permission hook may need its own.
-const PUBLIC_FEATURES_ALLOWED_ON = new Set(['hooks'])
+// Feature switches a public home must have on: hooks, so the permission hook runs (public-home.ts forces it).
+const PUBLIC_FEATURES_REQUIRED_ON = new Set(['hooks'])
 
 /**
  * config/read (effective config of the public home): every switch of PUBLIC_FEATURES_OFF (subagents,
- * shell, image reads, connectors...) must be explicitly false, and no other feature may be on; an
+ * shell, image reads, connectors...) must be explicitly false, hooks explicitly true, and no other feature may be on; an
  * unknown tool feature a Codex update adds and turns on fails closed. Codex 0.172 has no RPC known
  * here that lists a thread's tools, so the feature switches stand in for that list.
  */
@@ -191,7 +191,10 @@ export function publicFeaturesProblem(reply: Record<string, unknown> | undefined
   for (const name of PUBLIC_FEATURES_OFF) {
     if (features[name] !== false) return 'The public home does not switch feature ' + name + ' off (effective config)'
   }
-  const on = Object.entries(features).filter(([name, value]) => value !== false && !PUBLIC_FEATURES_ALLOWED_ON.has(name))
+  for (const name of PUBLIC_FEATURES_REQUIRED_ON) {
+    if (features[name] !== true) return 'The public home does not switch feature ' + name + ' on (effective config), so the permission hook may not run'
+  }
+  const on = Object.entries(features).filter(([name, value]) => value !== false && !PUBLIC_FEATURES_REQUIRED_ON.has(name))
   if (on.length) return 'The public home has features on outside the allowlist: ' + on.map(([name]) => name).join(', ')
   return undefined
 }

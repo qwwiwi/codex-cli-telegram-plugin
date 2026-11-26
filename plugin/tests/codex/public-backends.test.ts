@@ -23,7 +23,7 @@ class FakePublicSession {
       mcp: { data: this.leak ? [{ name: 'gbrain', runtimeStatus: 'connected' }] : [], nextCursor: null },
       skills: { data: [{ cwd, errors: [], skills: [] }] },
       apps: { data: [], nextCursor: null },
-      config: { config: { features: Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => [name, false])) } },
+      config: { config: { features: { ...Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => [name, false])), hooks: true } } },
     }
   }
   async runPublic(text: string, profile: PublicTurnProfile) {
