@@ -25,7 +25,12 @@ function patchOf(ctx: HookContext, command: string | undefined): string | undefi
   return typeof value === 'string' ? value : Array.isArray(value) ? value.filter(part => typeof part === 'string').join('\n') : undefined
 }
 
-const compact = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')
+const merge = (first: Assessment, second: Assessment): Assessment => {
+  const deny = first.deny ?? second.deny
+  return deny ? { deny, plans: [] } : { plans: [...first.plans, ...second.plans] }
+}
+
+const compact =(ms: number) => new Date(ms).toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')
 
 // The guard's decision, then the snapshots it planned: a snapshot that fails is a deny.
 export function safetyHook(ctx: HookContext): HookResult {
@@ -33,7 +38,8 @@ export function safetyHook(ctx: HookContext): HookResult {
   const patch = patchOf(ctx, command)
   if (!command && patch === undefined) return {}
   const view = safetyView(ctx)
-  const verdict: Assessment = patch !== undefined ? assessPatch(patch, view) : assess(command ?? '', view)
+  // A shell call starting with apply_patch is a patch and a shell line: both are checked.
+  const verdict: Assessment = patch === undefined ? assess(command ?? '', view) : merge(assessPatch(patch, view), command ? assess(command, view) : { plans: [] })
   if (verdict.deny) return { deny: verdict.deny }
   if (!verdict.plans.length) return {}
   const id = String(ctx.input.tool_use_id ?? ctx.input.call_id ?? sha256(`${ctx.now()}${command ?? patch}`).slice(0, 12)).replace(/[^\w-]/g, '_').slice(0, 64)

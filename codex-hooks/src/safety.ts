@@ -71,7 +71,8 @@ function stamp(view: SafetyView): string {
 function targetOf(word: Word, cwd: string, home: string): { path: string; glob: boolean } | undefined {
   if (word.variable) return
   const expanded = resolveDir(word.text, cwd, home)
-  const wild = expanded.search(/[*?[]/)
+  // Brace expansion ({a,b}, {1..3}) names several paths: treated like a glob.
+  const wild = expanded.search(/[*?[]|\{[^}]*(?:,|\.\.)[^}]*\}/)
   if (wild < 0) return { path: normalizePath(expanded), glob: false }
   const prefix = expanded.slice(0, wild)
   return { path: normalizePath(prefix.slice(0, prefix.lastIndexOf('/') + 1) || '/'), glob: true }
@@ -117,9 +118,13 @@ function scratch(path: string, view: SafetyView): boolean {
 function deletionReason(words: Word[], cwd: string, view: SafetyView, plans: Plan[], kind: 'link' | 'copy'): string | undefined {
   const home = view.home ?? ''
   for (const word of words) {
+    const unbounded = unboundedReason(word)
+    if (unbounded) return unbounded
     const target = targetOf(word, cwd, home)
     if (!target) return `путь удаления из переменной (${word.text}) не проверить. Укажи конкретный путь.`
-    const path = real(view, target.path, !target.glob)
+    // rm removes a link itself, but `link/` and `link/.` (and in-place writers) reach its target.
+    const keepLast = kind === 'link' && !target.glob && !/\/\.?$/.test(word.text)
+    const path = real(view, target.path, keepLast)
     if (catastrophic(target.path, view, cwd, target.glob) || catastrophic(path, view, cwd, target.glob)) {
       return `удаление корня, домашней папки, рабочей папки или системного каталога (${target.path}). Укажи конкретный вложенный путь.`
     }
@@ -127,6 +132,16 @@ function deletionReason(words: Word[], cwd: string, view: SafetyView, plans: Pla
     if (scratch(target.glob ? `${path}/x` : path, view)) continue
     plans.push({ kind, path })
   }
+  return
+}
+
+// Why a target word cannot be bounded to the snapshot of its literal prefix, or undefined: a glob
+// followed by `..` climbs out of that prefix, `~user` names another home.
+function unboundedReason(word: Word): string | undefined {
+  const text = word.text
+  const wild = text.search(/[*?[{]/)
+  if (wild >= 0 && /(?:^|\/)\.\.(?:\/|$)/.test(text.slice(wild))) return `шаблон с .. после * (${text}) выходит за пределы снимка. Укажи конкретный путь.`
+  if (word.tilde && /^~[^/]/.test(text)) return `путь ${text} указывает на чужую домашнюю папку. Укажи конкретный путь.`
   return
 }
 
@@ -147,14 +162,26 @@ function operands(words: Word[], valueOptions: ReadonlySet<string> = new Set()):
 function findReason(words: Word[], cwd: string, view: SafetyView, plans: Plan[]): string | undefined {
   const args = words.map(word => word.text)
   const exec = args.findIndex(arg => ['-exec', '-execdir', '-ok', '-okdir'].includes(arg))
-  const deletes = args.includes('-delete') || (exec >= 0 && ['rm', 'rmdir', 'unlink', 'shred'].includes(basename(args[exec + 1] ?? '')))
-  if (!deletes) return
+  const tool = basename(args[exec + 1] ?? '')
+  const viaExec = exec >= 0 && ['rm', 'rmdir', 'unlink', 'shred', 'truncate'].includes(tool)
+  if (!args.includes('-delete') && !viaExec) return
+  // shred and truncate destroy in place: a hardlink would be destroyed too.
+  const kind = viaExec && (tool === 'shred' || tool === 'truncate') ? 'copy' : 'link'
   const end = args.findIndex((arg, index) => index > 0 && /^[-(!]/.test(arg))
   // find deletes what is inside its start directories: read each as `<dir>/*`.
   const starts = words.slice(1, end < 0 ? undefined : end)
   const contents = (starts.length ? starts : [{ text: '.', variable: false, tilde: false }])
     .map(word => ({ ...word, text: `${word.text.replace(/\/+$/, '')}/*` }))
-  return deletionReason(contents, cwd, view, plans, 'link')
+  const reason = deletionReason(contents, cwd, view, plans, kind)
+  if (reason || !viaExec) return reason
+  // Literal operands of the -exec program (not {}) are destroyed too, relative to find's directory;
+  // under -execdir they are relative to every match, which the guard cannot bound.
+  const close = args.findIndex((arg, index) => index > exec + 1 && (arg === ';' || arg === '+'))
+  const values = tool === 'shred' ? new Set(['-n', '-s', '--iterations', '--size']) : tool === 'truncate' ? new Set(['-s', '-r', '--size', '--reference']) : undefined
+  const explicit = operands(words.slice(exec + 2, close < 0 ? undefined : close), values).filter(word => !word.text.includes('{}'))
+  if (!explicit.length) return
+  if (args[exec] === '-execdir' || args[exec] === '-okdir') return `find ${args[exec]} ${tool} с явным путём (${explicit[0]?.text}) удаляет его в папке каждой находки, это не проверить. Укажи путь через -exec или удали его отдельно.`
+  return deletionReason(explicit, cwd, view, plans, kind)
 }
 
 // Global git options that take a separate value.
@@ -206,9 +233,10 @@ function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[])
     || (sub === 'restore' && !(rest.includes('--staged') && !rest.includes('--worktree') && !rest.includes('-W')))
   if (discards) plans.push({ kind: 'stash', dir })
   if (sub === 'clean' && (flags(rest).has('f') || flags(rest).has('--force'))) {
-    // The dry run lists exactly what the real run removes; -f and -i make no sense with -n.
-    const dry = rest.map(arg => /^-[a-zA-Z]+$/.test(arg) ? `-${arg.slice(1).replace(/[fi]/g, '')}` : arg)
-      .filter(arg => arg !== '-' && arg !== '--force' && arg !== '--interactive')
+    // The dry run lists exactly what the real run removes. -f stays: -ff also removes nested
+    // repositories, and the dry run lists them only with it. -i makes no sense with -n.
+    const dry = rest.map(arg => /^-[a-zA-Z]+$/.test(arg) ? `-${arg.slice(1).replace(/i/g, '')}` : arg)
+      .filter(arg => arg !== '-' && arg !== '--interactive')
     plans.push({ kind: 'clean', dir, args: dry })
   }
   if (sub === 'branch') {
@@ -370,6 +398,20 @@ function deletionCommandReason(command: SimpleCommand, args: string[], words: Wo
   }
   if (name === 'find') return findReason(words, cwd, view, plans)
   if (name === 'mv' || name === 'cp') return moveReason(args, words, cwd, view, plans)
+  // tee and dd of= truncate their output files like `>` does.
+  if (name === 'tee' && !flags(args.slice(1)).has('a') && !flags(args.slice(1)).has('--append')) {
+    for (const word of operands(words.slice(1))) {
+      const reason = overwriteReason(word, cwd, view, plans)
+      if (reason) return reason
+    }
+  }
+  if (name === 'dd') {
+    for (const word of words.slice(1)) {
+      if (!word.text.startsWith('of=')) continue
+      const reason = overwriteReason({ ...word, text: word.text.slice(3) }, cwd, view, plans)
+      if (reason) return reason
+    }
+  }
   return
 }
 
@@ -402,16 +444,39 @@ function moveReason(args: string[], words: Word[], cwd: string, view: SafetyView
   return
 }
 
+// Writing `word` from the start destroys the file it names (through links): plan a copy of it.
+function overwriteReason(word: Word, cwd: string, view: SafetyView, plans: Plan[]): string | undefined {
+  if (/^\/dev\//.test(word.text)) return
+  const target = targetOf(word, cwd, view.home ?? '')
+  if (!target) return `запись в файл из переменной (${word.text}) может стереть его. Укажи конкретный путь.`
+  if (target.glob) return
+  const path = real(view, target.path, false)
+  if (inTrash(path, view)) return TRASH
+  if (scratch(path, view) || (view.exists && !view.exists(path))) return
+  plans.push({ kind: 'copy', path })
+  return
+}
+
 function truncationReason(command: SimpleCommand, view: SafetyView, plans: Plan[]): string | undefined {
   for (const write of command.writes) {
-    if (write.append || /^\/dev\//.test(write.word.text)) continue
-    const target = targetOf(write.word, command.cwd, view.home ?? '')
-    if (!target) return `запись в файл из переменной (${write.word.text}) может стереть его. Укажи конкретный путь.`
-    if (target.glob) continue
-    const path = real(view, target.path, false)
-    if (inTrash(path, view)) return TRASH
-    if (scratch(path, view) || (view.exists && !view.exists(path))) continue
-    plans.push({ kind: 'copy', path })
+    if (write.append) continue
+    const reason = overwriteReason(write.word, command.cwd, view, plans)
+    if (reason) return reason
+  }
+  return
+}
+
+// In a line the reader cannot parse, a `>` onto an existing file cannot be tied to a snapshot
+// with certainty: denied unless the file is new, scratch or a device.
+function unparsedWriteReason(commands: SimpleCommand[], view: SafetyView): string | undefined {
+  for (const command of commands) {
+    for (const write of command.writes) {
+      if (write.append || /^\/dev\//.test(write.word.text)) continue
+      const target = targetOf(write.word, command.cwd, view.home ?? '')
+      const path = target && !target.glob ? real(view, target.path, false) : undefined
+      if (path && !inTrash(path, view) && (scratch(path, view) || (view.exists && !view.exists(path)))) continue
+      return `команду нельзя разобрать, а она перезаписывает ${write.word.text}. Напиши её простыми командами, по одной в строке (${PLAIN_HINT}), тогда хук сохранит снимок файла.`
+    }
   }
   return
 }
@@ -443,6 +508,26 @@ export function assessPatch(patch: string, view: SafetyView): Assessment {
   return { plans }
 }
 
+const DECODED_SCRIPT = 'запуск раскодированного скрипта (base64/xxd | sh) нельзя проверить. Раскодируй в файл, прочитай его и только потом запускай.'
+const FETCHED_SCRIPT = 'запуск скачанного скрипта (curl | sh). Скачай файл, прочитай его и только потом запускай.'
+
+// A shell fed through a pipe by a decoder or a fetcher earlier in the same pipeline.
+function pipedScriptReason(commands: SimpleCommand[]): string | undefined {
+  let decoded = false
+  let fetched = false
+  for (const command of commands) {
+    const args = program(command.argv)
+    const piped = command.joinedBy === '|' || command.joinedBy === '|&'
+    if (!piped) { decoded = false; fetched = false }
+    if (SHELLS.has(shellName(args)) && piped && (decoded || fetched || FETCHERS.has(command.pipedFrom ?? ''))) {
+      return decoded || !fetched && !FETCHERS.has(command.pipedFrom ?? '') ? DECODED_SCRIPT : FETCHED_SCRIPT
+    }
+    if (decodes(args)) decoded = true
+    if (FETCHERS.has(basename(args[0] ?? ''))) fetched = true
+  }
+  return
+}
+
 export function assess(line: string, view: SafetyView): Assessment {
   const plans: Plan[] = []
   const denied = (reason: string): Assessment => ({ deny: reason, plans: [] })
@@ -452,8 +537,12 @@ export function assess(line: string, view: SafetyView): Assessment {
   const reading = readCommand(line, view.cwd, view.home ?? '')
   if (reading.unparsed) {
     // Not plain commands: nothing about it can be proven, so only the mention rule decides.
-    const mention = guardedMention(line)
-    return mention ? denied(PREFIX + unparsedHint(reading.unparsed, mention)) : { plans }
+    const piped = reading.stdinShell ? pipedScriptReason(reading.commands) : undefined
+    if (piped) return denied(PREFIX + piped)
+    const mention = guardedMention(line, reading.stdinShell)
+    if (mention) return denied(PREFIX + unparsedHint(reading.unparsed, mention))
+    const write = unparsedWriteReason(reading.commands, view)
+    return write ? denied(PREFIX + write) : { plans }
   }
   for (const command of reading.commands) {
     const args = program(command.argv)
@@ -469,7 +558,7 @@ export function assess(line: string, view: SafetyView): Assessment {
     } else if (wrappers.includes('busybox') && BUSYBOX_DENY.has(name)) reason = `busybox ${name} обходит защиту. Запусти нужную программу напрямую.`
     else if (ESCALATION.has(name)) reason = `${name}: повышение прав. Агент работает без прав администратора; попроси владельца.`
     else if (name === 'eval') reason = 'eval выполняет собранную строку, её нельзя проверить. Запусти команду напрямую.'
-    else if (name === 'git') reason = gitReason(args, command.cwd, view, plans)
+    else if (name === 'git') for (const cwd of command.cwds) reason ??= gitReason(args, cwd, view, plans)
     else if (name === 'git-filter-repo') reason = 'переписывание истории git. Это делает только владелец.'
     else if (name === 'gh') reason = ghReason(args)
     else if ((name === 'source' || name === '.') && args.slice(1).some(arg => isSecretPath(arg))) sourcedSecret = true
@@ -477,9 +566,7 @@ export function assess(line: string, view: SafetyView): Assessment {
       reason = 'вывод переменных после source .env покажет ключи. Используй переменные, не печатая их.'
     }
     if (!reason && SHELLS.has(shellName(args)) && piped && (decoded || fetched || FETCHERS.has(command.pipedFrom ?? ''))) {
-      reason = decoded || !fetched && !FETCHERS.has(command.pipedFrom ?? '')
-        ? 'запуск раскодированного скрипта (base64/xxd | sh) нельзя проверить. Раскодируй в файл, прочитай его и только потом запускай.'
-        : 'запуск скачанного скрипта (curl | sh). Скачай файл, прочитай его и только потом запускай.'
+      reason = decoded || !fetched && !FETCHERS.has(command.pipedFrom ?? '') ? DECODED_SCRIPT : FETCHED_SCRIPT
     }
     if (!reason && SHELLS.has(shellName(args))) {
       const shellArgs = ESCALATION.has(name) ? program(args.slice(1)) : args
@@ -490,11 +577,17 @@ export function assess(line: string, view: SafetyView): Assessment {
         reason = 'запуск скачанного скрипта без проверки. Скачай файл, прочитай его и только потом запускай.'
       }
     }
-    reason ??= sqlReason(command, args, words, line, view, plans) ?? deletionCommandReason(command, args, words, view, plans)
-      ?? secretReadReason(args, command) ?? truncationReason(command, view, plans)
+    // Every directory the command may run in gets its targets checked and snapshotted.
+    for (const cwd of command.cwds) {
+      const at = { ...command, cwd }
+      reason ??= sqlReason(at, args, words, line, view, plans) ?? deletionCommandReason(at, args, words, view, plans)
+        ?? truncationReason(at, view, plans)
+    }
+    reason ??= secretReadReason(args, command)
     if (reason) return denied(PREFIX + reason)
     if (decodes(command.argv.slice(command.argv.length - args.length))) decoded = true
     if (FETCHERS.has(name)) fetched = true
   }
-  return { plans }
+  const unique = new Map(plans.map(plan => [JSON.stringify(plan), plan]))
+  return { plans: [...unique.values()] }
 }

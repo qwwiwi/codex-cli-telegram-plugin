@@ -107,7 +107,40 @@ function git(env: SnapshotEnv, dir: string, args: string[]): string {
   return result.stdout.trim()
 }
 
-const refName = (value: string) => value.replace(/[^\w./-]/g, '_').replace(/\.{2,}/g, '_')
+// A git C-quoted path ("\320\267 \"x\"\n") as the UTF-8 name it stands for.
+export function unquoteGitPath(value: string): string {
+  if (!value.startsWith('"')) return value
+  if (!value.endsWith('"') || value.length < 2) throw new SnapshotRefused(`не удалось прочитать путь из git: ${value}`)
+  const bytes: number[] = []
+  const body = value.slice(1, -1)
+  const escapes: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 }
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i] ?? ''
+    if (ch !== '\\') { bytes.push(...Buffer.from(ch, 'utf8')); continue }
+    const next = body[i + 1] ?? ''
+    const octal = /^[0-7]{3}/.exec(body.slice(i + 1))
+    if (octal) { bytes.push(parseInt(octal[0], 8)); i += 3; continue }
+    const code = escapes[next]
+    if (code === undefined) throw new SnapshotRefused(`не удалось прочитать путь из git: ${value}`)
+    bytes.push(code); i++
+  }
+  return Buffer.from(bytes).toString('utf8')
+}
+
+// The absolute paths `git clean <args>` would remove, from its own dry run in the C locale with
+// core.quotePath off; a line it cannot read refuses the snapshot.
+function cleanList(env: SnapshotEnv, dir: string, args: readonly string[]): string[] {
+  const result = env.run(['env', 'LC_ALL=C', 'LANGUAGE=', 'git', '-C', dir, '-c', 'core.quotePath=false', 'clean', '-n', ...args], { timeoutMs: 10_000 })
+  if (result.code !== 0) throw new Error(`git clean -n failed in ${dir} (exit ${result.code})`)
+  // "Would skip repository" lines name nested repositories the real run keeps too.
+  return result.stdout.split('\n').filter(line => line !== '' && !line.startsWith('Would skip repository ')).map(line => {
+    const match = /^Would remove (.+)$/.exec(line)
+    if (!match?.[1]) throw new SnapshotRefused(`непонятная строка git clean -n: ${line}`)
+    return join(dir, unquoteGitPath(match[1]).replace(/\/$/, ''))
+  })
+}
+
+const refName =(value: string) => value.replace(/[^\w./-]/g, '_').replace(/\.{2,}/g, '_')
 
 // Makes every planned snapshot; returns what was saved (paths in the trash, refs).
 export function takeSnapshots(plans: readonly Plan[], env: SnapshotEnv): string[] {
@@ -134,10 +167,10 @@ export function takeSnapshots(plans: readonly Plan[], env: SnapshotEnv): string[
       git(env, plan.dir, ['update-ref', ref, sha])
       saved.push(ref)
     } else {
-      const listing = git(env, plan.dir, ['clean', '-n', ...plan.args])
-      const paths = listing.split('\n').map(line => /^Would remove (.+?)\/?$/.exec(line)?.[1]).filter((path): path is string => Boolean(path))
-      for (const path of paths) {
-        saved.push(...takeSnapshots([{ kind: 'link', path: join(plan.dir, path) }], env))
+      for (const path of cleanList(env, plan.dir, plan.args)) {
+        // A listed path that is not there means the listing was misread: never a silent pass.
+        if (!exists(path)) throw new SnapshotRefused(`git clean показал путь, которого нет: ${path}`)
+        saved.push(...takeSnapshots([{ kind: 'link', path }], env))
       }
     }
   }

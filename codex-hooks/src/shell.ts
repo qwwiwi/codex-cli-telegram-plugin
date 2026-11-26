@@ -16,8 +16,11 @@ export interface SimpleCommand {
   argv: string[]
   // The operator that joined this command to the previous one ('' for the first).
   joinedBy: string
-  // The directory the command runs in, after any earlier `cd` in the same line.
+  // The directory the command runs in, after any earlier `cd` in the same line (and env -C).
   cwd: string
+  // Every directory the command may run in: a `cd` not joined by && may fail, so the directory
+  // before it stays possible. `cwd` comes first.
+  cwds: string[]
   // True when stdout goes to a file (> file, >> file, &> file), not to the terminal.
   stdoutToFile: boolean
   // The program of the previous command when this one reads it through a pipe.
@@ -26,8 +29,10 @@ export interface SimpleCommand {
   pipedFromArgv: string[] | undefined
   // Files the command writes through `>` (append false) or `>>` (append true).
   writes: Array<{ word: Word; append: boolean }>
-  // Files the command reads through `<`.
+  // Files the command reads through `<` (and heredoc delimiters, here-strings).
   reads: Word[]
+  // True when stdin comes from a `<` redirect, a heredoc or a here-string.
+  stdinRedirect: boolean
   raw: string
 }
 
@@ -45,7 +50,7 @@ function lex(line: string): Array<Token | Operator | { kind: 'redirect'; op: str
     if (ch === '#' ) { while (i < line.length && line[i] !== '\n') i++; continue }
     const op = OPERATORS.find(candidate => line.startsWith(candidate, i))
     if (op && !(op === '&' && line[i + 1] === '>')) { out.push({ kind: 'op', op }); i += op.length; continue }
-    const redirect = /^(?:\d*>>?|&>>?|\d*<(?!\()|\d*>&\d*-?)/.exec(line.slice(i))
+    const redirect = /^(?:\d*>>?|&>>?|\d*<<<|\d*<<-?|\d*<(?!\()|\d*>&\d*-?)/.exec(line.slice(i))
     if (redirect && !line.startsWith('<(', i)) {
       out.push({ kind: 'redirect', op: redirect[0] }); i += redirect[0].length; continue
     }
@@ -153,7 +158,7 @@ export function program(argv: readonly string[]): string[] {
     i++
     while (i < argv.length && (argv[i] ?? '').startsWith('-') && argv[i] !== '--') {
       const option = argv[i] ?? ''
-      const takesValue = name === 'env' ? option === '-u' || option === '-C'
+      const takesValue = name === 'env' ? ['-u', '-C', '--unset', '--chdir'].includes(option)
         : name === 'xargs' ? ['-I', '-P', '-n', '-d', '-L', '-a', '-E', '-s'].includes(option)
           : VALUE_OPTIONS.has(option)
       i += takesValue ? 2 : 1
@@ -163,6 +168,40 @@ export function program(argv: readonly string[]): string[] {
   }
   return argv.slice(i)
 }
+
+// The directory a wrapper prefix (`env -C DIR`, `env --chdir=DIR`) makes the program run in.
+export function wrapperDir(argv: readonly string[], dir: string, home: string): string {
+  const prefix = argv.slice(0, argv.length - program(argv).length)
+  let current = dir
+  let inEnv = false
+  for (let i = 0; i < prefix.length; i++) {
+    const word = prefix[i] ?? ''
+    if (!word.startsWith('-')) { inEnv = basename(word) === 'env'; continue }
+    if (!inEnv) continue
+    if (word === '-C' || word === '--chdir') { current = resolveDir(prefix[i + 1] ?? '.', current, home); i++ }
+    else if (word.startsWith('--chdir=')) current = resolveDir(word.slice(8), current, home)
+    else if (/^-C./.test(word)) current = resolveDir(word.slice(2), current, home)
+  }
+  return current
+}
+
+// True when a shell started with `args` reads its script from stdin: no script operand, `-s` or `-`.
+export function shellReadsStdin(args: readonly string[]): boolean {
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i] ?? ''
+    if (arg === '-') return true
+    if (arg === '--') return i + 1 >= args.length
+    if (/^[-+]/.test(arg)) {
+      if (/^-[a-zA-Z]*s/.test(arg)) return true
+      if (/^[-+][oO]$|^--(?:rcfile|init-file)$/.test(arg)) i++
+      continue
+    }
+    return false
+  }
+  return true
+}
+
+const dequote = (text: string) => text.replace(/['"\\]/g, '')
 
 // True when a wrapper such as xargs feeds the program arguments that the command line does not show.
 export function viaXargs(argv: readonly string[]): boolean {
@@ -181,7 +220,7 @@ export function stripHeredocs(line: string): string {
     const match = /<<-?\s*(['"]?)([A-Za-z_][\w-]*)\1/.exec(current)
     if (!match || match[0].startsWith('<<<')) continue
     const before = current.slice(0, match.index).trim().split(/\s+/)
-    if (before.some(word => SHELLS.has(basename(word)))) continue
+    if (before.some(word => SHELLS.has(basename(dequote(word))))) continue
     const end = lines.findIndex((candidate, index) => index > i && candidate.replace(/^\t+/, '') === match[2])
     if (end < 0) break
     i = end
@@ -198,6 +237,9 @@ const unquoted = (raw: string) => raw.replace(/'[^']*'|"(?:\\.|[^"\\])*"|\\./gs,
 
 export interface Reading {
   commands: SimpleCommand[]
+  // True when a shell reads its script from a pipe, heredoc, here-string or `<` file: heredoc
+  // bodies then are code, so the mention rule must see them.
+  stdinShell?: boolean
   // Set when the line is not plain commands (literal words joined by && || ; | and literal
   // redirects): why the strict reader gave up. The commands are then a best-effort split only.
   unparsed?: string
@@ -213,7 +255,7 @@ export function readCommand(input: string, cwd: string, home = ''): Reading {
   for (const match of line.matchAll(/<<-?\s*(['"]?)([A-Za-z_][\w-]*)\1/g)) {
     if (match[0].startsWith('<<<')) continue
     const before = line.slice(0, match.index).split('\n').at(-1)?.trim().split(/\s+/) ?? []
-    if (before.some(word => SHELLS.has(basename(word)))) give('heredoc into a shell')
+    if (before.some(word => SHELLS.has(basename(dequote(word))))) give('heredoc into a shell')
   }
   if (nestedScripts(line).length) give('command substitution')
   let words: Word[] = []
@@ -221,7 +263,9 @@ export function readCommand(input: string, cwd: string, home = ''): Reading {
   let joinedBy = ''
   let stdoutToFile = false
   let pendingRedirect = ''
-  let dir = cwd
+  let dirs = [cwd]
+  let stdinRedirect = false
+  let stdinShell = false
   let previousArgv: string[] | undefined
   let writes: SimpleCommand['writes'] = []
   let reads: Word[] = []
@@ -229,8 +273,9 @@ export function readCommand(input: string, cwd: string, home = ''): Reading {
     if (words.length || writes.length || reads.length) {
       const argv = words.map(word => word.text)
       const piped = joinedBy === '|' || joinedBy === '|&'
+      const cwds = [...new Set(dirs.map(candidate => wrapperDir(argv, candidate, home)))]
       const command: SimpleCommand = {
-        words, argv, joinedBy, cwd: dir, stdoutToFile, raw: raws.join(' '), writes, reads,
+        words, argv, joinedBy, cwd: cwds[0] ?? cwd, cwds, stdoutToFile, raw: raws.join(' '), writes, reads, stdinRedirect,
         pipedFrom: piped && previousArgv?.[0] ? basename(previousArgv[0]) : undefined,
         pipedFromArgv: piped ? previousArgv : undefined,
       }
@@ -243,10 +288,19 @@ export function readCommand(input: string, cwd: string, home = ''): Reading {
       argv.forEach((arg, index) => {
         if (SHELLS.has(basename(arg)) && argv.slice(index + 1).some(flag => /^-[a-z]*c[a-z]*$/.test(flag))) give('shell -c script')
       })
-      if (args[0] === 'cd' && args[1]) dir = resolveDir(args[1], dir, home)
+      if (SHELLS.has(basename(args[0] ?? '')) && (piped || stdinRedirect) && shellReadsStdin(args)) {
+        stdinShell = true
+        give('script on stdin of a shell')
+      }
+      const target = args[0] === 'cd' ? args[1] ?? (home || undefined) : undefined
+      if (target) {
+        const moved = dirs.map(candidate => resolveDir(target, candidate, home))
+        // Only && proves the cd succeeded; after ; || | or a newline the old directory stays possible.
+        dirs = [...new Set(next === '&&' ? moved : [...moved, ...dirs])]
+      }
       previousArgv = args
     }
-    words = []; raws = []; joinedBy = next; stdoutToFile = false; pendingRedirect = ''; writes = []; reads = []
+    words = []; raws = []; joinedBy = next; stdoutToFile = false; pendingRedirect = ''; writes = []; reads = []; stdinRedirect = false
   }
   for (const token of lex(line)) {
     if (token.kind === 'op') {
@@ -260,7 +314,7 @@ export function readCommand(input: string, cwd: string, home = ''): Reading {
       const target = token.word.text
       const toStdout = /^(?:1?>>?|&>>?)$/.test(pendingRedirect)
       if (toStdout && !['/dev/stdout', '/dev/stderr', '/dev/tty'].includes(target)) stdoutToFile = true
-      if (pendingRedirect.includes('<')) reads.push(token.word)
+      if (pendingRedirect.includes('<')) { reads.push(token.word); if (/^0?</.test(pendingRedirect)) stdinRedirect = true }
       else writes.push({ word: token.word, append: pendingRedirect.endsWith('>>') })
       pendingRedirect = ''
       continue
@@ -268,7 +322,8 @@ export function readCommand(input: string, cwd: string, home = ''): Reading {
     words.push(token.word); raws.push(token.raw)
   }
   flush('')
-  return unparsed ? { commands, unparsed } : { commands }
+  if (!unparsed) return { commands }
+  return stdinShell ? { commands, unparsed, stdinShell } : { commands, unparsed }
 }
 
 // The best-effort split of a line, for hooks that only need directories (never for a guard).
@@ -289,10 +344,13 @@ const GUARDED: Array<[RegExp, string]> = [
   [/(?<![\w.-])\.env(?:\.(?!example|sample|template|dist)[\w.-]+)?(?![\w-])|\.(?:pem|key)(?![\w-])|(?<![\w-])id_(?:rsa|ed25519|ecdsa|dsa)(?![\w-])|gbrain\.env|secrets\//, 'секретный файл'],
 ]
 
-// The first guarded token named anywhere in `line` (heredoc data bodies excluded), or undefined.
-export function guardedMention(line: string): string | undefined {
-  const text = stripHeredocs(line)
-  return GUARDED.find(([pattern]) => pattern.test(text))?.[1]
+// The first guarded token named anywhere in `line`, or undefined. Heredoc bodies are data and
+// excluded unless `keepHeredocs` (a shell reads them as code). Quotes and escapes inside words
+// (r'm', "g"it) do not hide a token: the text is also checked with them removed.
+export function guardedMention(line: string, keepHeredocs = false): string | undefined {
+  const text = keepHeredocs ? line : stripHeredocs(line)
+  const bare = dequote(text)
+  return GUARDED.find(([pattern]) => pattern.test(text) || pattern.test(bare))?.[1]
 }
 
 // An absolute path with `.` and `..` segments resolved and no trailing slash ('/' stays '/').
