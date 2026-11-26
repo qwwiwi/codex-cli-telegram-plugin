@@ -27,6 +27,7 @@ import { StatusManager } from '../status/status-manager.js'
 import { registerOwnerScopedCommands } from '../telegram/command-scope.js'
 import { AlbumBuffer } from '../telegram/album-buffer.js'
 import { hasRichBody, unhandledContentKeys } from '../telegram/handlers.js'
+import type { WebAppHandover } from '../telegram/handover-seal.js'
 import { gateTelegramMessage } from '../telegram/gate.js'
 import { PollerFatalError, TelegramPoller, tokenLock } from '../telegram/poller.js'
 import { richInboundMiddleware } from '../telegram/rich-inbound.js'
@@ -86,6 +87,7 @@ import { RestartNotices } from './restart-notice.js'
 import { createTelegramStack, ownerNoticeSender } from './telegram-stack.js'
 import { GUARD_FILE, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
 import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodexRecord, recoverCodexUpdate, stagedCodexProbe } from './codex-update.js'
+import { KeySpike, keyspikeUrl } from './keyspike.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
 import { armShutdownWatchdog, armStartupWatchdog } from './watchdogs.js'
 import {
@@ -218,11 +220,22 @@ async function main(): Promise<void> {
   let healthMark: HealthMark | undefined
   // Owner restart notices: the "back" notice goes out after the first successful poll (bot verified).
   let restartNotices: RestartNotices | undefined
+  // S0 phone spike of the secret hand-over (off unless KROT_KEYSPIKE_URL is set): owner-only /keytest
+  // and the sealed web_app_data consumer. Fixed texts without user content, so bot.api is used directly.
+  const keyspikePage = keyspikeUrl(process.env.KROT_KEYSPIKE_URL)
+  const keyspike = keyspikePage === undefined ? undefined : new KeySpike({
+    url: keyspikePage, ownerId, log,
+    api: {
+      sendMessage: (chatId, text, markup) => bot.api.sendMessage(chatId, text, { reply_markup: markup }),
+      deleteMessage: async (chatId, messageId) => { await bot.api.deleteMessage(chatId, messageId) },
+    },
+  })
   const poller = new TelegramPoller({ bot, config, statePaths: paths, log, onUpdate: update => bot.handleUpdate(update),
     onPollSuccess: () => {
       healthMark?.polled()
       void restartNotices?.back()
-    } })
+    },
+    ...(keyspike ? { onHandover: (handover: WebAppHandover) => keyspike.handover(handover) } : {}) })
   const safeEntry = await bootBridge<SafeModeEntry | undefined>({
     ledger, boot: { commit: bridgeCommit(), invocation: process.env.INVOCATION_ID || randomUUID() },
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
@@ -2008,6 +2021,13 @@ async function main(): Promise<void> {
       })
     }
 
+    // Hidden owner-only spike command; registered before the generic handler, which would pass it to Codex.
+    if (keyspike) {
+      bot.on('message:text', async (ctx, next) => {
+        if (!stopping && await keyspike.command(ctx.message)) return
+        await next()
+      })
+    }
     // Registered before the generic handler, which ignores bot senders and would swallow it.
     bot.on('message:pinned_message', async (ctx, next) => {
       if (!removeOwnPinService(ctx.message, {
