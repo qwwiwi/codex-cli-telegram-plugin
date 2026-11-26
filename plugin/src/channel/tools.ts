@@ -50,7 +50,7 @@ import {
   isTelegramHtmlParseError,
   markdownToTelegramHtml,
 } from '../format/html.js'
-import { htmlToPlainText, splitMessage, splitPlainMessage } from '../format/chunk.js'
+import { plainTextWithLinks, splitMessage, splitPlainMessage } from '../format/chunk.js'
 import { buildRichMessagePayload, contentFitsRichLimits } from '../format/rich.js'
 import type { RichLatch } from '../safety/rich-latch.js'
 import { WidgetPreSendError } from '../safety/pre-send-error.js'
@@ -1447,7 +1447,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
                 if (i === 0 && replyToId !== undefined) plainOpts.reply_to_message_id = replyToId
                 if (threadId !== undefined) plainOpts.message_thread_id = threadId
                 // The text Telegram would have shown: never longer than the chunk's Telegram length.
-                const out = await telegramApi.sendMessage(args.chat_id, htmlToPlainText(chunk), plainOpts)
+                const out = await telegramApi.sendMessage(args.chat_id, plainTextWithLinks(chunk), plainOpts)
                 sentIds.push(out.message_id)
               } else {
                 throw err

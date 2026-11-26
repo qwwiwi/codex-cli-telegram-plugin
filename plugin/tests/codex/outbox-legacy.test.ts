@@ -53,6 +53,17 @@ test('a legacy deferred reply with a secret split across two HTML parts replays 
   expect(readFileSync(join(dir, 'outbox.json'), 'utf8')).toBe('[]')
 })
 
+test('a secret cut inside a code block, where the old chunker closed and reopened the block, replays redacted', async () => {
+  const cut = 'Synth&amp;'.length
+  const dir = legacyOutbox([
+    { id: 'e', chatId: '2', text: '<pre><code>' + escaped.slice(0, cut) + '</code></pre>', opts, notBefore: 1, attempts: 0 },
+    { id: 'f', chatId: '2', text: '<pre><code>' + escaped.slice(cut) + '\nend</code></pre>', opts, notBefore: 1, attempts: 0 },
+  ])
+  const sent: string[] = []
+  await open(dir, sent).flushDue(10_000)
+  expect(sent).toEqual(['<pre><code>[REDACTED]\nend</code></pre>'])
+})
+
 test('the upgrade rewrites a legacy queue once and leaves a run without a hit as it was', () => {
   const plain = [
     { id: 'c', chatId: '1', text: 'первая часть ', opts: { ...opts, reply_to_message_id: 3 }, notBefore: 5, attempts: 0 },

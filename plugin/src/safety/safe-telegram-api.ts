@@ -116,16 +116,29 @@ function redactReplyMarkup(
  *                      (the layered chain then uses the HTML path) so a
  *                      mis-wired build degrades safely instead of crashing.
  */
+/** Each secret as written and in the escaped forms it takes in rendered Telegram HTML. */
+function htmlSecretForms(secrets: ReadonlyArray<string>): string[] {
+  return [...new Set(secrets.flatMap(secret => [secret, escapeHtml(secret), escapeHtmlAttr(secret),
+    // The Markdown renderer escapes only the three characters Telegram requires.
+    secret.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')]))]
+}
+
+/**
+ * The redaction the safe wrapper applies to one outbound text: every pattern rule plus the exact secrets, in their
+ * escaped HTML forms too when the text is HTML.
+ */
+export function redactOutboundText(text: string, parseMode: 'MarkdownV2' | 'HTML' | undefined,
+  secrets: ReadonlyArray<string>): string {
+  return redactSecrets(text, parseMode === 'HTML' ? htmlSecretForms(secrets) : secrets)
+}
+
 export function createSafeTelegramApi(
   raw: TelegramApi,
   log: Logger,
   extraSecrets?: ReadonlyArray<string>,
   richLatch?: RichLatch,
 ): TelegramApi {
-  const htmlSecrets = extraSecrets === undefined ? undefined
-    : [...new Set(extraSecrets.flatMap(secret => [secret, escapeHtml(secret), escapeHtmlAttr(secret),
-      // The Markdown renderer escapes only the three characters Telegram requires.
-      secret.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')]))]
+  const htmlSecrets = extraSecrets === undefined ? undefined : htmlSecretForms(extraSecrets)
   const sanitize = (
     text: string,
     parseMode: 'MarkdownV2' | 'HTML' | undefined,

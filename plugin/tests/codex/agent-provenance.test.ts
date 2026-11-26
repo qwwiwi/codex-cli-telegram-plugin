@@ -183,6 +183,11 @@ test('an owner record with saved provenance keeps its continuation and restart o
   expect(owner.work).toEqual(ownerWork)
 })
 
+function asAgent(provenance: Provenance): { agent: string; verified?: boolean } {
+  if (provenance.origin !== 'agent') throw new Error('expected an agent provenance')
+  return provenance
+}
+
 test('a sender only the message text claims stays marked unverified in the turn, side prompt and final reply', () => {
   const dir = room()
   const inbox = new CodexInbox(dir, OWNER)
@@ -190,12 +195,12 @@ test('a sender only the message text claims stays marked unverified in the turn,
   expect(inbox.receive(agentMessage('Verify the summary.', -4), agentProvenance('orchestrator', true))).toBe('accepted')
   // The verification is persisted with the inbound item and survives a restart.
   const reopened = new CodexInbox(dir, OWNER)
-  const claimed = reopened.provenance(-2)
-  const named = reopened.provenance(-4)
+  const claimed = asAgent(reopened.provenance(-2))
+  const named = asAgent(reopened.provenance(-4))
   const mark = '(не подтверждён)'
   expect(agentTurnInstructions(claimed)).toContain('swarm ' + mark)
   expect(agentReplyText(claimed, 'Готово.')).toBe('Ответ на сообщение агента swarm ' + mark + ':\n\nГотово.')
-  expect(sideInstructions({ title: 'задача', elapsedMs: 60_000 }, claimed)).toContain('swarm ' + mark)
+  expect(sideInstructions({ title: 'задача', elapsedMs: 60_000 }, reopened.provenance(-2))).toContain('swarm ' + mark)
   expect(agentTurnInstructions(named)).toContain('(orchestrator)')
   expect(agentTurnInstructions(named)).not.toContain(mark)
   expect(agentReplyText(named, 'Готово.')).toBe('Ответ на сообщение агента orchestrator:\n\nГотово.')
@@ -203,5 +208,5 @@ test('a sender only the message text claims stays marked unverified in the turn,
   writeFileSync(join(dir, 'codex-inbox.json'), JSON.stringify({
     ready: [[agentMessage('x', -5)]], albums: {}, accepted: [-5], origins: { '-5': { origin: 'agent', agent: 'swarm' } },
   }))
-  expect(agentTurnInstructions(new CodexInbox(dir, OWNER).provenance(-5))).toContain('swarm ' + mark)
+  expect(agentTurnInstructions(asAgent(new CodexInbox(dir, OWNER).provenance(-5)))).toContain('swarm ' + mark)
 })

@@ -6,7 +6,7 @@ import type { Message } from 'grammy/types'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
 import { createTelegramApi, type TelegramApi } from '../channel/tools.js'
 import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
-import { htmlToPlainText, splitMessage } from '../format/chunk.js'
+import { plainTextWithLinks, splitMessage } from '../format/chunk.js'
 import { splitLongBlock } from '../format/paragraphs.js'
 import { isTelegramHtmlParseError, markdownToTelegramHtml } from '../format/html.js'
 import { createLogger } from '../log.js'
@@ -17,7 +17,7 @@ import { createOpenQuestionTick } from '../safety/open-question-sweep.js'
 import { createRateLimitedTelegramApi, parse429 } from '../safety/rate-limited-telegram-api.js'
 import { classifySendError, createReliableTelegramApi } from '../safety/reliable-telegram-api.js'
 import { redactSecrets } from '../safety/redact.js'
-import { createSafeTelegramApi } from '../safety/safe-telegram-api.js'
+import { createSafeTelegramApi, redactOutboundText } from '../safety/safe-telegram-api.js'
 import { createRichLatch } from '../safety/rich-latch.js'
 import { ensureStateDirs, writeDeadLetter } from '../state/store.js'
 import { OpenQuestionStore } from '../state/open-question-store.js'
@@ -54,7 +54,7 @@ import { startExternalTasks } from './external.js'
 import { agentWebhookSettings, routeAgentMessage, startAgentWebhook, type AgentDelivery,
   type DeliverOutcome } from './agent-webhook.js'
 import { codexEnvironment, exactSecrets } from './environment.js'
-import { agentBody, agentProvenance, agentTurnInstructions, ownerProvenance, turnIntent,
+import { agentBody, agentLabel, agentProvenance, agentReplyText, agentTurnInstructions, ownerProvenance, turnIntent,
   type Provenance } from './provenance.js'
 import { recoverInterruptedWork } from './side-recovery.js'
 import { deliverGoalFiles, savedGoalAnswer, savedTurnAnswer, shouldRecoverGoal } from './goal-delivery.js'
@@ -164,7 +164,9 @@ async function main(): Promise<void> {
   let onDeferredDelivery: OutboxOptions['onDelivered']
   const outbox = resolveOutboxEnabled(config)
     ? new Outbox({ stateDir: paths.root, sendFn: (id, text, opts) => safeTelegram.sendMessage(id, text, opts),
-      onDelivered: (item, messageId) => onDeferredDelivery?.(item, messageId), log })
+      onDelivered: (item, messageId) => onDeferredDelivery?.(item, messageId), log,
+      // A legacy reply saved part by part is redacted as a whole on load (a secret may be cut across its parts).
+      redact: (text, parseMode) => redactOutboundText(text, parseMode, secrets) })
     : undefined
   let flushing: Promise<void> | undefined
   let outboxTimer: ReturnType<typeof setInterval> | undefined
@@ -675,7 +677,7 @@ async function main(): Promise<void> {
               try { return await telegram.sendMessage(ownerChat, part, { ...options, parse_mode: 'HTML' }) }
               catch (error) {
                 if (!isTelegramHtmlParseError(error)) throw error
-                return telegram.sendMessage(ownerChat, htmlToPlainText(part), options)
+                return telegram.sendMessage(ownerChat, plainTextWithLinks(part), options)
               }
             }, index === 0 ? replyTo : undefined))
           if (result.value) {
@@ -720,7 +722,7 @@ async function main(): Promise<void> {
             outbox.enqueue(ownerChat, redactSecrets(part, secrets), options, retryAfter, index === 0 ? question : undefined)
           } else {
             if (!isTelegramHtmlParseError(error)) throw error
-            const sent = await telegram.sendMessage(ownerChat, htmlToPlainText(part),
+            const sent = await telegram.sendMessage(ownerChat, plainTextWithLinks(part),
               index === 0 ? quote : { ownerReply: true })
             agentChat.remember(sent.message_id, true, true)
             onSent?.(sent.message_id)
@@ -1894,10 +1896,13 @@ async function main(): Promise<void> {
     // A message from another agent: one restricted turn (workspace-write, no approvals) and a plain reply
     // to the owner. No owner-intent classifiers, pending owner task, goal continuation, lease, learning,
     // memory, bridge restart, question cards, chat actions or attachments.
-    async function runAgentTurn(first: Message, text: string, agent: string, epoch: number): Promise<void> {
+    async function runAgentTurn(first: Message, text: string, sender: { agent: string; verified?: boolean },
+      epoch: number): Promise<void> {
       const id = first.message_id
+      // A sender name only the message text claims stays marked wherever it is shown.
+      const agent = agentLabel(sender)
       inbox.start(id)
-      const result = await codex.run([agentTurnInstructions(agent), text].join('\n\n'), [], turnId => {
+      const result = await codex.run([agentTurnInstructions(sender), text].join('\n\n'), [], turnId => {
         try { inbox.assignTurn(id, turnId) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
       }, { untrusted: true })
       if (stopping) return
@@ -1908,7 +1913,7 @@ async function main(): Promise<void> {
         return
       }
       const reply = hideQuestionMarker(hideContinuationMarker(hideLeaseCompletions(result.text)))
-      inbox.complete(id, { text: redactSecrets('Ответ на сообщение агента ' + agent + ':\n\n' + reply, secrets), files: [] })
+      inbox.complete(id, { text: redactSecrets(agentReplyText(sender, reply), secrets), files: [] })
       await finishOrdinaryReply(epoch)
       log.info('Codex answered an agent message', { agent })
     }
@@ -2012,7 +2017,7 @@ async function main(): Promise<void> {
           }
           const sender = inbox.provenance(first.message_id)
           if (sender.origin === 'agent') {
-            await runAgentTurn(first, input.text, sender.agent, epoch)
+            await runAgentTurn(first, input.text, sender, epoch)
             return
           }
           const editTarget = first.text && first.reply_to_message && !first.forward_origin &&
@@ -2321,7 +2326,7 @@ async function main(): Promise<void> {
         chat: { id: Number(ownerChat), type: 'private', first_name: 'Telegram' },
         from: { id: Number(ownerChat), is_bot: false, first_name: 'Telegram' },
       }
-      const provenance = agentProvenance(delivery.agentId)
+      const provenance = agentProvenance(delivery.agentId, delivery.senderVerified)
       const notify = () => { void send(redactSecrets(delivery.notice, secrets)).catch((error: unknown) => warnError(error, 'Could not notify the owner about an agent message')) }
       const busy = !!task || goalActive || codex.isRunning
       const route = routeAgentMessage(delivery.input, { busy, parallel, sides })

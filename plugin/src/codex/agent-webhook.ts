@@ -15,7 +15,7 @@ import { z } from 'zod'
 import type { Logger } from '../log.js'
 import { bearerEquals } from '../webhook/http.js'
 import { routeWhileBusy, type ParallelSettings, type SideRegistry } from './parallel.js'
-import { agentFramePrefix } from './provenance.js'
+import { agentFramePrefix, unverifiedSenderMark } from './provenance.js'
 
 export const AGENT_WEBHOOK_BODY_LIMIT = 64 * 1024
 const rememberedDeliveries = 500
@@ -125,12 +125,10 @@ export function agentSender(source: SenderSource): AgentSender {
   return { name: claimed || 'unknown', verified: false }
 }
 
-const unverifiedMark = ' (не подтверждён)'
-
 // How the sender is shown to the owner and to Codex: a name only the message text claims carries a mark.
 function senderLabel(name: string | undefined, verified: boolean): string {
   const safe = agentName(name)
-  return verified || safe === 'unknown' ? safe : safe + unverifiedMark
+  return verified || safe === 'unknown' ? safe : safe + unverifiedSenderMark
 }
 
 // The worker appends its delivery steps after a --- separator; the last such

@@ -14,7 +14,7 @@
 // NEVER throws. Pathological inputs (`<<<>>>`, unterminated `<a href="…`)
 // always return a `ValidatedHtml`. Empty input is valid.
 
-import { htmlToPlainText } from '../format/chunk.js'
+import { plainTextWithLinks, TELEGRAM_MAX_MESSAGE } from '../format/chunk.js'
 
 // ─────────────────────────────────────────────────────────────────────
 // Allowlist. Source of truth: https://core.telegram.org/bots/api#html-style.
@@ -271,13 +271,14 @@ function extractHref(attrsRaw: string): string | null {
 function downgrade(input: string, reason: string): ValidatedHtml {
   // The plain text Telegram would have shown: supported tags dropped, the
   // entities it decodes decoded, anything else (`<script>`, a stray `<`) kept
-  // literally. It ships WITHOUT parse_mode, so nothing is re-interpreted, and
-  // it is never longer than the HTML's Telegram length: a part the chunker
-  // fitted to the limit still fits once downgraded. (Escaping the input
-  // instead turned a bold span of 900 `&amp;` into a 7,206-character part
-  // that Telegram refused, and showed the owner `&amp;` for every `&`.)
+  // literally. Link destinations stay after their text («text (url)») while
+  // the result fits Telegram's limit, so a part the chunker fitted to the
+  // limit still fits once downgraded. It ships WITHOUT parse_mode, so nothing
+  // is re-interpreted. (Escaping the input instead turned a bold span of 900
+  // `&amp;` into a 7,206-character part that Telegram refused, and showed the
+  // owner `&amp;` for every `&`.)
   return {
-    text: htmlToPlainText(input),
+    text: plainTextWithLinks(input, TELEGRAM_MAX_MESSAGE),
     downgraded: true,
     reason,
   }

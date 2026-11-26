@@ -87,6 +87,47 @@ export function htmlToPlainText(html: string): string {
   return tokenize(html).map(token => token.plain).join('')
 }
 
+const HREF_RE = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+
+/**
+ * The plain fallback of `html`: the text Telegram shows, with each link's destination kept after its text as
+ * «text (url)» (a link whose text is its URL stays as it is). Destinations are added in order only while the result
+ * shows at most `budget` characters, so a part fitted to Telegram's limit still fits once downgraded.
+ */
+export function plainTextWithLinks(html: string, budget: number = TELEGRAM_MAX_MESSAGE): string {
+  const tokens = tokenize(html)
+  const segments: { text: string; link?: boolean }[] = []
+  const links: { href: string; start: number }[] = []
+  let shown = ''
+  for (const token of tokens) {
+    if (token.tag?.name === 'a' && !token.tag.closing) {
+      const match = HREF_RE.exec(token.raw)
+      links.push({ href: htmlToPlainText(match?.[1] ?? match?.[2] ?? ''), start: shown.length })
+    } else if (token.tag?.name === 'a' && token.tag.closing) {
+      const link = links.pop()
+      const text = link === undefined ? '' : shown.slice(link.start)
+      if (link !== undefined && link.href.trim() !== '' && text.trim() !== link.href.trim()) {
+        segments.push({ text: shown }, { text: ' (' + link.href + ')', link: true })
+        // Positions of still-open outer links restart at the new segment.
+        for (const outer of links) outer.start = Math.max(0, outer.start - shown.length)
+        shown = ''
+      }
+    }
+    shown += token.plain
+  }
+  segments.push({ text: shown })
+  let total = segments.reduce((sum, segment) => sum + (segment.link === true ? 0 : segment.text.length), 0)
+  let out = ''
+  for (const segment of segments) {
+    if (segment.link !== true) out += segment.text
+    else if (total + segment.text.length <= budget) {
+      out += segment.text
+      total += segment.text.length
+    }
+  }
+  return out
+}
+
 /** The length Telegram checks against its message limit: the text after entity parsing, in UTF-16 units. */
 export function telegramTextLength(html: string): number {
   return htmlToPlainText(html).length
@@ -109,6 +150,17 @@ function track(stack: OpenTag[], token: Token): void {
     }
   }
 }
+
+// For each token: true when it sits inside a <pre> block, where whitespace is content Telegram shows as written.
+function preformatted(tokens: readonly Token[]): boolean[] {
+  let depth = 0
+  return tokens.map(token => {
+    if (token.tag?.name === 'pre') depth = Math.max(0, depth + (token.tag.closing ? -1 : 1))
+    return depth > 0
+  })
+}
+
+const NBSP_ENTITY = '&#160;'
 
 // The end (exclusive) of the chunk starting at `start`, which shows at most `max` characters.
 function chooseCut(tokens: readonly Token[], start: number, max: number): number {
@@ -164,27 +216,61 @@ export function splitPlainMessage(text: string, max: number = DEFAULT_MAX): stri
   return splitTokens(text, tokenize(text, false), max)
 }
 
-function splitTokens(text: string, tokens: readonly Token[], max: number): string[] {
-  if (max <= 0) throw new Error(`splitMessage: max must be positive, got ${max}`)
-  if (text.length === 0) return []
-  if (tokens.reduce((sum, token) => sum + token.plain.length, 0) <= max) return [text]
-
-  const chunks: string[] = []
+/**
+ * Split the Telegram HTML `html` from source offset `offset` on, as splitMessage does, with every supported tag open
+ * at that offset reopened on the first chunk. An offset inside a tag or an entity starts at that token, so a cut
+ * taken from another chunker repeats a character rather than losing one.
+ */
+export function splitMessageFrom(html: string, offset: number, max: number = DEFAULT_MAX): string[] {
+  const tokens = tokenize(html)
   const open: OpenTag[] = []
   let start = 0
+  let position = 0
+  while (start < tokens.length && position + tokens[start]!.raw.length <= offset) {
+    track(open, tokens[start]!)
+    position += tokens[start]!.raw.length
+    start += 1
+  }
+  if (start === 0 && open.length === 0) return splitTokens(html, tokens, max)
+  return splitTokens(html, tokens, max, start, open)
+}
+
+function splitTokens(text: string, tokens: readonly Token[], max: number, from = 0, inherited: OpenTag[] = []): string[] {
+  if (max <= 0) throw new Error(`splitMessage: max must be positive, got ${max}`)
+  if (text.length === 0) return []
+  if (from === 0 && tokens.reduce((sum, token) => sum + token.plain.length, 0) <= max) return [text]
+
+  const inPre = preformatted(tokens)
+  // Whitespace after the last visible character is trailing: Telegram trims it, so a part of it alone is dropped.
+  let lastContent = tokens.length - 1
+  while (lastContent >= 0 && tokens[lastContent]!.plain.trim().length === 0) lastContent -= 1
+  const chunks: string[] = []
+  const open: OpenTag[] = [...inherited]
+  let start = from
   while (start < tokens.length) {
     const cut = chooseCut(tokens, start, max)
     const prefix = open.map(tag => tag.raw).join('')
     let body = ''
     let shown = ''
+    let preWhitespace = -1
     for (let i = start; i < cut; i++) {
       const token = tokens[i]!
+      if (preWhitespace < 0 && inPre[i] === true && token.plain.length > 0) preWhitespace = body.length
       body += token.raw
       shown += token.plain
       track(open, token)
     }
     const suffix = [...open].reverse().map(tag => `</${tag.name}>`).join('')
     if (shown.trim().length > 0) chunks.push(prefix + body + suffix)
+    else if (preWhitespace >= 0 && cut <= lastContent) {
+      // Preformatted whitespace is content: a hard cut through a long run of it keeps the part, showing its first
+      // space as a no-break space so Telegram does not refuse a message of whitespace alone (a part without a plain
+      // space gets one no-break space added in front).
+      const anchored = body[preWhitespace] === ' '
+        ? body.slice(0, preWhitespace) + NBSP_ENTITY + body.slice(preWhitespace + 1)
+        : body.slice(0, preWhitespace) + NBSP_ENTITY + body.slice(preWhitespace)
+      chunks.push(prefix + anchored + suffix)
+    }
     start = cut
   }
   return chunks

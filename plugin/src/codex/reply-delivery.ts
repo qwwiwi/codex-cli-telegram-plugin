@@ -1,5 +1,6 @@
 import { carriesExpandableBlockquote } from '../channel/tools.js'
-import { splitMessage } from '../format/chunk.js'
+import { splitMessage, splitMessageFrom } from '../format/chunk.js'
+import { splitMessageLegacy } from '../format/chunk-legacy.js'
 import { markdownToTelegramHtml } from '../format/html.js'
 import { splitLongBlock, splitLongBlockLegacy } from '../format/paragraphs.js'
 import { contentFitsRichLimits, needsRichMarkdown } from '../format/rich.js'
@@ -73,7 +74,21 @@ export function plannedTextParts(receipts: ReplyReceipts, id: number, text: stri
   if (saved) return [...saved]
   const legacy = receipts.replyPart(id, 'text:0') !== undefined
   const source = redact(text)
-  const parts = splitMessage(markdownToTelegramHtml(legacy ? splitLongBlockLegacy(source) : splitLongBlock(source)))
+  const html = markdownToTelegramHtml(legacy ? splitLongBlockLegacy(source) : splitLongBlock(source))
+  const parts = legacy ? legacyResumeParts(receipts, id, html) : splitMessage(html)
   receipts.setReplyPlan(id, parts)
   return parts
+}
+
+/**
+ * The plan of a reply whose receipts were saved without one: that bridge cut the HTML by its raw length. The parts
+ * its receipts count keep the old cuts (they are never sent again); the rest of the text, from the last old cut on,
+ * is split with today's chunker. Any receipt counts: a part in any saved state is never sent again.
+ */
+function legacyResumeParts(receipts: ReplyReceipts, id: number, html: string): string[] {
+  const old = splitMessageLegacy(html)
+  let done = 0
+  while (done < old.chunks.length && receipts.replyPart(id, 'text:' + done) !== undefined) done += 1
+  if (done >= old.chunks.length) return old.chunks
+  return [...old.chunks.slice(0, done), ...splitMessageFrom(html, old.ends[done - 1] ?? 0)]
 }
