@@ -186,6 +186,8 @@ function findReason(words: Word[], cwd: string, view: SafetyView, plans: Plan[])
 
 // Global git options that take a separate value.
 const GIT_VALUE_OPTIONS = new Set(['-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix', '--attr-source'])
+const GIT_ENV_ASSIGNMENT = /^GIT_\w*=/
+const GIT_ENV_EXPORT = /^GIT_\w*(?:=|$)/
 
 export function gitArgs(args: string[], cwd: string, home: string): { sub: string | undefined; rest: string[]; dir: string; options: string[] } {
   let i = 1
@@ -201,7 +203,7 @@ export function gitArgs(args: string[], cwd: string, home: string): { sub: strin
   return { sub: args[i], rest: args.slice(i + 1), dir, options }
 }
 
-function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[]): string | undefined {
+function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[], gitEnvChanged: boolean): string | undefined {
   const { sub, rest, dir, options } = gitArgs(args, cwd, view.home ?? '')
   if (options.some((option, index) => /^(?:alias\.|--config-env=alias\.)/i.test(option) && (options[index - 1] === '-c' || option.startsWith('--config-env')))
     || options.some((option, index) => option === '--config-env' && /^alias\./i.test(options[index + 1] ?? ''))) {
@@ -249,6 +251,7 @@ function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[])
     // Repository config can allow deletion without -f (clean.requireForce=false).
     if (!clean.dryRun) {
       if (options.length) return 'git clean: перед clean разрешён только -C <папка>.'
+      if (gitEnvChanged) return 'git clean: переменные GIT_* меняют окружение. Запусти без них.'
       const { dryRun: _dryRun, ...model } = clean
       plans.push({ kind: 'clean', dir, model })
     }
@@ -635,6 +638,7 @@ export function assess(line: string, view: SafetyView): Assessment {
   let decoded = false
   let fetched = false
   let sourcedSecret = false
+  let gitEnvChanged = false
   const reading = readCommand(line, view.cwd, view.home ?? '')
   if (reading.unparsed) {
     // Not plain commands: nothing about it can be proven, so only the mention rule decides.
@@ -647,9 +651,14 @@ export function assess(line: string, view: SafetyView): Assessment {
   }
   for (const command of reading.commands) {
     const args = program(command.argv)
-    const words = command.words.slice(command.argv.length - args.length)
-    const wrappers = command.argv.slice(0, command.argv.length - args.length).map(basename)
+    const prefixLength = command.argv.length - args.length
+    const words = command.words.slice(prefixLength)
+    const prefix = command.argv.slice(0, prefixLength)
+    const wrappers = prefix.map(basename)
     const name = basename(args[0] ?? '')
+    const hasGitEnvAssignment = prefix.some(arg => GIT_ENV_ASSIGNMENT.test(arg))
+    // Standalone assignments and export can change the shell environment for later commands.
+    if ((!args.length && hasGitEnvAssignment) || (name === 'export' && args.slice(1).some(arg => GIT_ENV_EXPORT.test(arg)))) gitEnvChanged = true
     const piped = command.joinedBy === '|' || command.joinedBy === '|&'
     if (!piped) { decoded = false; fetched = false }
     let reason: string | undefined
@@ -659,7 +668,7 @@ export function assess(line: string, view: SafetyView): Assessment {
     } else if (wrappers.includes('busybox') && BUSYBOX_DENY.has(name)) reason = `busybox ${name} обходит защиту. Запусти нужную программу напрямую.`
     else if (ESCALATION.has(name)) reason = `${name}: повышение прав. Агент работает без прав администратора; попроси владельца.`
     else if (name === 'eval') reason = 'eval выполняет собранную строку, её нельзя проверить. Запусти команду напрямую.'
-    else if (name === 'git') for (const cwd of command.cwds) reason ??= gitReason(args, cwd, view, plans)
+    else if (name === 'git') for (const cwd of command.cwds) reason ??= gitReason(args, cwd, view, plans, gitEnvChanged || hasGitEnvAssignment)
     else if (name === 'git-filter-repo') reason = 'переписывание истории git. Это делает только владелец.'
     else if (name === 'gh') reason = ghReason(args)
     else if ((name === 'source' || name === '.') && args.slice(1).some(arg => isSecretPath(arg))) sourcedSecret = true

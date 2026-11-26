@@ -37,6 +37,7 @@ describe('v0.4 git clean: strict allowlist', () => {
   }
 
   const planned: Array<[string, Record<string, unknown>]> = [
+    ['git clean -fd', { dirs: true }],
     ['git clean -fdx', { dirs: true, ignored: true }],
     ['git clean -fdX', { dirs: true, onlyIgnored: true }],
     ['git clean -ffd', { force: 2, dirs: true }],
@@ -60,10 +61,25 @@ describe('v0.4 git clean: strict allowlist', () => {
   }
 
   test('[R17] a dry run plans no snapshot', () => {
-    for (const command of ['git clean -n', 'git clean -fdn', 'git clean --dry-run -fd', 'git -c clean.requireForce=false clean -dn']) {
+    for (const command of [
+      'git clean -n', 'git clean -fdn', 'git clean --dry-run -fd', 'git -c clean.requireForce=false clean -dn',
+      'GIT_WORK_TREE=/tmp/x git clean -n', 'env GIT_DIR=/x git clean -fn', 'export GIT_WORK_TREE=/x; git clean -n',
+    ]) {
       const result = verdict(command)
       expect(result.deny).toBeUndefined()
       expect(result.plans).toEqual([])
+    }
+  })
+
+  test('[R17] git clean still plans with unrelated assignments and GIT_* operands', () => {
+    for (const command of [
+      'export OTHER=x; env OTHER=y git clean -fd -- GIT_DIR=notes',
+      'GIT_WORK_TREE=/x git status; git clean -fd -- GIT_DIR=notes',
+      'printf %s GIT_WORK_TREE=/x; git clean -fd -- GIT_DIR=notes',
+    ]) {
+      const result = verdict(command)
+      expect(result.deny).toBeUndefined()
+      expect(result.plans).toEqual([{ kind: 'clean', dir: '/work/repo', model: model({ dirs: true, paths: ['GIT_DIR=notes'] }) }])
     }
   })
 
@@ -201,6 +217,21 @@ describe('v0.4 git clean: the snapshot is exactly what the real clean deletes', 
       const { deny } = safetyHook(ctx(command))
       expect(deny).toBeDefined()
       expect(deny).toContain('только -C')
+      expect(cleanCalls()).toEqual([])
+      expect(savedFiles()).toEqual([])
+    })
+  }
+
+  for (const command of [
+    'GIT_WORK_TREE=/tmp/x git clean -f',
+    'env GIT_DIR=/x git clean -f',
+    'export GIT_WORK_TREE=/x; git clean -f',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0=/x git clean -d',
+    'OTHER=x GIT_WORK_TREE=/x && git clean -fd',
+    'export GIT_DIR; git clean -fd',
+  ]) {
+    test(`[R17] denies GIT_* variables before any git clean preview: ${command}`, () => {
+      expect(safetyHook(ctx(command)).deny).toContain('GIT_*')
       expect(cleanCalls()).toEqual([])
       expect(savedFiles()).toEqual([])
     })
