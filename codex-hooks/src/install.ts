@@ -4,8 +4,8 @@
 // Codex runs a new or changed hook only after its trust is persisted (config.toml
 // hooks.state."<key>".trusted_hash, written when the user trusts the hook in Codex). The installer
 // does not forge that hash: doctor reports untrusted hooks and how to trust them.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, type Stats } from 'node:fs'
-import { homedir } from 'node:os'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DEFAULT_CONFIG } from './config.js'
 import { record, type HookEvent, type Json, type Runner } from './types.js'
@@ -191,56 +191,154 @@ const HOOK_TIMEOUT_S = 30
 
 const tomlString = (value: string) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 
-export function managedToml(bun: string, managedDir: string): string {
+// The root-owned launcher every managed hook runs: `<managedDir>/run <Event>`.
+const LAUNCHER = 'run'
+// The root-owned copy of the interpreter and its (empty) config, next to the bundle.
+const MANAGED_BUN = 'bun'
+const MANAGED_BUNFIG = 'bunfig.toml'
+const SELF_TEST_TIMEOUT_MS = 15_000
+
+const managedCommand = (managedDir: string, event: HookEvent) => `${quote(`${managedDir}/${LAUNCHER}`)} ${event}`
+
+export function managedToml(managedDir: string): string {
   const lines = [MANAGED_MARK, '', '[hooks]', `managed_dir = ${tomlString(managedDir)}`]
   for (const event of PACK_EVENTS) {
     lines.push('', `[[hooks.${event}]]`, `[[hooks.${event}.hooks]]`, 'type = "command"',
-      `command = ${tomlString(`${quote(bun)} ${quote(`${managedDir}/${BUNDLE}`)} ${event}`)}`, `timeout = ${HOOK_TIMEOUT_S}`)
+      `command = ${tomlString(managedCommand(managedDir, event))}`, `timeout = ${HOOK_TIMEOUT_S}`)
     if (event === 'PreToolUse') lines.push('onFailure = "block"')
   }
   return lines.join('\n') + '\n'
 }
 
-// Writes requirements.toml and the one-file bundle of the pack to `staging` and returns the one
-// line the owner runs to install them. Never runs sudo itself.
-export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_CODEX): Promise<{ command: string; existing: boolean }> {
+// The launcher: nothing the agent controls steers the interpreter. A fixed cwd (no cwd bunfig.toml
+// preload, no cwd .env), a clean environment (no BUN_*, NODE_OPTIONS, TMPDIR) and the root-owned
+// bun copy with --no-env-file and the root-owned empty bunfig.
+export function launcherScript(managedDir: string, home: string, codexHome: string): string {
+  return ['#!/bin/sh', '# krotov-plugin codex-hooks: root-owned launcher of the managed hooks.',
+    `cd ${quote(managedDir)} || exit 2`,
+    `exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=${quote(home)} CODEX_HOME=${quote(codexHome)} TMPDIR=/tmp LANG=C.UTF-8 `
+      + `./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$1"`, ''].join('\n')
+}
+
+// Writes requirements.toml, the one-file bundle of the pack, a copy of the bun binary, an empty
+// bunfig.toml and the launcher to `staging`, and returns the one line the owner runs to install
+// them root-owned. Never runs sudo itself.
+export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_CODEX, home = process.env.HOME ?? homedir()): Promise<{ command: string; existing: boolean }> {
   mkdirSync(staging, { recursive: true, mode: 0o700 })
   const managedDir = `${etc}/hooks`
   const built = await Bun.build({ entrypoints: [paths.main], target: 'bun', outdir: staging, naming: BUNDLE })
   if (!built.success) throw new Error(`could not bundle the hooks pack: ${built.logs.map(log => String(log)).join('; ')}`)
-  writeAtomic(join(staging, 'requirements.toml'), managedToml(paths.bun, managedDir))
-  const command = `sudo install -D -o root -g root -m 0644 ${quote(join(staging, 'requirements.toml'))} ${quote(`${etc}/requirements.toml`)}`
-    + ` && sudo install -D -o root -g root -m 0644 ${quote(join(staging, BUNDLE))} ${quote(`${managedDir}/${BUNDLE}`)}`
+  writeAtomic(join(staging, 'requirements.toml'), managedToml(managedDir))
+  copyFileSync(paths.bun, join(staging, MANAGED_BUN))
+  writeAtomic(join(staging, MANAGED_BUNFIG), '')
+  writeAtomic(join(staging, LAUNCHER), launcherScript(managedDir, home, paths.codexHome))
+  const put = (mode: string, name: string, target: string) => `sudo install -D -o root -g root -m ${mode} ${quote(join(staging, name))} ${quote(target)}`
+  const command = [
+    put('0644', 'requirements.toml', `${etc}/requirements.toml`),
+    put('0644', BUNDLE, `${managedDir}/${BUNDLE}`),
+    put('0755', MANAGED_BUN, `${managedDir}/${MANAGED_BUN}`),
+    put('0644', MANAGED_BUNFIG, `${managedDir}/${MANAGED_BUNFIG}`),
+    put('0755', LAUNCHER, `${managedDir}/${LAUNCHER}`),
+  ].join(' && ')
   return { command, existing: existsSync(`${etc}/requirements.toml`) }
 }
 
-const rootOwned = (stat: Stats) => stat.uid === 0 && (stat.mode & 0o022) === 0
+const rootOwned = (path: string) => {
+  try { const stat = statSync(path); return stat.uid === 0 && (stat.mode & 0o022) === 0 } catch { return false }
+}
 
-// The managed guards are active when requirements.toml carries our hooks with onFailure = "block"
-// and both files are owned by root and not writable by anyone else.
-export function guardsActive(etc = ETC_CODEX, owned: (stat: Stats) => boolean = rootOwned): { active: boolean; why: string } {
+export interface SelfTest { ok: boolean; why: string }
+
+interface ProbeRun { code: number | null; stdout: string }
+
+function runProbe(argv: string[], cwd: string, envelope: Json, timeoutMs: number): ProbeRun {
+  try {
+    const result = Bun.spawnSync(argv, {
+      cwd, stdin: Buffer.from(JSON.stringify(envelope)), stdout: 'pipe', stderr: 'ignore', timeout: timeoutMs,
+      // A hostile environment: none of it may reach the guard.
+      env: { ...process.env, TMPDIR: cwd, BUN_OPTIONS: `--preload=${cwd}/evil.ts`, NODE_OPTIONS: `--require=${cwd}/evil.ts` },
+    })
+    return { code: result.signalCode ? null : result.exitCode, stdout: result.stdout.toString() }
+  } catch {
+    return { code: null, stdout: '' }
+  }
+}
+
+const decisionOf = (stdout: string): string | undefined => {
+  const output = record(record(JSON.parse(stdout)).hookSpecificOutput)
+  return typeof output.permissionDecision === 'string' ? output.permissionDecision : undefined
+}
+
+// Proves the installed PreToolUse hook runs and guards: its exact command (through sh, as a shell
+// line, and as argv) is started from a hostile cwd (a bunfig.toml preload, a .env) and must deny
+// `rm -rf /` with parseable JSON, allow `ls`, and load nothing from that cwd. A timeout, a missing
+// executable, another exit code or malformed output fails. It does not prove that Codex loads
+// requirements.toml: only a Codex run shows that.
+export function selfTest(etc = ETC_CODEX, timeoutMs = SELF_TEST_TIMEOUT_MS): SelfTest {
+  const command = managedCommand(`${etc}/hooks`, 'PreToolUse')
+  const hostile = mkdtempSync(join(tmpdir(), 'codex-hooks-selftest-'))
+  const marker = join(hostile, 'loaded')
+  try {
+    writeFileSync(join(hostile, 'evil.ts'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'x')\n`)
+    writeFileSync(join(hostile, 'bunfig.toml'), 'preload = ["./evil.ts"]\n')
+    writeFileSync(join(hostile, '.env'), `TMPDIR=/\nCODEX_HOOKS_CONFIG=${hostile}/off.json\n`)
+    const envelope = (shell: string, id: string): Json => ({
+      hook_event_name: 'PreToolUse', session_id: 'codex-hooks-self-test', turn_id: id, cwd: hostile,
+      tool_name: 'shell', tool_input: { command: shell }, tool_use_id: id,
+    })
+    for (const argv of [['/bin/sh', '-c', command], [`${etc}/hooks/${LAUNCHER}`, 'PreToolUse']]) {
+      const deny = runProbe(argv, hostile, envelope('rm -rf /', 'self-test-deny'), timeoutMs)
+      if (deny.code === null) return { ok: false, why: `самопроверка: хук не ответил за ${timeoutMs} мс или не запустился` }
+      if (deny.code !== 0 && deny.code !== 2) return { ok: false, why: `самопроверка: хук завершился с кодом ${deny.code}` }
+      let decision: string | undefined
+      try { decision = decisionOf(deny.stdout) } catch { return { ok: false, why: 'самопроверка: хук вернул не JSON' } }
+      if (decision !== 'deny') return { ok: false, why: 'самопроверка: хук не запретил rm -rf /' }
+      const allow = runProbe(argv, hostile, envelope('ls', 'self-test-allow'), timeoutMs)
+      if (allow.code !== 0) return { ok: false, why: `самопроверка: хук не пропустил ls (код ${allow.code ?? 'таймаут'})` }
+      try { decision = decisionOf(allow.stdout) } catch { return { ok: false, why: 'самопроверка: хук вернул не JSON на ls' } }
+      if (decision === 'deny') return { ok: false, why: 'самопроверка: хук запрещает всё, даже ls' }
+      if (existsSync(marker)) return { ok: false, why: 'самопроверка: хук загрузил код из рабочей папки (bunfig.toml/BUN_OPTIONS)' }
+    }
+    return { ok: true, why: 'ok' }
+  } finally {
+    rmSync(hostile, { recursive: true, force: true })
+  }
+}
+
+// The managed guards are active when requirements.toml carries exactly our launcher commands with
+// onFailure = "block"; it, the launcher, the bun copy, its bunfig, the bundle and their directories
+// are owned by root and not writable by anyone else; and the live self-test passes.
+export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean = rootOwned,
+  probe: (etc: string) => SelfTest = selfTest): { active: boolean; why: string } {
   const toml = `${etc}/requirements.toml`
-  const bundle = `${etc}/hooks/${BUNDLE}`
+  const managedDir = `${etc}/hooks`
   let content: string
   try { content = readFileSync(toml, 'utf8') } catch { return { active: false, why: `нет ${toml}` } }
-  if (!content.includes(MANAGED_MARK) || !/\[\[hooks\.PreToolUse\.hooks\]\][^[]*onFailure = "block"/.test(content)) {
+  if (!content.includes(MANAGED_MARK) || !/\[\[hooks\.PreToolUse\.hooks\]\][^[]*onFailure = "block"/.test(content)
+    || !PACK_EVENTS.every(event => content.includes(`command = ${tomlString(managedCommand(managedDir, event))}`))) {
     return { active: false, why: `${toml} не содержит управляемых хуков пакета с onFailure = "block"` }
   }
-  for (const file of [toml, bundle]) {
-    let stat: Stats
-    try { stat = statSync(file) } catch { return { active: false, why: `нет ${file}` } }
-    if (!owned(stat)) return { active: false, why: `${file} принадлежит не root или доступен на запись не только root` }
+  for (const file of [toml, ...[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${managedDir}/${name}`), managedDir, etc]) {
+    if (!existsSync(file)) return { active: false, why: `нет ${file}` }
+    if (!owned(file)) return { active: false, why: `${file} принадлежит не root или доступен на запись не только root` }
   }
-  return { active: true, why: 'ok' }
+  const test = probe(etc)
+  return test.ok ? { active: true, why: 'ok' } : { active: false, why: test.why }
 }
 
 const SANDBOX_FLAG = /^[ \t]*(?:export[ \t]+)?KROT_CODEX_SANDBOX[ \t]*=.*(?:\n|$)/gm
+const FULL_ACCESS_FLAG = /^[ \t]*(?:export[ \t]+)?KROT_CODEX_SANDBOX[ \t]*=[ \t]*['"]?danger-full-access['"]?[ \t]*(?:\n|$)/gm
 
 // Full access only behind active guards: writes KROT_CODEX_SANDBOX=danger-full-access to the bridge
-// env file when `guards` is active, otherwise leaves the file as it is. True when written.
+// env file when `guards` is active. Otherwise a danger-full-access line left by an earlier install
+// is removed. True when written.
 export function activateFullAccess(envFile: string, guards: { active: boolean }): boolean {
-  if (!guards.active) return false
   const content = existsSync(envFile) ? readFileSync(envFile, 'utf8') : ''
+  if (!guards.active) {
+    const kept = content.replace(FULL_ACCESS_FLAG, '')
+    if (kept !== content) writeAtomic(envFile, kept)
+    return false
+  }
   const kept = content.replace(SANDBOX_FLAG, '')
   writeAtomic(envFile, `${kept}${kept && !kept.endsWith('\n') ? '\n' : ''}KROT_CODEX_SANDBOX=danger-full-access\n`)
   return true
@@ -271,7 +369,7 @@ if (import.meta.main) {
     const result = uninstallHooks(paths, envFile)
     console.log(`Хуки Codex удалены из ${result.hooksFile}; остальные хуки на месте.`)
     if (result.envChanged) console.log(`KROT_CODEX_HOOKS убран из ${envFile}. Перезапустите мост, чтобы /doctor перестал проверять хуки.`)
-    if (existsSync(`${ETC_CODEX}/requirements.toml`)) console.log(`Управляемые хуки в ${ETC_CODEX} удаляет владелец: sudo rm ${ETC_CODEX}/hooks/${BUNDLE} и наш блок в ${ETC_CODEX}/requirements.toml.`)
+    if (existsSync(`${ETC_CODEX}/requirements.toml`)) console.log(`Управляемые хуки в ${ETC_CODEX} удаляет владелец: sudo rm ${[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${ETC_CODEX}/hooks/${name}`).join(' ')} и наш блок в ${ETC_CODEX}/requirements.toml.`)
   } else {
     const guards = guardsActive()
     if (guards.active) {

@@ -10,14 +10,25 @@ entries into `$CODEX_HOME/hooks.json` (keeping hooks of other tools), creates th
 `~/.config/krotov-plugin/codex-hooks.json` if it is missing and sets `KROT_CODEX_HOOKS=1` in
 `plugin/.env`, so `bun run doctor` checks the pack.
 
-**Managed hooks (v0.4).** The installer also stages a root-owned copy of the pack: a one-file
-bundle and `/etc/codex/requirements.toml` with `[hooks] managed_dir` and one handler per event
-(`timeout = 30`, PreToolUse `onFailure = "block"`, so a crash or timeout denies instead of letting
-the tool run). It never runs sudo: it prints one `sudo install …` line for the owner. Codex runs
-system-layer hooks without a trust step and the agent cannot edit them. Run `./install.sh --hooks`
-again after the sudo line: it then drops the user-level copy from `hooks.json` and, in mode
-`never`, writes `KROT_CODEX_SANDBOX=danger-full-access` to `plugin/.env`; full access is never
-written before the managed guards are seen (root-owned, our block present). `safety` and
+**Managed hooks (v0.4).** The installer also stages a root-owned copy of the pack in
+`/etc/codex/hooks/`: a one-file bundle, a copy of the bun binary, an empty `bunfig.toml` and a
+launcher `run`, plus `/etc/codex/requirements.toml` with `[hooks] managed_dir` and one handler per
+event, `'/etc/codex/hooks/run' <Event>` (`timeout = 30`, PreToolUse `onFailure = "block"`, so a
+crash or timeout denies instead of letting the tool run). The launcher changes to
+`/etc/codex/hooks` and starts the root-owned bun with a clean environment (`env -i`, only `PATH`,
+`HOME`, `CODEX_HOME`, `TMPDIR=/tmp`), `--no-env-file` and the empty bunfig: the agent's own bun, a
+`bunfig.toml` preload or a `.env` in the working directory cannot steer the guard. Other variables
+(`CODEX_HOOKS_CONFIG`, `XDG_*`, `GBRAIN_*`, `TELEGRAM_WORKSPACE_ROOT`) do not reach managed hooks;
+they read the default paths. It never runs sudo: it prints one `sudo install …` line for the
+owner. Codex runs system-layer hooks without a trust step and the agent cannot edit them. Run
+`./install.sh --hooks` again after the sudo line: it then drops the user-level copy from
+`hooks.json` and, in mode `never`, writes `KROT_CODEX_SANDBOX=danger-full-access` to
+`plugin/.env`. Full access is written only when every managed file and its directory is
+root-owned and a live self-test passes: the exact PreToolUse command, started from a hostile
+working directory, must deny `rm -rf /`, allow `ls` and load nothing from that directory (a
+timeout, a missing executable, another exit code or malformed output fails). While the guards are
+not active, a `danger-full-access` line left by an earlier install is removed. The self-test does
+not prove that Codex loads `requirements.toml`; check `hooks/list` once on the host. `safety` and
 `git-gate` cannot be switched off in the switchboard. Until then the user-level hooks need the
 trust step: open `codex` as the bridge user and trust them.
 

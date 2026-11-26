@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadConfig } from '../../../codex-hooks/src/config.js'
-import { activateFullAccess, guardsActive, installHooks, managedToml, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
+import { activateFullAccess, guardsActive, installHooks, managedToml, selfTest, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
 
 let root = ''
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-managed-')) })
@@ -12,18 +12,18 @@ afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 const paths = () => ({
   codexHome: join(root, '.codex'),
   configFile: join(root, '.config', 'krotov-plugin', 'codex-hooks.json'),
-  bun: '/usr/local/bin/bun',
+  bun: process.execPath,
   main: join(import.meta.dir, '..', '..', '..', 'codex-hooks', 'src', 'main.ts'),
 })
 
 test('[R17] the managed TOML blocks on PreToolUse failure and carries a timeout for every handler', () => {
-  const toml = managedToml('/usr/local/bin/bun', '/etc/codex/hooks')
+  const toml = managedToml('/etc/codex/hooks')
   expect(toml).toContain('[hooks]\nmanaged_dir = "/etc/codex/hooks"\n')
   expect(toml).toContain([
     '[[hooks.PreToolUse]]',
     '[[hooks.PreToolUse.hooks]]',
     'type = "command"',
-    'command = "\'/usr/local/bin/bun\' \'/etc/codex/hooks/codex-hooks.js\' PreToolUse"',
+    'command = "\'/etc/codex/hooks/run\' PreToolUse"',
     'timeout = 30',
     'onFailure = "block"',
   ].join('\n'))
@@ -64,10 +64,8 @@ test('[R17] danger-full-access is written only after the guards are seen active'
   expect(activateFullAccess(envFile, guardsActive(etc, owned))).toBe(false)
   expect(readFileSync(envFile, 'utf8')).not.toContain('KROT_CODEX_SANDBOX')
   const staging = join(root, 'staging')
-  await stageManaged(paths(), staging, etc)
-  mkdirSync(join(etc, 'hooks'), { recursive: true })
-  writeFileSync(join(etc, 'requirements.toml'), readFileSync(join(staging, 'requirements.toml')))
-  writeFileSync(join(etc, 'hooks', 'codex-hooks.js'), readFileSync(join(staging, 'codex-hooks.js')))
+  await stageManaged(paths(), staging, etc, root)
+  installStaged(staging, etc)
   // Files the agent user owns are not guards it cannot switch off.
   expect(guardsActive(etc, () => false).active).toBe(false)
   expect(guardsActive(etc, owned).active).toBe(true)
@@ -93,4 +91,96 @@ test('[R17] two installs in the same second leave two backups', () => {
   uninstallHooks(paths(), undefined, now)
   const backups = readdirSync(join(root, '.codex')).filter(name => name.startsWith('hooks.json.bak.'))
   expect(backups).toHaveLength(2)
+})
+
+// What the owner's sudo line does, without root: the staged files under <etc>.
+function installStaged(staging: string, etc: string): void {
+  mkdirSync(join(etc, 'hooks'), { recursive: true })
+  copyFileSync(join(staging, 'requirements.toml'), join(etc, 'requirements.toml'))
+  for (const name of ['codex-hooks.js', 'bun', 'bunfig.toml', 'run']) copyFileSync(join(staging, name), join(etc, 'hooks', name))
+  chmodSync(join(etc, 'hooks', 'bun'), 0o755)
+  chmodSync(join(etc, 'hooks', 'run'), 0o755)
+}
+
+describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => {
+  test('[R17] staging adds a bun copy, an empty bunfig and a launcher with a clean env and fixed cwd', async () => {
+    const staging = join(root, 'staging')
+    const etc = join(root, 'etc-codex')
+    const staged = await stageManaged(paths(), staging, etc, root)
+    expect(statSync(join(staging, 'bun')).size).toBe(statSync(process.execPath).size)
+    expect(readFileSync(join(staging, 'bunfig.toml'), 'utf8')).toBe('')
+    const launcher = readFileSync(join(staging, 'run'), 'utf8')
+    expect(launcher).toStartWith('#!/bin/sh\n')
+    expect(launcher).toContain(`cd '${etc}/hooks' || exit 2`)
+    expect(launcher).toContain('exec /usr/bin/env -i ')
+    expect(launcher).toContain(`./bun --no-env-file --config=./bunfig.toml ./codex-hooks.js "$1"`)
+    expect(readFileSync(join(staging, 'requirements.toml'), 'utf8')).not.toContain(process.execPath)
+    for (const name of ['bun', 'bunfig.toml', 'run', 'codex-hooks.js']) expect(staged.command).toContain(`${etc}/hooks/${name}`)
+  })
+
+  test('[R17] the installed guards pass the self-test from a hostile cwd (bunfig preload, .env)', async () => {
+    const staging = join(root, 'staging')
+    const etc = join(root, 'etc-codex')
+    await stageManaged(paths(), staging, etc, root)
+    installStaged(staging, etc)
+    const probe = selfTest(etc)
+    expect(probe.why).toBe('ok')
+    expect(probe.ok).toBe(true)
+  })
+
+  test('[R17] an interpreter or launcher the agent owns is not an active guard', async () => {
+    const staging = join(root, 'staging')
+    const etc = join(root, 'etc-codex')
+    await stageManaged(paths(), staging, etc, root)
+    installStaged(staging, etc)
+    for (const name of ['bun', 'run', 'bunfig.toml']) {
+      const guards = guardsActive(etc, path => path !== join(etc, 'hooks', name), () => ({ ok: true, why: 'ok' }))
+      expect(guards.active).toBe(false)
+      expect(guards.why).toContain(name)
+    }
+    expect(guardsActive(etc, path => path !== join(etc, 'hooks'), () => ({ ok: true, why: 'ok' })).active).toBe(false)
+  })
+
+  const broken: Array<[string, string]> = [
+    ['a missing launcher', ''],
+    ['a non-zero exit', '#!/bin/sh\nexit 1\n'],
+    ['malformed output', '#!/bin/sh\necho not-json\n'],
+    ['a hook that allows everything', '#!/bin/sh\necho {}\n'],
+    ['a timeout', '#!/bin/sh\nsleep 5\n'],
+  ]
+  for (const [what, script] of broken) {
+    test(`[R17] the self-test fails closed on ${what}, so full access stays off`, async () => {
+      const staging = join(root, 'staging')
+      const etc = join(root, 'etc-codex')
+      await stageManaged(paths(), staging, etc, root)
+      installStaged(staging, etc)
+      const launcher = join(etc, 'hooks', 'run')
+      if (script) { writeFileSync(launcher, script); chmodSync(launcher, 0o755) } else rmSync(launcher)
+      const probe = selfTest(etc, 1500)
+      expect(probe.ok).toBe(false)
+      const envFile = join(root, 'plugin.env')
+      expect(activateFullAccess(envFile, guardsActive(etc, () => true, () => probe))).toBe(false)
+      expect(existsSync(envFile)).toBe(false)
+    })
+  }
+
+  test('[R17] a launcher that starts bun in the caller cwd fails the self-test (cwd bunfig preload runs)', async () => {
+    const staging = join(root, 'staging')
+    const etc = join(root, 'etc-codex')
+    await stageManaged(paths(), staging, etc, root)
+    installStaged(staging, etc)
+    const launcher = join(etc, 'hooks', 'run')
+    writeFileSync(launcher, `#!/bin/sh\nexec '${process.execPath}' '${etc}/hooks/codex-hooks.js' "$1"\n`)
+    chmodSync(launcher, 0o755)
+    const probe = selfTest(etc)
+    expect(probe.ok).toBe(false)
+    expect(probe.why).toContain('загрузил код')
+  })
+
+  test('[R17] a stale danger-full-access line is removed while the guards are inactive', () => {
+    const envFile = join(root, 'plugin.env')
+    writeFileSync(envFile, 'A=1\nKROT_CODEX_SANDBOX=danger-full-access\n')
+    expect(activateFullAccess(envFile, { active: false })).toBe(false)
+    expect(readFileSync(envFile, 'utf8')).toBe('A=1\n')
+  })
 })
