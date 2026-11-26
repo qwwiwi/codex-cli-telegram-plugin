@@ -46,6 +46,22 @@ test('[R17] staging writes the managed files and returns one sudo install line w
   expect(existsSync(etc)).toBe(false)
 })
 
+test('[R17] no staged managed file contains the installing user home', async () => {
+  const home = '/home/a'
+  const staging = join(root, 'staging')
+  const pack = { ...paths(), codexHome: join(home, '.codex') }
+  const previousHome = process.env.HOME
+  process.env.HOME = home
+  try {
+    await stageManaged(pack, staging)
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME
+    else process.env.HOME = previousHome
+  }
+  expect(readdirSync(staging).sort()).toEqual(['bun', 'bunfig.toml', 'codex-hooks.js', 'requirements.toml', 'run'])
+  expect(readdirSync(staging).filter(name => readFileSync(join(staging, name)).includes(home))).toEqual([])
+})
+
 test('[R17] the switchboard cannot turn the safety guards off', () => {
   const file = join(root, 'switches.json')
   writeFileSync(file, JSON.stringify({ enabled: { safety: false, 'git-gate': false, recall: false } }))
@@ -64,7 +80,7 @@ test('[R17] danger-full-access is written only after the guards are seen active'
   expect(activateFullAccess(envFile, guardsActive(etc, owned))).toBe(false)
   expect(readFileSync(envFile, 'utf8')).not.toContain('KROT_CODEX_SANDBOX')
   const staging = join(root, 'staging')
-  await stageManaged(paths(), staging, etc, root)
+  await stageManaged(paths(), staging, etc)
   installStaged(staging, etc)
   // Files the agent user owns are not guards it cannot switch off.
   expect(guardsActive(etc, () => false).active).toBe(false)
@@ -102,13 +118,41 @@ function installStaged(staging: string, etc: string): void {
   chmodSync(join(etc, 'hooks', 'run'), 0o755)
 }
 
+test('[R17] the same managed launcher protects each invoker’s Codex home', async () => {
+  const installerHome = join(root, 'installer')
+  const workerHome = join(root, 'worker home')
+  const workerCodexHome = join(root, 'worker codex')
+  const installerCodexHome = join(installerHome, '.codex')
+  const staging = join(root, 'staging')
+  const etc = join(root, 'etc-codex')
+  await stageManaged({ ...paths(), codexHome: installerCodexHome }, staging, etc)
+  installStaged(staging, etc)
+
+  const decision = (env: Record<string, string>, target: string) => {
+    const result = Bun.spawnSync([join(etc, 'hooks', 'run'), 'PreToolUse'], {
+      cwd: root,
+      env,
+      stdin: Buffer.from(JSON.stringify({
+        hook_event_name: 'PreToolUse', cwd: root, tool_name: 'shell', tool_input: { command: `echo x > "${target}"` },
+      })),
+    })
+    expect(result.exitCode).toBe(0)
+    return JSON.parse(result.stdout.toString()).hookSpecificOutput?.permissionDecision
+  }
+  expect(decision({ HOME: workerHome, CODEX_HOME: workerCodexHome }, join(workerCodexHome, 'AGENTS.md'))).toBe('deny')
+  expect(decision({ HOME: workerHome, CODEX_HOME: workerCodexHome }, join(installerCodexHome, 'AGENTS.md'))).toBeUndefined()
+  expect(decision({ HOME: workerHome }, join(workerHome, '.codex', 'AGENTS.md'))).toBe('deny')
+  expect(decision({ HOME: 'worker home', CODEX_HOME: 'worker codex' }, join(workerCodexHome, 'AGENTS.md'))).toBe('deny')
+  expect(decision({ HOME: installerHome }, join(installerCodexHome, 'AGENTS.md'))).toBe('deny')
+})
+
 test('[R17] a rerun stages an active older managed bundle and accepts the installed replacement', async () => {
   const pack = paths()
   const etc = join(root, 'etc-codex')
   const staging = join(pack.codexHome, 'managed-hooks')
   const oldStage = join(root, 'old-stage')
   const bundle = 'codex-hooks.js'
-  await stageManaged(pack, oldStage, etc, root)
+  await stageManaged(pack, oldStage, etc)
   installStaged(oldStage, etc)
   const installed = join(etc, 'hooks', bundle)
   const releaseBytes = readFileSync(installed)
@@ -138,11 +182,37 @@ test('[R17] a rerun stages an active older managed bundle and accepts the instal
   expect(messages.some(message => message.startsWith('sudo install '))).toBe(false)
 })
 
+test('[R17] a rerun stages a legacy launcher even when the installed bundle matches', async () => {
+  const pack = paths()
+  const etc = join(root, 'etc-codex')
+  const oldStage = join(root, 'old-stage')
+  const staging = join(pack.codexHome, 'managed-hooks')
+  await stageManaged(pack, oldStage, etc)
+  installStaged(oldStage, etc)
+  const installed = join(etc, 'hooks', 'run')
+  writeFileSync(installed, `#!/bin/sh\nexport HOME='${root}'\n`)
+  const listed = PACK_EVENTS.map(eventName => ({
+    eventName, sourcePath: `${etc}/requirements.toml`, command: `'${etc}/hooks/run' ${eventName}`,
+    handlerType: 'command', isManaged: true, source: 'system', enabled: true, trustStatus: 'managed',
+  }))
+  const messages: string[] = []
+  const rerun = () => installHookPack(pack, async () => listed, {
+    etc, inspectGuards: () => ({ active: true, why: 'ok' }), report: message => messages.push(message),
+  })
+
+  expect((await rerun()).active).toBe(false)
+  const staged = join(staging, 'run')
+  expect(messages.find(message => message.startsWith('sudo install ')))
+    .toBe(`sudo install -D -o root -g root -m 0755 '${staged}' '${installed}'`)
+  copyFileSync(staged, installed)
+  expect((await rerun()).active).toBe(true)
+})
+
 describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => {
   test('[R17] staging adds a bun copy, an empty bunfig and a launcher with a clean env and fixed cwd', async () => {
     const staging = join(root, 'staging')
     const etc = join(root, 'etc-codex')
-    const staged = await stageManaged(paths(), staging, etc, root)
+    const staged = await stageManaged(paths(), staging, etc)
     expect(statSync(join(staging, 'bun')).size).toBe(statSync(process.execPath).size)
     expect(readFileSync(join(staging, 'bunfig.toml'), 'utf8')).toBe('')
     const launcher = readFileSync(join(staging, 'run'), 'utf8')
@@ -157,7 +227,7 @@ describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => 
   test('[R17] the installed guards pass the self-test from a hostile cwd (bunfig preload, .env)', async () => {
     const staging = join(root, 'staging')
     const etc = join(root, 'etc-codex')
-    await stageManaged(paths(), staging, etc, root)
+    await stageManaged(paths(), staging, etc)
     installStaged(staging, etc)
     const probe = selfTest(etc)
     expect(probe.why).toBe('ok')
@@ -167,7 +237,7 @@ describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => 
   test('[R17] an interpreter or launcher the agent owns is not an active guard', async () => {
     const staging = join(root, 'staging')
     const etc = join(root, 'etc-codex')
-    await stageManaged(paths(), staging, etc, root)
+    await stageManaged(paths(), staging, etc)
     installStaged(staging, etc)
     for (const name of ['bun', 'run', 'bunfig.toml']) {
       const guards = guardsActive(etc, path => path !== join(etc, 'hooks', name), () => ({ ok: true, why: 'ok' }))
@@ -188,7 +258,7 @@ describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => 
     test(`[R17] the self-test fails closed on ${what}, so full access stays off`, async () => {
       const staging = join(root, 'staging')
       const etc = join(root, 'etc-codex')
-      await stageManaged(paths(), staging, etc, root)
+      await stageManaged(paths(), staging, etc)
       installStaged(staging, etc)
       const launcher = join(etc, 'hooks', 'run')
       if (script) { writeFileSync(launcher, script); chmodSync(launcher, 0o755) } else rmSync(launcher)
@@ -203,7 +273,7 @@ describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => 
   test('[R17] a launcher that starts bun in the caller cwd fails the self-test (cwd bunfig preload runs)', async () => {
     const staging = join(root, 'staging')
     const etc = join(root, 'etc-codex')
-    await stageManaged(paths(), staging, etc, root)
+    await stageManaged(paths(), staging, etc)
     installStaged(staging, etc)
     const launcher = join(etc, 'hooks', 'run')
     writeFileSync(launcher, `#!/bin/sh\nexec '${process.execPath}' '${etc}/hooks/codex-hooks.js' "$1"\n`)

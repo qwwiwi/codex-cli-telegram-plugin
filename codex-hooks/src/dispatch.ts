@@ -7,6 +7,7 @@ import { briefsAtFirstPrompt, briefsAtStart } from './briefs.js'
 import { activityLogHook, appendActivity, recordTurn, secretWarningHook } from './post.js'
 import { gitGateHook, mainBranchEditHook, repoBaselineHook, safetyHook } from './pre.js'
 import { correctionHook, recallHook, subagentNudgeHook } from './prompt.js'
+import { scrub } from './secrets.js'
 import { gbrainInboxHook, sessionSanityHook } from './session.js'
 import { readTurn, updateTurn } from './state.js'
 import { dirtyRepoHook, doneEvidenceHook, hangingPrsHook, turnSummaryHook } from './stop.js'
@@ -61,10 +62,10 @@ async function runSteps(ctx: HookContext, steps: Step[]): Promise<HookResult[]> 
     try {
       results.push(await step.hook(ctx))
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
+      const message = scrub(ctx, error instanceof Error ? error.message : String(error))
       ctx.log(`${step.id ?? 'record'}: ${message}`)
       if (step.closed) {
-        results.push({ deny: `Заблокировано: проверка безопасности (${step.id}) не сработала, поэтому действие остановлено. Повтори команду проще или спроси владельца.` })
+        results.push({ deny: `Заблокировано: сбой проверки безопасности (${step.id}): ${message}` })
       }
     }
   }

@@ -106,11 +106,12 @@ describe('PreToolUse', () => {
     expect(await dispatch(ctx)).toEqual({})
   })
 
-  test('[R17] a crashing safety guard fails closed', async () => {
+  test('[R17] a crashing safety guard fails closed and reports its cause', async () => {
     const { ctx } = fake('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'git reset --hard' } })
     ctx.run = () => { throw new Error('boom') }
     const out = await dispatch(ctx)
     expect(JSON.stringify(out)).toContain('"permissionDecision":"deny"')
+    expect(JSON.stringify(out)).toContain('boom')
   })
 
   test('[R17] a disabled hook is skipped', async () => {

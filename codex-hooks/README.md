@@ -13,14 +13,23 @@ entries into `$CODEX_HOME/hooks.json` (keeping hooks of other tools), creates th
 **Managed hooks (v0.4).** The installer also stages a root-owned copy of the pack in
 `/etc/codex/hooks/`: a one-file bundle, a copy of the bun binary, an empty `bunfig.toml` and a
 launcher `run`, plus `/etc/codex/requirements.toml` with `[hooks] managed_dir` and one handler per
-event, `'/etc/codex/hooks/run' <Event>` (`timeout = 30`, PreToolUse `onFailure = "block"`, so a
-crash or timeout denies instead of letting the tool run). The launcher changes to
-`/etc/codex/hooks` and starts the root-owned bun with a clean environment (`env -i`, only `PATH`,
-`HOME`, `CODEX_HOME`, `TMPDIR=/tmp`), `--no-env-file` and the empty bunfig: the agent's own bun, a
-`bunfig.toml` preload or a `.env` in the working directory cannot steer the guard. Other variables
-(`CODEX_HOOKS_CONFIG`, `XDG_*`, `GBRAIN_*`, `TELEGRAM_WORKSPACE_ROOT`) do not reach managed hooks;
-they read the default paths. It never runs sudo: it prints one `sudo install …` line for the
-owner. Codex runs system-layer hooks without a trust step and the agent cannot edit them. Run
+event, `'/etc/codex/hooks/run' <Event>`. This configuration is host-wide. Every Codex user gets
+the same managed handlers. The hook uses the invoker's `HOME` or the passwd home of the real uid
+when `HOME` is empty or unset. `CODEX_HOME` defaults to `$HOME/.codex` so the instruction file
+guard protects each user's own `AGENTS.md` and `AGENTS.override.md`. Each user's default switchboard,
+state, and gbrain configuration are read using that user's paths. Without gbrain configuration
+the gbrain hooks skip.
+
+The launcher changes to `/etc/codex/hooks` and starts the root-owned bun with `--no-env-file` and
+the empty bunfig. It passes the invoker's home variables in a clean environment with fixed
+`PATH`, `TMPDIR` and `LANG`. Overrides such as `CODEX_HOOKS_CONFIG`, `XDG_*`, `GBRAIN_*`, and
+`TELEGRAM_WORKSPACE_ROOT` are stripped. Managed handlers have a 30-second timeout and PreToolUse
+uses `onFailure = "block"`. A crash or timeout blocks the tool call. Hook errors report the failing
+operation when available, with recognized secrets redacted.
+
+Codex runs system-layer hooks without a trust step and the agent cannot edit them. The installer
+prints one `sudo install …` line for the owner. For an existing managed installation it stages any
+changed bundle or launcher and prints the replacement command. Run
 `./install.sh --hooks` again after the sudo line: it then drops the user-level copy from
 `hooks.json` and, in mode `never`, writes `KROT_CODEX_SANDBOX=danger-full-access` to
 `plugin/.env`. Full access is written only when every managed file and its directory is
@@ -52,7 +61,7 @@ closed: if they crash, the tool call is denied.
 | 2 | `recall` | UserPromptSubmit | gbrain recall on the owner message, top 5 lines |
 | 3 | `correction` | UserPromptSubmit | «не надо», «так не работает», «неправильно», «я же просил»: create `learning/` in the session cwd and ask to record the lesson there |
 | 12 | `subagent-nudge` | UserPromptSubmit | research or multi-part ask («параллельно», «изучи», «сравни», 3+ list items or questions): split into subagents |
-| 4 | `safety` | PreToolUse | denies writes to the owner's `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md` (`$CODEX_HOME` defaults to `~/.codex`), including patch changes, redirects and permission changes; denies `rm -r` on `/`, `~`, a top-level directory or a variable path; force push, remote branch delete, `filter-branch`/`filter-repo`, `reset --hard`/`rebase` on main; DROP/TRUNCATE against a non-local database; `sudo`; `curl \| sh`; printing `.env`, `*.key`, `*.pem`, `~/.secrets/*`, `gbrain.env`, bare `printenv` |
+| 4 | `safety` | PreToolUse | denies writes to the invoking user's `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md` (`$CODEX_HOME` defaults to `~/.codex`), including patch changes, redirects and permission changes; denies `rm -r` on `/`, `~`, a top-level directory or a variable path; force push, remote branch delete, `filter-branch`/`filter-repo`, `reset --hard`/`rebase` on main; DROP/TRUNCATE against a non-local database; `sudo`; `curl \| sh`; printing `.env`, `*.key`, `*.pem`, `~/.secrets/*`, `gbrain.env`, bare `printenv` |
 | 5 | `git-gate` | PreToolUse | allows only `git push [-u] <remote> <branch>` to a non-main branch; merges are gated by the GitHub ruleset and the `codex-hooks/check` status, not by receipts |
 | 14a | `main-branch-edit` | PreToolUse | editing a repo that is on main: reminds to branch, once per repo per turn |
 | 6 | `secret-warning` | PostToolUse | a token-shaped secret in tool output (the bridge redactor's shapes, `findSecretKinds`): tells the model not to repeat it |

@@ -5,9 +5,10 @@
 // hooks.state."<key>".trusted_hash, written when the user trusts the hook in Codex). The installer
 // does not forge that hash: doctor reports untrusted hooks and how to trust them.
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DEFAULT_CONFIG } from './config.js'
+import { invokingHome } from './home.js'
 import { record, type HookEvent, type Json, type Runner } from './types.js'
 
 export const PACK_EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
@@ -221,13 +222,14 @@ export function managedToml(managedDir: string): string {
   return lines.join('\n') + '\n'
 }
 
-// The launcher: nothing the agent controls steers the interpreter. A fixed cwd (no cwd bunfig.toml
-// preload, no cwd .env), a clean environment (no BUN_*, NODE_OPTIONS, TMPDIR) and the root-owned
-// bun copy with --no-env-file and the root-owned empty bunfig.
-export function launcherScript(managedDir: string, home: string, codexHome: string): string {
+// Keep the invoking user's paths across the cwd change. Use the managed bun and bunfig, and
+// drop the rest of the caller environment before starting bun.
+export function launcherScript(managedDir: string): string {
   return ['#!/bin/sh', '# krotov-plugin codex-hooks: root-owned launcher of the managed hooks.',
+    'case ${HOME-} in ""|/*) ;; *) HOME="$PWD/$HOME";; esac',
+    'case ${CODEX_HOME-} in ""|/*) ;; *) CODEX_HOME="$PWD/$CODEX_HOME";; esac',
     `cd ${quote(managedDir)} || exit 2`,
-    `exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=${quote(home)} CODEX_HOME=${quote(codexHome)} TMPDIR=/tmp LANG=C.UTF-8 `
+    'exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME-}" CODEX_HOME="${CODEX_HOME-}" TMPDIR=/tmp LANG=C.UTF-8 '
       + `./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$1"`, ''].join('\n')
 }
 
@@ -238,22 +240,22 @@ async function buildManagedBundle(paths: PackPaths): Promise<Buffer> {
   return Buffer.from(await bundle.arrayBuffer())
 }
 
-function managedBundleMatches(etc: string, bundle: Buffer): boolean {
-  try { return readFileSync(join(etc, 'hooks', BUNDLE)).equals(bundle) } catch { return false }
+function managedFileMatches(file: string, expected: Buffer): boolean {
+  try { return readFileSync(file).equals(expected) } catch { return false }
 }
 
 const installManagedFile = (mode: string, source: string, target: string) =>
   `sudo install -D -o root -g root -m ${mode} ${quote(source)} ${quote(target)}`
 
 // Writes the managed files to staging and returns the command the owner can run to install them.
-export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_CODEX, home = process.env.HOME ?? homedir()): Promise<{ command: string; existing: boolean }> {
+export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_CODEX): Promise<{ command: string; existing: boolean }> {
   const bundle = await buildManagedBundle(paths)
   const managedDir = `${etc}/hooks`
   writeAtomic(join(staging, BUNDLE), bundle)
   writeAtomic(join(staging, 'requirements.toml'), managedToml(managedDir))
   copyFileSync(paths.bun, join(staging, MANAGED_BUN))
   writeAtomic(join(staging, MANAGED_BUNFIG), '')
-  writeAtomic(join(staging, LAUNCHER), launcherScript(managedDir, home, paths.codexHome))
+  writeAtomic(join(staging, LAUNCHER), launcherScript(managedDir))
   const put = (mode: string, name: string, target: string) => installManagedFile(mode, join(staging, name), target)
   const command = [
     put('0644', 'requirements.toml', `${etc}/requirements.toml`),
@@ -277,7 +279,7 @@ function runProbe(argv: string[], cwd: string, envelope: Json, timeoutMs: number
   try {
     const result = Bun.spawnSync(argv, {
       cwd, stdin: Buffer.from(JSON.stringify(envelope)), stdout: 'pipe', stderr: 'ignore', timeout: timeoutMs,
-      // A hostile environment: none of it may reach the guard.
+      // These startup overrides must not reach the guard.
       env: { ...process.env, TMPDIR: cwd, BUN_OPTIONS: `--preload=${cwd}/evil.ts`, NODE_OPTIONS: `--require=${cwd}/evil.ts` },
     })
     return { code: result.signalCode ? null : result.exitCode, stdout: result.stdout.toString() }
@@ -416,9 +418,9 @@ export function managedCheck(etc = ETC_CODEX): Check {
 }
 
 export function defaultPaths(env: Record<string, string | undefined>): PackPaths {
-  const home = env.HOME ?? homedir()
+  const home = invokingHome(env)
   return {
-    codexHome: env.CODEX_HOME ?? join(home, '.codex'),
+    codexHome: env.CODEX_HOME || join(home, '.codex'),
     configFile: env.CODEX_HOOKS_CONFIG ?? join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'krotov-plugin', 'codex-hooks.json'),
     bun: process.execPath,
     main: join(import.meta.dir, 'main.ts'),
@@ -445,13 +447,22 @@ export async function installHookPack(paths: PackPaths, listHooks: () => Promise
   const staging = join(paths.codexHome, 'managed-hooks')
   let pending = guards
   if (live.active) {
-    const bundle = await buildManagedBundle(paths)
-    if (managedBundleMatches(etc, bundle)) return guards
-    const stagedBundle = join(staging, BUNDLE)
-    writeAtomic(stagedBundle, bundle)
+    const managedDir = join(etc, 'hooks')
+    const current = [
+      { name: BUNDLE, mode: '0644', content: await buildManagedBundle(paths) },
+      { name: LAUNCHER, mode: '0755', content: Buffer.from(launcherScript(managedDir)) },
+    ]
+    const commands = current.flatMap(({ name, mode, content }) => {
+      const target = join(managedDir, name)
+      if (managedFileMatches(target, content)) return []
+      const source = join(staging, name)
+      writeAtomic(source, content)
+      return [installManagedFile(mode, source, target)]
+    })
+    if (!commands.length) return guards
     const stale = `управляемый пакет в ${etc} отличается от текущей версии`
     report(`Обновите защиту от root одной командой: ${stale}.`)
-    report(installManagedFile('0644', stagedBundle, join(etc, 'hooks', BUNDLE)))
+    report(commands.join(' && '))
     pending = { active: false, why: stale }
   } else {
     const staged = await stageManaged(paths, staging, etc)
@@ -475,7 +486,7 @@ if (import.meta.main) {
   } else {
     // Codex's own listing proves it loaded the managed handlers; the bridge's app-server client
     // asks it (loaded lazily: plugin/scripts/doctor.ts imports this module too).
-    const codexHooks = async () => (await import('../../plugin/scripts/doctor.js')).listHooksViaAppServer(process.env, process.env.HOME ?? homedir())
+    const codexHooks = async () => (await import('../../plugin/scripts/doctor.js')).listHooksViaAppServer(process.env, invokingHome(process.env))
     const guards = await installHookPack(paths, codexHooks)
     if (process.argv.includes('--full-access')) {
       console.log(activateFullAccess(envFile, guards)

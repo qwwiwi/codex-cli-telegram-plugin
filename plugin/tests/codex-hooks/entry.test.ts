@@ -134,14 +134,21 @@ test('[R17] without any gbrain URL the gbrain hooks skip with one log line', asy
   expect(lines[0]).toContain('mcp_servers')
 })
 
-test('[R17] a crash anywhere in the hook process denies PreToolUse with exit 2 and fails open elsewhere', async () => {
-  const crash = async () => { throw new Error('boom') }
-  const pre = await runMain('PreToolUse', '{}', {}, home, noProcess, crash)
+test('[R17] a hook process crash reports its cause, denies PreToolUse with exit 2 and fails open elsewhere', async () => {
+  const failure = 'ENOTDIR: could not open turns.json'
+  const secret = 'fixture-secret-value'
+  const crash = async () => { throw new Error(`${failure}; ${secret}`) }
+  const pre = await runMain('PreToolUse', '{}', { HOME: home, TEST_TOKEN: secret }, noProcess, crash)
   expect(pre.code).toBe(2)
-  expect(JSON.parse(pre.stdout).hookSpecificOutput.permissionDecision).toBe('deny')
-  const stop = await runMain('Stop', '{}', {}, home, noProcess, crash)
-  expect(stop).toEqual({ stdout: '{}', code: 0 })
-  expect(await runMain('Stop', '{}', {}, home, noProcess)).toEqual({ stdout: '{}', code: 0 })
+  const output = JSON.parse(pre.stdout).hookSpecificOutput
+  expect(output.permissionDecision).toBe('deny')
+  expect(output.permissionDecisionReason).toContain(failure)
+  expect(pre.stdout).not.toContain(secret)
+  expect(pre.stderr).toContain(failure)
+  expect(pre.stderr).not.toContain(secret)
+  const stop = await runMain('Stop', '{}', { HOME: home, TEST_TOKEN: secret }, noProcess, crash)
+  expect(stop).toEqual({ stdout: '{}', code: 0, stderr: pre.stderr })
+  expect(await runMain('Stop', '{}', { HOME: home }, noProcess)).toEqual({ stdout: '{}', code: 0 })
 })
 
 test('[R17] the bearer is never sent over plain http to a non-loopback host', async () => {

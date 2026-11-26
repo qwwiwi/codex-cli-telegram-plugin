@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AGENT_ENV, loadConfig, URL_ENV_PREFIX, type HooksConfig } from './config.js'
 import { dispatch } from './dispatch.js'
+import { invokingHome } from './home.js'
 import { createGbrain, mcpUrlFromToml, tokenFromEnvFile } from './mcp.js'
-import { knownSecrets } from './secrets.js'
+import { knownSecrets, scrub } from './secrets.js'
 import { commandOf, SHELL_TOOLS } from './shell.js'
 import { record, type Gbrain, type HookContext, type HookEvent, type McpClient, type Runner } from './types.js'
 
@@ -81,7 +82,7 @@ export async function runHook(eventName: string | undefined, stdin: string,
     || (SHELL_TOOLS.has(input.tool_name) && commandOf(input.tool_name, input.tool_input) === undefined))) return unreadable()
   const configFile = env.CODEX_HOOKS_CONFIG ?? join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'krotov-plugin', 'codex-hooks.json')
   const config = loadConfig(configFile, log, env)
-  const codexHome = env.CODEX_HOME ?? join(home, '.codex')
+  const codexHome = env.CODEX_HOME || join(home, '.codex')
   const brain = gbrainFrom(env, home, codexHome, config, configFile)
   const gbrainKey = env.GBRAIN_BEARER ?? env.GBRAIN_API_KEY ?? tokenFromEnvFile(readText(expandHome(config.gbrain.envFile, home)) ?? '')
   const ctx: HookContext = {
@@ -95,16 +96,25 @@ export async function runHook(eventName: string | undefined, stdin: string,
   return JSON.stringify(await dispatch(ctx))
 }
 
-const CRASH_DENY = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
-  permissionDecisionReason: 'Заблокировано: хук безопасности упал, поэтому действие остановлено. Повтори команду проще или спроси владельца.' } })
+interface MainResult { stdout: string; code: number; stderr?: string }
+
+export function hookFailure(eventName: string | undefined, problem: string, error: unknown,
+  env: Record<string, string | undefined>): MainResult {
+  const detail = scrub({ secrets: knownSecrets(env, []) }, error instanceof Error ? error.message : String(error))
+  const stderr = `${problem}: ${detail}`
+  if (eventName !== 'PreToolUse') return { stdout: '{}', code: 0, stderr }
+  const stdout = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+    permissionDecisionReason: `Заблокировано: ${stderr}` } })
+  return { stdout, code: 2, stderr }
+}
 
 // The whole hook process behind one try/catch: a crash denies a PreToolUse call (stdout deny JSON,
 // exit 2) and lets every other event through (empty object, exit 0).
 export async function runMain(eventName: string | undefined, stdin: string, env: Record<string, string | undefined>,
-  home: string, run: Runner, hook: typeof runHook = runHook): Promise<{ stdout: string; code: number }> {
+  run: Runner, hook: typeof runHook = runHook): Promise<MainResult> {
   try {
-    return { stdout: await hook(eventName, stdin, env, home, run), code: 0 }
-  } catch {
-    return eventName === 'PreToolUse' ? { stdout: CRASH_DENY, code: 2 } : { stdout: '{}', code: 0 }
+    return { stdout: await hook(eventName, stdin, env, invokingHome(env), run), code: 0 }
+  } catch (error) {
+    return hookFailure(eventName, 'сбой хука Codex', error, env)
   }
 }

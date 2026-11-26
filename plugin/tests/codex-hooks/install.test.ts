@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { checkHooksPack, defaultPaths, installHooks, PACK_EVENTS, uninstallHooks } from '../../../codex-hooks/src/install.js'
 
@@ -42,6 +42,13 @@ test('[R17] the installer keeps an existing switchboard file', () => {
 test('[R17] the switches file defaults to the plugin config dir and CODEX_HOOKS_CONFIG overrides it', () => {
   expect(defaultPaths({ HOME: root }).configFile).toBe(join(root, '.config', 'krotov-plugin', 'codex-hooks.json'))
   expect(defaultPaths({ HOME: root, CODEX_HOOKS_CONFIG: '/x/hooks.json' }).configFile).toBe('/x/hooks.json')
+})
+
+test('[R17] empty home variables fall back to the invoking uid’s passwd home', () => {
+  const home = userInfo().homedir
+  const defaults = defaultPaths({ HOME: '', CODEX_HOME: '' })
+  expect(defaults.codexHome).toBe(join(home, '.codex'))
+  expect(defaults.configFile).toBe(join(home, '.config', 'krotov-plugin', 'codex-hooks.json'))
 })
 
 test('[R17] doctor reports a missing pack as an error', async () => {
