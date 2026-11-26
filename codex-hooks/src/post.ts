@@ -157,7 +157,7 @@ export function recordBackup(ctx: HookContext): HookResult {
   if (!command || exitCode(ctx.input.tool_response) !== 0) return {}
   const commands = parseCommand(command, cwdOf(ctx), ctx.home)
   // Only a plain `a && b` chain: exit 0 then means every step succeeded.
-  if (commands.some((item, index) => item.tooDeep || (index === 0 ? item.joinedBy !== '' : item.joinedBy !== '&&'))) return {}
+  if (commands.some((item, index) => (index === 0 ? item.joinedBy !== '' : item.joinedBy !== '&&'))) return {}
   const paths = commands.flatMap(item => backedUpBy(ctx, item))
   if (!paths.length) return {}
   const backups = readState(ctx, 'backups')

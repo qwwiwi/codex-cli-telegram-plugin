@@ -1,7 +1,7 @@
 // Hook 4 (PreToolUse): the safety guard. Blocks destructive shell commands, deletion without a
 // backup and printing secret files to the model. Fails closed: dispatch.ts turns any exception here
 // into a deny, and a probe that cannot answer counts as the unsafe answer.
-import { basename, normalizePath, parseCommand, program, resolveDir, SHELLS, viaXargs, type SimpleCommand, type Word } from './shell.js'
+import { basename, guardedMention, normalizePath, program, readCommand, resolveDir, SHELLS, viaXargs, type SimpleCommand, type Word } from './shell.js'
 
 export interface SafetyView {
   cwd: string
@@ -389,13 +389,25 @@ function truncationReason(command: SimpleCommand, view: SafetyView): string | un
   return
 }
 
+export const PLAIN_HINT = 'write it as plain commands, one per line'
+
+export function unparsedHint(why: string, mention: string): string {
+  return `команду нельзя разобрать (${why}), а в ней есть ${mention}. Напиши её простыми командами, по одной в строке `
+    + `(${PLAIN_HINT}): без if/for/(...)/{...}/$(...)/bash -c/&.`
+}
+
 // The Russian reason to block `line`, or undefined when the command is allowed.
 export function dangerReason(line: string, view: SafetyView): string | undefined {
   let decoded = false
   let fetched = false
   let sourcedSecret = false
-  for (const command of parseCommand(line, view.cwd, view.home ?? '')) {
-    if (command.tooDeep) return `${PREFIX}команда вложена слишком глубоко (bash -c внутри $(...) и т. п.), её нельзя проверить. Запусти её напрямую.`
+  const reading = readCommand(line, view.cwd, view.home ?? '')
+  if (reading.unparsed) {
+    // Not plain commands: nothing about it can be proven, so only the mention rule decides.
+    const mention = guardedMention(line)
+    return mention ? PREFIX + unparsedHint(reading.unparsed, mention) : undefined
+  }
+  for (const command of reading.commands) {
     const args = program(command.argv)
     const words = command.words.slice(command.argv.length - args.length)
     const wrappers = command.argv.slice(0, command.argv.length - args.length).map(basename)

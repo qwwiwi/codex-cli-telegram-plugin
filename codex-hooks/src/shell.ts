@@ -1,7 +1,7 @@
-// A small shell-command reader for the guards. It is not a full shell parser: it splits a command
-// line into simple commands on unquoted ; && || | & and newlines, keeps track of `cd DIR`, strips
-// redirections, unwraps `bash -c "..."` and reads $(...) / backticks as extra commands. Unknown
-// shapes stay as plain words, so a guard sees at least the literal text.
+// The strict shell-command reader for the guards. It is not a full shell parser: it accepts only plain
+// commands (literal words joined by ; && || | and newlines, literal redirects), keeps track of
+// `cd DIR` and strips redirections. Every other shape is reported as unparsed; the guards then apply
+// the mention rule (unparsed + a guarded token = deny) instead of guessing what the shell will run.
 
 export interface Word {
   text: string
@@ -28,13 +28,8 @@ export interface SimpleCommand {
   writes: Array<{ word: Word; append: boolean }>
   // Files the command reads through `<`.
   reads: Word[]
-  // True for a placeholder that stands for a script nested deeper than the reader follows.
-  tooDeep?: boolean
   raw: string
 }
-
-// How deep the reader follows `bash -c '...'`, $(...) and backticks inside each other.
-export const MAX_DEPTH = 3
 
 interface Token { kind: 'word'; word: Word; raw: string }
 interface Operator { kind: 'op'; op: string }
@@ -194,9 +189,33 @@ export function stripHeredocs(line: string): string {
   return out.join('\n')
 }
 
-export function parseCommand(input: string, cwd: string, home = '', depth = 0): SimpleCommand[] {
+// Words that make a line shell code rather than plain commands when they stand in program position.
+const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac',
+  'function', 'select', 'coproc', '!', '{', '}', '[[', ']]'])
+
+// Text outside quotes and escapes, for spotting shell syntax a word carries.
+const unquoted = (raw: string) => raw.replace(/'[^']*'|"(?:\\.|[^"\\])*"|\\./gs, '')
+
+export interface Reading {
+  commands: SimpleCommand[]
+  // Set when the line is not plain commands (literal words joined by && || ; | and literal
+  // redirects): why the strict reader gave up. The commands are then a best-effort split only.
+  unparsed?: string
+}
+
+// The strict reader. Only plain commands parse; subshells, groups, keywords, substitutions,
+// heredocs into a shell, `&`, `bash -c`, eval and a variable in program position are unparsed.
+export function readCommand(input: string, cwd: string, home = ''): Reading {
   const line = stripHeredocs(input)
   const commands: SimpleCommand[] = []
+  let unparsed: string | undefined
+  const give = (why: string) => { unparsed ??= why }
+  for (const match of line.matchAll(/<<-?\s*(['"]?)([A-Za-z_][\w-]*)\1/g)) {
+    if (match[0].startsWith('<<<')) continue
+    const before = line.slice(0, match.index).split('\n').at(-1)?.trim().split(/\s+/) ?? []
+    if (before.some(word => SHELLS.has(basename(word)))) give('heredoc into a shell')
+  }
+  if (nestedScripts(line).length) give('command substitution')
   let words: Word[] = []
   let raws: string[] = []
   let joinedBy = ''
@@ -206,12 +225,8 @@ export function parseCommand(input: string, cwd: string, home = '', depth = 0): 
   let previousArgv: string[] | undefined
   let writes: SimpleCommand['writes'] = []
   let reads: Word[] = []
-  const tooDeep = (raw: string): SimpleCommand => ({
-    words: [], argv: [], joinedBy: '', cwd: dir, stdoutToFile: false, pipedFrom: undefined, pipedFromArgv: undefined,
-    writes: [], reads: [], tooDeep: true, raw,
-  })
   const flush = (next: string) => {
-    if (words.length) {
+    if (words.length || writes.length || reads.length) {
       const argv = words.map(word => word.text)
       const piped = joinedBy === '|' || joinedBy === '|&'
       const command: SimpleCommand = {
@@ -220,23 +235,27 @@ export function parseCommand(input: string, cwd: string, home = '', depth = 0): 
         pipedFromArgv: piped ? previousArgv : undefined,
       }
       commands.push(command)
-      const [name, target] = program(argv)
-      if (name === 'cd' && target) dir = resolveDir(target, dir, home)
-      previousArgv = program(argv)
-      // bash -c "script": read the script as commands of their own.
       const args = program(argv)
-      if (SHELLS.has(basename(args[0] ?? ''))) {
-        const flag = args.findIndex(arg => /^-[a-z]*c[a-z]*$/.test(arg))
-        const script = flag >= 0 ? args[flag + 1] : undefined
-        if (script) commands.push(...(depth < MAX_DEPTH ? parseCommand(script, dir, home, depth + 1) : [tooDeep(script)]))
-      }
+      const head = words[argv.length - args.length]
+      if (head && (KEYWORDS.has(head.text) || head.variable)) give(head.variable ? 'variable in program position' : `shell keyword ${head.text}`)
+      if (basename(args[0] ?? '') === 'eval') give('eval')
+      // A shell running a script string anywhere in the argv (bash -c, find -exec sh -c, xargs sh -c).
+      argv.forEach((arg, index) => {
+        if (SHELLS.has(basename(arg)) && argv.slice(index + 1).some(flag => /^-[a-z]*c[a-z]*$/.test(flag))) give('shell -c script')
+      })
+      if (args[0] === 'cd' && args[1]) dir = resolveDir(args[1], dir, home)
+      previousArgv = args
     }
     words = []; raws = []; joinedBy = next; stdoutToFile = false; pendingRedirect = ''; writes = []; reads = []
   }
   for (const token of lex(line)) {
-    if (token.kind === 'op') { flush(token.op); continue }
-    // `2>&1`, `>&2`: a descriptor copy, not a file.
+    if (token.kind === 'op') {
+      if (token.op === '&' || token.op === ';;') give(token.op === '&' ? 'background &' : 'case')
+      flush(token.op); continue
+    }
     if (token.kind === 'redirect') { pendingRedirect = /&\d*-?$/.test(token.op) && /\d|-$/.test(token.op.slice(token.op.indexOf('&'))) ? '' : token.op; continue }
+    if (/[()]/.test(unquoted(token.raw))) give('subshell or group')
+    if (/['"]/.test(unquoted(token.raw))) give('unclosed quote')
     if (pendingRedirect) {
       const target = token.word.text
       const toStdout = /^(?:1?>>?|&>>?)$/.test(pendingRedirect)
@@ -249,8 +268,31 @@ export function parseCommand(input: string, cwd: string, home = '', depth = 0): 
     words.push(token.word); raws.push(token.raw)
   }
   flush('')
-  for (const script of nestedScripts(line)) commands.push(...(depth < MAX_DEPTH ? parseCommand(script, cwd, home, depth + 1) : [tooDeep(script)]))
-  return commands
+  return unparsed ? { commands, unparsed } : { commands }
+}
+
+// The best-effort split of a line, for hooks that only need directories (never for a guard).
+export function parseCommand(input: string, cwd: string, home = ''): SimpleCommand[] {
+  return readCommand(input, cwd, home).commands
+}
+
+// Tokens whose mere mention in an unparsed line denies it: deletion, git history and pushes, GitHub,
+// database clients, privilege escalation and secret paths.
+const GUARDED: Array<[RegExp, string]> = [
+  [/(?<![\w.-])(?:rm|rmdir|unlink|shred|truncate|dd|mkfs(?:\.\w+)?)(?![\w-])/, 'удаление'],
+  [/(?<![\w-])-delete(?![\w-])/, 'find -delete'],
+  [/(?<![\w.-])git(?![\w-])[\s\S]*(?<![\w-])(?:push|clean|reset|checkout|restore|branch|filter-branch|filter-repo|reflog|update-ref)(?![\w-])/, 'git'],
+  [/(?<![\w.-])gh(?![\w-])/, 'gh'],
+  [/(?<![\w.-])(?:psql|mysql|mariadb|sqlite3|mongosh|sqlcmd|clickhouse-client|cockroach|supabase|redis-cli)(?![\w-])/, 'клиент базы данных'],
+  [/(?<![\w.-])(?:sudo|su|doas|pkexec|run0)(?![\w-])/, 'повышение прав'],
+  [/(?<![\w.-])(?:curl|wget)(?![\w-])[\s\S]*(?<![\w.-])(?:sh|bash|zsh|dash|ksh)(?![\w-])|(?<![\w.-])(?:sh|bash|zsh|dash|ksh)(?![\w-])[\s\S]*(?<![\w.-])(?:curl|wget)(?![\w-])/, 'скачанный скрипт'],
+  [/(?<![\w.-])\.env(?:\.(?!example|sample|template|dist)[\w.-]+)?(?![\w-])|\.(?:pem|key)(?![\w-])|(?<![\w-])id_(?:rsa|ed25519|ecdsa|dsa)(?![\w-])|gbrain\.env|secrets\//, 'секретный файл'],
+]
+
+// The first guarded token named anywhere in `line` (heredoc data bodies excluded), or undefined.
+export function guardedMention(line: string): string | undefined {
+  const text = stripHeredocs(line)
+  return GUARDED.find(([pattern]) => pattern.test(text))?.[1]
 }
 
 // An absolute path with `.` and `..` segments resolved and no trailing slash ('/' stays '/').

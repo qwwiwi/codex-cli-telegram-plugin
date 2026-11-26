@@ -2,7 +2,7 @@
 // scripts/check.sh receipt for that exact commit, and a merge whose head commit is not a receipted
 // literal sha. Everything it cannot resolve (a ref, a destination, a probe) is denied: fails closed.
 import { gitArgs } from './safety.js'
-import { basename, parseCommand, program, type SimpleCommand } from './shell.js'
+import { basename, program, readCommand, type SimpleCommand } from './shell.js'
 
 export interface GitView {
   cwd: string
@@ -167,8 +167,10 @@ export function gitGate(line: string, view: GitView): GateResult {
   const home = view.home ?? ''
   const context: string[] = []
   let committed = false
-  for (const command of parseCommand(line, view.cwd, home)) {
-    if (command.tooDeep) return deny('команда вложена слишком глубоко, её нельзя проверить. Запусти git напрямую.')
+  const reading = readCommand(line, view.cwd, home)
+  // An unparsed line naming git or gh is denied by the safety guard's mention rule.
+  if (reading.unparsed) return {}
+  for (const command of reading.commands) {
     const args = program(command.argv)
     const name = basename(args[0] ?? '')
     let result: GateResult | undefined

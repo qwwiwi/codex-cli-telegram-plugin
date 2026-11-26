@@ -175,7 +175,8 @@ describe('git gate', () => {
     expect(gitGate(`gh pr merge 4 -R o/r --match-head-commit ${sha}`, view({ toplevelOf: () => undefined })).deny).toBeString()
     expect(gitGate('gh pr merge 4 --match-head-commit ddddddd', view({ receipt: s => s === sha, receipts: () => [sha] })).deny).toBeUndefined()
     // A computed value is not a literal sha: the gate cannot know what it will be.
-    expect(gitGate('gh pr merge 4 --match-head-commit "$(git rev-parse HEAD)"', view({ headOf: () => sha, receipt: s => s === sha })).deny).toBeString()
+    // An unparsed line naming gh is denied by the safety guard's mention rule.
+    expect(dangerReason('gh pr merge 4 --match-head-commit "$(git rev-parse HEAD)"', onBranch('feature/x'))).toContain('plain commands')
   })
 
   test('[R17] leaves unrelated commands alone', () => {
@@ -199,12 +200,12 @@ describe('R3 guards: deny outright', () => {
     ['pkexec ls', 'pkexec'],
     ['run0 ls', 'run0'],
     ['busybox rm -rf /etc', 'busybox rm'],
-    ['busybox sh -c ls', 'busybox sh'],
+    ['busybox sh x.sh', 'busybox sh'],
     ['echo c3VkbyBscw== | base64 -d | sh', 'base64 decode into a shell'],
     ['echo 7375646f | xxd -r -p | bash', 'xxd decode into a shell'],
     ['bash -c "sudo ls"', 'bash -c with sudo'],
-    [deepNest(5, 'ls'), 'nesting deeper than the reader follows'],
-    ['bash -c "$PAYLOAD"', 'bash -c with a variable payload'],
+    [deepNest(5, 'rm -rf src'), 'a deletion nested in bash -c (unparsed + mention)'],
+    ['bash -c "rm -rf $DIR"', 'bash -c with rm on a variable (unparsed + mention)'],
     ['echo $(sudo ls)', 'substitution with sudo'],
     ['echo `pkexec id`', 'backtick with pkexec'],
     ['cd / && rm -rf usr', 'rm of a system prefix after cd'],

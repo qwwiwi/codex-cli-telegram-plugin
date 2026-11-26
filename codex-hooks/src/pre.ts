@@ -39,7 +39,7 @@ export function callKey(ctx: HookContext, command: string): string {
 export function checkScript(line: string, cwd: string, home: string): { dir: string; script: string } | undefined {
   const commands = parseCommand(line, cwd, home)
   const last = commands.at(-1)
-  if (!last || last.tooDeep) return
+  if (!last) return
   for (const [index, command] of commands.entries()) {
     const joined = index === 0 ? command.joinedBy === '' : command.joinedBy === '&&'
     if (!joined || command.writes.length || command.reads.length) return
