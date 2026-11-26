@@ -1,136 +1,149 @@
 ## Summary
 Verdict: BLOCK
-
-This was a control review of 352c88a..cbe8be2: were the earlier cited blocks fixed, and is the new backup-before-delete guard sound. B1 is fixed: the gate now checks every pushed sha and every destination. B2 is fixed too: there is one clean commit with no private literals, and its tree equals rc3. Every item listed in the fix commit message holds when probed through the real modules, and the codex-hooks tests pass.
-
-The new deletion guard can be skipped with plain shell syntax. Its receipts also allow deletions that real backups never covered, so files can be deleted with no backup. Three Blocking findings, all reproduced.
+I did a control review of the fix diff `1476e65..dd7fee7`. I checked whether every Blocking item from the two R3 reports (`docs/reviews/v04-r3-opus.md` and `docs/reviews/v04-r3-sol.md`) is closed, broke each fixed guard in a scratch copy to see whether a test catches it (38 single mutants plus 4 combined ones), and judged the author's three residuals. Most of the conditions are closed and most mutants make a test fail. Three things are still open:
+- **`git clean -q`:** the snapshot is empty and the files are lost. This is new, and it is reproduced data loss.
+- **`git reset --hard`:** an untracked file that collides with a tracked one is still lost. This is part of sol's Blocking item 3.
+- **Full access:** it outlives the guards. `--uninstall` keeps `danger-full-access`, and the bridge never re-checks the guards. This is residual 1 and part of sol's Blocking item 1.
 
 ## Findings / Changes
 
-**Risky areas touched:** guard/sandbox (deletion guard, git gate, fail-closed main), data deletion, secrets (masking, gbrain key over http), auth (check receipts that stand in for the merge approval), and the installer, which now defaults to full sandbox access. I reviewed all of these first.
+**Risky areas:** guard/sandbox and permissions (managed hooks, the full-access switch), data deletion (snapshots, git clean and reset), secrets (secret-path allowlist, activity log). I reviewed these first. No money, migrations or outward sends.
 
-### 1. Delivered
-- **B1** (git gate checked HEAD, not the pushed refs): **closed**.
-  - Every source goes through `revParse(<src>^{commit})`, and a ref it cannot resolve is denied (`codex-hooks/src/git-gate.ts:123-129`).
-  - Destinations come from explicit refspecs, `remote.<r>.push` and upstream (`git-gate.ts:81-105`).
-  - `main`, `heads/main`, `refs/heads/master`, `+main`, `HEAD:main` and `--repo origin main` are all denied (probes).
-  - `git push origin feature/x` whose commit has no receipt is denied; HEAD with a receipt is allowed.
-- **B2** (private host and agent id in branch history): **closed**.
-  - `git log ab6f926..tyrande/v04-clean` returns exactly `2614618`.
-  - The tree of `2614618` and of `tyrande/v04-rc3` is the same, `83995f35`; `v04-rc3` = `cbe8be2`.
-  - `git grep -i 'orgrimmar|tyrande' 2614618` finds nothing.
-  - Added lines contain no IPs, `openclaw`, `thrall` or `dashi`; the endpoints are `gbrain.example.com`.
-  - The author is `agent-jobs <qwwiwi@users.noreply.github.com>`.
-- **N1–N8, S1, S2**: I don't have the earlier report's list, so I checked every fix the commit message claims through the real `dangerReason` and `gitGate`. All of these are **closed**, each denied as intended:
-  - `eval`, `env -S`, `su`, `pkexec`, `run0`, `busybox sh`
-  - `base64 -d | sh`, nesting deeper than the reader follows, `bash -c "$X"`
-  - `rm -rf` of `~`, `/home/u`, `/home`, `..`, `.`, `/usr/lib/x`
-  - `cat < .env`, `cat .e*`, `source .env && echo`, `export -p`
-  - remote `psql` DROP/DELETE via conninfo, URL, `-h -f` and `< file`; local DROP without a dump
-  - `--git-dir`, `--work-tree` and `--namespace` pushes, `-c alias.*`
-  - `gh pr merge` without, or with an unreceipted, `--match-head-commit`
-  - `gh api …/merge` without `sha`, with a variable `sha`, or with `--input`
-  - commit followed by push in one line, `--all`, glob refspecs, `:branch`
-  - the `time`, `nohup`, `command`, `exec` and `VAR=` wrappers
-  - Code read: `main.ts`/`entry.ts:96-106` fail closed (deny, exit 2); http with the gbrain key is refused off loopback (`mcp.ts:37-52`); the installer keeps other handlers in mixed groups and backs up hooks.json (`install.ts:41-62`); the Stop baseline (`stop.ts:37-42`); `learning/` is created only in the workspace (`prompt.ts:27-31`).
-- **New backup-before-delete guard**: partly met. See 3a–3c.
+### 1. Delivered: each R3 Blocking condition
+
+**Opus R3**
+- **B1 (stdin shells): closed.**
+  - Where: `shell.ts:757-760`, `safety.ts:564-569`.
+  - 29 probe forms tried. Pipe, here-string, heredoc, `"bash"`, `env`/`xargs`/`nice`/`timeout`/`busybox` wrappers, `bash -`, `-x`, `-o`, `0<<<`, `sh < file` and `r''m` are all denied.
+  - Still allowed: `echo 'mv a b' | bash`, `': > f'` and `'cp /dev/null f'`. Their verbs are outside the design's guarded-token list (design §1), the same as the shell `-c` forms. Not a regression.
+- **B2 (git clean, non-ASCII names): closed.** Where: `snapshot.ts:131-140`, `:156-157`. Probe p3: `заметки.md`, `a"b.txt` and `tab\tname.txt` are all snapshotted with `git clean -fd`.
+- **B3 (user-owned bun, bunfig preload, `.env`): closed for the persistent swap.**
+  - The launcher does `cd`, `env -i`, `--no-env-file`, `--config` (`install.ts:113-118`).
+  - A copy of bun is installed root-owned, and ownership is checked (`install.ts:323`).
+  - The self-test runs from a hostile working directory.
+  - What remains is residual 3 (the staging window), below.
+- **B4 (`rm -rf link/`): closed.** Where: `safety.ts:341`, tested in `r3fix.test.ts`.
+
+**Sol R3**
+- **1. Live, protected guards before full access: open.**
+  - Closed parts: self-test, protected runtime, checks of the exact commands in `requirements.toml`, removal of a stale full-access line.
+  - Open part: the "startup check" sol asked for (`plugin/src/codex/server.ts:489`). Details under Code, finding 3.
+- **2. Unsupported shell forms: closed.** Quoted command word in a subshell, quoted shell with a heredoc, `printf "$(date)" > notes.md`, and a shell call that starts with `apply_patch` are all handled (`safety.ts:517-530`, `pre.ts:313`).
+- **3. Snapshots bound to the real targets: open.**
+  - Closed: `env -C`, a `cd` that may fail, `find -exec` with a sibling path, `truncate` through a symlink, quoted dry-run entries, `-ff` force level.
+  - Open: "stash create omits untracked files that a hard reset can displace". The diff does not touch this; it still reproduces (Code, finding 2).
+- **4. Canonical push and full ruleset: closed.** Where: `git-gate.ts:46-47`, `install.ts:178-181`.
+- **5. Attached SQL forms: closed.** Where: `safety.ts:411-413`.
+- **6. Secret operand roles and scrubbed activity: closed.** Where: `safety.ts:421-458`, `post.ts:285`.
+- **7. Malformed PreToolUse fails closed: closed.** Where: `entry.ts:32-33`.
+
+### Mutation check (scratch copy in the job's `tmp/mut`, `bun test tests/codex-hooks`)
+- **Caught by a test (31 of 38):**
+  - every stdin-shell mutant (4);
+  - every snapshot-target mutant (10);
+  - clean `-f` dropped;
+  - every launcher mutant except `--no-env-file`;
+  - self-test skipped, marker unchecked, allow-all accepted;
+  - bun ownership unchecked;
+  - stale full-access line kept;
+  - ruleset status not required;
+  - push wrapper, attached SQL, `cp -t`, grep flags, activity scrub, malformed envelope.
+- **Not caught by any test (7 of 38):**
+  - The quotePath / decoder / missing-path guards in git clean, mutated one at a time. These layers back each other up: quotePath on plus decoder off is caught. With quotePath off kept, decoder off plus missing-path skip is not caught.
+  - Unknown dry-run line skipped.
+  - `--no-env-file` removed (covered in practice by the `cd`).
+  - Self-test `ls` check removed.
+  - Check of the TOML command lines removed.
+  - Ruleset `deletion` not required; ruleset `non_fast_forward` not required.
+
+  These are test gaps (Non-blocking). The guard code is present, and I checked each one by reading it.
+
+**Author's residuals**
+- **No guard re-check at bridge startup (`server.ts:489`): Blocking.** See Code, finding 3.
+- **Self-test does not prove Codex loads `/etc/codex/requirements.toml`: Non-blocking.** It can only be shown by a Codex run, and the README says to check `hooks/list`. But the installer removes the user-level hooks once the guards look active, so if Codex ignores the file there are no guards at all. Fix: when `--full-access` is written, print the `hooks/list` step, or have doctor check `hooks/list` for the managed hooks.
+- **Staging folder owned by the agent user: Non-blocking.**
+  - The agent could swap `~/.codex/managed-hooks/{bun,codex-hooks.js}` before the owner runs sudo.
+  - Also, the "root-owned bun" is a copy of the agent-owned `~/.local/bin/bun` (`install.ts:235`).
+  - Exploiting either takes a deliberate attack inside a short window, and the design defends against accidents.
+  - Fix: print the sha256 of each staged file and check it in the sudo line.
 
 ### 2. Design
-- **Gitignored files count as scratch** (`codex-hooks/src/safety.ts:135`, `safety.ts:386`). The commit says deletion needs "scratch targets or a backup receipt". In code, "scratch" includes anything git ignores, and that covers `.env`, local databases and uploads. See 3c.
-- **Fresh install gets full access even without hooks** (`install.sh:197`). Every fresh `never` install gets `danger-full-access`, even with `--no-hooks`. Even with the hooks installed, Codex runs them only after a manual trust step, which doctor merely reports. Until then the agent has full access, no approval cards and no guards. Non-blocking (the owner's stated choice). Minimal fix: write that line only when `hooks == 1`, and tell the user loudly that protection starts only after trust.
+The fixes follow `docs/design/v04-arch-decision.md`:
+- the mention rule for unparsed lines;
+- the snapshot recipes in §2;
+- the S5 rule "full access only behind active guards", except where the full-access switch outlives the guards (finding 3).
 
 ### 3. Code
+1. **Verified, new, data loss: `git clean -q` takes an empty snapshot.**
+   - Where: `codex-hooks/src/safety.ts:238`.
+   - Cause: the dry-run arguments keep `-q`/`--quiet`, and `git clean -n -q` prints nothing. So `cleanList` returns `[]` and the hook allows the command.
+   - Repro (probe p3, real repo): `git clean -fdq`, `git clean -fd -q` and `git clean --quiet -fd` all return `{}` with 0 snapshots, while `git clean -fd` snapshots all 3 files.
+   - Fix: strip `q` the same way `i` is stripped (`.replace(/[iq]/g,'')`), and filter `--quiet` too.
+   - brief gap: sol's text said "preserve or reject cleanup options"; an explicit list of clean options to check would have caught `-q`.
+2. **Verified, still open (sol 3): a hard reset loses an untracked file that collides with a tracked one.**
+   - Where: `codex-hooks/src/safety.ts:234`.
+   - Repro (probe p2):
+     1. Commit A contains `x.txt`; commit B removes it.
+     2. Create an untracked `x.txt` with "MY UNTRACKED WORK".
+     3. Run `git reset --hard A`.
+   - Result: the hook returns `{}`. The `refs/backup` stash holds no `x.txt` (`git show` exit 128). The file now reads "old tracked".
+   - Fix: before reset or checkout, plan a `copy` of every untracked path that exists in the target tree (`git ls-tree -r --name-only <target>` intersected with `git ls-files -o`), or deny when there are any.
+3. **Verified, still open (sol 1 and residual 1): full access outlives the guards.**
+   - Where: `codex-hooks/src/install.ts:108` and `plugin/src/codex/server.ts:489`.
+   - Repro (probe p4): `uninstallHooks` on an env file with `KROT_CODEX_HOOKS=1` and `KROT_CODEX_SANDBOX=danger-full-access` leaves `KROT_CODEX_SANDBOX=danger-full-access`.
+   - Consequence: the owner then follows the printed `sudo rm … requirements.toml` step, the bridge restarts with `dangerFullAccess`, and no hooks run (the user-level hooks were removed earlier).
+   - Fix, either one: uninstall removes `FULL_ACCESS_FLAG`, or the bridge runs `guardsActive()` at startup when the sandbox is `danger-full-access` and falls back to `workspace-write`. The startup check covers every path.
+4. **Test gaps from the mutation check (Non-blocking):** listed under Non-blocking below.
 
-**3a. Shell keywords skip the deletion guard and the git gate entirely.** Verified by probe; pre-existing in the reader, but it defeats the new guard.
-- Where: `codex-hooks/src/shell.ts:150` (`program()`), used by `safety.ts:399` and `git-gate.ts:172`.
-- What happens: the reader treats words like `then`, `do`, `(`, `{` and `!` as the program name. Both guards then see a program called `then` and allow it.
-- Reproduced through the real modules:
-  - `if true; then rm -rf src; fi`, `( rm -rf src )`, `{ rm -rf src; }`, `! rm -rf src` and `for f in a; do rm -rf src; done` → safety: **allow**. Plain `rm -rf src` → DENY.
-  - `if true; then git push origin main; fi` and `( git push origin main )` → gate: **allow**.
-- Consequence: an `if … then rm …` line, which agents write routinely, deletes without a backup. The same trick pushes to main without a green check.
-- Minimal fix: in `program()` (and the `cd` tracking at `shell.ts:224`), strip leading reserved words (`if then elif else do while until ! { ( time`) and a leading `(` stuck to a word. Treat any other unknown leading `(` or `{` as too deep, which denies.
-
-**3b. A git-only backup becomes a receipt for the whole repo, so untracked and ignored files can be deleted.** Verified by probe through `recordBackup` → `safetyView` → `dangerReason`.
-- Where: `codex-hooks/src/post.ts:146-149`, combined with the parent walk in `safety.ts:108-114`.
-- What happens: a successful `git stash` or `git branch backup/*` records the repository's top folder as backed up. Every path under it then passes the check.
-- Reproduced:
-  - `git stash` (no `-u`) → `git clean -fd` **ALLOW**. A plain stash does not save untracked files, so `git clean` deletes them.
-  - `git branch backup/x` → `rm -rf newdir` (untracked) **ALLOW**.
-  - `git stash push -u` → `git clean -fdx` **ALLOW**. `-u` does not save ignored files.
-  - `git stash` on a clean tree exits 0 and also gets a receipt.
-- Consequence: reproducible loss of uncommitted, untracked and ignored files right after a so-called backup.
-- Minimal fix: use a separate receipt kind for git backups (for example `git:<top>`) that only `reset --hard`, `checkout --` and `restore` accept. `git branch -D` should accept only `backup/<that branch>`. `git clean` should accept only `stash -u`, or `-a` when `-x` is given. `rm` must ignore git receipts.
-
-**3c. Gitignored paths are deleted with no backup at all.** Verified by probe.
-- Where: `codex-hooks/src/safety.ts:135`.
-- Reproduced: with `.env` and `data` gitignored, `rm .env` and `rm -rf data` → **ALLOW** with no receipt.
-- Consequence: keys in `.env`, local SQLite files and uploaded data are lost. These cannot be rebuilt.
-- Minimal fix: let only the `SCRATCH_DIRS` and tmp rules count as scratch. At the very least, exclude `isSecretPath` targets and directories from the ignored shortcut.
-
-**3d. Receipts can be issued with nothing actually copied.** Verified by probe; Non-blocking (needs an unusual command).
-- Where: `codex-hooks/src/post.ts:95-122`.
-- Reproduced: each of these records a receipt, after which `rm -rf src` is **ALLOW**:
-  - `rsync -a -n src ~/backups/` and `rsync -a --dry-run …`
-  - `cp -a --attributes-only src ~/backups/`
-  - `tar czf ~/backups/s.tgz --exclude=* src`
-- Minimal fix: refuse receipts for `-n`, `--dry-run`, `--attributes-only`, `--exclude*` and `--no-recursion`.
-
-**3e. A receipt can name `/` or the home folder.** Verified by probe; Non-blocking.
-- Where: `codex-hooks/src/post.ts:164`.
-- Reproduced: `tar czf ~/backups/r.tgz --exclude=* /` records `/`. Every non-catastrophic delete anywhere is then allowed for 60 minutes. A real `tar` of `~` likewise makes `rm -rf ~/backups` allowed, which deletes the backup just made.
-- Minimal fix: never record a receipt for a path where `catastrophic()` is true, and never let a receipt cover `~/backups` or `~/.trash` themselves.
-
-**3f. With no arguments, the gate assumes the push goes to `origin`.** Not probed; found by reading the code. Non-blocking.
-- Where: `codex-hooks/src/git-gate.ts:77-88`.
-- What happens: `git push` with no arguments actually uses `branch.<b>.pushRemote` / `remote.pushDefault`. If that remote's push refspec maps to `main`, the gate never sees it.
-- Fix: resolve the remote the way git does, through `git config branch.<b>.pushRemote` and `remote.pushDefault`.
-
-**Brief gap (3a–3c):** the executor's brief named the deletion forms and backup kinds, but it never asked for a check of compound commands (`if`, subshells, groups). It also never said what a git-level backup must not cover, or that gitignored ≠ disposable.
+**Other checks**
+- Gate artifact: `sources/` does not exist in this job, so there is no gate-results file. I ran the gate myself at the reviewed head (Evidence).
+- No executor Forks section to check.
+- No UI in the diff.
 
 ### Blocking
-- `codex-hooks/src/shell.ts:150`: `if …; then rm -rf src; fi`, `( rm -rf src )`, `{ …; }` and `!` skip the deletion guard, and the same forms skip the git gate. Strip reserved words and subshell or group openers, or deny them.
-- `codex-hooks/src/post.ts:146`: a `git stash` or `git branch backup/*` receipt covers the whole repo, so `git stash` then `git clean -fd`, or `rm -rf <untracked>`, deletes unsaved files. Scope git receipts to git-level discards only.
-- `codex-hooks/src/safety.ts:135`: gitignored targets (`.env`, data folders) are deleted with no backup. Drop the ignored shortcut, or exclude secrets and directories from it.
+- `codex-hooks/src/safety.ts:238`: `git clean -fdq` / `--quiet` gives an empty dry-run list, so untracked files are deleted with no snapshot. Strip `q`/`--quiet` from the dry-run arguments.
+- `codex-hooks/src/safety.ts:234`: `git reset --hard <rev>` overwrites an untracked file that collides with a tracked one, and the stash snapshot omits it. Sol R3 Blocking item 3 is still open.
+- `codex-hooks/src/install.ts:108` and `plugin/src/codex/server.ts:489`: `--uninstall` keeps `KROT_CODEX_SANDBOX=danger-full-access`, and the bridge never re-checks the guards, so full access runs with no hooks. Sol R3 Blocking item 1 is still open.
 
 ### Non-blocking
-- `codex-hooks/src/post.ts:116`: `rsync -n`/`--dry-run` and `cp --attributes-only` record a receipt without copying. Refuse them.
-- `codex-hooks/src/post.ts:95`: `tar --exclude=*` / `--no-recursion` record a receipt for an empty archive. Refuse them.
-- `codex-hooks/src/post.ts:164`: receipts for `/` or `~` unlock almost all deletes, including `~/backups`. Never record catastrophic paths.
-- `codex-hooks/src/git-gate.ts:77`: an argument-less push ignores `pushRemote` / `pushDefault`. Resolve the remote like git does.
-- `install.sh:197`: `danger-full-access` is written even with `--no-hooks`, and is live before the hooks are trusted. Make it conditional on `hooks == 1` and warn until trust is confirmed.
+- `codex-hooks/src/install.ts:235`: the staged bun is a copy of the agent-owned bun, and the agent owns the staging folder until sudo runs. Print sha256 sums and check them in the sudo line.
+- `codex-hooks/README.md` and the installer's full-access message: before writing `danger-full-access`, show or enforce the `hooks/list` check that Codex loads `requirements.toml`.
+- `codex-hooks/src/install.ts:181`: no test needs `deletion` or `non_fast_forward`; both mutants were not caught.
+- `codex-hooks/src/install.ts:321`: no test points `requirements.toml` at another command; removing that check was not caught, and it is the check that stops a return to the B3 bypass.
+- `codex-hooks/src/install.ts:302`: no test for a launcher that denies everything; removing the `ls` check was not caught.
+- `codex-hooks/src/snapshot.ts:139`: with quotePath off kept, no test covers a git-quoted name (`"` or tab) or an unknown dry-run line; the decoder plus missing-path mutant and the unknown-line mutant were not caught.
+- `codex-hooks/src/install.ts:117`: the self-test cannot see `.env` loading (`TMPDIR=/` does not change the `rm -rf /` decision); removing `--no-env-file` was not caught.
 
 ## Evidence
-- `git log --oneline ab6f926..tyrande/v04-clean` returned only `2614618`.
-- `git rev-parse` gave tree `83995f35…` for both `tyrande/v04-clean^{tree}` and `tyrande/v04-rc3^{tree}`; `v04-rc3` = `cbe8be2`.
-- `git grep -n -i -E "orgrimmar|tyrande" 2614618` found nothing. The added lines grepped for IPs and private names show only `example.com` and `127.0.0.1`.
-- Tests: plain `bun test` is refused by the job guard, so I ran them through the gate: `agent-jobs gate run --head cbe8be2 --repo . -- env MANIFEST_CHECKLIST=<job>/tmp/checklist.md MANIFEST_BUN_TEST_ARGS=tests/codex-hooks scripts/manifest-check.sh`. Output: `bun test exit 0`, `tsc --noEmit exit 0`, R17 ok, `gate: env exit 0 after 6.971s`.
-- Probes are in the job folder under `probes/`. Each run was `agent-jobs gate run --head cbe8be2 -- bun probes/probe.ts probes/casesN.txt` (exit 0).
-  - `probe.ts` calls the real `dangerReason` and `gitGate`, with a fake view: HEAD = `a…` has a receipt, other refs = `b…` have none.
-  - `probe2.ts` calls the real `recordBackup` → `safetyView` → `dangerReason`, with a fake runner and a state folder in the job folder.
-  - Key output lines are quoted in Findings 3a–3e (for example `"if true; then git push origin main; fi" | safety: allow | gate: allow` and `"git stash" => receipts ["/home/u/proj"] | then "git clean -fd" : ALLOW`).
-- Code read: `git-gate.ts`, `safety.ts`, `shell.ts`, `repo.ts`, `pre.ts`, `post.ts`, `state.ts`, `types.ts`, plus the diffs of `entry.ts`, `dispatch.ts`, `mcp.ts`, `prompt.ts`, `session.ts`, `stop.ts`, `secrets.ts`, `main.ts`, `install.ts` and `install.sh`.
+- `cd plugin && bun install --frozen-lockfile --ignore-scripts`: 108 packages.
+- `agent-jobs gate run --head HEAD --repo . -- bun test --cwd .`: 623 pass, 0 fail. `gate: bun test --cwd . at dd7fee7eb51dc1d2d74e1ca9433680577aea57d0`, `exit=0`.
+- Probe `tmp/probe/p1.ts` (stdin-shell forms): output quoted under Delivered, B1.
+- Probe `tmp/probe/p2.ts` (reset collision): `hook: {}`, `x.txt now: old tracked`, `x.txt in stash: 128`.
+- Probe `tmp/probe/p3.ts` (git clean):
+  - `git clean -fd => {} | snapshotted: ["a\"b.txt","tab\tname.txt","заметки.md"]`
+  - `git clean -fdq => {} | snapshotted: []`, and the same for `-fd -q` and `--quiet -fd`.
+- Probe `tmp/probe/p4.ts` (uninstall): env file after uninstall is `"KROT_CODEX_SANDBOX=danger-full-access\n"`.
+- Mutation runs `tmp/probe/mut.ts` and `mut2.ts` on the copy in `tmp/mut`: one KILLED/SURVIVED line per mutant (summarised under Delivered). Each file was restored after its run.
+- Files read: both R3 reports, the full source diff, the test diff, `install.ts` uninstall and CLI, `server.ts:470-505`, and the design-doc lines on reset.
 
 ## Not done / uncertain
-- I did not have the earlier review's N1–N8 / S1 / S2 list; no file in the job folder holds it. I checked them through the fix list in the commit message instead. Any earlier item not named there is unverified.
-- `sources/` has no `<job id>-gate-results.json`, so there is no gate artifact from the job under review. My own gate run at `cbe8be2` is green.
-- I did not run the hooks inside a real Codex. The Codex hook contract (exit 2 with JSON on stdout) and the exact `tool_response` exit-code format were not checked against Codex itself.
-- 3a is pre-existing in `shell.ts`, not new in this diff. I file it Blocking because it reproducibly defeats the new deletion guard.
-- Tests only `tests/codex-hooks`; I did not run the rest of the plugin suite, including `tests/codex/setup.test.ts`, which this diff touches.
-- 3c is a deliberate design choice (the code comment at `safety.ts:124` says so). The owner may accept it; I file it Blocking because `rm .env` with no backup is real data loss.
-- I used no subagents.
+- No real Codex run, so I could not confirm that Codex loads `/etc/codex/requirements.toml` or runs the launcher with `onFailure = block`.
+- No real root install. Ownership checks were exercised only through the injected `owned` callback in the tests.
+- I did not re-run sol's in-memory fixtures one by one; their cases are covered by the new tests and the mutants.
+- The B3 stdin probes do not cover interpreters such as `python - <<EOF`; the design treats scripts as opaque.
+- The rating of the reset collision rests on it being named inside sol's Blocking item 3. If the orchestrator reads that item as only cleanup and target binding, it becomes Non-blocking data loss.
 
 ## Forks
-- I checked N1–N8 / S1 / S2 against the claims in the fix commit, not the original list, which was unavailable / rejected marking them unverifiable / every claimed fix can be reproduced through the real modules.
-- 3a (pre-existing reader bug) is Blocking, not Non-blocking / filing it as out of scope / it reproduces data loss through the new guard, which the brief puts in scope.
-- 3d and 3e (receipt forgery) are Non-blocking / Blocking / they need an unusual command, while 3b loses data through ordinary agent commands.
-- I ran probes through `agent-jobs gate run` with case files that spell git as a placeholder / running bun directly / the job guard refuses bun when its arguments contain git text.
+- Rated residual 1 Blocking / Non-blocking / sol's Critical item asked for a startup check, and p4 shows a realistic owner path to full access with no guards.
+- Rated the `git clean -q` loss Blocking although it is a new scenario / Non-blocking under the stop rule / the stop rule allows Blocking for reproducible data loss, and sol's item asked for cleanup options to be preserved or rejected.
+- Treated the surviving git clean layer mutants as test gaps / Blocking guard failures / the combined mutants show the layers back each other up, and the failure mode is a deny, not a loss.
+- Ran mutants on the `tests/codex-hooks` subset / the full suite / these are the only tests that import `codex-hooks/src`, and it is faster.
 
 ## Progress
-- 10:26 UTC read the brief and job folder; listed the diff (24 files)
-- 10:27 UTC verified B2: one commit on `ab6f926`, tree = `v04-rc3`, no private literals
-- 10:28 UTC ran the codex-hooks tests through the gate: bun test 0, tsc 0
-- 10:29 UTC read `git-gate.ts`, `repo.ts`, `safety.ts`, `post.ts`, `pre.ts`, `shell.ts`
-- 10:30 UTC probed safety and gate: found the shell keyword bypass; B1 cases closed
-- 10:30 UTC probed backup receipts: stash/branch repo-wide, ignored paths, dry-run/exclude forgery
-- 10:31 UTC probed the commit's fix list (cases3): all closed; reviewed the entry, mcp, install and install.sh diffs
-- 10:31 UTC wrote PROGRESS.md and this report
+- 12:34 UTC Read the R3 reports and the fix diff.
+- 12:35 UTC bun install and gate run: 623 pass, exit 0 at dd7fee7.
+- 12:37 UTC Stdin-shell probe p1: 29 forms.
+- 12:39 UTC Read README and commits; reset-collision repro p2 (open).
+- 12:40 UTC Mutation run, 38 mutants, plus 4 combined git clean mutants.
+- 12:42 UTC Git clean quoting and `-q` probe p3 (new data loss); uninstall probe p4.
+- 12:43 UTC Wrote PROGRESS.md and this report.

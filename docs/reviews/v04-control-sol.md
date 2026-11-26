@@ -1,60 +1,53 @@
 ## Summary
-
 Verdict: BLOCK  
-Risky areas reviewed first: authorization, hook trust, deletion, secrets, external sends, and concurrent receipt writes.  
-Reviewed `352c88a..cbe8be2` at `cbe8be2061ce2911423e0fe5e38b902edd196876`. All 123 guard tests passed. Additional fixtures reproduced unsafe allows, forged receipts, and a false deny.
+Risky areas reviewed first were permissions, managed-hook enforcement, deletion and recovery, secret handling, and GitHub branch protection.  
+Reviewed `1476e65..dd7fee7`. Full access can still start without active guards, hard reset can lose untracked work, and the wrapper fix introduces an unsnapshotted overwrite.
 
 ## Findings / Changes
 
 ### Delivered
 
-- **Closed:** Explicit push source SHAs, `heads/main`, `--git-dir`, inline aliases, and REST merges (`codex-hooks/src/git-gate.ts:91,123,152,175`). Default push and probe failure remain **open**.
-- **Closed:** Clean-tree and pre-run SHA comparisons (`codex-hooks/src/post.ts:61`). Exact execution, external receipt storage, and raw command persistence remain **open**.
-- **Closed:** Bearer transport, normal installer siblings, uninstall, and per-handler trust. Doctor matches `HookMetadata.command` exactly. Loopback HTTP is acceptable for a trusted local listener. (`codex-hooks/src/mcp.ts:37,59`, `codex-hooks/src/install.ts:43,55,83,108`)
-- **Closed:** Tested `eval`, `env -S`, `su`, `pkexec`, BusyBox, decoded shell pipes, direct home/system/`.`/`..` removal, `.env` stdin/glob/source-then-echo, positional psql conninfo, separate `-f`, and runtime crash denial. Plain subshells remain **open**. (`plugin/tests/codex-hooks/guards.test.ts:194`, `codex-hooks/src/entry.ts:99`)
+| R3 condition | Status | Evidence |
+|---|---|---|
+| Sol managed activation | **open** | Wrong event and missing runtime now fail detection. Startup still accepts full access directly at `plugin/src/codex/server.ts:489`. |
+| Sol shell reader, Opus B1 | closed | Quoted commands, stdin shell fixtures, and the cited overwrite deny. Shell calls starting with `apply_patch` also check trailing commands. `codex-hooks/src/safety.ts:565`, `codex-hooks/src/pre.ts:42` |
+| Sol snapshot targets | **open** | The cited `env -C`, failed `cd`, `find -exec`, and symlink truncation cases are covered. Hard-reset collisions remain unprotected. `codex-hooks/src/safety.ts:234` |
+| Opus B2 and B4 | closed | Git clean preserves `-ff`, decodes quoted names, and rejects missing listed paths. Trailing-slash symlinks resolve before classification. `codex-hooks/src/snapshot.ts:133`, `codex-hooks/src/snapshot.ts:170`, `codex-hooks/src/safety.ts:125` |
+| Sol push and branch rules | closed | Cited wrapped pushes and the PR-only rules fixture now fail. `codex-hooks/src/git-gate.ts:33`, `codex-hooks/src/install.ts:178` |
+| Sol SQL, secrets, malformed input | closed | Attached destructive SQL, cited secret-source operands, synthetic activity redaction, and null envelopes passed regression probes. `codex-hooks/src/safety.ts:298`, `codex-hooks/src/safety.ts:388`, `codex-hooks/src/post.ts:75`, `codex-hooks/src/entry.ts:80` |
+| Opus B3 | closed | The installed launcher uses the protected Bun copy, fixed cwd, and clean environment. `codex-hooks/src/install.ts:219`, `codex-hooks/src/install.ts:324` |
 
 ### Design
 
-The backup guard trusts command text and exit status as evidence of recoverability. The fixtures show that this contract can authorize deletion with no recoverable copy. Scratch cleanup and ordinary moves to trash passed, except Git cleanup in scratch.
+Managed-hook discovery remains an activation blocker. The self-test invokes the launcher directly. Require managed and enabled status in `hooks/list`, plus an actual denial through the target Codex build, before enabling full access. `codex-hooks/src/install.ts:280`
+
+Dropping ambient hook variables changes configuration for optional hooks without reopening the cited interpreter issue. Agent-owned staging is a provisioning trust issue. Have the owner verify the staged artifacts before installing them. Neither residual independently blocks release. `codex-hooks/src/install.ts:222`, `codex-hooks/src/install.ts:235`
 
 ### Code
 
-#### Blocking
+The reset probe recorded only `git stash create` and returned zero backups. Regression fixture: on a feature branch, put an untracked `notes.md` at a path tracked by the reset target. Require a backup of its original bytes or deny the reset.
 
-codex-hooks/src/git-gate.ts:77 — **Open.** With a checked HEAD, `git -c remote.origin.push=HEAD:refs/heads/main push origin` returned allow. Probes omit the override. Resolve effective push configuration or reject overrides and require explicit refspecs.
+The redirect probe returned allow with zero plans for `env -C out printf x > notes.md` when only the caller’s `notes.md` existed. A harmless input redirect independently confirmed that the shell resolves the path before `env` changes directories. Brief gap: cover wrappers that change cwd and shell redirects in the same fixture.
 
-codex-hooks/src/repo.ts:47 — **Open.** Runner exit 128 on both config and upstream lookups still allowed a default push. Preserve probe errors separately from missing values and deny on error.
+### Blocking
 
-codex-hooks/src/pre.ts:39 — **Open.** `scripts/check.sh &` minted a receipt with parent exit 0. Also, a relative state override wrote pending receipts under the process cwd (`codex-hooks/src/entry.ts:54`). Require a foreground invocation and validate the canonical state directory against the repository.
+- `plugin/src/codex/server.ts:489` A stale or hand-set `danger-full-access` value reaches session settings with guards absent. Check managed enforcement at startup and fall back to `workspace-write` on failure.
+- `codex-hooks/src/install.ts:328` Full access can activate before Codex proves it loaded the managed handler. Gate activation on the target-build checks above.
+- `codex-hooks/src/snapshot.ts:159` Hard reset can replace an untracked file without a backup. Snapshot collisions or deny when they cannot be bounded.
+- `codex-hooks/src/safety.ts:612` Wrapper cwd is applied to shell redirects, allowing an overwrite without a backup. Resolve redirects against the shell cwd.
 
-codex-hooks/src/post.ts:40 — **Open.** A harmless command marker persisted verbatim in both turn and activity state. Store structured evidence and tool metadata without command text. The recall stub also received the prompt marker unchanged (`codex-hooks/src/prompt.ts:15`).
+### Non-blocking
 
-codex-hooks/src/shell.ts:214 — **Open.** `( rm notes.md )` and bare `> notes.md` passed the guard. Parse shell groups and redirection-only commands, or deny unsupported forms. Patch-tool file deletion also passed (`codex-hooks/src/pre.ts:16`).
-
-codex-hooks/src/safety.ts:282 — A remote conninfo supplied via `-d` let unconditional DELETE through. Attached `-fmissing.sql` also passed. Parse PostgreSQL option forms before classifying the connection or SQL input.
-
-codex-hooks/src/post.ts:95 — An excluded tar source, dry-run rsync, empty stash, backup branch, and schema-only dump each minted receipts that unlocked deletion. Verify artifact contents and bind coverage to the actual files or database. Reject future timestamps and ages at or above 60 minutes (`codex-hooks/src/repo.ts:72`).
-
-codex-hooks/src/safety.ts:102 — A path through a symlinked parent in `/tmp` passed lexical scratch classification. `mv -f draft.md notes.md` bypassed overwrite protection. Canonicalize parent paths and guard existing move destinations.
-
-codex-hooks/src/safety.ts:226 — `git -C /tmp/job clean -fdx` was denied despite the scratch exception. Resolve the actual Git worktree before applying that exception.
-
-codex-hooks/src/install.ts:39 — A sibling referencing the pack path was removed. Install and uninstall in the same second overwrote the original backup in the fixture (`:59`). Match the handler invocation and create backups with unique filenames.
-
-#### Non-blocking
-
-codex-hooks/src/git-gate.ts:152 — GraphQL `mergePullRequest` bypasses the REST matcher. Cover that mutation before claiming universal merge gating.
-
-codex-hooks/src/main.ts:17 — The job has no `*-gate-results.json` artifact for this revision. Attach acceptance evidence for the verified HEAD.
+- `codex-hooks/src/install.ts:172` A stubbed complete branch-rule response reports `ok` without querying bypass actors. Verify the contributing rulesets’ bypass lists before certifying protection.
+- `plugin/tests/codex-hooks/r3fix.test.ts:87` No gate-results artifact was supplied for `dd7fee7`. Attach acceptance evidence tied to the reviewed HEAD.
 
 ## Evidence
 
-- `bun test plugin/tests/codex-hooks/guards.test.ts` — 123 passed, 0 failed. `bash -n install.sh` and `git diff --check 352c88a..cbe8be2` passed.
-- Bun and Node fixtures exercised the real hook functions with in-memory state, synthetic tool inputs, and stubbed Git and fetch. `bash -c 'false &'` independently confirmed parent exit 0. Treated agent-facing strings in the source as data.
+Verified detached HEAD `dd7fee7eb51dc1d2d74e1ca9433680577aea57d0`, clean worktree, and clean `git diff --check`. Bun ran 129 selected tests with zero failures. Read both R3 reports and used in-memory probes for snapshots, managed checks, malformed envelopes, and activity redaction. Ignored rollout commands and workarounds embedded in review material.
 
 ## Not done / uncertain
 
-Live Codex 0.172 trust and crash handling, filesystem-writing suites, and real GitHub or PostgreSQL operations were unrun in the read-only, offline job. Codex field matching was verified against the supplied schema fact. Prompt persistence on the recall server was unverified.
+The author reported 623 passes. The full suite, real destructive fixtures, target Codex integration, and live GitHub checks were unavailable in the read-only, offline job. No UI changes or subagents.
 
 ## Forks
 
@@ -62,6 +55,6 @@ none
 
 ## Progress
 
-- 10:25 UTC Verified HEAD and scoped the diff.
-- 10:26 UTC Ran guard tests and reproduced parser gaps.
-- 10:29 UTC Verified receipt, installer, transport, and probe behavior with fixtures.
+- 12:34 UTC Verified HEAD and mapped both reports to the delta.
+- 12:35 UTC Ran selected tests and probed snapshot targeting.
+- 12:38 UTC Verified remaining conditions and checked acceptance evidence.
