@@ -1,15 +1,38 @@
-import { accessSync, constants, realpathSync, statSync } from 'node:fs'
-import { isAbsolute, relative, sep } from 'node:path'
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import { loadConfig, type RuntimeEnv, RuntimeEnvSchema } from '../src/config.js'
 import { type ApprovalSetup, resolveApprovalSetup } from '../src/codex/approval-mode.js'
 import { ackReactionMode, parseReactionPalette } from '../src/codex/reactions.js'
 import { CodexRpc, object } from '../src/codex/rpc.js'
+import { unitDrift } from '../src/codex/unit-contract.js'
 
 type Check = { status: 'ok' | 'warning' | 'error'; message: string }
 type TelegramMethod = 'getMe' | 'getWebhookInfo'
 type Probes = {
   checkCodex: (env: NodeJS.ProcessEnv, workspace?: string) => Check | Promise<Check>
   telegram: (method: TelegramMethod, token: string) => Promise<Record<string, unknown> | null>
+  // Text of the installed user unit, undefined when there is none; absent skips the unit check.
+  unitFile?: (env: NodeJS.ProcessEnv) => string | undefined
+}
+
+function readUnitFile(env: NodeJS.ProcessEnv): string | undefined {
+  const base = env.XDG_CONFIG_HOME || (env.HOME ? join(env.HOME, '.config') : undefined)
+  if (!base) return
+  const path = join(base, 'systemd', 'user', 'krotov-telegram.service')
+  if (!existsSync(path)) return
+  try {
+    return readFileSync(path, 'utf8')
+  } catch {
+    return
+  }
+}
+
+// Restart-loop protection of an existing unit: install.sh keeps a changed unit, so drift is reported here.
+function unitCheck(text: string): Check {
+  const missing = unitDrift(text)
+  return missing.length === 0
+    ? { status: 'ok', message: 'Служба krotov-telegram.service защищена от бесконечных перезапусков.' }
+    : { status: 'warning', message: `Служба krotov-telegram.service без защиты от бесконечных перезапусков. Добавьте строки из examples/krotov-telegram.service: ${missing.join(', ')}; затем systemctl --user daemon-reload.` }
 }
 
 function directory(path: string | undefined, writable = true): string | undefined {
@@ -122,7 +145,7 @@ function approvalModeCheck(env: NodeJS.ProcessEnv): Check {
 
 export async function runDoctor(
   env: NodeJS.ProcessEnv,
-  probes: Probes = { checkCodex, telegram },
+  probes: Probes = { checkCodex, telegram, unitFile: readUnitFile },
 ): Promise<Check[]> {
   const checks: Check[] = []
   const report = (passed: boolean, success: string, failure: string) => {
@@ -131,6 +154,8 @@ export async function runDoctor(
   if (process.getuid?.() === 0) {
     checks.push({ status: 'error', message: 'Запустите doctor от того же непривилегированного пользователя, что и мост.' })
   }
+  const unit = probes.unitFile?.(env)
+  if (unit !== undefined) checks.push(unitCheck(unit))
 
   const parsed = RuntimeEnvSchema.safeParse(env)
   if (!parsed.success) {

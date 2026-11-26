@@ -1,6 +1,9 @@
 [Unit]
 Description=Krotov Plugin Telegram bridge for Codex
-StartLimitIntervalSec=0
+# 6 starts in 300 s end a crash loop; krotov-telegram-failed.service then tells the owner once.
+StartLimitIntervalSec=300
+StartLimitBurst=6
+OnFailure=krotov-telegram-failed.service
 
 [Service]
 Type=simple
@@ -9,6 +12,11 @@ Environment="PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=%h/.bun/bin/bun run start
 Restart=on-failure
 RestartSec=10s
+# Exit 75 = planned restart (always restarted), 78 = fatal configuration (never restarted).
+RestartForceExitStatus=75
+SuccessExitStatus=75
+RestartPreventExitStatus=78
+TimeoutStopSec=90
 UMask=0077
 
 [Install]

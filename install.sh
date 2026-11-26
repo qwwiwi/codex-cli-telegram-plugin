@@ -81,6 +81,7 @@ env_file=$plugin_dir/.env
 unit_name=krotov-telegram.service
 unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 unit_file=$unit_dir/$unit_name
+failed_unit_name=krotov-telegram-failed.service
 
 private_dir() {
   local path=$1
@@ -97,9 +98,11 @@ telegram_api() {
 
 tmp_env=''
 tmp_unit=''
+tmp_failed_unit=''
 cleanup() {
   if [[ -n $tmp_env ]]; then rm -f -- "$tmp_env"; fi
   if [[ -n $tmp_unit ]]; then rm -f -- "$tmp_unit"; fi
+  if [[ -n $tmp_failed_unit ]]; then rm -f -- "$tmp_failed_unit"; fi
 }
 trap cleanup EXIT
 
@@ -230,12 +233,25 @@ unit_escape() {
 install -d -- "$unit_dir"
 tmp_unit=$(mktemp "$unit_dir/.krotov-telegram.XXXXXXXX")
 {
-  printf '%s\n' '[Unit]' 'Description=Krotov Plugin Telegram bridge for Codex' '[Service]' 'Type=simple'
+  # Exit codes (plugin/src/codex/exit-codes.ts): 75 planned restart, 78 fatal config (no restart).
+  # 6 starts in 300 s stop a crash loop; the failed unit then tells the owner once.
+  printf '%s\n' '[Unit]' 'Description=Krotov Plugin Telegram bridge for Codex' \
+    'StartLimitIntervalSec=300' 'StartLimitBurst=6' "OnFailure=$failed_unit_name" '[Service]' 'Type=simple'
   printf 'WorkingDirectory=%s\n' "${plugin_dir//%/%%}"
   printf 'Environment="PATH=%s"\n' "$(unit_escape "$(dirname -- "$setup_bun"):$(dirname -- "$(command -v codex)"):/usr/local/bin:/usr/bin:/bin")"
   printf 'ExecStart="%s" run start\n' "$(unit_escape "$setup_bun")"
-  printf '%s\n' 'Restart=on-failure' 'RestartSec=10s' 'UMask=0077' '[Install]' 'WantedBy=default.target'
+  printf '%s\n' 'Restart=on-failure' 'RestartSec=10s' 'RestartForceExitStatus=75' 'SuccessExitStatus=75' \
+    'RestartPreventExitStatus=78' 'TimeoutStopSec=90' 'UMask=0077' '[Install]' 'WantedBy=default.target'
 } > "$tmp_unit"
+# The failure notifier is ours alone, so it is always rewritten to match this checkout.
+tmp_failed_unit=$(mktemp "$unit_dir/.krotov-telegram-failed.XXXXXXXX")
+{
+  printf '%s\n' '[Unit]' 'Description=Tell the Krotov bridge owner that the service stopped restarting' '[Service]' 'Type=oneshot'
+  printf 'ExecStart=/bin/bash "%s" "%s"\n' "$(unit_escape "$plugin_dir/scripts/notify-failed.sh")" "$(unit_escape "$plugin_dir/.env")"
+} > "$tmp_failed_unit"
+chmod 644 -- "$tmp_failed_unit"
+mv -f -- "$tmp_failed_unit" "$unit_dir/$failed_unit_name"
+tmp_failed_unit=''
 chmod 644 -- "$tmp_unit"
 if [[ ! -e $unit_file && ! -L $unit_file ]]; then
   ln -- "$tmp_unit" "$unit_file" || setup_fail 'Не удалось создать файл службы.'

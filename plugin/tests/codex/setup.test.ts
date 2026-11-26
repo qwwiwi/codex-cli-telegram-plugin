@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import { type ApprovalEnv, resolveApprovalSetup } from '../../src/codex/approval-mode.js'
+import { unitDrift } from '../../src/codex/unit-contract.js'
 import { loadConfig } from '../../src/config.js'
 
 const source = resolve(import.meta.dir, '../../..')
@@ -25,7 +26,7 @@ function checkout() {
   mkdirSync(join(repo, 'plugin/scripts'), { recursive: true })
   mkdirSync(bin)
   mkdirSync(home)
-  for (const file of ['install.sh', 'update.sh', 'plugin/scripts/setup-common.sh']) {
+  for (const file of ['install.sh', 'update.sh', 'plugin/scripts/setup-common.sh', 'plugin/scripts/notify-failed.sh']) {
     if (existsSync(join(source, file))) cpSync(join(source, file), join(repo, file))
   }
   writeFileSync(join(repo, '.gitignore'), 'plugin/.env\nplugin/node_modules/\n')
@@ -247,4 +248,21 @@ test('update validates upstream in isolation and leaves the checkout untouched o
   expect(git('rev-parse', 'HEAD')).toBe(publish('rev-parse', 'HEAD'))
   expect(readFileSync(join(repo, 'plugin/.env'), 'utf8')).toBe('saved fixture\n')
   expect(readFileSync(env.SETUP_CALLS, 'utf8')).not.toContain('systemctl')
+})
+
+test('[S2] install writes a unit that ends restart loops and a one-message failure notifier', () => {
+  const { repo, env, home } = checkout()
+  const result = command(repo, env, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321')
+  expect(result.code, result.text).toBe(0)
+  const unit = readFileSync(join(home, '.config/systemd/user/krotov-telegram.service'), 'utf8')
+  expect(unitDrift(unit)).toEqual([])
+  for (const line of ['Restart=on-failure', 'RestartSec=10s', 'RestartForceExitStatus=75', 'SuccessExitStatus=75',
+    'RestartPreventExitStatus=78', 'TimeoutStopSec=90', 'StartLimitIntervalSec=300', 'StartLimitBurst=6',
+    'OnFailure=krotov-telegram-failed.service']) expect(unit.split('\n')).toContain(line)
+  // Start-limit settings live in [Unit]; systemd ignores them in [Service].
+  expect(unit.indexOf('StartLimitBurst=6')).toBeLessThan(unit.indexOf('[Service]'))
+  const failed = readFileSync(join(home, '.config/systemd/user/krotov-telegram-failed.service'), 'utf8')
+  expect(failed.split('\n')).toContain('Type=oneshot')
+  expect(failed).toContain(join(repo, 'plugin/scripts/notify-failed.sh'))
+  expect(failed).not.toContain('bun')
 })
