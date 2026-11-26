@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -133,6 +133,8 @@ test('[R17] a fresh autonomous install sets up the Codex hooks pack; standard an
   expect(result.code, result.text).toBe(0)
   expect(readFileSync(autonomous.env.SETUP_CALLS, 'utf8')).toContain('codex-hooks/src/install.ts')
   expect(hooksOn(autonomous.repo)).toBe(true)
+  // No leftover copy of plugin/.env (it holds the bot token).
+  expect(readdirSync(join(autonomous.repo, 'plugin')).filter(name => name.startsWith('.env.'))).toEqual([])
   const standard = checkout()
   expect(command(standard.repo, standard.env, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321',
     '--approval-mode', 'standard').code).toBe(0)

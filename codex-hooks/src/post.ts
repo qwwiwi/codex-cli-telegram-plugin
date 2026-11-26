@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { findSecretKinds, redactSecrets } from '../../plugin/src/safety/redact.js'
 import { cwdOf, gitOut, toplevelOf } from './repo.js'
 import { shellCommand } from './pre.js'
-import { parseCommand } from './shell.js'
+import { basename, parseCommand, program } from './shell.js'
 import { prune, readState, updateTurn, writeState } from './state.js'
 import { record, type HookContext, type HookResult } from './types.js'
 
@@ -23,7 +23,7 @@ export function exitCode(response: unknown): number | undefined {
 }
 
 function commandDir(ctx: HookContext, command: string): string {
-  const parsed = parseCommand(command, cwdOf(ctx))
+  const parsed = parseCommand(command, cwdOf(ctx), ctx.home)
   return parsed.at(-1)?.cwd ?? cwdOf(ctx)
 }
 
@@ -40,9 +40,22 @@ export function recordTurn(ctx: HookContext): HookResult {
   return {}
 }
 
+// Programs that may run check.sh so that its exit code is the command's exit code.
+const CHECK_RUNNERS = new Set(['check.sh', 'bash', 'sh', 'zsh', 'agent-jobs'])
+
+// True when the line ends by running check.sh itself: not reading it, not piping its output into
+// another program and not hiding its failure behind `|| ...`.
+export function runsCheck(command: string, cwd: string): boolean {
+  const commands = parseCommand(command, cwd)
+  const last = commands.filter(item => item.joinedBy !== '||').at(-1)
+  if (!last || commands.at(-1) !== last) return false
+  const args = program(last.argv)
+  return CHECK_RUNNERS.has(basename(args[0] ?? '')) && args.some(arg => basename(arg) === 'check.sh')
+}
+
 export function recordCheck(ctx: HookContext): HookResult {
   const command = shellCommand(ctx)
-  if (!command || !/(?:^|[\s/])check\.sh\b/.test(command)) return {}
+  if (!command || !runsCheck(command, cwdOf(ctx))) return {}
   const code = exitCode(ctx.input.tool_response)
   if (code === undefined) ctx.log('git-gate: check.sh ran, but tool_response carries no exit code; no receipt recorded')
   if (code !== 0) return {}

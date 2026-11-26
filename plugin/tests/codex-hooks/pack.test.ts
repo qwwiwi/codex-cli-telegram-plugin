@@ -96,6 +96,18 @@ describe('PreToolUse', () => {
     expect(await dispatch(fake('PreToolUse', push, { run }).ctx)).toEqual({})
   })
 
+  test('[R17] reading check.sh or piping its output away records no receipt', async () => {
+    const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
+    for (const cmd of ['cat scripts/check.sh', 'scripts/check.sh 2>&1 | tail -40', 'scripts/check.sh || true']) {
+      await dispatch(fake('PostToolUse', { tool_name: 'exec_command', tool_input: { cmd }, tool_response: 'Process exited with code 0' }, { run }).ctx)
+    }
+    const push = { tool_name: 'exec_command', tool_input: { cmd: 'git push origin feature/x' } }
+    expect(JSON.stringify(await dispatch(fake('PreToolUse', push, { run }).ctx))).toContain('deny')
+    await dispatch(fake('PostToolUse', { tool_name: 'exec_command', tool_input: { cmd: 'agent-jobs gate run --head HEAD --repo . -- bash scripts/check.sh' },
+      tool_response: { exit_code: 0 } }, { run }).ctx)
+    expect(await dispatch(fake('PreToolUse', push, { run }).ctx)).toEqual({})
+  })
+
   test('[R17] a failing check does not count as a receipt', async () => {
     const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
     await dispatch(fake('PostToolUse', { tool_name: 'Bash', tool_input: { command: './scripts/check.sh' },
@@ -255,7 +267,7 @@ describe('Stop', () => {
   })
 
   test('[R17] uncommitted changes in a touched repo are returned with commit, push, PR', async () => {
-    const run = repoRun('feature/x', { [`git -C ${join(root, 'repo')} status --porcelain`]: { code: 0, stdout: ' M a.ts\n' } })
+    const run = repoRun('feature/x', { [`git -C ${join(root, 'repo')} status --porcelain --untracked-files=no`]: { code: 0, stdout: ' M a.ts\n' } })
     await turnWith('touch a.ts', run)
     const out = await dispatch(fake('Stop', { last_assistant_message: 'Посмотрела файл.', stop_hook_active: false }, { run }).ctx) as Json
     expect(out.decision).toBe('block')

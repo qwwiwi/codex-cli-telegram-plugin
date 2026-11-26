@@ -49,6 +49,29 @@ describe('safety guard', () => {
     })
   }
 
+  test('[R17] sees through env, timeout, nohup, nice and xargs wrappers', () => {
+    for (const command of ['timeout 120 git push --force origin feature/x', 'env GIT_TRACE=1 sudo ls', 'nohup sudo ls',
+      'nice -n 5 rm -rf /', 'find . -name x | xargs rm -rf', '/usr/bin/sudo ls', 'env']) {
+      expect(dangerReason(command, onBranch('feature/x'))).toBeString()
+    }
+  })
+
+  test('[R17] ignores backticks and SQL words that are only text', () => {
+    for (const command of ["git commit -m 'Block `sudo` in the guard'", "gh pr create --body 'see `rm -rf $DIR`'",
+      'grep -rn "drop table" supabase/migrations', "cat > supabase/migrations/002.sql <<'EOF'\nDROP TABLE old;\nEOF"]) {
+      expect(dangerReason(command, onBranch('feature/x'))).toBeUndefined()
+    }
+    expect(dangerReason('echo `sudo ls`', onBranch('feature/x'))).toBeString()
+  })
+
+  test('[R17] expands ~ and $HOME in cd before checking the branch', () => {
+    const seen: string[] = []
+    const view = { cwd: '/work', home: '/home/u', branchOf: (dir: string) => { seen.push(dir); return 'main' } }
+    expect(dangerReason('cd ~/repo && git reset --hard', view)).toBeString()
+    expect(dangerReason('cd "$HOME/repo" && git reset --hard', view)).toBeString()
+    expect(seen).toEqual(['/home/u/repo', '/home/u/repo'])
+  })
+
   test('[R17] reads a heredoc body as data unless a shell runs it', () => {
     expect(dangerReason("cat > notes.md <<'EOF'\nsudo rm -rf /\ncat .env\nEOF\necho done", onBranch('feature/x'))).toBeUndefined()
     expect(dangerReason("bash <<'EOF'\nsudo ls\nEOF", onBranch('feature/x'))).toBeString()
@@ -129,6 +152,24 @@ describe('git gate', () => {
     const sha = 'b'.repeat(40)
     expect(gitGate(`gh pr merge 12 --squash --match-head-commit ${sha}`, view()).deny).toMatch(/check\.sh/)
     expect(gitGate(`gh pr merge 12 --squash --match-head-commit=${sha}`, view({ receipt: s => s === sha })).deny).toBeUndefined()
+  })
+
+  test('[R17] denies a push whose repository cannot be resolved and expands ~ in cd', () => {
+    expect(gitGate('git push origin feature/x', view({ toplevelOf: () => undefined })).deny).toBeString()
+    const seen: string[] = []
+    gitGate('cd ~/projects/foo && git push origin feature/x', view({ home: '/home/u', toplevelOf: dir => { seen.push(dir); return dir } }))
+    expect(seen).toEqual(['/home/u/projects/foo'])
+  })
+
+  test('[R17] denies committing and pushing in one command', () => {
+    expect(gitGate('git add -A && git commit -m x && git push origin feature/x', view({ receipt: () => true })).deny).toMatch(/отдельн/)
+  })
+
+  test('[R17] gh pr merge checks the receipt even outside a repository and accepts a short or computed sha', () => {
+    const sha = 'd'.repeat(40)
+    expect(gitGate(`gh pr merge 4 -R o/r --match-head-commit ${sha}`, view({ toplevelOf: () => undefined })).deny).toBeString()
+    expect(gitGate('gh pr merge 4 --match-head-commit ddddddd', view({ receipt: s => s === sha, receipts: () => [sha] })).deny).toBeUndefined()
+    expect(gitGate('gh pr merge 4 --match-head-commit "$(git rev-parse HEAD)"', view({ headOf: () => sha, receipt: s => s === sha })).deny).toBeUndefined()
   })
 
   test('[R17] leaves unrelated commands alone', () => {

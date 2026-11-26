@@ -14,7 +14,7 @@ export function shellCommand(ctx: HookContext): string | undefined {
 export function safetyHook(ctx: HookContext): HookResult {
   const command = shellCommand(ctx)
   if (!command) return {}
-  const reason = dangerReason(command, { cwd: cwdOf(ctx), branchOf: dir => branchOf(ctx, dir) })
+  const reason = dangerReason(command, { cwd: cwdOf(ctx), home: ctx.home, branchOf: dir => branchOf(ctx, dir) })
   return reason ? { deny: reason } : {}
 }
 

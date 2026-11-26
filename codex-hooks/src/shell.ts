@@ -92,18 +92,35 @@ function matchParen(line: string, open: number): number {
   return line.length - 1
 }
 
-// Commands hidden inside $(...), `...` and <(...) of a line.
+// Commands hidden inside $(...), `...` and <(...) of a line. Single-quoted text and escaped
+// characters are data, so backticks in a quoted commit message are not commands.
 function nestedScripts(line: string): string[] {
   const found: string[] = []
+  let single = false
   for (let i = 0; i < line.length; i++) {
-    if ((line[i] === '$' || line[i] === '<') && line[i + 1] === '(') {
+    const c = line[i]
+    if (c === '\\' && !single) { i++; continue }
+    if (c === "'") { single = !single; continue }
+    if (single) continue
+    if ((c === '$' || c === '<') && line[i + 1] === '(') {
       const end = matchParen(line, i + 1)
       found.push(line.slice(i + 2, end))
       i = end
+    } else if (c === '`') {
+      const end = line.indexOf('`', i + 1)
+      if (end < 0) break
+      found.push(line.slice(i + 1, end))
+      i = end
     }
   }
-  for (const match of line.matchAll(/`([^`]*)`/g)) found.push(match[1] ?? '')
   return found
+}
+
+// A directory argument with ~ and $HOME expanded, made absolute against `base`.
+export function resolveDir(target: string, base: string, home: string): string {
+  let dir = target
+  if (home) dir = dir.replace(/^~(?=\/|$)/, home).replace(/^\$\{?HOME\}?(?=\/|$)/, home)
+  return dir.startsWith('/') ? dir : `${base.replace(/\/$/, '')}/${dir}`
 }
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh'])
@@ -112,11 +129,38 @@ export function basename(program: string): string {
   return program.slice(program.lastIndexOf('/') + 1)
 }
 
-// The argv with leading VAR=value assignments removed.
+// Programs that run the rest of their arguments as a command, and their options that take a value.
+const WRAPPERS = new Set(['env', 'command', 'exec', 'builtin', 'nohup', 'time', 'nice', 'ionice', 'timeout', 'stdbuf', 'xargs', 'setsid'])
+const VALUE_OPTIONS = new Set(['-n', '-s', '-k', '-u', '-c', '-C', '-I', '-P', '-d', '-L', '-a', '-E', '-i', '-o', '-e'])
+
+// The argv with leading VAR=value assignments and wrapper programs (env, timeout 10, nohup,
+// nice -n 5, xargs ...) removed: the program that actually runs comes first.
 export function program(argv: readonly string[]): string[] {
   let i = 0
-  while (i < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i] ?? '')) i++
+  for (;;) {
+    while (i < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i] ?? '')) i++
+    const name = basename(argv[i] ?? '')
+    if (!WRAPPERS.has(name)) break
+    // `command -v sudo` only looks the program up.
+    if (name === 'command' && /^-[vV]$/.test(argv[i + 1] ?? '')) break
+    i++
+    while (i < argv.length && (argv[i] ?? '').startsWith('-') && argv[i] !== '--') {
+      const option = argv[i] ?? ''
+      const takesValue = name === 'env' ? option === '-u' || option === '-C'
+        : name === 'xargs' ? ['-I', '-P', '-n', '-d', '-L', '-a', '-E', '-s'].includes(option)
+          : VALUE_OPTIONS.has(option)
+      i += takesValue ? 2 : 1
+    }
+    if (argv[i] === '--') i++
+    if (name === 'timeout' && /^\d/.test(argv[i] ?? '')) i++
+  }
   return argv.slice(i)
+}
+
+// True when a wrapper such as xargs feeds the program arguments that the command line does not show.
+export function viaXargs(argv: readonly string[]): boolean {
+  const rest = program(argv)
+  return argv.slice(0, argv.length - rest.length).some(word => basename(word) === 'xargs')
 }
 
 // Drops heredoc bodies (`cmd <<'EOF' ... EOF`): they are data for the command, not commands, unless
@@ -138,7 +182,7 @@ export function stripHeredocs(line: string): string {
   return out.join('\n')
 }
 
-export function parseCommand(input: string, cwd: string, depth = 0): SimpleCommand[] {
+export function parseCommand(input: string, cwd: string, home = '', depth = 0): SimpleCommand[] {
   const line = stripHeredocs(input)
   const commands: SimpleCommand[] = []
   let words: Word[] = []
@@ -157,14 +201,14 @@ export function parseCommand(input: string, cwd: string, depth = 0): SimpleComma
       }
       commands.push(command)
       const [name, target] = program(argv)
-      if (name === 'cd' && target) dir = target.startsWith('/') ? target : `${dir.replace(/\/$/, '')}/${target}`
+      if (name === 'cd' && target) dir = resolveDir(target, dir, home)
       previousProgram = name ? basename(name) : undefined
       // bash -c "script": read the script as commands of their own.
       const args = program(argv)
       if (depth < 3 && SHELLS.has(basename(args[0] ?? ''))) {
         const flag = args.findIndex(arg => /^-[a-z]*c[a-z]*$/.test(arg))
         const script = flag >= 0 ? args[flag + 1] : undefined
-        if (script) commands.push(...parseCommand(script, dir, depth + 1))
+        if (script) commands.push(...parseCommand(script, dir, home, depth + 1))
       }
     }
     words = []; raws = []; joinedBy = next; stdoutToFile = false; pendingRedirect = ''
@@ -182,7 +226,7 @@ export function parseCommand(input: string, cwd: string, depth = 0): SimpleComma
     words.push(token.word); raws.push(token.raw)
   }
   flush('')
-  if (depth < 3) for (const script of nestedScripts(line)) commands.push(...parseCommand(script, cwd, depth + 1))
+  if (depth < 3) for (const script of nestedScripts(line)) commands.push(...parseCommand(script, cwd, home, depth + 1))
   return commands
 }
 

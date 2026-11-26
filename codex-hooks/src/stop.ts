@@ -34,8 +34,11 @@ export function doneEvidenceHook(ctx: HookContext): HookResult {
 export function dirtyRepoHook(ctx: HookContext): HookResult {
   const notes: string[] = []
   for (const repo of readTurn(ctx).repos) {
-    if (gitOut(ctx, repo, ['status', '--porcelain'])) { notes.push(`${repo}: незакоммиченные изменения`); continue }
-    const ahead = Number(gitOut(ctx, repo, ['rev-list', '--count', '@{u}..HEAD']) ?? '0')
+    // Untracked files (build output, local symlinks) are not unfinished work.
+    if (gitOut(ctx, repo, ['status', '--porcelain', '--untracked-files=no'])) { notes.push(`${repo}: незакоммиченные изменения`); continue }
+    // A branch that was never pushed has no upstream: compare with the remote default branch.
+    const ahead = Number(gitOut(ctx, repo, ['rev-list', '--count', '@{u}..HEAD'])
+      ?? gitOut(ctx, repo, ['rev-list', '--count', 'origin/HEAD..HEAD']) ?? '0')
     if (ahead > 0) notes.push(`${repo}: ${ahead} незапушенных коммитов`)
   }
   if (!notes.length) return {}

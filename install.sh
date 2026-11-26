@@ -226,6 +226,8 @@ if [[ $hooks == 1 ]]; then
   "$setup_bun" --no-env-file run "$setup_repo/codex-hooks/src/install.ts" ||
     setup_fail 'Не удалось записать хуки Codex. Проверь права на ~/.codex.'
   if ! grep -qx 'KROT_CODEX_HOOKS=1' "$env_file"; then
+    # A fresh install leaves tmp_env as a hard link of plugin/.env: drop it before reusing the name.
+    if [[ -n $tmp_env ]]; then rm -f -- "$tmp_env"; fi
     tmp_env=$(mktemp "$plugin_dir/.env.XXXXXXXX")
     awk '!/^[[:space:]]*(export[[:space:]]+)?KROT_CODEX_HOOKS[[:space:]]*=/' "$env_file" > "$tmp_env"
     printf 'KROT_CODEX_HOOKS=1\n' >> "$tmp_env"

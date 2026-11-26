@@ -19,10 +19,12 @@ export function cwdOf(ctx: HookContext): string {
 export function gitView(ctx: HookContext): GitView {
   return {
     cwd: cwdOf(ctx),
+    home: ctx.home,
     branchOf: dir => branchOf(ctx, dir),
     toplevelOf: dir => toplevelOf(ctx, dir),
     headOf: dir => gitOut(ctx, dir, ['rev-parse', 'HEAD']),
     hasCheck: top => ctx.run(['test', '-x', `${top}/scripts/check.sh`], { timeoutMs: 3000 }).code === 0,
     receipt: sha => sha in readState(ctx, 'checks'),
+    receipts: () => Object.keys(readState(ctx, 'checks')),
   }
 }
