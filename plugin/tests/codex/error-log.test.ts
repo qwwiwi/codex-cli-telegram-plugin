@@ -249,3 +249,11 @@ test('[R88] numeric and upper-case credential values are masked; only known diag
   const kept = 'max_tokens: 5000; max_output_tokens=8192; session: ENOENT; {"max_tokens":4096,"total_tokens":12}'
   expect(maskDiagnostic(kept)).toBe(kept)
 })
+
+test('[R88] a quoted JSON value under a diagnostic name is masked; only the unquoted form keeps a code or count', () => {
+  const masked = maskDiagnostic('upstream said {"session": "ZQXWVUTSRQ", \'session\':\'PLMOKNIJ\', "max_tokens": "77553311"}')
+  for (const leak of ['ZQXWVUTSRQ', 'PLMOKNIJ', '77553311']) expect(masked).not.toContain(leak)
+  expect(masked).toContain('{"session": "[REDACTED]"')
+  const kept = 'session: ENOENT; session=EACCES; {"max_tokens": 4096}'
+  expect(maskDiagnostic(kept)).toBe(kept)
+})
