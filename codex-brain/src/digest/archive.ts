@@ -7,7 +7,12 @@
 // Replacing an existing archive: the new one is written next to it, verified, and only then
 // renamed over it; the checksum file is removed before the rename and rewritten after it, so a
 // crash leaves either a matching checksum or none (a missing checksum is accepted when the gzip
-// and tar structure read back cleanly, since gzip carries its own CRC).
+// and tar structure read back cleanly, since gzip carries its own CRC). A plain file is never
+// unlinked while the checksum is missing: a retry after such a crash restores it first.
+//
+// `covered(day)` (the digest of the day matches the day as it is now) is checked before a day is
+// taken and again under the lock right before its plain file is removed, so a delivery appended
+// while the digest was generated keeps its plain file and is digested by the next run.
 
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs'
@@ -103,7 +108,15 @@ export function dayEntries(entries: readonly ArchiveEntry[], day: Day): ArchiveE
  * run (bridge timer and `brain digest` at once) that replaced it meanwhile makes this run fail
  * with every plain file kept, instead of renaming an archive that lacks the other run's days.
  */
-export async function archiveMonth(paths: ScopePaths, month: Month, days: readonly Day[], options: { hooks?: ArchiveHooks; lockTimeoutMs: number }): Promise<void> {
+export interface ArchiveOptions {
+  hooks?: ArchiveHooks
+  lockTimeoutMs: number
+  /** True when the day's published digest covers the day as it is now; a day that is not covered keeps its plain file. */
+  covered?: (day: Day) => boolean
+}
+
+export async function archiveMonth(paths: ScopePaths, month: Month, days: readonly Day[], options: ArchiveOptions): Promise<void> {
+  const covered = options.covered ?? ((): boolean => true)
   const { entries: existing, hash: startHash } = loadArchive(paths, month)
   const entries: ArchiveEntry[] = [...existing]
   const toRemove: { day: Day; hash: string }[] = []
@@ -113,6 +126,7 @@ export async function archiveMonth(paths: ScopePaths, month: Month, days: readon
     if (!existsSync(plain)) continue
     const data = readFileSync(plain)
     const hash = sha256(data)
+    if (!covered(day)) continue
     const earlier = dayEntries(existing, day)
     toRemove.push({ day, hash })
     // Already archived with these exact bytes (a crash after the archive, before the removal).
@@ -140,11 +154,14 @@ export async function archiveMonth(paths: ScopePaths, month: Month, days: readon
         rmSync(paths.archiveChecksum(month), { force: true })
         renameSync(staging, target)
         writeFileAtomic(paths.archiveChecksum(month), checksumLine(month, sha256(written)))
+      } else if (startHash !== null && !existsSync(paths.archiveChecksum(month))) {
+        // A crash after an earlier rename left no checksum: the archive read back cleanly above.
+        writeFileAtomic(paths.archiveChecksum(month), checksumLine(month, startHash))
       }
       // Remove a plain file only if it still holds the archived bytes: a late append keeps it.
       for (const { day, hash } of toRemove) {
         const plain = paths.journal(day)
-        if (existsSync(plain) && sha256(readFileSync(plain)) === hash) rmSync(plain)
+        if (existsSync(plain) && sha256(readFileSync(plain)) === hash && covered(day)) rmSync(plain)
       }
     }, { timeoutMs: options.lockTimeoutMs })
   } catch (error) {

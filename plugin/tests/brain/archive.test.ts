@@ -204,3 +204,34 @@ test('tar round trip keeps names and bytes', () => {
   expect(back.map(f => f.name)).toEqual(['a.jsonl', 'b.jsonl'])
   expect(back.map(f => sha(f.data))).toEqual(files.map(f => sha(f.data)))
 })
+
+// ---------------------------------------------------------------- review fixes: coverage and checksum
+
+test('a delivery appended while the digest model runs keeps its plain file and is sealed by the next run', async () => {
+  writeDay(OLD_A, 2)
+  const base = model()
+  const racing: Summarizer = async (prompt, schema, abort) => {
+    const late: JournalLine = { n: 2, key: `chat:${OLD_A}:2`, origin: 'owner-direct', input_kind: 'text', status: 'delivered', ts_out: `${TODAY}T07:00:00Z` }
+    appendLine(paths.journal(OLD_A), JSON.stringify(late))
+    return base(prompt, schema, abort)
+  }
+  await sealDays(deps(racing), signal())
+  expect(existsSync(paths.journal(OLD_A))).toBe(true)
+  const second = await sealDays(deps(model()), signal())
+  expect(second.sealed).toEqual([OLD_A])
+  const digest = DigestSchema.parse(JSON.parse(readFileSync(paths.digestMeta(OLD_A), 'utf8')))
+  expect(digest.input_hash).toBe(readDay(paths, OLD_A).inputHash)
+  expect(existsSync(paths.journal(OLD_A))).toBe(false)
+})
+
+test('a retry after a crash between the archive rename and the checksum write restores the checksum before unlinking', async () => {
+  writeDay(OLD_A, 2)
+  const bytes = readFileSync(paths.journal(OLD_A))
+  await sealDays(deps(model()), signal())
+  // The crash: archive renamed in place, checksum not yet written, plain file not yet removed.
+  rmSync(paths.archiveChecksum(MONTH))
+  writeFileSync(paths.journal(OLD_A), bytes)
+  await archiveMonth(paths, MONTH, [OLD_A], { lockTimeoutMs: 1000 })
+  expect(existsSync(paths.journal(OLD_A))).toBe(false)
+  expect(readFileSync(paths.archiveChecksum(MONTH), 'utf8')).toBe(`${sha(readFileSync(paths.archive(MONTH)))}  ${MONTH}.tar.gz\n`)
+})

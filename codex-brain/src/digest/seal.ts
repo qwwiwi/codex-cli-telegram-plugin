@@ -137,6 +137,15 @@ async function digestDay(deps: SealDeps, read: DayRead, previous: Digest | null,
   }, { timeoutMs: deps.lockTimeoutMs ?? JOB_LOCK_TIMEOUT_MS })
 }
 
+/** The published digest of `day` matches the day as it reads now (a late append makes it stale). */
+function isCovered(paths: ScopePaths, day: Day): boolean {
+  try {
+    return readDigestMeta(paths, day)?.input_hash === readDay(paths, day).inputHash
+  } catch {
+    return false
+  }
+}
+
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
 /** Seals every finished day that needs it, then archives days past retention. */
@@ -173,6 +182,7 @@ export async function sealDays(deps: SealDeps, signal: AbortSignal): Promise<Sea
       await archiveMonth(deps.paths, month, days, {
         ...(deps.archiveHooks === undefined ? {} : { hooks: deps.archiveHooks }),
         lockTimeoutMs: deps.lockTimeoutMs ?? JOB_LOCK_TIMEOUT_MS,
+        covered: day => isCovered(deps.paths, day),
       })
       report.archived.push(month)
     } catch (error) {
