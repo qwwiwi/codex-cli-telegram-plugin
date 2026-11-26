@@ -125,6 +125,8 @@ test('[R17] the same managed launcher protects each invoker’s Codex home', asy
   const installerCodexHome = join(installerHome, '.codex')
   const staging = join(root, 'staging')
   const etc = join(root, 'etc-codex')
+  mkdirSync(installerHome)
+  mkdirSync(workerHome)
   await stageManaged({ ...paths(), codexHome: installerCodexHome }, staging, etc)
   installStaged(staging, etc)
 

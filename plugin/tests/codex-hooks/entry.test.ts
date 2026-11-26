@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runHook, runMain } from '../../../codex-hooks/src/entry.js'
@@ -149,6 +149,47 @@ test('[R17] a hook process crash reports its cause, denies PreToolUse with exit 
   const stop = await runMain('Stop', '{}', { HOME: home, TEST_TOKEN: secret }, noProcess, crash)
   expect(stop).toEqual({ stdout: '{}', code: 0, ...(pre.stderr === undefined ? {} : { stderr: pre.stderr }) })
   expect(await runMain('Stop', '{}', { HOME: home }, noProcess)).toEqual({ stdout: '{}', code: 0 })
+})
+
+async function expectHomeFailure(path: string) {
+  const env = { HOME: path }
+  const noRepo: Runner = () => ({ code: 128, stdout: '' })
+  const result = await runMain('PreToolUse', pre('ls'), env, noRepo)
+  expect(result.code).toBe(2)
+  const output = JSON.parse(result.stdout).hookSpecificOutput
+  expect(output.permissionDecision).toBe('deny')
+  expect(output.permissionDecisionReason).toContain('HOME')
+  expect(output.permissionDecisionReason).toContain(path)
+  expect(output.permissionDecisionReason).not.toMatch(/[\r\n]/)
+  expect(result.stderr).toContain('HOME')
+  expect(result.stderr).toContain(path)
+
+  const stop = JSON.stringify({ hook_event_name: 'Stop', session_id: 's', turn_id: 't', cwd: home })
+  expect(await runMain('Stop', stop, env, noRepo)).toEqual({ stdout: '{}', code: 0, stderr: result.stderr })
+}
+
+test('[R17] a missing HOME fails before hook dispatch', async () => {
+  await expectHomeFailure(join(home, 'missing home'))
+})
+
+test('[R17] a regular-file HOME fails before hook dispatch', async () => {
+  const file = join(home, 'home file')
+  writeFileSync(file, '')
+  await expectHomeFailure(file)
+})
+
+// Root can access a directory despite these mode bits.
+test.skipIf(process.geteuid?.() === 0)('[R17] a HOME without read or search permission fails before hook dispatch', async () => {
+  const directory = join(home, 'restricted home')
+  mkdirSync(directory)
+  try {
+    chmodSync(directory, 0o400)
+    await expectHomeFailure(directory)
+    chmodSync(directory, 0o100)
+    await expectHomeFailure(directory)
+  } finally {
+    chmodSync(directory, 0o700)
+  }
 })
 
 test('[R17] the bearer is never sent over plain http to a non-loopback host', async () => {
