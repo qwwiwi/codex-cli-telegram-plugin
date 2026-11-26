@@ -1621,7 +1621,10 @@ async function main(): Promise<void> {
         if (hudReady) hudAnchor.ownerMessage()
         startNext()
         if (inbox.active?.messages[0]?.message_id !== message.message_id) {
-          await queueNotices.notify(message.message_id, busyNotice(mainSummary(), sides.titles, parallel.maxParallel))
+          // Not awaited: the notice waits for the HUD card and the send queue, and Telegram updates are handled one
+          // after another, so awaiting it here would hold the routing (and card) of the owner's next message.
+          void queueNotices.notify(message.message_id, busyNotice(mainSummary(), sides.titles, parallel.maxParallel))
+            .catch((error: unknown) => warnError(error, 'Could not send a queue notice', { messageId: message.message_id }))
         }
       } catch (error) {
         warnError(error, 'Could not queue an owner message', { messageId: message.message_id })

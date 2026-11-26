@@ -135,6 +135,13 @@ export interface SendMessageOpts {
   // gets the late result. Consumed by the rate-limited layer; the raw layer
   // copies only Telegram fields, so it never reaches the wire.
   signal?: AbortSignal
+  // The send keeps its place in the chat's send queue until it leaves the
+  // process, but does not hold the queue while Telegram answers: the next send
+  // waits only for its own rate-limit capacity. For the context HUD card,
+  // whose order against replies is kept by HudAnchor (replies wait for the
+  // card), so one slow card send never holds the side cards behind it.
+  // Consumed by the rate-limited layer, like `signal`.
+  releaseQueueInFlight?: boolean
 }
 
 export interface EditOpts {
@@ -146,6 +153,11 @@ export interface EditOpts {
   // (commands/oob, channel/tools edit_message) pass no reply_markup and
   // Telegram leaves the existing keyboard untouched.
   reply_markup?: InlineKeyboardLike
+  // Cancels the edit while it still waits for the chat's edit queue or rate
+  // limit (the context HUD drops a refresh that a card move superseded); it
+  // then rejects with SendCancelledError and never reaches Telegram. Consumed
+  // by the rate-limited layer; the raw layer copies only Telegram fields.
+  signal?: AbortSignal
 }
 
 export interface SendDocumentOpts {
