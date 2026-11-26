@@ -52,7 +52,8 @@ function gbrainFrom(env: Record<string, string | undefined>, home: string, codex
   }
 }
 
-// scope 'safety' (another user of a host-wide managed pack): only the PreToolUse safety guard, with
+// scope 'other' (a user that is provably not the bridge): nothing at all.
+// scope 'safety' (bridge-uid missing or untrusted): only the PreToolUse safety guard, with
 // the default switchboard, no gbrain and no workspace; every other event answers nothing.
 export async function runHook(eventName: string | undefined, stdin: string,
   env: Record<string, string | undefined>, home: string, run: Runner, scope: Scope = 'full'): Promise<string> {
@@ -120,8 +121,10 @@ export function hookFailure(eventName: string | undefined, problem: string, erro
   return { stdout, code: 2, stderr }
 }
 
-// Another user of a host-wide managed pack: every event except PreToolUse answers nothing at all.
-export const silentFor = (eventName: string | undefined, scope: Scope) => scope === 'safety' && eventName !== 'PreToolUse'
+// A user a trusted bridge-uid proves is not the bridge ('other'): every event answers nothing at
+// all. When bridge-uid cannot tell ('safety'): every event except PreToolUse answers nothing.
+export const silentFor = (eventName: string | undefined, scope: Scope) =>
+  scope === 'other' || (scope === 'safety' && eventName !== 'PreToolUse')
 
 // The whole hook process behind one try/catch: a crash denies a PreToolUse call (stdout deny JSON,
 // exit 2) and lets every other event through (empty object, exit 0). Outside the bridge user's

@@ -1,39 +1,98 @@
 // Who a managed hook run is for. The managed pack in /etc/codex is host-wide: every Codex user on
-// the host runs it. Only the bridge user gets the full pack; every other user gets the PreToolUse
-// safety guard alone and nothing else (no context, no gbrain, no files).
+// the host runs it. Only the bridge user gets the full pack.
 //
 // The bridge user is the uid the installer recorded in <managedDir>/bridge-uid, installed by root
 // with the rest of the pack. The launcher names the managed dir in MANAGED_DIR_ENV (its clean
-// environment cannot carry a caller's value). The file counts only when it and its directory are
-// root-owned and not writable by group or others, and the real uid of the hook process must equal
-// it; anything else (missing, unreadable, malformed, writable) is the safety scope.
-import { readFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+// environment cannot carry a caller's value). bridge-uid is trusted only when it is a small regular
+// file (opened without following a symlink and without blocking, checked on the open descriptor),
+// owned by root and not writable by group or others, in a root-owned directory (and parent) that
+// is no symlink and not writable by group or others, holding one positive uid (never root).
+// - full: the real uid of the hook process equals the trusted uid;
+// - other: a trusted bridge-uid proves this user is not the bridge: a pure no-op for every event;
+// - safety: bridge-uid is missing or untrusted, so who the bridge is cannot be told: the
+//   fail-closed PreToolUse safety guard alone.
+// The installer, doctor and the full-access gate share readBridgeUid.
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 export const MANAGED_DIR_ENV = 'CODEX_HOOKS_MANAGED_DIR'
 export const BRIDGE_UID_FILE = 'bridge-uid'
 
-// 'full': the whole pack (the bridge user). 'safety': only the PreToolUse safety guard.
-export type Scope = 'full' | 'safety'
+export type Scope = 'full' | 'safety' | 'other'
+// Whether a file owner counts as trusted; production trusts root only (tests inject their own uid).
+export type OwnerTrust = (ownerUid: number) => boolean
+export const rootOnly: OwnerTrust = uid => uid === 0
+
+// The longest bridge-uid read: a uid line is far shorter.
+const MAX_UID_BYTES = 32
+const GROUP_OTHER_WRITE = 0o022
 
 export function rootOwned(path: string): boolean {
-  try { const stat = statSync(path); return stat.uid === 0 && (stat.mode & 0o022) === 0 } catch { return false }
+  try { const stat = statSync(path); return stat.uid === 0 && (stat.mode & GROUP_OTHER_WRITE) === 0 } catch { return false }
 }
+
+// A recorded bridge uid: a positive integer; root is never the bridge user.
+const validUid = (uid: number) => Number.isSafeInteger(uid) && uid > 0
 
 // The content of bridge-uid for the installing process.
 export function bridgeUidContent(uid: number | undefined = process.getuid?.()): string {
   if (uid === undefined) throw new Error('cannot record the bridge user: this platform has no uid')
+  if (uid === 0) throw new Error('refusing to record root as the bridge user: run ./install.sh --hooks as the bridge user')
+  if (!validUid(uid)) throw new Error(`cannot record the bridge user: invalid uid ${uid}`)
   return `${uid}\n`
 }
 
+export type BridgeUid = { ok: true; uid: number } | { ok: false; why: string }
+
+function untrustedDir(path: string, trust: OwnerTrust): string | undefined {
+  let stat
+  try { stat = lstatSync(path) } catch { return `нет каталога ${path}` }
+  if (!stat.isDirectory()) return `${path} не каталог (или символьная ссылка)`
+  if (!trust(stat.uid)) return `${path} принадлежит не root`
+  if (stat.mode & GROUP_OTHER_WRITE) return `${path} доступен на запись не только владельцу`
+  return undefined
+}
+
+// Reads and validates <managedDir>/bridge-uid. Never throws, never blocks on a FIFO or a device.
+export function readBridgeUid(managedDir: string, trust: OwnerTrust = rootOnly): BridgeUid {
+  const file = join(managedDir, BRIDGE_UID_FILE)
+  for (const dir of [dirname(managedDir), managedDir]) {
+    const why = untrustedDir(dir, trust)
+    if (why) return { ok: false, why }
+  }
+  let fd: number
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  } catch {
+    return { ok: false, why: `${file} нет, он не читается или это символьная ссылка` }
+  }
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) return { ok: false, why: `${file} не обычный файл` }
+    if (!trust(stat.uid)) return { ok: false, why: `${file} принадлежит не root` }
+    if (stat.mode & GROUP_OTHER_WRITE) return { ok: false, why: `${file} доступен на запись не только владельцу` }
+    if (stat.size > MAX_UID_BYTES) return { ok: false, why: `${file} слишком большой` }
+    const buffer = Buffer.alloc(MAX_UID_BYTES + 1)
+    const read = readSync(fd, buffer, 0, buffer.length, 0)
+    if (read > MAX_UID_BYTES) return { ok: false, why: `${file} слишком большой` }
+    const text = buffer.subarray(0, read).toString('utf8').trim()
+    const uid = Number(text)
+    if (!/^\d+$/.test(text) || !validUid(uid)) return { ok: false, why: `${file} не содержит uid пользователя (root не может быть пользователем моста)` }
+    return { ok: true, uid }
+  } catch {
+    return { ok: false, why: `${file} не читается` }
+  } finally {
+    try { closeSync(fd) } catch { /* already closed */ }
+  }
+}
+
 export function hookScope(env: Record<string, string | undefined>, uid: number | undefined = process.getuid?.(),
-  owned: (path: string) => boolean = rootOwned): Scope {
+  trust: OwnerTrust = rootOnly): Scope {
   const managedDir = env[MANAGED_DIR_ENV]
   // No managed dir: a user-level install in the installing user's own hooks.json.
   if (!managedDir) return 'full'
-  const file = join(managedDir, BRIDGE_UID_FILE)
-  if (uid === undefined || !owned(managedDir) || !owned(file)) return 'safety'
-  let recorded: string
-  try { recorded = readFileSync(file, 'utf8').trim() } catch { return 'safety' }
-  return /^\d+$/.test(recorded) && Number(recorded) === uid ? 'full' : 'safety'
+  if (uid === undefined) return 'safety'
+  const recorded = readBridgeUid(managedDir, trust)
+  if (!recorded.ok) return 'safety'
+  return recorded.uid === uid ? 'full' : 'other'
 }

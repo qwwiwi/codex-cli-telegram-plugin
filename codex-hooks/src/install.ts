@@ -4,12 +4,12 @@
 // Codex runs a new or changed hook only after its trust is persisted (config.toml
 // hooks.state."<key>".trusted_hash, written when the user trusts the hook in Codex). The installer
 // does not forge that hash: doctor reports untrusted hooks and how to trust them.
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DEFAULT_CONFIG } from './config.js'
 import { invokingHome } from './home.js'
-import { BRIDGE_UID_FILE, bridgeUidContent, MANAGED_DIR_ENV, rootOwned } from './scope.js'
+import { BRIDGE_UID_FILE, bridgeUidContent, MANAGED_DIR_ENV, readBridgeUid, rootOnly, rootOwned, type OwnerTrust } from './scope.js'
 import { record, type HookEvent, type Json, type Runner } from './types.js'
 
 export const PACK_EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
@@ -329,11 +329,27 @@ export function selfTest(etc = ETC_CODEX, timeoutMs = SELF_TEST_TIMEOUT_MS): Sel
   }
 }
 
+const BRIDGE_FIX = 'запустите ./install.sh --hooks под пользователем моста, затем выполните строку sudo install, которую он напечатает'
+
+// Whether <managedDir>/bridge-uid is trusted and names `uid`: the managed pack then runs in full
+// scope (hookScope === 'full') for this process. The same check (readBridgeUid) decides the scope
+// of every hook run, so the gate, doctor and the installer agree with the hooks.
+export function bridgeScope(managedDir: string, trust: OwnerTrust = rootOnly,
+  uid: number | undefined = process.getuid?.()): SelfTest {
+  const recorded = readBridgeUid(managedDir, trust)
+  if (!recorded.ok) return { ok: false, why: `${recorded.why}; ${BRIDGE_FIX}` }
+  if (recorded.uid !== uid) {
+    return { ok: false, why: `${join(managedDir, BRIDGE_UID_FILE)} называет пользователем моста uid ${recorded.uid}, а не uid ${uid ?? '(нет)'}, поэтому хуки для этого пользователя не работают; ${BRIDGE_FIX}` }
+  }
+  return { ok: true, why: 'ok' }
+}
+
 // The managed guards are active when requirements.toml carries exactly our launcher commands with
 // onFailure = "block"; it, the launcher, the bun copy, its bunfig, the bundle and their directories
-// are owned by root and not writable by anyone else; and the live self-test passes.
+// are owned by root and not writable by anyone else; bridge-uid is trusted and names the calling
+// uid (otherwise the managed pack is safety-only or a no-op for this user); and the live self-test passes.
 export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean = rootOwned,
-  probe: (etc: string) => SelfTest = selfTest): { active: boolean; why: string } {
+  probe: (etc: string) => SelfTest = selfTest, trust: OwnerTrust = rootOnly): { active: boolean; why: string } {
   const toml = `${etc}/requirements.toml`
   const managedDir = `${etc}/hooks`
   let content: string
@@ -346,6 +362,8 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
     if (!existsSync(file)) return { active: false, why: `нет ${file}` }
     if (!owned(file)) return { active: false, why: `${file} принадлежит не root или доступен на запись не только root` }
   }
+  const bridge = bridgeScope(managedDir, trust)
+  if (!bridge.ok) return { active: false, why: bridge.why }
   const test = probe(etc)
   return test.ok ? { active: true, why: 'ok' } : { active: false, why: test.why }
 }
@@ -410,13 +428,23 @@ export function activateFullAccess(envFile: string, guards: { active: boolean })
   return true
 }
 
-export function managedCheck(etc = ETC_CODEX): Check {
+const lexists = (path: string) => { try { lstatSync(path); return true } catch { return false } }
+
+export function managedCheck(etc = ETC_CODEX, trust: OwnerTrust = rootOnly): Check {
   const managedDir = join(etc, 'hooks')
   const launcher = join(managedDir, LAUNCHER)
   if (existsSync(launcher) && !managedFileMatches(launcher, Buffer.from(launcherScript(managedDir)))) {
     return { status: 'error', blocking: false, message: `${HOOKS_CHECK_PREFIX}: launcher отличается от текущей версии (${launcher}). Запустите ./install.sh --hooks, затем выполните строку sudo install, если установщик её напечатает.` }
   }
-  const guards = guardsActive(etc)
+  // An installed managed pack whose bridge-uid does not name this user: the bridge gets the
+  // safety guard only (or nothing), whatever else is in place.
+  let toml = ''
+  try { toml = readFileSync(join(etc, 'requirements.toml'), 'utf8') } catch { /* no managed pack */ }
+  if (toml.includes(MANAGED_MARK) || lexists(join(managedDir, BRIDGE_UID_FILE))) {
+    const bridge = bridgeScope(managedDir, trust)
+    if (!bridge.ok) return { status: 'error', blocking: false, message: `${HOOKS_CHECK_PREFIX}: управляемые хуки не узнают пользователя моста: ${bridge.why}.` }
+  }
+  const guards = guardsActive(etc, rootOwned, selfTest, trust)
   return guards.active
     ? { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: защита установлена как управляемые хуки в ${etc} (onFailure = block).` }
     : { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: управляемые хуки не активны (${guards.why}). Запустите ./install.sh --hooks и выполните строку sudo install, которую он напечатает.` }
@@ -433,7 +461,9 @@ export function defaultPaths(env: Record<string, string | undefined>): PackPaths
 }
 
 export async function installHookPack(paths: PackPaths, listHooks: () => Promise<ListedHook[]>,
-  { etc = ETC_CODEX, inspectGuards = guardsActive, report = console.log } = {}): Promise<{ active: boolean; why: string }> {
+  { etc = ETC_CODEX, trustedOwner = rootOnly,
+    inspectGuards = (dir: string): { active: boolean; why: string } => guardsActive(dir, rootOwned, selfTest, trustedOwner),
+    report = console.log } = {}): Promise<{ active: boolean; why: string }> {
   const live = inspectGuards(etc)
   const guards = live.active ? await fullAccessGuards(etc, listHooks, () => live) : live
   if (guards.active) {
@@ -460,7 +490,10 @@ export async function installHookPack(paths: PackPaths, listHooks: () => Promise
     ]
     const commands = current.flatMap(({ name, mode, content }) => {
       const target = join(managedDir, name)
-      if (managedFileMatches(target, content)) return []
+      // bridge-uid with the right bytes but a wrong owner, mode or file type is not trusted by
+      // the hooks: restage it so the sudo line reinstalls it root-owned.
+      const valid = name !== BRIDGE_UID_FILE || bridgeScope(managedDir, trustedOwner).ok
+      if (valid && managedFileMatches(target, content)) return []
       const source = join(staging, name)
       writeAtomic(source, content)
       return [installManagedFile(mode, source, target)]

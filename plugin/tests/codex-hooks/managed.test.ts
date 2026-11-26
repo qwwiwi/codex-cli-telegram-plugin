@@ -3,8 +3,11 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadConfig } from '../../../codex-hooks/src/config.js'
-import { activateFullAccess, guardsActive, installHookPack, installHooks, launcherScript, managedCheck, managedToml, PACK_EVENTS, selfTest, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
+import { activateFullAccess, fullAccessGuards, guardsActive, installHookPack, installHooks, launcherScript, managedCheck, managedToml, PACK_EVENTS, selfTest, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
 import { printDoctorChecks } from '../../scripts/doctor.js'
+
+// The test files belong to the runner: trust its uid where the code trusts only root.
+const me = (uid: number) => uid === process.getuid?.()
 
 let root = ''
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-managed-')) })
@@ -85,8 +88,8 @@ test('[R17] danger-full-access is written only after the guards are seen active'
   installStaged(staging, etc)
   // Files the agent user owns are not guards it cannot switch off.
   expect(guardsActive(etc, () => false).active).toBe(false)
-  expect(guardsActive(etc, owned).active).toBe(true)
-  expect(activateFullAccess(envFile, guardsActive(etc, owned))).toBe(true)
+  expect(guardsActive(etc, owned, undefined, me).active).toBe(true)
+  expect(activateFullAccess(envFile, guardsActive(etc, owned, undefined, me))).toBe(true)
   expect(readFileSync(envFile, 'utf8')).toBe('KROT_CODEX_APPROVAL_MODE=never\nKROT_CODEX_SANDBOX=danger-full-access\n')
 })
 
@@ -113,6 +116,9 @@ test('[R17] two installs in the same second leave two backups', () => {
 // What the owner's sudo line does, without root: the staged files under <etc>.
 function installStaged(staging: string, etc: string): void {
   mkdirSync(join(etc, 'hooks'), { recursive: true })
+  // install -D creates root-owned 0755 directories, whatever the runner's umask.
+  chmodSync(etc, 0o755)
+  chmodSync(join(etc, 'hooks'), 0o755)
   copyFileSync(join(staging, 'requirements.toml'), join(etc, 'requirements.toml'))
   for (const name of ['codex-hooks.js', 'bun', 'bunfig.toml', 'run', 'bridge-uid']) copyFileSync(join(staging, name), join(etc, 'hooks', name))
   chmodSync(join(etc, 'hooks', 'bun'), 0o755)
@@ -160,7 +166,7 @@ test('[R17] a rerun stages an active older managed bundle and accepts the instal
   const installed = join(etc, 'hooks', bundle)
   const releaseBytes = readFileSync(installed)
   writeFileSync(installed, Buffer.concat([releaseBytes, Buffer.from('\n// Simulated older revision\n')]))
-  const inspectGuards = (dir?: string) => guardsActive(dir, () => true)
+  const inspectGuards = (dir?: string) => guardsActive(dir, () => true, undefined, me)
   expect(inspectGuards(etc).active).toBe(true)
   const listed = PACK_EVENTS.map(eventName => ({
     eventName, sourcePath: `${etc}/requirements.toml`, command: `'${etc}/hooks/run' ${eventName}`,
@@ -168,7 +174,7 @@ test('[R17] a rerun stages an active older managed bundle and accepts the instal
   }))
   const messages: string[] = []
   const rerun = () => installHookPack(pack, async () => listed, {
-    etc, inspectGuards, report: message => messages.push(message),
+    etc, inspectGuards, trustedOwner: me, report: message => messages.push(message),
   })
 
   const pending = await rerun()
@@ -245,7 +251,7 @@ test('[R17] a rerun stages a legacy installed launcher and leaves a stale staged
   }))
   const messages: string[] = []
   const rerun = () => installHookPack(pack, async () => listed, {
-    etc, inspectGuards: () => ({ active: true, why: 'ok' }), report: message => messages.push(message),
+    etc, inspectGuards: () => ({ active: true, why: 'ok' }), trustedOwner: me, report: message => messages.push(message),
   })
 
   expect((await rerun()).active).toBe(false)
@@ -340,5 +346,85 @@ describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => 
     writeFileSync(envFile, 'A=1\nKROT_CODEX_SANDBOX=danger-full-access\n')
     expect(activateFullAccess(envFile, { active: false })).toBe(false)
     expect(readFileSync(envFile, 'utf8')).toBe('A=1\n')
+  })
+})
+
+describe('bridge-uid: one validation for the full-access gate, doctor and the installer', () => {
+  const okProbe = () => ({ ok: true, why: 'ok' })
+  const listedFor = (etc: string) => PACK_EVENTS.map(eventName => ({
+    eventName, sourcePath: `${etc}/requirements.toml`, command: `'${etc}/hooks/run' ${eventName}`,
+    handlerType: 'command', isManaged: true, source: 'system', enabled: true, trustStatus: 'managed',
+  }))
+  const installed = async () => {
+    const etc = join(root, 'etc-codex')
+    await stageManaged(paths(), join(root, 'stage'), etc)
+    installStaged(join(root, 'stage'), etc)
+    return { etc, uidFile: join(etc, 'hooks', 'bridge-uid') }
+  }
+  const otherUid = (process.getuid?.() ?? 1000) + 1
+
+  test('[R17] the gate is inactive unless bridge-uid is valid and names the calling uid', async () => {
+    const { etc, uidFile } = await installed()
+    expect(guardsActive(etc, () => true, okProbe, me)).toEqual({ active: true, why: 'ok' })
+    expect((await fullAccessGuards(etc, async () => listedFor(etc), dir => guardsActive(dir, () => true, okProbe, me))).active).toBe(true)
+    // Another uid recorded: this process is not the bridge user, so its hooks would be no-ops.
+    writeFileSync(uidFile, `${otherUid}\n`)
+    const other = guardsActive(etc, () => true, okProbe, me)
+    expect(other.active).toBe(false)
+    expect(other.why).toContain('./install.sh --hooks')
+    expect(other.why).toContain('sudo')
+    expect((await fullAccessGuards(etc, async () => listedFor(etc), dir => guardsActive(dir, () => true, okProbe, me))).active).toBe(false)
+    const envFile = join(root, 'plugin.env')
+    expect(activateFullAccess(envFile, guardsActive(etc, () => true, okProbe, me))).toBe(false)
+    // Root recorded as the bridge user.
+    writeFileSync(uidFile, '0\n')
+    expect(guardsActive(etc, () => true, okProbe, me).active).toBe(false)
+    // The right uid in a file root does not own (the default trust is root only).
+    writeFileSync(uidFile, `${process.getuid?.()}\n`)
+    if (process.getuid?.() !== 0) expect(guardsActive(etc, () => true, okProbe).active).toBe(false)
+    // Missing.
+    rmSync(uidFile)
+    expect(guardsActive(etc, () => true, okProbe, me).active).toBe(false)
+  })
+
+  test('[R17] doctor reports an invalid bridge-uid as an error with the reinstall instruction', async () => {
+    const { etc, uidFile } = await installed()
+    expect(managedCheck(etc, me).status).not.toBe('error')
+    writeFileSync(uidFile, `${otherUid}\n`)
+    const other = managedCheck(etc, me)
+    expect(other.status).toBe('error')
+    expect(other.message).toContain('bridge-uid')
+    expect(other.message).toContain('./install.sh --hooks')
+    writeFileSync(uidFile, `${process.getuid?.()}\n`)
+    if (process.getuid?.() !== 0) expect(managedCheck(etc).status).toBe('error')
+  })
+
+  test('[R17] a rerun restages bridge-uid whose bytes match but whose metadata is invalid', async () => {
+    const pack = paths()
+    const { etc, uidFile } = await installed()
+    const staging = join(pack.codexHome, 'managed-hooks')
+    // Same bytes, but writable by others: the scope check would never trust it.
+    chmodSync(uidFile, 0o666)
+    const messages: string[] = []
+    const pending = await installHookPack(pack, async () => listedFor(etc), {
+      etc, inspectGuards: () => ({ active: true, why: 'ok' }), trustedOwner: me, report: message => messages.push(message),
+    })
+    expect(pending.active).toBe(false)
+    expect(messages.find(message => message.startsWith('sudo install ')))
+      .toBe(`sudo install -D -o root -g root -m 0644 '${join(staging, 'bridge-uid')}' '${uidFile}'`)
+  })
+
+  test('[R17] a rerun by a user who is not the recorded bridge user prints the replacement line', async () => {
+    const pack = paths()
+    const { etc, uidFile } = await installed()
+    writeFileSync(uidFile, `${otherUid}\n`)
+    const messages: string[] = []
+    const pending = await installHookPack(pack, async () => listedFor(etc), {
+      etc, inspectGuards: dir => guardsActive(dir, () => true, okProbe, me), trustedOwner: me, report: message => messages.push(message),
+    })
+    expect(pending.active).toBe(false)
+    const line = messages.find(message => message.startsWith('sudo install '))
+    expect(line).toContain(`'${join(pack.codexHome, 'managed-hooks', 'bridge-uid')}' '${uidFile}'`)
+    expect(readFileSync(join(pack.codexHome, 'managed-hooks', 'bridge-uid'), 'utf8')).toBe(`${process.getuid?.()}\n`)
   })
 })

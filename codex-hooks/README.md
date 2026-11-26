@@ -21,23 +21,35 @@ guard protects each user's own `AGENTS.md` and `AGENTS.override.md`.
 **Bridge user and other users on the host.** Only the bridge user gets the full pack. The installer
 records its own uid (one number, no path) in `/etc/codex/hooks/bridge-uid`, installed by root with
 the rest of the pack, and the launcher passes `CODEX_HOOKS_MANAGED_DIR=/etc/codex/hooks` in its
-clean environment. A hook run is the bridge user's only when `bridge-uid` and its directory are
-root-owned, not writable by group or others, and hold the real uid of the hook process. For the
-bridge user nothing changes: every hook below runs, with that user's switchboard, state and gbrain
-configuration (without gbrain configuration the gbrain hooks skip).
+clean environment. `bridge-uid` is trusted only when it is a small regular file (opened without
+following a symlink and without blocking, so a symlink or a FIFO is refused), owned by root and not
+writable by group or others, in a root-owned directory (and parent) that is not a symlink and not
+writable by group or others, and holds one positive uid (never 0: the installer refuses to record
+root). A hook run is the bridge user's when a trusted `bridge-uid` holds the real uid of the hook
+process. For the bridge user nothing changes: every hook below runs, with that user's switchboard,
+state and gbrain configuration (without gbrain configuration the gbrain hooks skip).
 
-Every other user (for example `codex exec "Reply with OK"` as another Linux user) gets only the
-safety guard:
-- SessionStart, UserPromptSubmit, PostToolUse and Stop print nothing and exit 0: no context, no
-  session check, no gbrain or Telegram call, no network, no files written.
+Every other user that a trusted `bridge-uid` proves is not the bridge user (for example
+`codex exec "Reply with OK"` as another Linux user) gets nothing from the pack: all five events,
+PreToolUse included, print nothing and exit 0. No context, no session check, no safety rule, no
+gbrain or Telegram call, no network, no log and no files in their home (no `~/.trash`). The pack
+is the bridge's guard; other users keep whatever Codex itself enforces for them.
+
+When `bridge-uid` is missing, unreadable, malformed, a symlink or FIFO, or writable by others, the
+pack cannot tell who the bridge user is and fails closed for everyone, the bridge user included:
+- SessionStart, UserPromptSubmit, PostToolUse and Stop print nothing and exit 0.
 - PreToolUse runs only the safety rule (destructive commands, secret files, the snapshot to
-  `~/.trash` before a deletion), fail-closed as for the bridge user, with the default switchboard.
-  Its deny reasons are neutral. The bridge workflow guards (git gate, editing on main, the
-  repository baseline) and the activity log do not run.
-- A missing, unreadable, malformed or writable `bridge-uid` counts as "other user" for everyone,
-  the bridge user included: rerun `./install.sh --hooks` as the bridge user and run the `sudo
-  install` line it prints. Do not run the installer itself with sudo, or root becomes the bridge
-  user.
+  `~/.trash` before a deletion), fail-closed, with the default switchboard. Its deny reasons are
+  neutral. The bridge workflow guards (git gate, editing on main, the repository baseline) and the
+  activity log do not run.
+- Doctor reports it as an error, the installer stages `bridge-uid` again (even when its bytes
+  match) and full access stays off (the bridge runs in `workspace-write`): rerun
+  `./install.sh --hooks` as the bridge user and run the `sudo install` line it prints. Do not run
+  the installer itself with sudo: it refuses to record root as the bridge user.
+
+When a trusted `bridge-uid` names another uid than the user running the bridge, the bridge's own
+hook runs are no-ops; doctor, the installer and the full-access gate report it with the same
+instruction, and full access stays off.
 
 A user-level install (the handlers in the installing user's own `hooks.json`, no
 `CODEX_HOOKS_MANAGED_DIR`) is always the full pack: only that user runs it.
