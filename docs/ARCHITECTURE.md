@@ -47,6 +47,8 @@ The live product. `rpc.ts` starts app-server and speaks JSON-RPC. `session.ts` m
 - `inbox.ts`: saved queue of owner messages and per-part delivery state
 - `approvals.ts`, `questions.ts`, `mcp-approval.ts`, `server-approval-policy.ts`, `card-cleanup.ts`: cards
 - `parallel.ts`: routing rule and registry for side threads
+- `side-delivery.ts`: what a side turn delivered through its tools; a turn that answered that way and ends without text gets no "no answer" notice
+- `error-log.ts`: `errorDetail` and the daily error journal `<state dir>/errors-YYYY-MM-DD.jsonl` (`KROT_ERROR_LOG_DAYS`), read by `/doctor`
 - `work-status.ts`, `mirror.ts`: the status bubble and the optional live mirror
 - `commands.ts`, `chat-actions.ts`, `lease.ts`, `learning.ts`: commands and their helpers
 - `components.ts`: widget components for the model (`send_component`, `update_component`, `component_schema`), see [Widget components](#widget-components)
