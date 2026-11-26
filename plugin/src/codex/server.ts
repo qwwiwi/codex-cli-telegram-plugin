@@ -59,7 +59,7 @@ import { agentBody, agentProvenance, agentTurnInstructions, ownerProvenance, tur
   type Provenance } from './provenance.js'
 import { recoverInterruptedWork } from './side-recovery.js'
 import { deliverGoalFiles, savedGoalAnswer, savedTurnAnswer, shouldRecoverGoal } from './goal-delivery.js'
-import { deliverReplyPart, type PartStatus } from './reply-delivery.js'
+import { deliverReplyPart, plannedTextParts, type PartStatus } from './reply-delivery.js'
 import {
   BridgeRestart, bridgeRestartDirectInstructions, bridgeRestartInstructions, bridgeRestartReply,
   bridgeRestartVerificationInstructions, ownerRequestedBridgeRestart, restartOwnerText,
@@ -615,7 +615,8 @@ async function main(): Promise<void> {
 
     async function sendFinalText(text: string, containsFiles: boolean, replyTo?: number, messageId?: number,
       onSent?: (id: number) => void): Promise<void> {
-      text = splitLongBlock(normalizeChatReply(text))
+      const normalized = normalizeChatReply(text)
+      text = splitLongBlock(normalized)
       if (!text) return
       await hudAnchor.settled()
       const quote = replyTo === undefined ? {} : { reply_to_message_id: replyTo }
@@ -644,7 +645,8 @@ async function main(): Promise<void> {
           }
           if (result.state !== 'fallback') return
         } else inbox.setReplyPart(messageId, 'rich', 'fallback')
-        for (const [index, part] of splitMessage(markdownToTelegramHtml(text)).entries()) {
+        // The saved chunk plan keeps `text:N` receipts pointing at the chunks they were counted for.
+        for (const [index, part] of plannedTextParts(inbox, messageId, normalized).entries()) {
           const key = 'text:' + index
           const result = await deliverReplyPart(inbox.replyPart(messageId, key),
             state => inbox.setReplyPart(messageId, key, state),
