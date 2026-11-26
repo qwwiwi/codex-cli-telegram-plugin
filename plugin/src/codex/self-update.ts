@@ -15,12 +15,18 @@ import { execFile } from 'node:child_process'
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { codexEnvironment } from './environment.js'
+
 export interface RunResult { code: number; stdout: string; stderr: string }
 export type Runner = (command: string, args: readonly string[], options: { cwd: string; timeoutMs?: number }) => Promise<RunResult>
 
-/** Runs a command without a shell; a missing binary or a timeout is a non-zero code, never a throw. */
+/**
+ * Runs a command without a shell; a missing binary or a timeout is a non-zero code, never a throw.
+ * The child gets only the allowlisted environment Codex gets: dependency install scripts never see the bot token.
+ */
 export const runCommand: Runner = (command, args, { cwd, timeoutMs = 300_000 }) => new Promise(resolve => {
-  execFile(command, [...args], { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: process.env },
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => codexEnvironment.test(name)))
+  execFile(command, [...args], { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env },
     (error, stdout, stderr) => {
       const code = error ? (typeof error.code === 'number' ? error.code : 1) : 0
       resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error && code !== 0 ? error.message : '') })

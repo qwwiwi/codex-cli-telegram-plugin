@@ -173,3 +173,17 @@ test('[S9] a boot after an automatic rollback reports it once', async () => {
   expect(await update.bootReport(base)).toEqual({ kind: 'rolled_back', from: base, to: target })
   expect(await update.bootReport(base)).toBeUndefined()
 })
+
+test('[S9] commands run by /update never see the bridge secrets', async () => {
+  const saved = process.env.TELEGRAM_BOT_TOKEN
+  process.env.TELEGRAM_BOT_TOKEN = '123:secret-token'
+  try {
+    const result = await runCommand('/usr/bin/env', [], { cwd: tmpdir() })
+    expect(result.code).toBe(0)
+    expect(result.stdout).not.toContain('secret-token')
+    expect(result.stdout).toContain('PATH=')
+  } finally {
+    if (saved === undefined) delete process.env.TELEGRAM_BOT_TOKEN
+    else process.env.TELEGRAM_BOT_TOKEN = saved
+  }
+})
