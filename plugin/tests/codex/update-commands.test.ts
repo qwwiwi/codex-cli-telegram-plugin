@@ -108,3 +108,21 @@ test('[S9c] «обнови кодекс» is a request to update Codex; other ph
     expect(isCodexUpdateRequest(text)).toBe(false)
   }
 })
+
+test('[S9] /restart is refused while an update runs or while the new version is still on trial', async () => {
+  let release: () => void = () => undefined
+  const slow = harness({ selfUpdate: { ...harness().commands.deps.selfUpdate,
+    apply: () => new Promise(resolve => { release = () => resolve({ ok: true, from: plan.from, to: plan.to }) }) } })
+  const running = slow.commands.handle('update', '', 7)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  await slow.commands.handle('restart', '', 8)
+  expect(slow.events.filter(event => event.startsWith('restart'))).toEqual([])
+  expect(slow.sent.at(-1)).toContain('обновление')
+  release()
+  await running
+  expect(slow.events.filter(event => event.startsWith('restart'))).toEqual(['restart:update:7'])
+  const trial = harness({ trialPending: () => true })
+  await trial.commands.handle('restart', '', 9)
+  expect(trial.events).toEqual(['send'])
+  expect(trial.sent[0]).toContain('проверяется')
+})

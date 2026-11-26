@@ -247,12 +247,16 @@ async function main(): Promise<void> {
   const startup = safeEntry ? undefined : armStartupWatchdog({ onTimeout: () => {
     log.warn('Bridge not ready within the startup limit; restarting')
     process.exitCode = EXIT.restart
-    shutdown()
+    // Startup may still be before the shutdown state exists; then end the process directly.
+    try { shutdown() } catch { process.exit(EXIT.restart) }
   } })
+  // The boot after /update until its health mark: a /restart now would make the boot guard roll it back.
+  let trialPending = false
   const health = new HealthMark(() => {
     ledger.markHealthy()
     startup?.ready()
     log.info('Bridge boot marked healthy')
+    trialPending = false
     void selfUpdate.markHealthy(headCommit).then(done => done && sendOwner('✅ Обновление работает: ' +
       done.from.slice(0, 12) + ' → ' + done.to.slice(0, 12) + '. Откатить можно командой /update rollback.'))
       .catch((error: unknown) => warnError(error, 'Could not complete the update trial'))
@@ -260,13 +264,18 @@ async function main(): Promise<void> {
   healthMark = health
   try {
     const report = await selfUpdate.bootReport(headCommit)
+    // Not awaited: a slow Telegram must not delay polling and the health mark.
+    const notify = (text: string) => { void sendOwner(text).catch((error: unknown) => warnError(error, 'Could not send the update notice')) }
     if (report?.kind === 'rolled_back') {
-      await sendOwner('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало нормально, поэтому я вернул прежнюю версию ' +
+      notify('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало нормально, поэтому я вернул прежнюю версию ' +
         report.from.slice(0, 12) + '. Бот работает как раньше. Причину видно на сервере: journalctl --user -u krotov-telegram.service -n 80')
     } else if (report?.kind === 'rollback_failed') {
-      await sendOwner('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало, и вернуть версию ' + report.from.slice(0, 12) +
+      notify('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало, и вернуть версию ' + report.from.slice(0, 12) +
         ' автоматически не удалось. Проверь на сервере git status и bun install.')
-    } else if (report?.kind === 'trial') log.info('Trial boot of an update', { from: report.from, to: report.to })
+    } else if (report?.kind === 'trial') {
+      trialPending = true
+      log.info('Trial boot of an update', { from: report.from, to: report.to })
+    }
   } catch (error) { warnError(error, 'Could not read the update record') }
   if (safeEntry) {
     try {
@@ -684,6 +693,7 @@ async function main(): Promise<void> {
       send: text => send(text),
       busy: () => !bridgeIdle(),
       restart: plannedRestart,
+      trialPending: () => trialPending,
       selfUpdate,
       codexUpdate: proxy ? undefined : new CodexUpdate({
         run: runCommand, fetchText: fetchTextOrUndefined, home: process.env.HOME ?? workspace,

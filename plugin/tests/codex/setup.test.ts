@@ -267,4 +267,6 @@ test('[S2] install writes a unit that ends restart loops and a one-message failu
   expect(failed).not.toContain('bun')
   // S9: the bash boot guard runs before every start and never blocks it.
   expect(unit.split('\n')).toContain('ExecStartPre=-/bin/bash "' + join(repo, 'plugin/scripts/boot-guard.sh') + '"')
+  // The guard's rollback reinstalls dependencies inside the start; the default 90 s can cut it off.
+  expect(unit.split('\n')).toContain('TimeoutStartSec=300')
 })

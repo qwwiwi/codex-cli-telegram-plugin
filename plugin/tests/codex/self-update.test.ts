@@ -187,3 +187,13 @@ test('[S9] commands run by /update never see the bridge secrets', async () => {
     else process.env.TELEGRAM_BOT_TOKEN = saved
   }
 })
+
+test('[S9] a trial record left behind after HEAD was moved by hand does not block /update', async () => {
+  const { author, repo, base } = repos()
+  const target = commit(author, 'b.txt', '2\n', 'Second version')
+  git(author, 'push', '-q', 'origin', 'main')
+  writeFileSync(join(repo, '.git', 'krotov-update-pending'), `v=1\nphase=trial\nfrom=${'c'.repeat(40)}\nto=${'d'.repeat(40)}\nboots=1\nat=1\n`)
+  const plan = await updater(repo, runner().run).check()
+  expect(plan).toMatchObject({ kind: 'plan', from: base, to: target })
+  expect(existsSync(join(repo, '.git', 'krotov-update-pending'))).toBe(false)
+})

@@ -241,6 +241,8 @@ tmp_unit=$(mktemp "$unit_dir/.krotov-telegram.XXXXXXXX")
   printf 'Environment="PATH=%s"\n' "$(unit_escape "$(dirname -- "$setup_bun"):$(dirname -- "$(command -v codex)"):/usr/local/bin:/usr/bin:/bin")"
   # Rolls back a /update whose trial boot never became healthy (plugin/scripts/boot-guard.sh).
   printf 'ExecStartPre=-/bin/bash "%s"\n' "$(unit_escape "$plugin_dir/scripts/boot-guard.sh")"
+  # The guard's rollback runs bun install inside the start; the default 90 s can cut it off.
+  printf '%s\n' 'TimeoutStartSec=300'
   printf 'ExecStart="%s" run start\n' "$(unit_escape "$setup_bun")"
   printf '%s\n' 'Restart=on-failure' 'RestartSec=10s' 'RestartForceExitStatus=75' 'SuccessExitStatus=75' \
     'RestartPreventExitStatus=78' 'TimeoutStopSec=90' 'UMask=0077' '[Install]' 'WantedBy=default.target'

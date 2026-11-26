@@ -160,7 +160,12 @@ export class SelfUpdate {
     if (files.length > 0) return { kind: 'refused', reason: 'dirty', text: this.dirtyText(files) }
     const pending = await this.readRecord(PENDING_FILE)
     if (pending?.phase === 'trial' || pending?.phase === 'applying') {
-      return { kind: 'refused', reason: 'pending', text: 'Предыдущее обновление ещё проверяется. Подожди пару минут.' }
+      // HEAD moved by hand since that update: the record no longer describes this checkout.
+      const head = await this.gitText('rev-parse', 'HEAD')
+      if (head === pending.to || head === pending.from) {
+        return { kind: 'refused', reason: 'pending', text: 'Предыдущее обновление ещё проверяется. Подожди пару минут.' }
+      }
+      await this.removeRecord(PENDING_FILE)
     }
     const branch = await this.gitText('symbolic-ref', '--quiet', '--short', 'HEAD')
     if (!branch) return { kind: 'refused', reason: 'branch', text: 'Копия моста не на ветке (detached HEAD). Переключи её на ветку на сервере.' }

@@ -22,6 +22,8 @@ export interface UpdateCommandDeps {
     check(): Promise<CodexCheck>
     apply(check: Extract<CodexCheck, { kind: 'newer' }>): Promise<CodexApply>
   } | undefined
+  /** True while the boot after /update has not reached the health mark: a restart now would roll it back. */
+  trialPending?: () => boolean
 }
 
 const short = (sha: string) => sha.slice(0, 12)
@@ -40,21 +42,43 @@ export function isCodexUpdateRequest(text: string | undefined): boolean {
 }
 
 export class UpdateCommands {
+  // An update, rollback or Codex install is running: a restart now would leave it half done.
+  private running = false
+
   constructor(readonly deps: UpdateCommandDeps) {}
 
   /** Handles /restart and /update; false for any other command. */
   async handle(name: string, args: string, messageId: number | undefined): Promise<boolean> {
     const words = args.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    if (name === 'restart' && this.running) {
+      await this.deps.send('Сейчас идёт обновление. Не перезапускаюсь: перезапущусь сам, когда оно закончится.')
+      return true
+    }
+    if (name === 'restart' && this.deps.trialPending?.()) {
+      await this.deps.send('Новая версия ещё проверяется после /update (до 3 минут). Перезапуск сейчас откатил бы её. ' +
+        'Повтори /restart чуть позже или верни прежнюю версию командой /update rollback.')
+      return true
+    }
     if (name === 'restart') {
       await this.deps.send('Перезапускаюсь. Вернусь через 10–20 секунд.')
       await this.restart('restart', messageId)
       return true
     }
     if (name !== 'update') return false
-    if (words[0] === 'codex' || words[0] === 'кодекс') await this.codex(words[1] === 'check', messageId)
-    else if (words[0] === 'rollback') await this.rollback(messageId)
-    else if (words.length === 0 || words[0] === 'check') await this.update(words[0] === 'check', messageId)
-    else await this.deps.send('/update — обновить мост\n/update check — только показать обновления\n' +
+    const known = words.length === 0 || ['codex', 'кодекс', 'rollback', 'check'].includes(words[0]!)
+    if (known && this.running) {
+      await this.deps.send('Обновление уже идёт.')
+      return true
+    }
+    this.running = known
+    try {
+      if (words[0] === 'codex' || words[0] === 'кодекс') await this.codex(words[1] === 'check', messageId)
+      else if (words[0] === 'rollback') await this.rollback(messageId)
+      else if (words.length === 0 || words[0] === 'check') await this.update(words[0] === 'check', messageId)
+    } finally {
+      this.running = false
+    }
+    if (!known) await this.deps.send('/update — обновить мост\n/update check — только показать обновления\n' +
       '/update rollback — вернуть версию до последнего /update\n/update codex — обновить Codex')
     return true
   }
