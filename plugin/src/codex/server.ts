@@ -6,7 +6,8 @@ import { dirname, isAbsolute, join, relative } from 'node:path'
 import { Bot } from 'grammy'
 import type { Message } from 'grammy/types'
 import {
-  ACCESS_CALLBACK, accessCommand, AccessController, accessSettings, AccessStore, assertSingleOwnerEnv, inboundRoute,
+  ACCESS_CALLBACK, accessCommand, AccessController, accessSettings, AccessStore, assertSingleOwnerEnv, CHAT_CALLBACK,
+  gateInbound, GroupController, placeholderReply,
 } from '../access/index.js'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
 import type { SendMessageOpts, TelegramApi } from '../channel/tools.js'
@@ -254,6 +255,7 @@ async function main(): Promise<void> {
   let outboxTimer: ReturnType<typeof setInterval> | undefined
   let watchdogTimer: ReturnType<typeof setInterval> | undefined
   let workerStatusTimer: ReturnType<typeof setInterval> | undefined
+  let groupSweepTimer: ReturnType<typeof setInterval> | undefined
   let recoveryTimer: ReturnType<typeof setTimeout> | undefined
   let goalRecoveryTimer: ReturnType<typeof setTimeout> | undefined
   const memory = config.memory.enabled && config.memory.workspace_path ? new MemoryWriter({
@@ -290,7 +292,9 @@ async function main(): Promise<void> {
       healthMark?.polled()
       void restartNotices?.back()
     },
-    ...(keyspike ? { onHandover: (handover: WebAppHandover) => keyspike.handover(handover) } : {}) })
+    ...(keyspike ? { onHandover: (handover: WebAppHandover) => keyspike.handover(handover) } : {}),
+    // KROT_MULTIUSER=1: the bot's own group membership changes drive group approval.
+    ...(accessEnv.enabled ? { extraUpdates: ['my_chat_member'] as const } : {}) })
   const safeEntry = await bootBridge<SafeModeEntry | undefined>({
     ledger, boot: { commit: bridgeCommit(), invocation: process.env.INVOCATION_ID || randomUUID() },
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
@@ -584,6 +588,7 @@ async function main(): Promise<void> {
     clearInterval(outboxTimer)
     clearInterval(watchdogTimer)
     clearInterval(workerStatusTimer)
+    clearInterval(groupSweepTimer)
     clearInterval(questionTimer)
     clearTimeout(recoveryTimer)
     clearTimeout(goalRecoveryTimer)
@@ -947,7 +952,10 @@ async function main(): Promise<void> {
 
     // Every enabled command is accepted and listed in /help; Telegram's menu
     // shows only the short list (KROT_MENU_COMMANDS or the default).
-    const accessCommands = accessEnv.enabled ? [{ command: 'users', description: 'доступ: list | add | remove | role | invite' }] : []
+    const accessCommands = accessEnv.enabled ? [
+      { command: 'users', description: 'доступ: list | add | remove | role | invite' },
+      { command: 'chats', description: 'группы: список | remove <id>' },
+    ] : []
     const buildCommands = () => codexCommandSet(config, !!learning, process.env.KROT_MENU_COMMANDS, log, accessCommands, brain.enabled)
     let commands = buildCommands()
     // Account limits for the HUD: cached for a minute and refreshed in the
@@ -1028,10 +1036,11 @@ async function main(): Promise<void> {
     })
     // KROT_MULTIUSER=1: the access list, /users and the /start ID reply. Non-owner
     // messages still never reach Codex; that gate opens in later slices.
-    const access = accessEnv.enabled ? new AccessController({
-      store: new AccessStore({
-        stateDir: paths.root, ownerId: ownerChat, envMembers: accessEnv.envMembers, warn: message => log.warn(message),
-      }),
+    const accessStore = accessEnv.enabled ? new AccessStore({
+      stateDir: paths.root, ownerId: ownerChat, envMembers: accessEnv.envMembers, warn: message => log.warn(message),
+    }) : undefined
+    const access = accessStore ? new AccessController({
+      store: accessStore,
       stateDir: paths.root,
       ownerId: ownerChat,
       botUsername: () => bot.botInfo.username ?? '',
@@ -1042,6 +1051,25 @@ async function main(): Promise<void> {
         await telegram.sendMessage(chat, text, keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {})
       },
     }) : undefined
+    // KROT_MULTIUSER=1: group approval cards, my_chat_member, /chats and leaving
+    // a group nobody approved within 24 hours.
+    const groups = accessStore ? new GroupController({
+      store: accessStore,
+      stateDir: paths.root,
+      ownerId: ownerChat,
+      warn: message => log.warn(message),
+      async send(chat, text, keyboard) {
+        if (chat === ownerChat) await hudAnchor.settled()
+        await telegram.sendMessage(chat, text, keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {})
+      },
+      async leave(chat) { await bot.api.leaveChat(chat) },
+    }) : undefined
+    if (groups) {
+      const sweepGroups = () => { if (!stopping) void groups.sweep().catch(() => log.warn('Could not sweep group requests')) }
+      sweepGroups()
+      groupSweepTimer = setInterval(sweepGroups, 3_600_000)
+      groupSweepTimer.unref()
+    }
     let learningRetryAfter = 0
     function runLearning(force = false): void {
       if (brain.enabled || !learning || stopping || !force && Date.now() < learningRetryAfter) return
@@ -2050,6 +2078,26 @@ async function main(): Promise<void> {
         await ctx.answerCallbackQuery(answer ? { text: answer } : undefined).catch(() => undefined)
       })
     }
+    if (groups) {
+      bot.callbackQuery(CHAT_CALLBACK, async ctx => {
+        if (stopping || ctx.from.id !== ownerId || ctx.chat?.type !== 'private' || ctx.chat.id !== ownerId) return
+        const answer = await groups.callback(ctx.callbackQuery.data, ctx.from.id, ctx.chat.id)
+          .catch(() => { log.warn('Could not apply a group decision'); return 'Не получилось, попробуй ещё раз.' })
+        await ctx.answerCallbackQuery(answer ? { text: answer } : undefined).catch(() => undefined)
+      })
+      bot.on('my_chat_member', async ctx => {
+        if (stopping) return
+        const update = ctx.myChatMember
+        // A restricted bot that is no longer a member has in fact left.
+        const status = (member: typeof update.new_chat_member): string =>
+          member.status === 'restricted' && !member.is_member ? 'left' : member.status
+        await groups.memberUpdate({
+          chatId: update.chat.id, chatType: update.chat.type,
+          title: 'title' in update.chat ? update.chat.title : undefined,
+          fromId: update.from.id, oldStatus: status(update.old_chat_member), newStatus: status(update.new_chat_member),
+        }).catch(() => log.warn('Could not handle a group membership change'))
+      })
+    }
 
     bot.callbackQuery(APPROVAL_CALLBACK, async ctx => {
       if (ctx.from.id !== ownerId || ctx.chat?.type !== 'private' || ctx.chat.id !== ownerId) return
@@ -2455,16 +2503,45 @@ async function main(): Promise<void> {
     })
     bot.on('message', async ctx => {
       if (stopping) return
-      const route = inboundRoute(ctx.from.id, ownerId, !!access)
-      if (route === 'access' && access) {
-        // Answers only a private /start; nothing from a non-owner reaches Codex in this slice.
-        await access.inbound({
-          chatId: ctx.chat.id, chatType: ctx.chat.type, fromId: ctx.from.id, isBot: ctx.from.is_bot,
-          text: ctx.message.text, firstName: ctx.from.first_name, username: ctx.from.username,
-          forwarded: !!ctx.message.forward_origin,
-        }).catch(() => log.warn('Could not answer a non-owner message'))
-        return
+      if (access && groups && accessStore) {
+        const message = ctx.message
+        if (message.migrate_to_chat_id !== undefined) {
+          await groups.migrate(ctx.chat.id, message.migrate_to_chat_id)
+            .catch(() => log.warn('Could not move a group approval to its new ID'))
+          return
+        }
+        const reply = message.reply_to_message
+        const decision = gateInbound({
+          messageId: message.message_id, chatId: ctx.chat.id, chatType: ctx.chat.type,
+          isForum: 'is_forum' in ctx.chat && ctx.chat.is_forum === true,
+          fromId: ctx.from.id, isBot: ctx.from.is_bot,
+          text: message.text, caption: message.caption, entities: message.entities, captionEntities: message.caption_entities,
+          replyTo: reply ? { fromId: reply.from?.id, topicRoot: reply.forum_topic_created !== undefined } : undefined,
+          threadId: message.message_thread_id, isTopicMessage: message.is_topic_message,
+          forwarded: !!message.forward_origin,
+        }, {
+          ownerId: ownerChat, botId: bot.botInfo.id, botUsername: bot.botInfo.username ?? '',
+          roleOf: id => accessStore.roleOf(id), chat: id => accessStore.chat(id),
+        })
+        if (decision.kind === 'drop') return
+        if (decision.kind === 'access') {
+          // Answers only a private /start; nothing from a non-owner reaches Codex in this slice.
+          await access.inbound({
+            chatId: ctx.chat.id, chatType: ctx.chat.type, fromId: ctx.from.id, isBot: ctx.from.is_bot,
+            text: message.text, firstName: ctx.from.first_name, username: ctx.from.username,
+            forwarded: !!message.forward_origin,
+          }).catch(() => log.warn('Could not answer a non-owner message'))
+          return
+        }
+        if (decision.kind === 'placeholder') {
+          // Until isolated sessions exist (S3), a non-owner thread never reaches Codex.
+          const placeholder = placeholderReply(decision)
+          await telegram.sendMessage(placeholder.chatId, placeholder.text, placeholder.opts)
+            .catch(() => log.warn('Could not send the non-owner placeholder'))
+          return
+        }
       }
+      // Flag off, or the gate said owner: only the owner's own private chat continues.
       if (!isOwnerPrivateChat(ownerId, ctx.from, ctx.chat)) {
         const command = !ctx.message.forward_origin && parseCodexCommand(ctx.message.text, bot.botInfo.username ?? '')
         if (command && command.name === 'memory' && !ctx.from?.is_bot) await ctx.reply(MEMORY_REFUSED).catch(() => undefined)
@@ -2495,7 +2572,8 @@ async function main(): Promise<void> {
       }
       if (command) {
         const accessName = accessCommand(command.name, !!access)
-        if (accessName && access) await access.ownerCommand(accessName, command.args)
+        if (accessName === 'chats' && groups) await groups.ownerCommand(command.args)
+        else if (accessName && accessName !== 'chats' && access) await access.ownerCommand(accessName, command.args)
         else if (isChatAction(command.name)) await applyChatAction(command.name, ctx.message, command.args)
         else if (isBuiltInCommand(command.name) ||
             !await enqueueCustomCommand(command.name, command.args, ctx.message.message_id)) {
