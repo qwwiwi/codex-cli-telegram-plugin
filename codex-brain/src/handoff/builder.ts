@@ -10,12 +10,14 @@ import { randomBytes } from 'node:crypto'
 import { readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { z } from 'zod'
+
 import { readBrainConfig } from '../config.js'
 import {
   type BrainConfig, type Clock, compareIndexLines, type Exchange, type FactReader, type Handoff, type HandoffBuilder,
   HANDOFF_HISTORY_KEEP, HANDOFF_TAIL_ENTRIES, type HandoffRequest, HandoffSchema, type IndexLine, type JournalReader,
   isTrustedNote, NOTE_MAX, NoteSchema, OpenQuestionsSchema, PlanStateSchema, type PlanStep, PromptCaptureSchema, type Scope, type SessionRegistry,
-  TRUSTED_ORIGINS,
+  PROVENANCE_VERSION, TRUSTED_ORIGINS,
 } from '../contract.js'
 import { readJson, readStoredSnapshot } from '../snapshot/index.js'
 import { isPersonalSession } from '../snapshot/builder.js'
@@ -45,6 +47,10 @@ export interface HandoffBuilderOptions {
 
 const trusted = (exchange: Exchange): boolean => TRUSTED_ORIGINS.includes(exchange.origin)
 const inFlight = (exchange: Exchange): boolean => exchange.status === 'bound' || exchange.status === 'answered'
+
+// Older handoffs can contain a next-step note whose origin was never checked.
+const StoredHandoffSchema = HandoffSchema.extend({ provenance: z.literal(PROVENANCE_VERSION) })
+  .transform(({ provenance: _, ...handoff }) => handoff)
 
 export function createHandoffBuilder(options: HandoffBuilderOptions): HandoffBuilder {
   const { brainHome, scope, facts, journal, sessions, clock } = options
@@ -125,9 +131,13 @@ export function createHandoffBuilder(options: HandoffBuilderOptions): HandoffBui
     })
   }
 
+  function writeHandoffMeta(handoff: Handoff): void {
+    writeFileAtomic(paths.handoffMeta, `${JSON.stringify({ ...handoff, provenance: PROVENANCE_VERSION })}\n`)
+  }
+
   function store(handoff: Handoff): void {
     const text = renderHandoff(handoff)
-    writeFileAtomic(paths.handoffMeta, `${JSON.stringify(handoff)}\n`)
+    writeHandoffMeta(handoff)
     writeFileAtomic(paths.handoffCurrent, text)
     const stamp = handoff.written.replace(/[^0-9A-Za-z]/g, '')
     writeFileAtomic(join(paths.handoffHistoryDir, `${stamp}-${randomBytes(4).toString('hex')}.md`), text)
@@ -153,18 +163,18 @@ export function createHandoffBuilder(options: HandoffBuilderOptions): HandoffBui
     async take(sessionId: string): Promise<string> {
       if (!config().enabled || !await isPersonalSession(sessions, scope, sessionId)) return ''
       const fresh = (h: Handoff | null): h is Handoff => h !== null && h.session_id === sessionId && h.delivered === undefined
-      if (!fresh(readJson(paths.handoffMeta, HandoffSchema))) return ''
+      if (!fresh(readJson(paths.handoffMeta, StoredHandoffSchema))) return ''
       return withLock(paths.lockDir, async () => {
-        const handoff = readJson(paths.handoffMeta, HandoffSchema)
+        const handoff = readJson(paths.handoffMeta, StoredHandoffSchema)
         if (!fresh(handoff)) return ''
         const delivered = HandoffSchema.parse({ ...handoff, delivered: clock.now().toISOString() })
-        writeFileAtomic(paths.handoffMeta, `${JSON.stringify(delivered)}\n`)
+        writeHandoffMeta(delivered)
         return renderHandoff(handoff)
       }, options.lock)
     },
 
     async current(): Promise<Handoff | null> {
-      return readJson(paths.handoffMeta, HandoffSchema)
+      return readJson(paths.handoffMeta, StoredHandoffSchema)
     },
   }
 }

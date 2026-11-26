@@ -83,6 +83,19 @@ Directories are `0700`, files `0600`. External ids (sessions, turns, proposals) 
 After S0 it changes only through a request to the orchestrator. In-memory fakes of all its
 interfaces are in `plugin/tests/brain/fakes.ts`.
 
+## Memory provenance
+
+Rolling summaries and daily digests use two passes. The owner pass reads only non-forwarded
+input from `owner-direct` and `terminal` exchanges and can produce owner memory and proposals.
+The reference pass reads the other inputs, replies and errors. Its lines appear in HOT with an
+`agent reply` or `not from the owner` label and cannot create proposals. Code assigns provenance
+from the pass and journal metadata and admits only refs supplied to that pass.
+
+Readers require the current provenance version for rolling summaries, digests, cached HOT,
+model-generated proposals and stored handoffs. Handoff reads and delivery use `handoff/current.json`.
+An older or unversioned handoff is withheld, including any next-step note it contains. New handoffs
+use a note only when it names the same session and records a trusted origin.
+
 ## Building and testing
 
 The package has no `package.json`: it uses the plugin's toolchain and its `zod`. Because

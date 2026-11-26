@@ -107,7 +107,7 @@ What the docs do **not** say (so the design must test it): whether hook context 
 | D11 | Hooks disabled / untrusted | Bridge injects the snapshot into the first message | `/memory` shows the hook as unavailable | **Both** | Degraded mode keeps memory working; the status tells the owner why handoff is weaker. |
 | D12 | Native memories setting | Not touched; `doctor` warns | Dedicated bridge profile keeps them off | **A** | Do not change user config silently. |
 | D13 | Packaging | `codex-brain/` with `hooks/` and CLI | `codex-brain/` store + separate `codex-hooks/` plugin package | **One package `codex-brain/`** shipped as a Codex plugin (`.codex-plugin/plugin.json` + `hooks/hooks.json`, C11) | One version, one trust review, one installer. |
-| D14 | Pending proposals from a reviewer model | Kept, runs with the daily digest | Old commands served during migration only | **A** | Second safety net for missed corrections; proposals are never facts until the owner accepts. |
+| D14 | Pending proposals from a reviewer model | Kept, runs with the daily digest | Old commands served during migration only | **A**, via the digest owner pass | Second safety net for missed corrections; the owner must accept a proposal before it becomes a fact. |
 | D15 | "Saved" notice with a Forget button | Yes | Not mentioned | **A** + revision from D5 | The owner sees every write on the phone. |
 | D16 | Fork / side threads | Not covered | No personal snapshot and no writes by knowing an id | **B** | Same boundary as D1. |
 
@@ -130,7 +130,8 @@ What the docs do **not** say (so the design must test it): whether hook context 
   recent.md                level 1: last whole exchanges within a byte budget (derived)
   digest/YYYY-MM-DD.md     level 2: daily digest, <= 10 lines, each with a journal ref
   archive/YYYY-MM.tar.gz + .sha256   level 3
-  handoff/current.md       last handoff (section 8)
+  handoff/current.md       rendered handoff (section 8)
+  handoff/current.json     structured handoff with provenance version and delivery state
   handoff/history/         last 5 handoffs
   pending/<id>.json        proposals that are not facts yet
   state/
@@ -262,16 +263,15 @@ Compaction replaces the thread history with a model-written summary. That summar
 ```
 PreCompact (trigger = manual | auto)            [C4]
   1. journal flush: fsync pending lines; mark the active exchange "in_flight"
-  2. write handoff/current.md (deterministic, no model call) + copy to handoff/history/
+  2. write handoff/current.json with provenance version and render current.md + history copy
   3. exit 0 with "{}"  – never continue:false, never blocks compaction on failure
         │
    Codex compacts the history
         │
 SessionStart (source = compact)                 [C2, C3]
   1. build a NEW HOT revision
-  2. append handoff/current.md if it belongs to this session_id and is fresh
+  2. take the handoff from current.json if its session_id and provenance version match and it is undelivered
   3. print both as additionalContext, one handler, fixed order: HOT, then handoff
-  4. mark the handoff delivered (idempotent)
         │
    next model request already contains HOT + handoff (also mid-turn, C3)
 ```
@@ -309,14 +309,17 @@ Sources of each block **[I]** unless cited:
 | Plan | bridge mirrors `turn/plan/updated` (C16) into `state/plan.json` | omitted |
 | Open questions | bridge's open-question store (`plugin/src/state/open-question-store.ts`) exported to Brain state | omitted |
 | Last decisions | receipts + manifest diff since the snapshot boundary | same |
-| Next step | `brain note` (agent-maintained, single line, overwritten) | same |
+| Next step | `brain note` with matching `session_id` and explicit trusted `origin`, then the unfinished plan or journal tail | same |
 | Journal tail | last 3 folded journal entries | same |
 
 Trust rule: the handoff enters at developer level (C2), so it quotes only owner-direct text, validated fact descriptions and agent-authored plan/question lines. Content with origin `owner-forward` / `agent` is never quoted – only its journal ref is listed.
 
 Single handler: HOT (<= 2,000) + handoff (<= 1,000) exceeds the default 2,500-token message limit, so the `SessionStart` handler sets `additionalContextLimit: 3500` and enforces both caps itself (C7). One handler instead of two because concurrent handlers have no guaranteed order (C12).
 
-Staleness: a handoff is injected only when its `session_id` matches and it was written after the last delivered one. Otherwise `SessionStart(compact)` prints HOT + the `recent.md` tail.
+The handoff is built deterministically without a model call. `take()` checks session, delivery
+state and provenance version under the scope lock and marks the handoff delivered before returning
+its text. `current()` also requires the current version. Older and unversioned stored handoffs are
+withheld. If `take()` yields no handoff, `SessionStart(compact)` prints HOT + the `recent.md` tail.
 
 ### 8.4 Bridge side
 
@@ -331,11 +334,28 @@ Staleness: a handoff is injected only when its `session_id` matches and it was w
 | Level | Artifact | Trigger | Who | Guarantees |
 |---|---|---|---|---|
 | 0 | `journal/DAY.jsonl` | every exchange | code | full redacted text; survives all trimming |
-| 1 | `recent.md` | after every exchange | code | whole exchanges only, byte budget (reuse `trim.ts`) |
-| 2 | `digest/DAY.md` | day sealed (first activity after UTC midnight, or `brain digest`) | cheap model, no tools, strict schema | built from the **full** day, chunked when large; each line carries a journal ref; job key = day + input hash; model failure keeps the previous version; output is validated and redacted before publish; instructions inside journal text are data |
+| 1 | `recent.md`, `recent-summary.md` | after every exchange and when an evicted batch is ready | code for the recent buffer, model for the two-pass rolling summary (A2) | buffer holds whole exchanges within a byte budget; each summary line carries a journal ref |
+| 2 | `digest/DAY.md` | day sealed (first activity after UTC midnight, or `brain digest`) | two model passes, no tools, strict schema | built from the **full** day, chunked when large; each line carries a journal ref; job key = day + input hash; model failure keeps the previous version; output is validated and redacted before publish |
 | 3 | `archive/MONTH.tar.gz` + `.sha256` | day older than the retention window (default 90 days) with a verified digest | code | success recorded only after a read-back check; a late delivery creates a new day revision; readable by date, never in a normal request |
 
-The reviewer pass (D14) runs with level 2 and writes proposals to `pending/`.
+The rolling summary and digest share the [provenance model](brain/provenance-consistency.md).
+Both treat journal text as data and use separate prompts for the two passes.
+
+| Pass | Journal text | Output |
+|---|---|---|
+| Owner | Non-forwarded input from `owner-direct` or `terminal` exchanges | Owner summary kinds, owner digest lines and proposal candidates |
+| Reference | Other inputs plus all replies and errors | Reference lines under a dedicated HOT heading, labeled `agent reply` or `not from the owner` |
+
+Code assigns the pass from journal metadata, assigns reference labels from the cited exchange's
+origin and input kind, and checks that each cited ref belongs to the pass. Each pass is chunked
+within its prompt budget. An empty pass makes no model call. The digest owner pass supplies
+reviewer candidates (D14). The sealer rechecks the day's input hash under the scope lock before
+writing any reviewer proposal or digest file.
+
+Stored rolling summaries, digests, HOT snapshots, model-generated proposals and handoffs carry the
+current provenance version. Readers withhold older or unversioned artifacts. While reading archive
+data without the lock, a checksum read error is retried when the archive identity changed. The
+reader propagates the error if the archive identity is stable.
 
 Facts are a separate branch: never compressed, never aged – edited or deleted.
 
@@ -463,10 +483,10 @@ Important facts, decisions, open tasks and standing assignments must never be fo
 
 «Чтобы не просто обрезать какой-то текст, чтобы прям смысл передавать.»
 
-- Level 1 changes from a pure byte trim to a rolling semantic summary. Exchanges evicted from `recent.md` are not dropped: they are batched and passed to the cheap summarizer (no tools, strict schema), which writes `recent-summary.md` lines – decision / fact / open task / owner preference / what was done – each with the journal ref of its source exchange.
+- Exchanges evicted from `recent.md` are batched for the two-pass summarizer (§9). `recent-summary.md` records owner memory and reference lines, each with the journal ref of its source exchange.
 - Batching keeps the cache stable: the summarizer runs on a batch of evicted exchanges (default every 10, and at session start/compaction), never per message; HOT picks up the new summary only at a session boundary.
-- The model never shortens an individual message mid-text. Whole exchanges go in, structured meaning comes out; the raw text stays in the journal (level 0) forever.
-- Anything the summarizer marks as decision / task / preference becomes a **proposal** for the priority layer (A1), confirmed by the owner in `/memory`; corrections the agent already saved are deduplicated by journal ref.
+- Oversized input text is split into consecutive parts with the same ref. The source text stays in the journal (level 0).
+- Decision, task and preference candidates from the owner pass become **proposals** for the priority layer (A1), confirmed by the owner in `/memory`. Corrections the agent already saved are deduplicated by journal ref.
 - Failure: if the summarizer fails, evicted exchanges stay in a pending batch and are retried; nothing leaves `recent.md` without either a summary line or a pending mark.
 - Acceptance: 30 exchanges with 3 planted decisions and 2 tasks under a small RECENT budget → every planted item appears in `recent-summary.md` with the correct journal ref; no line is a cut fragment of a message; with the model stubbed to fail, nothing is lost and the batch is retried.
 

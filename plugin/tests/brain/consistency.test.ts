@@ -2,7 +2,7 @@
 // boundary (docs/design/brain/provenance-consistency.md §2).
 
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { gzipSync } from 'node:zlib'
@@ -17,6 +17,7 @@ import { sealDays } from '../../../codex-brain/src/digest/seal.js'
 import { packTar } from '../../../codex-brain/src/digest/tar.js'
 import { FactStore } from '../../../codex-brain/src/facts/store.js'
 import { FileJournalReader, foldDay } from '../../../codex-brain/src/journal/fold.js'
+import { FileProposalStore } from '../../../codex-brain/src/permit/proposals.js'
 import { createSnapshotBuilder } from '../../../codex-brain/src/snapshot/builder.js'
 import { appendLine } from '../../../codex-brain/src/store/atomic.js'
 import { withLock } from '../../../codex-brain/src/store/lock.js'
@@ -68,6 +69,41 @@ test('a lookup that overlaps an archive replacement still finds the exchange', a
   expect(found?.input).toBe('Перенеси отчёт')
 })
 
+test('a checksum read error during archive replacement retries the lookup', async () => {
+  append(OLD, line(OLD, 1, { input: 'Перенеси отчёт' }))
+  await archiveMonth(paths, MONTH, [OLD], { lockTimeoutMs: 1000 })
+  const archive = paths.archive(MONTH)
+  const replacement = `${archive}.replacement`
+  writeFileSync(replacement, readFileSync(archive))
+  let checksumReads = 0
+  const reader = new FileJournalReader({
+    ...paths,
+    archiveChecksum: month => {
+      if (checksumReads++ > 0) return paths.archiveChecksum(month)
+      renameSync(replacement, archive)
+      // Inject EISDIR on the first checksum read, after the reader has opened the old archive.
+      return dirname(paths.archiveChecksum(month))
+    },
+  })
+  expect((await reader.get(formatJournalRef(OLD, 1)))?.input).toBe('Перенеси отчёт')
+  expect(checksumReads).toBe(2)
+})
+
+test('a checksum read error for a stable archive is propagated immediately', async () => {
+  append(OLD, line(OLD, 1, { input: 'Перенеси отчёт' }))
+  await archiveMonth(paths, MONTH, [OLD], { lockTimeoutMs: 1000 })
+  let checksumReads = 0
+  const reader = new FileJournalReader({
+    ...paths,
+    archiveChecksum: month => {
+      checksumReads++
+      return dirname(paths.archiveChecksum(month))
+    },
+  })
+  await expect(reader.get(formatJournalRef(OLD, 1))).rejects.toThrow(/EISDIR/)
+  expect(checksumReads).toBe(1)
+})
+
 test('a ref the journal does not return is never marked summarized: it stays queued, then is skipped with a reason', async () => {
   const journal = new FakeJournal(clock)
   const missing = formatJournalRef(TODAY, 99)
@@ -101,23 +137,32 @@ test('A → B → A: the final A is not deduplicated against an earlier revision
   expect(existsSync(paths.journal(OLD))).toBe(false)
 })
 
-test('a digest generated from a day that changed meanwhile is not published', async () => {
+test('a changed day publishes neither its stale digest nor its reviewer proposals', async () => {
   append(YESTERDAY, line(YESTERDAY, 1, { ts_in: `${YESTERDAY}T10:00:00Z`, input: 'Вопрос про склад' }))
   const ref = formatJournalRef(YESTERDAY, 1)
-  const answer = JSON.stringify({ lines: [{ text: 'Обсудили работу склада', ref }], proposals: [] })
+  const answer = JSON.stringify({
+    lines: [{ text: 'Обсудили работу склада', ref }],
+    proposals: [{ kind: 'task', text: 'Согласовать часы работы', ref }],
+  })
+  const proposals = new FileProposalStore(home, SCOPE)
+  const deps = { paths, receipts: new FakeReceipts(), proposals, clock }
   let appended = false
   const model: Summarizer = async () => {
     if (!appended) append(YESTERDAY, line(YESTERDAY, 1, { status: 'answered', reply: 'Склад открыт.' }))
     appended = true
     return answer
   }
-  const report = await sealDays({ paths, receipts: new FakeReceipts(), proposals: new FakeProposals(), summarizer: model, clock }, signal())
+  const report = await sealDays({ ...deps, summarizer: model }, signal())
   expect(report.sealed).toEqual([])
+  expect(report.errors[0]).toContain('the journal day changed')
   expect(readDigestMeta(paths, YESTERDAY)).toBeNull()
+  expect(existsSync(paths.digest(YESTERDAY))).toBe(false)
+  expect(await proposals.list()).toEqual([])
   // The next run digests the day as it is now.
-  const next = await sealDays({ paths, receipts: new FakeReceipts(), proposals: new FakeProposals(), summarizer: async () => answer, clock }, signal())
+  const next = await sealDays({ ...deps, summarizer: async () => answer }, signal())
   expect(next.sealed).toEqual([YESTERDAY])
   expect(readDigestMeta(paths, YESTERDAY)?.input_hash).toBe(readDay(paths, YESTERDAY).inputHash)
+  expect(await proposals.list()).toMatchObject([{ from: 'reviewer', source: ref, fact: { kind: 'task', body: 'Согласовать часы работы' } }])
 })
 
 // ---------------------------------------------------------------- facts and receipts

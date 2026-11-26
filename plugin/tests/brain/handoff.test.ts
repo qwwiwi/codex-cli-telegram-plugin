@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 import {
   type BrainConfig, DEFAULT_SUMMARIZER, estimateTokens, type FactInput, HANDOFF_HISTORY_KEEP, HANDOFF_MAX_TOKENS,
-  type HandoffBuilder, HandoffSchema, type SessionRole, type SnapshotBuilder,
+  type HandoffBuilder, HandoffSchema, PROVENANCE_VERSION, type SessionRole, type SnapshotBuilder,
 } from '../../../codex-brain/src/contract.js'
 import { createHandoffBuilder, HANDOFF_TITLE } from '../../../codex-brain/src/handoff/index.js'
 import { createSnapshotBuilder } from '../../../codex-brain/src/snapshot/index.js'
@@ -192,6 +192,23 @@ test('a large state is cut to 1000 tokens and open tasks are kept', async () => 
 
 // ---------------------------------------------------------------- storage and delivery
 
+test.each([
+  ['unversioned', {}],
+  ['older provenance', { provenance: PROVENANCE_VERSION - 1 }],
+] as const)('an undelivered handoff with %s is withheld by current and take', async (_version, metadata) => {
+  const r = await rig()
+  const { handoffMeta } = ensureScope(dir, SCOPE)
+  const legacy = HandoffSchema.parse({
+    session_id: SID, trigger: 'auto', written: r.clock.now().toISOString(),
+    in_flight: null, plan: [], open_questions: [], decisions: [], tasks: [],
+    next_step: 'Continue from a note without a trusted origin', tail: [],
+  })
+  const bytes = `${JSON.stringify({ ...legacy, ...metadata })}\n`
+  writeFileSync(handoffMeta, bytes)
+  expect({ current: await r.handoff.current(), taken: await r.handoff.take(SID) }).toEqual({ current: null, taken: '' })
+  expect(readFileSync(handoffMeta, 'utf8')).toBe(bytes)
+})
+
 test('write stores current.json, current.md and a bounded history, all 0600; take delivers once', async () => {
   const r = await rig()
   await midTurn(r)
@@ -200,7 +217,9 @@ test('write stores current.json, current.md and a bounded history, all 0600; tak
     await r.handoff.write({ sessionId: SID, turnId: 'turn-4', trigger: 'auto' })
   }
   const paths = scopePaths(dir, SCOPE)
-  const stored = HandoffSchema.parse(JSON.parse(readFileSync(paths.handoffMeta, 'utf8')))
+  const { provenance, ...content } = JSON.parse(readFileSync(paths.handoffMeta, 'utf8'))
+  expect(provenance).toBe(PROVENANCE_VERSION)
+  const stored = HandoffSchema.parse(content)
   expect(stored.written).toBe('2026-11-26T11:06:00.000Z')
   expect(readFileSync(paths.handoffCurrent, 'utf8')).toBe(r.handoff.render(stored))
   const history = readdirSync(paths.handoffHistoryDir)
@@ -214,6 +233,7 @@ test('write stores current.json, current.md and a bounded history, all 0600; tak
   expect(first).toBe(r.handoff.render(stored))
   expect(await r.handoff.take(SID)).toBe('')
   expect((await r.handoff.current())?.delivered).toBe(r.clock.now().toISOString())
+  expect(JSON.parse(readFileSync(paths.handoffMeta, 'utf8')).provenance).toBe(PROVENANCE_VERSION)
 
   await r.handoff.write({ sessionId: SID, turnId: 'turn-4', trigger: 'manual' })
   expect(await r.handoff.take(SID)).not.toBe('')

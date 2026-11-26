@@ -91,12 +91,19 @@ function archiveIdentity(paths: ScopePaths, day: Day): string {
  * `readDayLines` for a reader that does not hold the scope lock. Archiving swaps the month archive
  * and unlinks the plain file under the lock; a read that straddles the swap could see neither copy
  * of a day. The read is repeated until the archive was the same file before and after it, so the
- * result is one consistent view. Throws when it never settles: a partial day is never returned.
+ * result is one consistent view. Read errors propagate if the archive is unchanged. Throws when
+ * the archive never settles: a partial day is never returned.
  */
 export function readDayLinesStable(paths: ScopePaths, day: Day, hooks: JournalReadHooks = {}): JournalLine[] {
   for (let attempt = 0; attempt < STABLE_READ_ATTEMPTS; attempt++) {
     const before = archiveIdentity(paths, day)
-    const lines = readDayLines(paths, day, hooks)
+    let lines: JournalLine[]
+    try {
+      lines = readDayLines(paths, day, hooks)
+    } catch (error) {
+      if (archiveIdentity(paths, day) === before) throw error
+      continue
+    }
     if (archiveIdentity(paths, day) === before) return lines
   }
   throw new Error(`journal day ${day} kept changing during the read; try again`)
