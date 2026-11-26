@@ -410,7 +410,15 @@ export function activateFullAccess(envFile: string, guards: { active: boolean })
   return true
 }
 
-export function managedCheck(etc = ETC_CODEX): Check {
+export function managedCheck(etc = ETC_CODEX, codexHome?: string): Check {
+  const managedDir = join(etc, 'hooks')
+  const expected = Buffer.from(launcherScript(managedDir))
+  const launchers = [join(managedDir, LAUNCHER)]
+  if (codexHome) launchers.push(join(codexHome, 'managed-hooks', LAUNCHER))
+  const stale = launchers.filter(file => existsSync(file) && !managedFileMatches(file, expected))
+  if (stale.length) {
+    return { status: 'error', message: `${HOOKS_CHECK_PREFIX}: launcher отличается от текущей версии (${stale.join(', ')}). Запустите ./install.sh --hooks, затем выполните строку sudo install, если установщик её напечатает.` }
+  }
   const guards = guardsActive(etc)
   return guards.active
     ? { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: защита установлена как управляемые хуки в ${etc} (onFailure = block).` }
@@ -454,8 +462,11 @@ export async function installHookPack(paths: PackPaths, listHooks: () => Promise
     ]
     const commands = current.flatMap(({ name, mode, content }) => {
       const target = join(managedDir, name)
-      if (managedFileMatches(target, content)) return []
       const source = join(staging, name)
+      if (managedFileMatches(target, content)) {
+        if (name === LAUNCHER && existsSync(source) && !managedFileMatches(source, content)) writeAtomic(source, content)
+        return []
+      }
       writeAtomic(source, content)
       return [installManagedFile(mode, source, target)]
     })

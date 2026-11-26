@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadConfig } from '../../../codex-hooks/src/config.js'
-import { activateFullAccess, guardsActive, installHookPack, installHooks, managedToml, PACK_EVENTS, selfTest, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
+import { activateFullAccess, guardsActive, installHookPack, installHooks, launcherScript, managedCheck, managedToml, PACK_EVENTS, selfTest, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
 
 let root = ''
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-managed-')) })
@@ -184,6 +184,40 @@ test('[R17] a rerun stages an active older managed bundle and accepts the instal
   expect(messages.some(message => message.startsWith('sudo install '))).toBe(false)
 })
 
+test('[R17] doctor flags legacy installed and staged launchers with the reinstall instruction', () => {
+  const { codexHome } = paths()
+  const etc = join(root, 'etc-codex')
+  const managedDir = join(etc, 'hooks')
+  const staging = join(codexHome, 'managed-hooks')
+  const installed = join(managedDir, 'run')
+  const staged = join(staging, 'run')
+  const legacy = '#!/bin/sh\n# krotov-plugin codex-hooks: root-owned launcher of the managed hooks.\n' +
+    `cd '${managedDir}' || exit 2\n` +
+    `exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME='${root}' CODEX_HOME='${codexHome}' TMPDIR=/tmp LANG=C.UTF-8 ` +
+    './bun --no-env-file --config=./bunfig.toml ./codex-hooks.js "$1"\n'
+  mkdirSync(managedDir, { recursive: true })
+  mkdirSync(staging, { recursive: true })
+  writeFileSync(installed, legacy)
+  writeFileSync(staged, launcherScript(managedDir))
+
+  const installedCheck = managedCheck(etc, codexHome)
+  expect(installedCheck.status).toBe('error')
+  expect(installedCheck.message).toContain(installed)
+  expect(installedCheck.message).toContain('./install.sh --hooks')
+  expect(installedCheck.message).toContain('sudo install')
+  expect(readFileSync(installed, 'utf8')).toBe(legacy)
+
+  writeFileSync(installed, launcherScript(managedDir))
+  writeFileSync(staged, legacy)
+  const stagedCheck = managedCheck(etc, codexHome)
+  expect(stagedCheck.status).toBe('error')
+  expect(stagedCheck.message).toContain(staged)
+  expect(readFileSync(staged, 'utf8')).toBe(legacy)
+
+  writeFileSync(staged, launcherScript(managedDir))
+  expect(managedCheck(etc, codexHome).status).not.toBe('error')
+})
+
 test('[R17] a rerun stages a legacy launcher even when the installed bundle matches', async () => {
   const pack = paths()
   const etc = join(root, 'etc-codex')
@@ -207,7 +241,11 @@ test('[R17] a rerun stages a legacy launcher even when the installed bundle matc
   expect(messages.find(message => message.startsWith('sudo install ')))
     .toBe(`sudo install -D -o root -g root -m 0755 '${staged}' '${installed}'`)
   copyFileSync(staged, installed)
+  writeFileSync(staged, '#!/bin/sh\n')
+  messages.length = 0
   expect((await rerun()).active).toBe(true)
+  expect(readFileSync(staged, 'utf8')).toBe(readFileSync(installed, 'utf8'))
+  expect(messages.some(message => message.startsWith('sudo install '))).toBe(false)
 })
 
 describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => {

@@ -237,10 +237,11 @@ export async function runDoctor(
   }
   if (env.KROT_CODEX_HOOKS === '1') {
     const list = probes.listHooks ?? listHooksViaAppServer
-    checks.push(...await checkHooksPack(defaultPaths(env),
+    const paths = defaultPaths(env)
+    checks.push(...await checkHooksPack(paths,
       () => workspace ? list(env, workspace) : Promise.reject(new Error('no workspace'))))
     // main is protected by GitHub, not by the hooks: warn when the workspace repo has no ruleset.
-    checks.push((probes.managedCheck ?? managedCheck)())
+    checks.push(probes.managedCheck?.() ?? managedCheck(undefined, paths.codexHome))
     const ruleset = workspace ? rulesetCheck(spawnRun, workspace) : undefined
     if (ruleset) checks.push(ruleset)
   }

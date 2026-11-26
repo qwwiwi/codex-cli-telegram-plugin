@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -49,7 +49,7 @@ function fixture() {
   writeFileSync(join(seed, 'plugin', 'bun.lock'), lock('3.25.76'))
   git(seed, 'add', '.')
   git(seed, 'commit', '--quiet', '-m', 'initial')
-  git(seed, 'push', '--quiet', 'origin', 'main')
+  git(remote, 'fetch', '--quiet', seed, 'main:main')
   const repo = join(root, 'bridge')
   git(root, 'clone', '--quiet', remote, repo)
   git(repo, 'remote', 'rename', 'origin', 'public')
@@ -60,6 +60,33 @@ function fixture() {
 
 const healthy = async () => [{ status: 'ok' as const, message: 'Токен действителен и принадлежит указанному боту.' }]
 const codexVersion = async () => '0.130.0'
+
+function gitSnapshot(dir: string, prefix = ''): string[] {
+  return readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).flatMap(entry => {
+    const path = join(dir, entry.name)
+    const relative = prefix + entry.name
+    const mtime = statSync(path, { bigint: true }).mtimeNs
+    return [`${relative} ${mtime}`, ...(entry.isDirectory() ? gitSnapshot(path, `${relative}/`) : [])]
+  })
+}
+
+test('[R21] doctor compares a new upstream commit without modifying any .git files', async () => {
+  const { repo, remote, seed } = fixture()
+  writeFileSync(join(seed, 'upstream.txt'), 'new upstream commit\n')
+  git(seed, 'add', '.')
+  git(seed, 'commit', '--quiet', '-m', 'new upstream commit')
+  git(remote, 'fetch', '--quiet', seed, 'main:main')
+  // Force status to refresh the cached stat data for this otherwise unchanged file.
+  utimesSync(join(repo, 'README.md'), 1, 1)
+  const dotGit = join(repo, '.git')
+  const before = gitSnapshot(dotGit)
+
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion })
+
+  expect(gitSnapshot(dotGit)).toEqual(before)
+  expect(report.upstream).toBe('public/main')
+  expect(formatDoctorReport(report)).toContain('отличается от GitHub')
+})
 
 test('[R21] doctor reports a clean installation that matches GitHub as all right', async () => {
   const { repo } = fixture()
@@ -95,13 +122,15 @@ test('[R21] /doctor shows the Codex hooks pack as installed and trusted, and an 
 })
 
 test('[R21] doctor counts the commits the installed bridge is behind GitHub', async () => {
-  const { repo, seed } = fixture()
+  const { repo, remote, seed } = fixture()
   for (const n of [1, 2, 3]) {
     writeFileSync(join(seed, `change-${n}.txt`), String(n))
     git(seed, 'add', '.')
     git(seed, 'commit', '--quiet', '-m', `change ${n}`)
   }
-  git(seed, 'push', '--quiet', 'origin', 'main')
+  git(remote, 'fetch', '--quiet', seed, 'main:main')
+  // A read-only comparison can count commits only when the objects are already local.
+  git(repo, 'fetch', '--quiet', 'public', 'main')
   const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion })
   const text = formatDoctorReport(report)
   expect(report.problems).toHaveLength(1)
@@ -128,17 +157,18 @@ test('[R21] doctor lists local edits by file name only and hides secret paths', 
   expect(text).not.toContain('fake-secret-value')
 })
 
-test('[R21] a failed fetch from the configured remote is reported, not thrown, without the remote URL', async () => {
-  const { repo } = fixture()
-  git(repo, 'remote', 'add', 'mirror', 'https://user:hidden-credential@127.0.0.1:1/bridge.git')
+test('[R21] doctor skips an unreachable remote with an info line that hides its URL', async () => {
+  const { repo, root } = fixture()
+  const missing = join(root, 'missing-remote.git')
+  git(repo, 'remote', 'add', 'mirror', missing)
   const report = await collectDoctorReport({
     repo, env: { KROT_UPDATE_REMOTE: 'mirror', KROT_UPDATE_BRANCH: 'main' }, doctor: healthy, codexVersion,
   })
+  expect(report.problems).toEqual([])
   const text = formatDoctorReport(report)
   expect(text).toContain('Не удалось получить')
   expect(text).toContain('mirror')
-  expect(text).not.toContain('hidden-credential')
-  expect(text).not.toContain('127.0.0.1')
+  expect(text).not.toContain(missing)
 })
 
 test('[R21] doctor lists failed self-checks, dependency drift and an old Codex CLI with their fixes', async () => {
@@ -266,10 +296,10 @@ test('[R21] a configured secret with a double quote in a local file name stays m
   }
 })
 
-test('[R21] doctor still lists local edits when the fetch from GitHub fails', async () => {
-  const { repo } = fixture()
+test('[R21] doctor still lists local edits when the remote comparison fails', async () => {
+  const { repo, root } = fixture()
   writeFileSync(join(repo, 'notes.txt'), 'draft\n')
-  git(repo, 'remote', 'add', 'mirror', 'https://127.0.0.1:1/bridge.git')
+  git(repo, 'remote', 'add', 'mirror', join(root, 'missing-remote.git'))
   const report = await collectDoctorReport({
     repo, env: { KROT_UPDATE_REMOTE: 'mirror', KROT_UPDATE_BRANCH: 'main' }, doctor: healthy, codexVersion,
   })

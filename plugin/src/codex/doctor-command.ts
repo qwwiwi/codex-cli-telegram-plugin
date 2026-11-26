@@ -12,13 +12,13 @@ import type { CodexUpdateRecord } from './codex-update.js'
 import { OWNER_INSTRUCTIONS_CHECK_PREFIX } from './owner-instructions-lock.js'
 
 // The /doctor Telegram command: the doctor script's self-check plus a comparison of the installed
-// bridge with its GitHub repository and the recent entries of the bridge's error journal. Read-only:
-// it never edits files, it only fetches the remote.
+// bridge with its GitHub repository and the recent entries of the bridge's error journal.
 
 export interface DoctorCheck { status: 'ok' | 'info' | 'warning' | 'error'; message: string }
 export interface DoctorProblem { text: string; fix?: string }
 export interface DoctorReport {
   problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string
+  upstreamInfo?: string
   /** The passed checks of the Codex hooks pack (installed, trusted), shown as a fact line. */
   hooks?: string
   /** Owner instruction lock facts, including when the check does not apply. */
@@ -276,9 +276,9 @@ export function pendingUpdateProblem(pending: PendingUpdate): DoctorProblem {
 
 async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report: DoctorReport,
   secrets: readonly string[]): Promise<void> {
-  const gitEnv = safeEnv({ GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' })
-  const git = (args: string[], timeout = 15_000) => run(['git', ...args], repo, timeout, gitEnv)
-  const head = await git(['rev-parse', '--short', 'HEAD'])
+  const gitEnv = safeEnv({ GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' })
+  const git = (args: string[], timeout = 15_000) => run(['git', '-c', 'core.fsmonitor=false', ...args], repo, timeout, gitEnv)
+  const head = await git(['rev-parse', 'HEAD'])
   if (head.code !== 0) {
     report.problems.push({
       text: 'Папка моста не является git-копией, сравнить её с GitHub нельзя.',
@@ -286,8 +286,10 @@ async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report
     })
     return
   }
-  report.commit = head.stdout.trim()
-  await compareRemote(git, env, report)
+  const headId = head.stdout.trim()
+  const short = await git(['rev-parse', '--short', headId])
+  report.commit = short.code === 0 ? short.stdout.trim() : headId
+  await compareRemote(git, env, report, headId)
   // Local edits are checked even when the remote cannot be reached or is misconfigured.
   const status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal'])
   const edits = status.code === 0 ? localEdits(status.stdout, secrets) : undefined
@@ -296,7 +298,7 @@ async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report
 
 type Git = (args: string[], timeout?: number) => Promise<{ code: number; stdout: string }>
 
-async function compareRemote(git: Git, env: DoctorOptions['env'], report: DoctorReport): Promise<void> {
+async function compareRemote(git: Git, env: DoctorOptions['env'], report: DoctorReport, headId: string): Promise<void> {
   const remotes = (await git(['remote'])).stdout.split('\n').map(line => line.trim())
   const remote = env.KROT_UPDATE_REMOTE?.trim() || (remotes.includes('public') ? 'public' : 'origin')
   const branch = env.KROT_UPDATE_BRANCH?.trim() || 'main'
@@ -308,23 +310,30 @@ async function compareRemote(git: Git, env: DoctorOptions['env'], report: Doctor
     return
   }
   const source = `${remote}/${branch}`
-  const fetched = await git(['fetch', '--quiet', '--no-tags', '--', remote, branch], 30_000)
-  const counts = fetched.code === 0 ? await git(['rev-list', '--left-right', '--count', 'HEAD...FETCH_HEAD']) : undefined
-  const match = counts?.code === 0 ? /^(\d+)\s+(\d+)$/.exec(counts.stdout.trim()) : null
-  if (!match) {
+  const ref = `refs/heads/${branch}`
+  const remoteHead = await git(['ls-remote', '--exit-code', '--refs', '--', remote, ref], 30_000)
+  const [remoteId, remoteRef] = remoteHead.stdout.trim().split('\t')
+  if (remoteHead.code !== 0 || remoteRef !== ref || !remoteId || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(remoteId)) {
     // The remote URL may carry credentials: name the remote, never its URL or git's message.
-    report.problems.push({
-      text: `Не удалось получить версию моста с GitHub (${source}).`,
-      fix: 'Проверьте интернет и доступ к репозиторию, затем повторите /doctor. Источник задают KROT_UPDATE_REMOTE и KROT_UPDATE_BRANCH.',
-    })
+    report.upstreamInfo = `Не удалось получить версию моста с GitHub (${source}). Сравнение пропущено.`
     return
   }
   report.upstream = source
+  if (headId === remoteId) return
+  // A history walk in a partial clone can lazily fetch missing objects, including on older Git.
+  const partial = await git(['config', '--get-regexp', '^(extensions\.partialclone|remote\..*\.promisor)$'])
+  const counts = partial.code === 1 ? await git(['rev-list', '--left-right', '--count', `${headId}...${remoteId}`]) : undefined
+  const match = counts?.code === 0 ? /^(\d+)\s+(\d+)$/.exec(counts.stdout.trim()) : null
+  const update = 'В папке моста выполните ./update.sh --dry-run, затем ./update.sh. Перезапустите мост, когда бот свободен.'
+  if (!match) {
+    report.problems.push({ text: `Версия моста отличается от GitHub (${source}).`, fix: update })
+    return
+  }
   const [ahead, behind] = [Number(match[1]), Number(match[2])]
   if (behind > 0) {
     report.problems.push({
       text: `Мост отстаёт от GitHub на ${commits(behind)} (${source}).`,
-      fix: 'В папке моста выполните ./update.sh --dry-run, затем ./update.sh. Перезапустите мост, когда бот свободен.',
+      fix: update,
     })
   }
   if (ahead > 0) {
@@ -418,6 +427,7 @@ function fitProblems(items: readonly string[], budget: number): string[] {
 export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSITIVE_INFINITY): string {
   const facts = [
     report.commit ? `Версия моста: ${report.commit}` + (report.upstream ? ` (сравнение с ${report.upstream}).` : '.') : '',
+    report.upstreamInfo ?? '',
     report.codexVersion ? `Codex CLI: ${report.codexVersion}.` : '',
     report.hooks ?? '',
     ...(report.ownerInstructions ?? []),
@@ -438,6 +448,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
 function redactReport(report: DoctorReport, secrets: readonly string[]): DoctorReport {
   return {
     ...report,
+    ...(report.upstreamInfo ? { upstreamInfo: redactSecrets(report.upstreamInfo, secrets) } : {}),
     ...(report.ownerInstructions ? { ownerInstructions: report.ownerInstructions.map(line => redactSecrets(line, secrets)) } : {}),
     problems: report.problems.map(problem => ({
       text: redactSecrets(problem.text, secrets),

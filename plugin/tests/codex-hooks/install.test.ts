@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
+import { invokingHome } from '../../../codex-hooks/src/home.js'
 import { checkHooksPack, defaultPaths, installHooks, PACK_EVENTS, uninstallHooks } from '../../../codex-hooks/src/install.js'
 
 let root = ''
@@ -49,6 +50,22 @@ test('[R17] empty home variables fall back to the invoking uid’s passwd home',
   const defaults = defaultPaths({ HOME: '', CODEX_HOME: '' })
   expect(defaults.codexHome).toBe(join(home, '.codex'))
   expect(defaults.configFile).toBe(join(home, '.config', 'krotov-plugin', 'codex-hooks.json'))
+})
+
+test('[R17] invokingHome uses getent for the real uid when the effective uid differs', () => {
+  const uid = spyOn(process, 'getuid').mockReturnValue(123456789)
+  const euid = spyOn(process, 'geteuid').mockReturnValue(0)
+  const spawnGetent = mock((_argv: string[]) => ({
+    exitCode: 0,
+    stdout: Buffer.from(`invoker:x:123456789:123456789::${root}:/bin/sh\n`),
+  }))
+  try {
+    expect(invokingHome({ HOME: '' }, spawnGetent)).toBe(root)
+    expect(spawnGetent).toHaveBeenCalledWith(['/usr/bin/getent', 'passwd', '123456789'])
+  } finally {
+    uid.mockRestore()
+    euid.mockRestore()
+  }
 })
 
 test('[R17] doctor reports a missing pack as an error', async () => {
