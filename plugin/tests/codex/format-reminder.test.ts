@@ -172,7 +172,21 @@ test('[R82] a list in a single-newline answer stays contiguous with a blank line
   expect(split).toContain('\n' + code)
   expect(split).not.toContain('\n\n' + code)
   expect(split.replace(/\n\n/gu, '\n')).toBe(text)
-  // An answer that already has a blank line is left alone.
+  // An answer that already has a blank line in the middle is left alone.
   const spaced = pileLines.slice(0, 5).join('\n') + '\n\n' + pileLines.slice(5).join('\n')
   expect(splitLongBlock(spaced)).toBe(spaced)
+})
+
+test('[R91] a hard-wrapped sentence stays in one paragraph, a bold title mid-answer stands apart, a trailing newline does not block grouping', () => {
+  const wrappedStart = 'Мост проверил журнал за сутки и нашёл несколько предупреждений о доставке, которые'
+  const wrappedEnd = 'повторялись каждые десять минут, пока Telegram не ответил на запрос.'
+  const text = ['**Итог по серверу**', wrappedStart, wrappedEnd, ...pileLines.slice(1, 4), '**Что дальше**',
+    ...pileLines.slice(4, 8)].join('\n') + '\n'
+  expect(text.length).toBeGreaterThan(600)
+  const split = splitLongBlock(text)
+  expect(split).toContain(wrappedStart + '\n' + wrappedEnd)
+  expect(split).toContain('\n\n**Что дальше**\n\n')
+  expect(split.startsWith('**Итог по серверу**\n\n')).toBe(true)
+  expect(split.endsWith('\n')).toBe(true)
+  expect(split.replace(/\n\n/gu, '\n')).toBe(text)
 })

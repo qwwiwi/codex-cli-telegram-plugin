@@ -2045,7 +2045,10 @@ async function main(): Promise<void> {
             return
           }
           if (result.status !== 'completed' || !result.text.trim()) {
-            log.warn('Codex turn ended without an answer', { area: 'codex-turn', status: result.status, messageId: first.message_id })
+            // An owner /stop is not an error: only a failed or empty turn goes to the error journal.
+            const ended = { area: 'codex-turn', status: result.status, messageId: first.message_id }
+            if (result.status === 'interrupted') log.info('Codex turn ended without an answer', ended)
+            else log.warn('Codex turn ended without an answer', ended)
             progressResult = result.status === 'interrupted' ? 'Задача остановлена' : 'Ответ не получен'
             await send(result.status === 'interrupted' ? 'Задача остановлена.' : 'Codex не вернул готовый ответ.')
             inbox.finish(first.message_id)

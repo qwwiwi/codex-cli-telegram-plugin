@@ -183,7 +183,8 @@ test('[R90] the generated agent profile says where the bridge error journal live
   const section = profile.slice(profile.indexOf('## Журнал ошибок моста'))
   expect(section.startsWith('## Журнал ошибок моста')).toBe(true)
   expect(section).toContain(join(home, '.local/state/krotov-plugin') + '/errors-ГГГГ-ММ-ДД.jsonl')
-  expect(section).toContain('errors-$(date -u +%F).jsonl')
+  // The path is quoted in the commands, so a state directory with a space still works.
+  expect(section).toContain(`'${join(home, '.local/state/krotov-plugin')}'/errors-$(date -u +%F).jsonl`)
   expect(section).toContain(`grep -h '"level":"error"'`)
 })
 

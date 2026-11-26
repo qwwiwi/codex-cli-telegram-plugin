@@ -2,8 +2,9 @@
 //
 // When an answer arrives as one block longer than SPLIT_ABOVE characters with no blank line, runs of
 // prose lines are grouped into paragraphs of 1-3 sentences (at most PARAGRAPH_MAX characters) and a
-// prose line longer than PARAGRAPH_MAX is split at sentence ends. A bold-only first line becomes a
-// heading and a list stays one contiguous block; both get a blank line around them. Only whitespace
+// prose line longer than PARAGRAPH_MAX is split at sentence ends. A bold-only line becomes a heading
+// and a list stays one contiguous block; both get a blank line around them. A paragraph ends only
+// after a finished sentence unless it would grow past PARAGRAPH_MAX. Only whitespace
 // between two sentences or lines changes (to a blank line); no word is added, removed or moved. Code
 // fences, <pre> blocks, list items, headings, quotes and tables stay as written, and no split lands
 // inside inline code, a link, a URL, an HTML element or tag or a bold/italic/strike/spoiler span.
@@ -88,16 +89,18 @@ function splitLine(line: string): string {
 type LineKind = 'prose' | 'list' | 'heading' | 'other'
 
 const LIST_ITEM_RE = /^\s*(?:[-*+]\s|\d+[.)]\s)/u
-// A first line that is only a bold span: the answer's title.
+// A line that is only a bold span: the answer's title or a section title.
 const BOLD_LINE_RE = /^\s*(?:\*\*[^*\n]+\*\*|<b>[^<\n]+<\/b>|<strong>[^<\n]+<\/strong>)\s*$/u
+// A line whose last sentence is finished: a paragraph may end after it.
+const SENTENCE_DONE_RE = /[.!?…][»"”')\]*_`~|]*\s*$/u
 
-function lineKind(line: string, index: number, inFence: boolean, previous: LineKind | undefined): LineKind {
+function lineKind(line: string, inFence: boolean, previous: LineKind | undefined): LineKind {
   if (inFence) return 'other'
   if (LIST_ITEM_RE.test(line)) return 'list'
   if (BLOCK_START_RE.test(line)) return 'other'
   // An indented line under a list item continues that item.
   if (previous === 'list' && /^\s+\S/u.test(line)) return 'list'
-  if (index === 0 && BOLD_LINE_RE.test(line)) return 'heading'
+  if (BOLD_LINE_RE.test(line)) return 'heading'
   return 'prose'
 }
 
@@ -120,7 +123,9 @@ function groupProse(lines: readonly string[]): string {
       continue
     }
     const added = sentences(line).length
-    if (current.length && (count + added > SENTENCES_MAX || length + 1 + line.length > PARAGRAPH_MAX)) flush()
+    // A hard-wrapped sentence stays whole: the sentence limit cuts only after a finished sentence.
+    const sentenceDone = SENTENCE_DONE_RE.test(current.at(-1) ?? '')
+    if (current.length && ((sentenceDone && count + added > SENTENCES_MAX) || length + 1 + line.length > PARAGRAPH_MAX)) flush()
     length += (current.length ? 1 : 0) + line.length
     current.push(line)
     count += added
@@ -137,14 +142,16 @@ function groupProse(lines: readonly string[]): string {
  */
 export function splitLongBlock(text: string): string {
   if (text.length <= SPLIT_ABOVE) return text
-  const lines = text.split('\n')
+  // Trailing line breaks are kept as they are and do not count as a blank line.
+  const content = text.replace(/\s+$/u, '')
+  const lines = content.split('\n')
   const pre = preProtectedLines(lines)
   const fence = fenceProtectedLines(lines).map((inFence, index) => inFence || pre[index] === true)
   if (lines.some((line, index) => !fence[index] && line.trim() === '')) return text
   const runs: Array<{ kind: LineKind; lines: string[] }> = []
   for (const [index, line] of lines.entries()) {
     const previous = runs.at(-1)
-    const kind = lineKind(line, index, fence[index] === true, previous?.kind)
+    const kind = lineKind(line, fence[index] === true, previous?.kind)
     if (previous && previous.kind === kind && kind !== 'heading') previous.lines.push(line)
     else runs.push({ kind, lines: [line] })
   }
@@ -152,7 +159,8 @@ export function splitLongBlock(text: string): string {
     const body = run.kind === 'prose' ? groupProse(run.lines) : run.lines.join('\n')
     if (index === 0) return body
     const before = runs[index - 1]!.kind
-    // A list and the bold heading stand apart; prose next to code, quotes or tables keeps its line break.
-    return (before === 'list' || before === 'heading' || run.kind === 'list' ? '\n\n' : '\n') + body
-  }).join('')
+    // A list and a bold title stand apart; prose next to code, quotes or tables keeps its line break.
+    const apart = before === 'list' || before === 'heading' || run.kind === 'list' || run.kind === 'heading'
+    return (apart ? '\n\n' : '\n') + body
+  }).join('') + text.slice(content.length)
 }
