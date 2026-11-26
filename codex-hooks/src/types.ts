@@ -10,11 +10,18 @@ export interface RunResult { code: number | null; stdout: string }
 // Runs a program without a shell. Never throws for a non-zero exit; may throw when it cannot start.
 export type Runner = (argv: readonly string[], options: { cwd?: string; timeoutMs: number }) => RunResult
 
-// A gbrain MCP tool call; resolves to the text content of the result.
-export interface Gbrain {
+// One MCP server: a tool call resolves to the text content of the result.
+export interface McpClient {
   call: (tool: string, args: Json) => Promise<string>
   // Resolves when the server answers the MCP handshake.
   ping: () => Promise<void>
+}
+
+// gbrain is several MCP servers (swarm, tasks, recall, ...): every call names its server.
+// A server without a URL rejects, like an unreachable one.
+export interface Gbrain {
+  call: (server: string, tool: string, args: Json) => Promise<string>
+  ping: (server: string) => Promise<void>
 }
 
 export interface HookContext {

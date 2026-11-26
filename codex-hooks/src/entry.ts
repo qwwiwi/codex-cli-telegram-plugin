@@ -2,10 +2,10 @@
 // gbrain client, parse stdin, dispatch, render. Separate so tests can drive it with a fake runner.
 import { appendFileSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs'
 import { join } from 'node:path'
-import { loadConfig } from './config.js'
+import { loadConfig, type HooksConfig } from './config.js'
 import { dispatch } from './dispatch.js'
 import { createGbrain, mcpUrlFromToml, tokenFromEnvFile } from './mcp.js'
-import { record, type Gbrain, type HookContext, type HookEvent, type Runner } from './types.js'
+import { record, type Gbrain, type HookContext, type HookEvent, type McpClient, type Runner } from './types.js'
 
 export const EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
 
@@ -13,12 +13,28 @@ function readText(path: string): string | undefined {
   try { return readFileSync(path, 'utf8') } catch { return }
 }
 
+// One MCP client per gbrain server, made on first use. The URL comes from the switchboard
+// (gbrain.urls), else from the [mcp_servers.<server>] entry of config.toml; every server gets the
+// same key.
 function gbrainFrom(env: Record<string, string | undefined>, home: string, codexHome: string,
-  server: string, timeoutMs: number): Gbrain | undefined {
-  const url = env.GBRAIN_MCP_URL ?? mcpUrlFromToml(readText(join(codexHome, 'config.toml')) ?? '', server)
-  if (!url) return
+  gbrain: HooksConfig['gbrain']): Gbrain {
   const token = env.GBRAIN_BEARER ?? env.GBRAIN_API_KEY ?? tokenFromEnvFile(readText(join(home, '.secrets', 'gbrain.env')) ?? '')
-  return createGbrain(url, token, timeoutMs)
+  let toml: string | undefined
+  const clients = new Map<string, McpClient>()
+  const client = (server: string): McpClient => {
+    const known = clients.get(server)
+    if (known) return known
+    toml ??= readText(join(codexHome, 'config.toml')) ?? ''
+    const url = Object.hasOwn(gbrain.urls, server) ? gbrain.urls[server] : mcpUrlFromToml(toml, server)
+    if (!url) throw new Error(`gbrain server ${server} has no URL`)
+    const made = createGbrain(url, token, gbrain.timeoutMs)
+    clients.set(server, made)
+    return made
+  }
+  return {
+    call: async (server, tool, args) => client(server).call(tool, args),
+    ping: async server => client(server).ping(),
+  }
 }
 
 export async function runHook(eventName: string | undefined, stdin: string,
@@ -53,7 +69,7 @@ export async function runHook(eventName: string | undefined, stdin: string,
   const ctx: HookContext = {
     event, input, config, home, codexHome, stateDir, run, log,
     now: () => Date.now(),
-    gbrain: gbrainFrom(env, home, codexHome, config.gbrain.server, config.gbrain.timeoutMs),
+    gbrain: gbrainFrom(env, home, codexHome, config.gbrain),
   }
   return JSON.stringify(await dispatch(ctx))
 }

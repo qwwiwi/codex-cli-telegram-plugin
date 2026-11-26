@@ -14,16 +14,19 @@ let root = ''
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-')) })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
-interface Fake { ctx: HookContext; logs: string[]; calls: Array<[string, Json]>; argvs: string[] }
+interface Fake { ctx: HookContext; logs: string[]; calls: Array<[string, string, Json]>; pings: string[]; argvs: string[] }
 
 function fake(event: string, input: Json, options: {
   run?: Record<string, { code: number; stdout: string }>
-  gbrain?: (tool: string, args: Json) => Promise<string>
+  gbrain?: (tool: string, args: Json, server: string) => Promise<string>
+  // Servers that do not answer the MCP handshake (the others do when `gbrain` is set).
+  offline?: string[]
   config?: Partial<HooksConfig>
   now?: number
 } = {}): Fake {
   const logs: string[] = []
-  const calls: Array<[string, Json]> = []
+  const calls: Array<[string, string, Json]> = []
+  const pings: string[] = []
   const argvs: string[] = []
   const run: Runner = (argv) => {
     const key = argv.join(' ')
@@ -32,12 +35,15 @@ function fake(event: string, input: Json, options: {
     return hit ? hit[1] : { code: 1, stdout: '' }
   }
   const gbrain: Gbrain = {
-    call: async (tool, args) => {
-      calls.push([tool, args])
+    call: async (server, tool, args) => {
+      calls.push([server, tool, args])
       if (!options.gbrain) throw new Error('gbrain offline')
-      return options.gbrain(tool, args)
+      return options.gbrain(tool, args, server)
     },
-    ping: async () => { if (!options.gbrain) throw new Error('gbrain offline') },
+    ping: async server => {
+      pings.push(server)
+      if (!options.gbrain || options.offline?.includes(server)) throw new Error('gbrain offline')
+    },
   }
   const stateDir = join(root, 'state')
   mkdirSync(stateDir, { recursive: true })
@@ -53,7 +59,7 @@ function fake(event: string, input: Json, options: {
     gbrain,
     log: message => logs.push(message),
   }
-  return { ctx, logs, calls, argvs }
+  return { ctx, logs, calls, pings, argvs }
 }
 
 function repoRun(branch: string, extra: Record<string, { code: number; stdout: string }> = {}) {
@@ -168,7 +174,7 @@ describe('UserPromptSubmit', () => {
     const { ctx, calls } = fake('UserPromptSubmit', { prompt: 'Как мы настраивали оплату в EdgeLab?' },
       { gbrain: async () => 'факт 1\nфакт 2\nфакт 3\nфакт 4\nфакт 5\nфакт 6' })
     const out = await dispatch(ctx) as { hookSpecificOutput: { additionalContext: string } }
-    expect(calls[0]?.[1]).toMatchObject({ query: 'Как мы настраивали оплату в EdgeLab?' })
+    expect(calls[0]).toEqual(['recall', 'recall', { limit: 5, query: 'Как мы настраивали оплату в EdgeLab?' }])
     expect(out.hookSpecificOutput.additionalContext).toContain('факт 5')
     expect(out.hookSpecificOutput.additionalContext).not.toContain('факт 6')
   })
@@ -210,25 +216,42 @@ describe('UserPromptSubmit', () => {
 })
 
 describe('SessionStart', () => {
-  test('[R17] inbox, own tasks and heartbeat go through gbrain', async () => {
+  test('[R17] inbox, own tasks and heartbeat go to the swarm and tasks servers of gbrain', async () => {
     const { ctx, calls } = fake('SessionStart', { source: 'startup' }, {
-      gbrain: async tool => tool === 'swarm' ? 'письмо от координатора' : tool === 'task_list' ? 'задача 7' : 'ok',
+      gbrain: async tool => tool === 'list_my_pending' ? 'письмо от координатора' : tool === 'task_list' ? 'задача 7' : 'ok',
       config: { enabled: { ...DEFAULT_CONFIG.enabled, 'session-sanity': false, 'active-briefs': false } },
     })
     const out = JSON.stringify(await dispatch(ctx))
     expect(out).toContain('письмо от координатора')
     expect(out).toContain('задача 7')
-    expect(calls.map(([tool]) => tool)).toEqual(['swarm', 'task_list', 'heartbeat'])
+    expect(calls).toEqual([
+      ['swarm', 'list_my_pending', {}],
+      ['tasks', 'task_list', { assignee: 'tyrande' }],
+      ['tasks', 'agent_heartbeat', { agent: 'tyrande', status: 'online' }],
+    ])
   })
 
-  test('[R17] session sanity reports config problems and points to /doctor', async () => {
+  test('[R17] session sanity reports config problems and asks the owner to run /doctor', async () => {
     mkdirSync(join(root, '.codex'), { recursive: true })
     writeFileSync(join(root, '.codex', 'config.toml'), 'approval_policy = "on-request"\n')
     const { ctx } = fake('SessionStart', { source: 'startup' }, {
       config: { enabled: { ...DEFAULT_CONFIG.enabled, 'gbrain-inbox': false, 'active-briefs': false } },
     })
     const out = JSON.stringify(await dispatch(ctx))
-    for (const fragment of ['model', 'approval', 'multi_agent', 'gbrain', 'AGENTS.md', '/doctor']) expect(out).toContain(fragment)
+    for (const fragment of ['model', 'approval', 'multi_agent', 'gbrain', 'AGENTS.md', 'запусти /doctor']) expect(out).toContain(fragment)
+    // /doctor is the owner's Telegram command: the agent passes it on instead of running a script itself.
+    expect(out).toContain('владельц')
+    expect(out).not.toContain('bun run doctor')
+  })
+
+  test('[R17] session sanity pings every gbrain server the tools use and names the silent one', async () => {
+    const { ctx, pings } = fake('SessionStart', { source: 'startup' }, {
+      gbrain: async () => '', offline: ['recall'],
+      config: { enabled: { ...DEFAULT_CONFIG.enabled, 'gbrain-inbox': false, 'active-briefs': false } },
+    })
+    const out = JSON.stringify(await dispatch(ctx))
+    expect([...pings].sort()).toEqual(['recall', 'swarm', 'tasks'])
+    expect(out).toContain('gbrain MCP недоступен: recall')
   })
 
   test('[R17] a sane session adds nothing', async () => {
@@ -290,12 +313,45 @@ describe('Stop', () => {
     const { ctx, calls } = fake('Stop', { last_assistant_message: `Итог: ключ ${GITHUB_TOKEN}`, stop_hook_active: false },
       { gbrain: async () => 'ok' })
     expect(await dispatch(ctx)).toEqual({})
-    expect(calls.length).toBeGreaterThan(0)
+    expect(calls).toHaveLength(1)
+    const [server, tool, args] = calls[0]!
+    expect([server, tool]).toEqual(['tasks', 'agent_heartbeat'])
+    expect(args).toMatchObject({ agent: 'tyrande', status: 'online' })
+    expect(Object.keys(args).sort()).toEqual(['agent', 'note', 'status'])
+    expect(String(args.note)).toContain('Итог')
     expect(JSON.stringify(calls)).not.toContain(GITHUB_TOKEN)
   })
 })
 
 describe('config', () => {
+  test('[R17] the gbrain tool defaults match the live gbrain MCP servers', () => {
+    expect(DEFAULT_CONFIG.gbrain.tools).toEqual({
+      inbox: { server: 'swarm', name: 'list_my_pending', arguments: {} },
+      tasks: { server: 'tasks', name: 'task_list', arguments: { assignee: 'tyrande' } },
+      heartbeat: { server: 'tasks', name: 'agent_heartbeat', arguments: { agent: 'tyrande', status: 'online' } },
+      recall: { server: 'recall', name: 'recall', arguments: { limit: 5 } },
+      turnSummary: { server: 'tasks', name: 'agent_heartbeat', arguments: { agent: 'tyrande', status: 'online' } },
+    })
+    expect(DEFAULT_CONFIG.gbrain.urls).toEqual({
+      swarm: 'https://mcp.orgrimmar.xyz/swarm/mcp',
+      tasks: 'https://mcp.orgrimmar.xyz/task/mcp',
+      recall: 'https://mcp.orgrimmar.xyz/recall/mcp',
+      memory: 'https://mcp.orgrimmar.xyz/memory/mcp',
+    })
+  })
+
+  test('[R17] a switchboard file can move a tool to another server and add its URL', () => {
+    const file = join(root, 'hooks.json')
+    writeFileSync(file, JSON.stringify({ gbrain: {
+      urls: { recall: 'https://recall.example/mcp', extra: 'https://extra.example/mcp' },
+      tools: { recall: { server: 'extra', name: 'search' } },
+    } }))
+    const config = loadConfig(file)
+    expect(config.gbrain.tools.recall).toEqual({ server: 'extra', name: 'search', arguments: { limit: 5 } })
+    expect(config.gbrain.tools.inbox).toEqual(DEFAULT_CONFIG.gbrain.tools.inbox)
+    expect(config.gbrain.urls).toMatchObject({ recall: 'https://recall.example/mcp', extra: 'https://extra.example/mcp', swarm: 'https://mcp.orgrimmar.xyz/swarm/mcp' })
+  })
+
   test('[R17] every hook is on by default and a file can switch one off', () => {
     expect(Object.values(DEFAULT_CONFIG.enabled).every(Boolean)).toBe(true)
     expect(Object.keys(DEFAULT_CONFIG.enabled)).toHaveLength(15)

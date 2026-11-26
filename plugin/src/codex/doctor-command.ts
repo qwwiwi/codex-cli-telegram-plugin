@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
 
+import { HOOKS_CHECK_PREFIX } from '../../../codex-hooks/src/install.js'
 import { redactSecrets } from '../safety/redact.js'
 
 // The /doctor Telegram command: the doctor script's self-check plus a comparison of the installed
@@ -9,7 +10,11 @@ import { redactSecrets } from '../safety/redact.js'
 
 export interface DoctorCheck { status: 'ok' | 'warning' | 'error'; message: string }
 export interface DoctorProblem { text: string; fix?: string }
-export interface DoctorReport { problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string }
+export interface DoctorReport {
+  problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string
+  /** The passed checks of the Codex hooks pack (installed, trusted), shown as a fact line. */
+  hooks?: string
+}
 
 // docs/codex-known-problems.md (row 5): the documentation states no minimum Codex CLI version yet,
 // so the default compares nothing; a caller passes one once the docs name it.
@@ -220,9 +225,12 @@ async function compareRemote(git: Git, env: DoctorOptions['env'], report: Doctor
 /** Collects the doctor checks and the GitHub comparison. Never throws on a failed probe. */
 export async function collectDoctorReport(options: DoctorOptions): Promise<DoctorReport> {
   const report: DoctorReport = { problems: [] }
+  const hooks: string[] = []
   for (const check of await options.doctor()) {
     if (check.status !== 'ok') report.problems.push({ text: check.message })
+    else if (check.message.startsWith(HOOKS_CHECK_PREFIX)) hooks.push(check.message)
   }
+  if (hooks.length) report.hooks = hooks.join(' ')
   await compareWithGitHub(options.repo, options.env, report)
   const drift = dependencyDrift(join(options.repo, 'plugin'))
   if (drift) report.problems.push(drift)
@@ -273,6 +281,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
   const facts = [
     report.commit ? `Версия моста: ${report.commit}` + (report.upstream ? ` (сравнение с ${report.upstream}).` : '.') : '',
     report.codexVersion ? `Codex CLI: ${report.codexVersion}.` : '',
+    report.hooks ?? '',
   ].filter(Boolean)
   if (!report.problems.length) return ['🩺 Доктор: всё в порядке.', ...facts].join('\n')
   const head = [`🩺 Доктор нашёл проблемы: ${report.problems.length}.`, '']

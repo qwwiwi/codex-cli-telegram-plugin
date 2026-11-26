@@ -1,7 +1,7 @@
 // A minimal MCP client over streamable HTTP for gbrain: initialize, notifications/initialized,
 // tools/call. Every request has its own timeout; callers treat any error as "gbrain offline".
 // The token is sent only in the Authorization header and never logged.
-import { record, type Gbrain, type Json } from './types.js'
+import { record, type Json, type McpClient } from './types.js'
 
 export function mcpUrlFromToml(toml: string, server: string): string | undefined {
   const escaped = server.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -34,7 +34,7 @@ function parseBody(body: string, contentType: string, id: number): Json {
   throw new Error('no MCP response')
 }
 
-export function createGbrain(url: string, token: string | undefined, timeoutMs: number): Gbrain {
+export function createGbrain(url: string, token: string | undefined, timeoutMs: number): McpClient {
   let session: string | undefined
   let nextId = 1
   let ready: Promise<void> | undefined

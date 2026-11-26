@@ -12,7 +12,7 @@ export async function recallHook(ctx: HookContext): Promise<HookResult> {
   if (message.length < 12 || message.startsWith('/')) return {}
   if (!ctx.gbrain) throw new Error('recall: gbrain is not configured')
   const spec = ctx.config.gbrain.tools.recall
-  const answer = await ctx.gbrain.call(spec.name, { ...spec.arguments, query: message.slice(0, 500) })
+  const answer = await ctx.gbrain.call(spec.server, spec.name, { ...spec.arguments, query: message.slice(0, 500) })
   const facts = answer.split('\n').map(line => line.trim()).filter(Boolean).slice(0, 5)
   if (!facts.length) return {}
   return { context: `Из памяти gbrain по сообщению владельца:\n${facts.map(fact => `- ${redactSecrets(fact).slice(0, 300)}`).join('\n')}` }

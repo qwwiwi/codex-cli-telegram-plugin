@@ -12,7 +12,7 @@ export async function gbrainInboxHook(ctx: HookContext): Promise<HookResult> {
   const parts: string[] = []
   for (const [label, spec] of [['Входящие gbrain', inbox], ['Твои задачи', tasks], ['', heartbeat]] as const) {
     try {
-      const answer = clip(await ctx.gbrain.call(spec.name, spec.arguments))
+      const answer = clip(await ctx.gbrain.call(spec.server, spec.name, spec.arguments))
       if (label && answer) parts.push(`${label}:\n${answer}`)
     } catch (error) {
       ctx.log(`gbrain-inbox: ${spec.name} failed: ${(error as Error).message}`)
@@ -36,13 +36,14 @@ export async function sessionSanityHook(ctx: HookContext): Promise<HookResult> {
   const approval = /^\s*approval_policy\s*=\s*"([^"]*)"/m.exec(top)?.[1]
   if (approval !== undefined && approval !== 'never') problems.push(`approval_policy = "${approval}", а агент должен работать с approval never`)
   if (!/^\s*multi_agent(?:_v2)?\s*=\s*true/m.test(toml)) problems.push('субагенты выключены: нет multi_agent_v2 = true в [features]')
-  try {
-    if (!ctx.gbrain) throw new Error('not configured')
-    await ctx.gbrain.ping()
-  } catch {
-    problems.push('gbrain MCP недоступен')
-  }
+  // Every gbrain server the tools use, pinged in parallel so a dead one costs one timeout, not several.
+  const servers = [...new Set(Object.values(ctx.config.gbrain.tools).map(spec => spec.server))]
+  const gbrain = ctx.gbrain
+  const pinged = await Promise.allSettled(servers.map(server => gbrain ? gbrain.ping(server) : Promise.reject(new Error('not configured'))))
+  const silent = servers.filter((_, index) => pinged[index]?.status === 'rejected')
+  if (silent.length) problems.push(`gbrain MCP недоступен: ${silent.join(', ')}`)
   if (!existsSync(join(ctx.codexHome, 'AGENTS.md'))) problems.push('нет ~/.codex/AGENTS.md')
   if (!problems.length) return {}
-  return { context: `Проверка сессии нашла проблемы:\n${problems.map(problem => `- ${problem}`).join('\n')}\nЗапусти /doctor (bun run doctor в plugin/) и сообщи владельцу, что не так.` }
+  // /doctor is the owner's Telegram command: the agent cannot send it, so it asks the owner to.
+  return { context: `Проверка сессии нашла проблемы:\n${problems.map(problem => `- ${problem}`).join('\n')}\nСообщи владельцу, что не так, и попроси: «запусти /doctor» в чате с ботом. /doctor проверит установку, включая хуки Codex, а /doctor fix передаст отчёт тебе на исправление.` }
 }

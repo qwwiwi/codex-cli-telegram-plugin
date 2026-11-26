@@ -24,7 +24,7 @@ closed: if they crash, the tool call is denied.
 | # | id | Event | What it does |
 |---|---|---|---|
 | 1 | `gbrain-inbox` | SessionStart | gbrain inbox, own tasks and a heartbeat `online`, injected as context |
-| 13 | `session-sanity` | SessionStart | `model` set, `approval_policy` not other than `never`, `multi_agent(_v2) = true`, gbrain answers, `~/.codex/AGENTS.md` exists; problems + «запусти /doctor» |
+| 13 | `session-sanity` | SessionStart | `model` set, `approval_policy` not other than `never`, `multi_agent(_v2) = true`, every gbrain server answers, `~/.codex/AGENTS.md` exists; problems + a request to the owner: «запусти /doctor» in the chat |
 | 11 | `active-briefs` | SessionStart, first prompt | repos under `~/workspace`, `~/projects` with `brief/BRIEF.md` + `brief/CHECKLIST.md`: «repo – N строк – следующая открытая: R..», cached by mtime |
 | 2 | `recall` | UserPromptSubmit | gbrain recall on the owner message, top 5 lines |
 | 3 | `correction` | UserPromptSubmit | «не надо», «так не работает», «неправильно», «я же просил»: create `learning/` in the session cwd and ask to record the lesson there |
@@ -37,19 +37,33 @@ closed: if they crash, the tool call is denied.
 | 8 | `hanging-prs` | Stop | own open PRs (`gh search prs --author @me`) older than 2 h: finish or merge; at most once per 2 h |
 | 9 | `done-evidence` | Stop | «готово / сделано / done» while the turn ran tools but no test or check command: return for evidence |
 | 14b | `dirty-repo` | Stop | a repo touched this turn has uncommitted changes or unpushed commits: commit, push, open a PR |
-| 10 | `turn-summary` | Stop | turn summary (redacted) + heartbeat to gbrain |
+| 10 | `turn-summary` | Stop | heartbeat `online` to gbrain with the turn summary (redacted) as its note |
 
 Stop returns at most once per turn and never while `stop_hook_active` is set, so a hook cannot
 loop the agent. The check receipt is written by PostToolUse when a command running `check.sh`
 finishes with exit code 0: the HEAD commit of that repo is recorded in
 `~/.local/state/tyrande/checks.json`.
 
-gbrain: the URL comes from `GBRAIN_MCP_URL` or the `[mcp_servers.gbrain]` entry of
-`$CODEX_HOME/config.toml`; the key from `GBRAIN_BEARER` / `GBRAIN_API_KEY` or
-`~/.secrets/gbrain.env`. The key is only sent as the `Authorization` header and never printed.
-The tool names and arguments (`swarm {action: list_my_pending}`, `task_list {assignee}`,
-`heartbeat`, `recall {query}`) follow the owner's brief and are not verified against the
-server: compare them with the server's `tools/list` and adjust `gbrain.tools` in the switchboard.
+gbrain is several MCP servers; each tool in `gbrain.tools` names its `server`. The defaults, checked
+against the live servers' `tools/list`:
+
+| Hook | Server | Tool and arguments |
+|---|---|---|
+| `gbrain-inbox` | `swarm` | `list_my_pending` (no arguments) |
+| `gbrain-inbox` | `tasks` | `task_list {assignee: "tyrande"}`, then `agent_heartbeat {agent: "tyrande", status: "online"}` |
+| `recall` | `recall` | `recall {query, limit: 5}` |
+| `turn-summary` | `tasks` | `agent_heartbeat {agent: "tyrande", status: "online", note: <summary>}` |
+
+`agent_heartbeat` accepts `status` `online` or `busy` and an optional `note`. A server's URL comes
+from `gbrain.urls` in the switchboard (defaults: `swarm`, `tasks`, `recall`, `memory` at
+`https://mcp.orgrimmar.xyz/{swarm,task,recall,memory}/mcp`); a server missing there is looked up in
+the `[mcp_servers.<server>]` entry of `$CODEX_HOME/config.toml`. The key comes from `GBRAIN_BEARER` /
+`GBRAIN_API_KEY` or `~/.secrets/gbrain.env` and is the same for every server. It is only sent as
+the `Authorization` header and never printed.
+
+Doctor (`bun run doctor`, and the `/doctor` command in the chat) checks the pack when
+`KROT_CODEX_HOOKS=1`: hooks registered for every event and trusted by Codex. `/doctor` lists a
+missing or untrusted pack as a problem and shows a healthy one as a line under the report.
 
 ## The Codex hook contract (verified)
 

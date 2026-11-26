@@ -11,6 +11,8 @@ import { record, type HookEvent, type Json } from './types.js'
 
 export const PACK_EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
 const MARK = '/codex-hooks/src/main.ts'
+// Every doctor line about the pack starts with this, so /doctor can show the pack's state.
+export const HOOKS_CHECK_PREFIX = 'Хуки Codex'
 
 export interface PackPaths { codexHome: string; configFile: string; bun: string; main: string }
 export interface Check { status: 'ok' | 'warning' | 'error'; message: string }
@@ -59,20 +61,20 @@ export async function checkHooksPack(paths: PackPaths, listHooks: () => Promise<
       .some(hook => typeof hook.command === 'string' && hook.command.includes(MARK) && hook.command.includes(paths.main))))
   } catch { /* missing or broken: reported below */ }
   if (registered.length !== PACK_EVENTS.length || !existsSync(paths.main)) {
-    return [{ status: 'error', message: `Хуки Codex не установлены или устарели в ${hooksFile}. Запустите ./install.sh --hooks.` }]
+    return [{ status: 'error', message: `${HOOKS_CHECK_PREFIX} не установлены или устарели в ${hooksFile}. Запустите ./install.sh --hooks.` }]
   }
-  const present: Check = { status: 'ok', message: `Хуки Codex зарегистрированы для ${PACK_EVENTS.length} событий.` }
+  const present: Check = { status: 'ok', message: `${HOOKS_CHECK_PREFIX} зарегистрированы для ${PACK_EVENTS.length} событий.` }
   let listed: ListedHook[]
   try {
     listed = (await listHooks()).filter(hook => hook.sourcePath === hooksFile)
   } catch {
-    return [present, { status: 'warning', message: 'Не удалось проверить доверие к хукам через Codex App Server. Запустите codex и подтвердите хуки.' }]
+    return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: не удалось проверить доверие к ним через Codex App Server. Запустите codex и подтвердите хуки, затем повторите /doctor.` }]
   }
   const trusted = listed.filter(hook => hook.trustStatus === 'trusted')
   if (listed.length >= PACK_EVENTS.length && trusted.length === listed.length) {
-    return [present, { status: 'ok', message: 'Codex доверяет хукам: они выполняются.' }]
+    return [present, { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: Codex им доверяет, они выполняются.` }]
   }
-  return [present, { status: 'warning', message: 'Codex ещё не доверяет хукам, поэтому они не выполняются. Откройте codex в терминале под пользователем моста, подтвердите доверие к хукам и запустите doctor снова.' }]
+  return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: Codex ещё не доверяет им, поэтому они не выполняются. Откройте codex в терминале под пользователем моста, подтвердите доверие к хукам и повторите /doctor.` }]
 }
 
 // Collects every object with a sourcePath from an app-server hooks/list response, whatever its nesting.

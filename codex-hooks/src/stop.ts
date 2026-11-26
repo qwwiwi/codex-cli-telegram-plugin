@@ -50,6 +50,7 @@ export async function turnSummaryHook(ctx: HookContext): Promise<HookResult> {
   const turn = readTurn(ctx)
   const message = redactSecrets(text(ctx.input.last_assistant_message)).slice(0, 500)
   const spec = ctx.config.gbrain.tools.turnSummary
-  await ctx.gbrain.call(spec.name, { ...spec.arguments, summary: `${message}\n(инструментов за ход: ${turn.tools})` })
+  // agent_heartbeat carries free text only in its optional `note`.
+  await ctx.gbrain.call(spec.server, spec.name, { ...spec.arguments, note: `${message}\n(инструментов за ход: ${turn.tools})` })
   return {}
 }
