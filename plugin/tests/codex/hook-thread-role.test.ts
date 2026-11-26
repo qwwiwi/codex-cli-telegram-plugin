@@ -79,7 +79,7 @@ test('S4: with --thread-role the hook denies every tool of a public thread and a
   try {
     const address = server.address()
     if (!address || typeof address === 'string') throw Error('Missing local address')
-    const args = [policy, String(address.port), tokenFile, '', '--thread-role']
+    const args = [policy, String(address.port), tokenFile, 'main', '--thread-role']
     expect(denied(await runHook(args, call('Bash', 'pub')))).toBe(true)
     expect(denied(await runHook(args, call('apply_patch', 'pub')))).toBe(true)
     expect(denied(await runHook(args, { ...call('Bash', 'pub'), tool_name: 'mcp__gbrain__search', tool_input: {} }))).toBe(true)
@@ -94,6 +94,6 @@ test('S4: with --thread-role the hook denies every tool of a public thread and a
 test('S4: with --thread-role an unreachable bridge means deny; without it the hook is unchanged', async () => {
   const { policy, tokenFile } = files()
   // Port 9 (discard) on loopback: nothing listens there in tests.
-  expect(denied(await runHook([policy, '9', tokenFile, '', '--thread-role'], call('Bash', 'main')))).toBe(true)
+  expect(denied(await runHook([policy, '9', tokenFile, '--thread-role'], call('Bash', 'main')))).toBe(true)
   expect(denied(await runHook([policy, '9', tokenFile], call('Bash', 'main')))).toBe(false)
 })

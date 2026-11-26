@@ -30,7 +30,7 @@ async function main(): Promise<ReturnType<typeof policyHookOutput>> {
         return policyHookOutput(false, publicDenied)
       }
     }
-    const verdict = assessPolicy(readFileSync(policyFile, 'utf8'), input, scope || undefined,
+    const verdict = assessPolicy(readFileSync(policyFile, 'utf8'), input, scope,
       process.env.KROT_CODEX_APPROVAL_MODE === 'risky')
     if (verdict.tier !== 'confirm') return policyHookOutput(verdict.tier === 'allow', verdict.reason)
     const token = readToken(tokenFile)
