@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test'
 import { assess, dangerReason, type SafetyView } from '../../../codex-hooks/src/safety.js'
-import { gitGate, type GitView } from '../../../codex-hooks/src/git-gate.js'
 
 // A repository view for the safety guard: nothing on disk exists and the tree is clean.
 const onBranch = (branch: string, over: Partial<SafetyView> = {}): SafetyView => ({
@@ -108,81 +107,6 @@ describe('safety guard', () => {
       expect(dangerReason(command, onBranch('feature/x'))).toBeUndefined()
     })
   }
-})
-
-describe('git gate', () => {
-  const view = (over: Partial<GitView> = {}): GitView => ({
-    cwd: '/work/repo',
-    branchOf: () => 'feature/x',
-    toplevelOf: () => '/work/repo',
-    headOf: () => 'a'.repeat(40),
-    revParse: () => 'a'.repeat(40),
-    configGet: () => [],
-    upstreamOf: () => undefined,
-    hasCheck: () => true,
-    receipt: () => false,
-    ...over,
-  })
-
-  test('[R17] blocks a push to main by refspec and by current branch', () => {
-    expect(gitGate('git push origin main', view({ receipt: () => true })).deny).toMatch(/main/)
-    expect(gitGate('git push origin HEAD:refs/heads/master', view({ receipt: () => true })).deny).toBeString()
-    expect(gitGate('git push', view({ branchOf: () => 'main', receipt: () => true })).deny).toMatch(/main/)
-  })
-
-  test('[R17] requires a green scripts/check.sh receipt for HEAD before push', () => {
-    const missing = gitGate('git push origin feature/x', view())
-    expect(missing.deny).toMatch(/scripts\/check\.sh/)
-    expect(gitGate('git push origin feature/x', view({ receipt: sha => sha === 'a'.repeat(40) })).deny).toBeUndefined()
-  })
-
-  test('[R17] reports a repository without scripts/check.sh instead of blocking', () => {
-    const result = gitGate('git push origin feature/x', view({ hasCheck: () => false }))
-    expect(result.deny).toBeUndefined()
-    expect(result.context).toMatch(/scripts\/check\.sh/)
-  })
-
-  test('[R17] follows cd and git -C to the repository being pushed', () => {
-    const seen: string[] = []
-    gitGate('cd /work/other && git push origin feature/x', view({ toplevelOf: dir => { seen.push(dir); return dir } }))
-    gitGate('git -C /work/third push origin feature/x', view({ toplevelOf: dir => { seen.push(dir); return dir } }))
-    expect(seen).toEqual(['/work/other', '/work/third'])
-  })
-
-  test('[R17] blocks gh pr merge without --match-head-commit', () => {
-    expect(gitGate('gh pr merge 12 --squash', view({ receipt: () => true })).deny).toMatch(/--match-head-commit/)
-  })
-
-  test('[R17] gh pr merge needs a green check for the matched head commit', () => {
-    const sha = 'b'.repeat(40)
-    expect(gitGate(`gh pr merge 12 --squash --match-head-commit ${sha}`, view()).deny).toMatch(/check\.sh/)
-    expect(gitGate(`gh pr merge 12 --squash --match-head-commit=${sha}`, view({ receipt: s => s === sha })).deny).toBeUndefined()
-  })
-
-  test('[R17] denies a push whose repository cannot be resolved and expands ~ in cd', () => {
-    expect(gitGate('git push origin feature/x', view({ toplevelOf: () => undefined })).deny).toBeString()
-    const seen: string[] = []
-    gitGate('cd ~/projects/foo && git push origin feature/x', view({ home: '/home/u', toplevelOf: dir => { seen.push(dir); return dir } }))
-    expect(seen).toEqual(['/home/u/projects/foo'])
-  })
-
-  test('[R17] denies committing and pushing in one command', () => {
-    expect(gitGate('git add -A && git commit -m x && git push origin feature/x', view({ receipt: () => true })).deny).toMatch(/отдельн/)
-  })
-
-  test('[R17] gh pr merge checks the receipt even outside a repository, accepts a short sha and refuses a computed one', () => {
-    const sha = 'd'.repeat(40)
-    expect(gitGate(`gh pr merge 4 -R o/r --match-head-commit ${sha}`, view({ toplevelOf: () => undefined })).deny).toBeString()
-    expect(gitGate('gh pr merge 4 --match-head-commit ddddddd', view({ receipt: s => s === sha, receipts: () => [sha] })).deny).toBeUndefined()
-    // A computed value is not a literal sha: the gate cannot know what it will be.
-    // An unparsed line naming gh is denied by the safety guard's mention rule.
-    expect(dangerReason('gh pr merge 4 --match-head-commit "$(git rev-parse HEAD)"', onBranch('feature/x'))).toContain('plain commands')
-  })
-
-  test('[R17] leaves unrelated commands alone', () => {
-    expect(gitGate('git status', view())).toEqual({})
-    expect(gitGate('bun test', view())).toEqual({})
-  })
 })
 
 // `bash -c '...'` wrapped `levels` times around `inner`, quoted the way a shell needs it.
@@ -301,53 +225,3 @@ describe('S2 guards: deletion is allowed with a hook-made snapshot plan', () => 
   })
 })
 
-describe('R3 git gate: the actual pushed objects', () => {
-  const A = 'a'.repeat(40)
-  const B = 'b'.repeat(40)
-  const shas: Record<string, string> = { 'feature/x^{commit}': A, 'HEAD^{commit}': A, 'other^{commit}': B, 'main^{commit}': B }
-  const view = (over: Partial<GitView> = {}): GitView => ({
-    cwd: '/work/repo', branchOf: () => 'feature/x', toplevelOf: () => '/work/repo', headOf: () => A,
-    revParse: (_dir, rev) => shas[rev], configGet: () => [], upstreamOf: () => undefined, hasCheck: () => true,
-    receipt: sha => sha === A, ...over,
-  })
-
-  test('[R17] requires a receipt for the sha of every pushed source ref, not HEAD', () => {
-    expect(gitGate('git push origin other', view()).deny).toMatch(/bbbbbbb/)
-    expect(gitGate('git push origin feature/x other:feature/y', view()).deny).toBeString()
-    expect(gitGate('git push origin feature/x', view()).deny).toBeUndefined()
-    expect(gitGate('git push origin HEAD:feature/x', view()).deny).toBeUndefined()
-    expect(gitGate('git push origin nosuch', view()).deny).toBeString()
-  })
-
-  test('[R17] resolves destinations in every spelling of main', () => {
-    for (const spec of ['main', 'heads/main', '+main', 'refs/heads/main', 'feature/x:heads/main', 'feature/x:refs/heads/master']) {
-      expect(gitGate(`git push origin ${spec}`, view({ receipt: () => true })).deny).toBeString()
-    }
-  })
-
-  test('[R17] without a refspec reads the configured push refspec and the upstream', () => {
-    const ok = { receipt: () => true }
-    expect(gitGate('git push', view({ ...ok, configGet: (_d, key) => key === 'remote.origin.push' ? ['HEAD:refs/heads/main'] : [] })).deny).toBeString()
-    expect(gitGate('git push', view({ ...ok, upstreamOf: () => 'origin/main' })).deny).toBeString()
-    expect(gitGate('git push', view({ ...ok, upstreamOf: () => 'origin/feature/x' })).deny).toBeUndefined()
-    expect(gitGate('git push', view({ ...ok, branchOf: () => 'HEAD' })).deny).toBeString()
-  })
-
-  test('[R17] git global options with values cannot hide the subcommand and -c alias is denied', () => {
-    for (const line of ['git --git-dir /x/.git push origin feature/x', 'git --work-tree /x push origin feature/x',
-      'git --namespace ns push origin feature/x', 'git -c alias.p=push p origin main', 'git -c alias.x="!sh -c ls" x',
-      'git --git-dir=/x/.git push origin feature/x']) {
-      expect(gitGate(line, view({ receipt: () => true })).deny).toBeString()
-    }
-  })
-
-  test('[R17] gh api pulls/N/merge needs a receipted sha', () => {
-    expect(gitGate('gh api -X PUT repos/o/r/pulls/5/merge', view()).deny).toBeString()
-    expect(gitGate(`gh api -X PUT repos/o/r/pulls/5/merge -f sha=${B}`, view()).deny).toBeString()
-    expect(gitGate(`gh api -X PUT repos/o/r/pulls/5/merge -f sha=${A}`, view()).deny).toBeUndefined()
-  })
-
-  test('[R17] a failed check.sh probe denies instead of passing as no check.sh', () => {
-    expect(gitGate('git push origin feature/x', view({ receipt: () => false, hasCheck: () => undefined })).deny).toMatch(/не удалось проверить/)
-  })
-})

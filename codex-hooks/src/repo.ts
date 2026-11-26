@@ -2,9 +2,7 @@
 // fail-closed guards rely on that, so these helpers never swallow exceptions.
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import type { GitView } from './git-gate.js'
 import type { SafetyView } from './safety.js'
-import { readState } from './state.js'
 import type { HookContext } from './types.js'
 
 // The trimmed stdout of a git call that exited 0 ('' for empty output), or undefined on any failure.
@@ -28,28 +26,6 @@ export function cleanTree(ctx: HookContext, dir: string): boolean | undefined {
 
 export function cwdOf(ctx: HookContext): string {
   return typeof ctx.input.cwd === 'string' && ctx.input.cwd ? ctx.input.cwd : ctx.home
-}
-
-// `test -x`: exit 0 present, exit 1 absent, anything else (timeout, error) unknown.
-export function hasCheck(ctx: HookContext, top: string): boolean | undefined {
-  const code = ctx.run(['test', '-x', `${top}/scripts/check.sh`], { timeoutMs: 3000 }).code
-  return code === 0 ? true : code === 1 ? false : undefined
-}
-
-export function gitView(ctx: HookContext): GitView {
-  return {
-    cwd: cwdOf(ctx),
-    home: ctx.home,
-    branchOf: dir => branchOf(ctx, dir),
-    toplevelOf: dir => toplevelOf(ctx, dir),
-    headOf: dir => gitOut(ctx, dir, ['rev-parse', 'HEAD']),
-    revParse: (dir, rev) => gitOut(ctx, dir, ['rev-parse', '--verify', '--quiet', rev]),
-    configGet: (dir, key) => (gitOut(ctx, dir, ['config', '--get-all', key]) ?? '').split('\n').filter(Boolean),
-    upstreamOf: dir => gitOut(ctx, dir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']),
-    hasCheck: top => hasCheck(ctx, top),
-    receipt: sha => sha in readState(ctx, 'checks'),
-    receipts: () => Object.keys(readState(ctx, 'checks')),
-  }
 }
 
 const MAX_SQL_FILE = 1_000_000

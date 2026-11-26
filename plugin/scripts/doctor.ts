@@ -4,7 +4,14 @@ import { loadConfig, type RuntimeEnv, RuntimeEnvSchema } from '../src/config.js'
 import { type ApprovalSetup, resolveApprovalSetup } from '../src/codex/approval-mode.js'
 import { ackReactionMode, parseReactionPalette } from '../src/codex/reactions.js'
 import { CodexRpc, object } from '../src/codex/rpc.js'
-import { checkHooksPack, defaultPaths, listedHooks, type ListedHook } from '../../codex-hooks/src/install.js'
+import { checkHooksPack, defaultPaths, listedHooks, rulesetCheck, type ListedHook } from '../../codex-hooks/src/install.js'
+import type { Runner } from '../../codex-hooks/src/types.js'
+
+// A plain process runner for the ruleset probe (git, gh); never throws for a non-zero exit.
+const spawnRun: Runner = (argv, options) => {
+  const result = Bun.spawnSync([...argv], { ...(options.cwd ? { cwd: options.cwd } : {}), stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: options.timeoutMs })
+  return { code: result.exitCode, stdout: result.stdout.toString() }
+}
 
 type Check = { status: 'ok' | 'warning' | 'error'; message: string }
 type TelegramMethod = 'getMe' | 'getWebhookInfo'
@@ -188,6 +195,9 @@ export async function runDoctor(
     const list = probes.listHooks ?? listHooksViaAppServer
     checks.push(...await checkHooksPack(defaultPaths(env),
       () => workspace ? list(env, workspace) : Promise.reject(new Error('no workspace'))))
+    // main is protected by GitHub, not by the hooks: warn when the workspace repo has no ruleset.
+    const ruleset = workspace ? rulesetCheck(spawnRun, workspace) : undefined
+    if (ruleset) checks.push(ruleset)
   }
 
   const token = env.TELEGRAM_BOT_TOKEN

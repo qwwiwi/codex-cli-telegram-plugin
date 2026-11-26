@@ -8,7 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFil
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DEFAULT_CONFIG } from './config.js'
-import { record, type HookEvent, type Json } from './types.js'
+import { record, type HookEvent, type Json, type Runner } from './types.js'
 
 export const PACK_EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
 const MARK = '/codex-hooks/src/main.ts'
@@ -149,6 +149,25 @@ export function listedHooks(value: unknown): ListedHook[] {
   const object = record(value)
   const own = typeof object.sourcePath === 'string' ? [object as ListedHook] : []
   return [...own, ...Object.values(object).filter(item => typeof item === 'object' && item !== null).flatMap(listedHooks)]
+}
+
+// Whether a ruleset protects main of the GitHub repository at `dir`: GitHub's rules for the branch
+// must include a pull-request rule (direct pushes and unchecked merges are then refused by GitHub).
+// undefined outside a git repository.
+export function rulesetCheck(run: Runner, dir: string): Check | undefined {
+  const top = run(['git', '-C', dir, 'rev-parse', '--show-toplevel'], { timeoutMs: 3000 })
+  if (top.code !== 0) return
+  const repo = top.stdout.trim()
+  const answer = run(['gh', 'api', 'repos/{owner}/{repo}/rules/branches/main'], { cwd: repo, timeoutMs: 8000 })
+  let rules: unknown
+  try { rules = answer.code === 0 ? JSON.parse(answer.stdout) : undefined } catch { rules = undefined }
+  if (!Array.isArray(rules)) {
+    return { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: не удалось проверить ruleset на main в ${repo} (gh api). Проверьте, что ruleset требует PR и статус codex-hooks/check.` }
+  }
+  if (rules.some(rule => record(rule).type === 'pull_request')) {
+    return { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: main в ${repo} защищён ruleset.` }
+  }
+  return { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: на main в ${repo} нет ruleset. Включите в GitHub ruleset: обязательный PR, запрет force push и удаления, обязательный статус codex-hooks/check, пустой список обхода.` }
 }
 
 export function defaultPaths(env: Record<string, string | undefined>): PackPaths {

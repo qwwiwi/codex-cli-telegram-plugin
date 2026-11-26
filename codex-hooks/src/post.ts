@@ -1,14 +1,13 @@
-// PostToolUse: the turn record (always on; Stop hooks read it), the check receipt for the git gate,
-// 6 secret warning and 7 activity log. Commands are stored
+// PostToolUse: the turn record (always on; Stop hooks read it), 6 secret warning and 7 activity log. Commands are stored
 // only scrubbed (known secret values and token shapes masked).
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { findSecretKinds } from '../../plugin/src/safety/redact.js'
-import { callKey, checkScript, shellCommand } from './pre.js'
-import { cleanTree, cwdOf, gitOut, toplevelOf } from './repo.js'
+import { shellCommand } from './pre.js'
+import { cwdOf, toplevelOf } from './repo.js'
 import { scrub } from './secrets.js'
 import { parseCommand } from './shell.js'
-import { prune, readState, updateTurn, writeState } from './state.js'
+import { updateTurn } from './state.js'
 import { record, type HookContext, type HookResult } from './types.js'
 
 // The exit code of a finished tool call, or undefined when the response does not say.
@@ -39,37 +38,6 @@ export function recordTurn(ctx: HookContext): HookResult {
     if (turn.commands.length < 100) turn.commands.push(scrub(ctx, command ?? `tool:${tool}`).slice(0, 300))
     if (top && !turn.repos.includes(top)) turn.repos.push(top)
   })
-  return {}
-}
-
-// A check receipt needs the pre-run state from PreToolUse (same call), a known exit 0, the same
-// HEAD and a clean tree before and after; it names the commit that was checked.
-export function recordCheck(ctx: HookContext): HookResult {
-  const command = shellCommand(ctx)
-  if (!command || !checkScript(command, cwdOf(ctx), ctx.home)) return {}
-  const pending = readState(ctx, 'pending-checks')
-  const key = callKey(ctx, command)
-  const before = record(pending[key])
-  if (key in pending) {
-    delete pending[key]
-    writeState(ctx, 'pending-checks', pending)
-  }
-  const code = exitCode(ctx.input.tool_response)
-  const top = typeof before.top === 'string' ? before.top : undefined
-  const sha = typeof before.sha === 'string' ? before.sha : undefined
-  const why = !top || !sha ? 'no pre-run state from PreToolUse'
-    : code === undefined ? 'tool_response carries no exit code'
-      : code !== 0 ? undefined
-        : before.clean !== true ? 'the tree was dirty before the run'
-          : gitOut(ctx, top, ['rev-parse', 'HEAD']) !== sha ? 'HEAD moved during the run'
-            : cleanTree(ctx, top) !== true ? 'the tree is dirty after the run' : 'ok'
-  if (why !== 'ok') {
-    if (why) ctx.log(`git-gate: check.sh ran, no receipt recorded: ${why}`)
-    return {}
-  }
-  const checks = readState(ctx, 'checks')
-  checks[sha as string] = { at: ctx.now(), repo: top }
-  writeState(ctx, 'checks', prune(checks, 200))
   return {}
 }
 

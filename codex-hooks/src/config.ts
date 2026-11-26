@@ -10,7 +10,7 @@ export const HOOK_IDS = [
   'recall', // 2  UserPromptSubmit: gbrain recall on the owner message
   'correction', // 3  UserPromptSubmit: correction phrase -> record the lesson in learning/
   'safety', // 4  PreToolUse: destructive commands and secret files (fails closed)
-  'git-gate', // 5  PreToolUse: push to main, check.sh receipt, --match-head-commit (fails closed)
+  'git-gate', // 5  PreToolUse: canonical push form only, never main (fails closed)
   'secret-warning', // 6  PostToolUse: token-shaped secret in tool output
   'activity-log', // 7  PostToolUse: one JSON line per tool call, rotated
   'hanging-prs', // 8  Stop: own open PRs older than prAgeHours

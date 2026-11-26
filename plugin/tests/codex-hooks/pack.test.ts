@@ -106,64 +106,6 @@ describe('PreToolUse', () => {
     expect(await dispatch(ctx)).toEqual({})
   })
 
-  test('[R17] the git gate reads a green check receipt recorded by PostToolUse', async () => {
-    const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
-    const push = { tool_name: 'exec_command', tool_input: { cmd: 'git push origin feature/x' } }
-    const before = await dispatch(fake('PreToolUse', push, { run }).ctx)
-    expect(JSON.stringify(before)).toContain('check.sh')
-    await checkRun('scripts/check.sh', 'Process exited with code 0\nall green', run)
-    expect(await dispatch(fake('PreToolUse', push, { run }).ctx)).toEqual({})
-  })
-
-  // PreToolUse then PostToolUse of one shell call, as Codex sends them (same tool_use_id).
-  async function checkRun(cmd: string, response: unknown, run: Record<string, { code: number; stdout: string }>,
-    after = run, id = 'u1') {
-    const input = { tool_name: 'exec_command', tool_use_id: id, tool_input: { cmd } }
-    await dispatch(fake('PreToolUse', input, { run }).ctx)
-    await dispatch(fake('PostToolUse', { ...input, tool_response: response }, { run: after }).ctx)
-  }
-  const pushDenied = async (run: Record<string, { code: number; stdout: string }>) => JSON.stringify(await dispatch(fake('PreToolUse',
-    { tool_name: 'exec_command', tool_input: { cmd: 'git push origin feature/x' } }, { run }).ctx)).includes('deny')
-
-  test('[R17] reading check.sh, piping its output away or wrapping it records no receipt', async () => {
-    const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
-    for (const cmd of ['cat scripts/check.sh', 'scripts/check.sh 2>&1 | tail -40', 'scripts/check.sh || true', 'bash -n scripts/check.sh',
-      'agent-jobs gate run --head HEAD --repo . -- bash scripts/check.sh', 'other/scripts/check.sh', 'scripts/check.sh --fast',
-      'FOO=1 scripts/check.sh', 'sh scripts/check.sh']) {
-      await checkRun(cmd, 'Process exited with code 0', run)
-    }
-    expect(await pushDenied(run)).toBe(true)
-    await checkRun(`bash ${join(root, 'repo')}/scripts/check.sh`, { exit_code: 0 }, run)
-    expect(await pushDenied(run)).toBe(false)
-  })
-
-  test('[R17] a receipt needs a known exit 0, a clean tree and the same HEAD before and after, and binds the pre-run sha', async () => {
-    const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
-    const dirty = { ...run, [`git -C ${join(root, 'repo')} status --porcelain`]: { code: 0, stdout: '?? new.txt\n' } }
-    const moved = { ...run, [`git -C ${join(root, 'repo')} rev-parse HEAD`]: { code: 0, stdout: `${'e'.repeat(40)}\n` } }
-    await checkRun('scripts/check.sh', 'all green', run)
-    await checkRun('scripts/check.sh', { exit_code: 0 }, dirty)
-    await checkRun('scripts/check.sh', { exit_code: 0 }, run, dirty)
-    await checkRun('scripts/check.sh', { exit_code: 0 }, run, moved)
-    // PostToolUse without its PreToolUse: nothing known about the state before the run.
-    await dispatch(fake('PostToolUse', { tool_name: 'exec_command', tool_use_id: 'u9', tool_input: { cmd: 'scripts/check.sh' },
-      tool_response: { exit_code: 0 } }, { run }).ctx)
-    expect(await pushDenied(run)).toBe(true)
-    expect(existsSync(join(root, 'state', 'checks.json'))).toBe(false)
-    await checkRun('scripts/check.sh', { exit_code: 0 }, run)
-    expect(await pushDenied(run)).toBe(false)
-    const file = join(root, 'state', 'checks.json')
-    expect(statSync(file).mode & 0o777).toBe(0o600)
-    expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')))).toEqual([SHA])
-  })
-
-  test('[R17] a failing check does not count as a receipt', async () => {
-    const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
-    await checkRun('./scripts/check.sh', { exit_code: 1, output: 'FAIL' }, run)
-    const out = await dispatch(fake('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'git push origin feature/x' } }, { run }).ctx)
-    expect(JSON.stringify(out)).toContain('deny')
-  })
-
   test('[R17] a crashing safety guard fails closed', async () => {
     const { ctx } = fake('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'git reset --hard' } })
     ctx.run = () => { throw new Error('boom') }

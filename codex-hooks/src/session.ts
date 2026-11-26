@@ -2,6 +2,8 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { redactSecrets } from '../../plugin/src/safety/redact.js'
+import { rulesetCheck } from './install.js'
+import { cwdOf } from './repo.js'
 import { maskKnown } from './secrets.js'
 import type { HookContext, HookResult } from './types.js'
 
@@ -47,6 +49,8 @@ export async function sessionSanityHook(ctx: HookContext): Promise<HookResult> {
     if (silent.length) problems.push(`gbrain MCP недоступен: ${silent.join(', ')}`)
   }
   if (!existsSync(join(ctx.codexHome, 'AGENTS.md'))) problems.push('нет ~/.codex/AGENTS.md')
+  const ruleset = rulesetCheck(ctx.run, cwdOf(ctx))
+  if (ruleset?.status === 'warning') problems.push(ruleset.message)
   if (!problems.length) return {}
   // /doctor is the owner's Telegram command: the agent cannot send it, so it asks the owner to.
   return { context: `Проверка сессии нашла проблемы:\n${problems.map(problem => `- ${problem}`).join('\n')}\nСообщи владельцу, что не так, и попроси: «запусти /doctor» в чате с ботом. /doctor проверит установку, включая хуки Codex, а /doctor fix передаст отчёт тебе на исправление.` }

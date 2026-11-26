@@ -19,7 +19,7 @@ export async function hangingPrsHook(ctx: HookContext): Promise<HookResult> {
   if (!old.length) return {}
   writeState(ctx, 'prs', { lastReminder: ctx.now() })
   const list = old.slice(0, 5).map(pr => `- ${text(pr.url)} ${text(pr.title)}`).join('\n')
-  return { block: `У тебя открыты PR старше ${ctx.config.prAgeHours} ч:\n${list}\nДоведи их: проверь scripts/check.sh, смёрджи с --match-head-commit или напиши владельцу, что мешает.` }
+  return { block: `У тебя открыты PR старше ${ctx.config.prAgeHours} ч:\n${list}\nДоведи их: запусти bun codex-hooks/src/main.ts check <sha> на голове PR, смёрджи после зелёного статуса codex-hooks/check или напиши владельцу, что мешает.` }
 }
 
 const CLAIM = /(?<!\p{L})(?:готово|сделано|сделала?|выполнено|исправлено|исправила?|done|fixed|completed)(?!\p{L})/iu
