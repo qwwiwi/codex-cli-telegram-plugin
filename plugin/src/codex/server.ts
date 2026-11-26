@@ -161,11 +161,12 @@ async function main(): Promise<void> {
   const formatReminderOn = formatReminderEnabled(process.env.KROT_FORMAT_REMINDER)
   const agentName = codexAgentName(process.env.KROT_CODEX_AGENT_NAME, config.memory.agent_label)
   const agentTitle = agentName === 'Codex' ? agentName : agentName + ' · Codex'
-  const ownerId = config.allowed_user_ids[0]
+  const configuredOwnerId = config.allowed_user_ids[0]
   if (config.allowed_user_ids.length !== 1 || config.allowed_chat_ids.length !== 1
-      || ownerId === undefined || String(config.allowed_chat_ids[0]) !== String(ownerId)) {
+      || configuredOwnerId === undefined || String(config.allowed_chat_ids[0]) !== String(configuredOwnerId)) {
     throw new Error('The pilot requires exactly one owner and that owner’s private chat')
   }
+  const ownerId = configuredOwnerId
   if (!env.TELEGRAM_STATE_DIR || !isAbsolute(env.TELEGRAM_STATE_DIR)
       || !config.workspace_root || !isAbsolute(config.workspace_root) || !env.TELEGRAM_EXPECTED_BOT_ID) {
     throw new Error('Set absolute TELEGRAM_STATE_DIR and TELEGRAM_WORKSPACE_ROOT and set TELEGRAM_EXPECTED_BOT_ID')

@@ -195,6 +195,7 @@ test('a large state is cut to 1000 tokens and open tasks are kept', async () => 
 test.each([
   ['unversioned', {}],
   ['older provenance', { provenance: PROVENANCE_VERSION - 1 }],
+  ['newer provenance', { provenance: PROVENANCE_VERSION + 1 }],
 ] as const)('an undelivered handoff with %s is withheld by current and take', async (_version, metadata) => {
   const r = await rig()
   const { handoffMeta } = ensureScope(dir, SCOPE)

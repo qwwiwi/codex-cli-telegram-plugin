@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { estimateTokens, HandoffSchema, PromptCaptureSchema } from '../../../codex-brain/src/contract.js'
+import { estimateTokens, HandoffSchema, PROVENANCE_VERSION, PromptCaptureSchema } from '../../../codex-brain/src/contract.js'
 import { openJournal, FileJournalWriter } from '../../../codex-brain/src/journal/index.js'
 import { FilePermitStore } from '../../../codex-brain/src/permit/permits.js'
 import { FileReceiptStore } from '../../../codex-brain/src/permit/receipts.js'
@@ -135,7 +135,9 @@ test('compact rebuilds HOT, emits the matching handoff once and stays within 300
   expect(snapshotText()).not.toBe(before)
   expect(snapshotText()).toContain('Use the compact preference')
   expect(after.filter(text => text.includes(ref))).toHaveLength(1)
-  expect(HandoffSchema.parse(JSON.parse(readFileSync(paths().handoffMeta, 'utf8'))).delivered).toBeDefined()
+  const { provenance, ...handoff } = JSON.parse(readFileSync(paths().handoffMeta, 'utf8'))
+  expect(provenance).toBe(PROVENANCE_VERSION)
+  expect(HandoffSchema.parse(handoff).delivered).toBeDefined()
   expect(context(await start('compact'))).toBe(snapshotText())
 })
 
