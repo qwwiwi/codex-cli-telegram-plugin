@@ -2,7 +2,7 @@
 // files to the model, and plans the snapshot (snapshot.ts) a recognised deletion or overwrite needs
 // before it may run. Fails closed: dispatch.ts turns any exception here into a deny.
 import type { CleanModel, Plan } from './snapshot.js'
-import { basename, guardedMention, normalizePath, program, readCommand, resolveDir, SHELLS, stripHeredocs, viaXargs, type SimpleCommand, type Word } from './shell.js'
+import { basename, guardedMention, normalizePath, program, readCommand, resolveDir, SHELLS, stripHeredocs, viaXargs, type Reading, type SimpleCommand, type Word } from './shell.js'
 
 export interface SafetyView {
   cwd: string
@@ -281,6 +281,39 @@ function ownerCommandReason(command: SimpleCommand, line: string, view: SafetyVi
       || (command.stdinRedirect && patchHitsOwner(line, cwd, hits)))) return OWNER_INSTRUCTIONS
   }
   return
+}
+
+const OWNER_READERS = new Set(['cat', 'grep', 'ls'])
+const hasPipe = (reading: Reading) => reading.commands.some(command => command.joinedBy === '|' || command.joinedBy === '|&')
+
+function ownerEvidence(command: SimpleCommand, words = command.raw): string {
+  return [words, ...command.reads.map(word => word.text), ...command.writes.map(write => write.word.text)].join(' ')
+}
+
+// A literal shell script can contribute the paths it actually uses, without combining a reader's
+// arguments with a later command. Preserve the mention fallback for pipelines and opaque scripts.
+function mentionsOwnerOutsideShellReads(line: string, reading: Reading, view: SafetyView, hits: OwnerTarget): boolean {
+  if (!mentionsOwnerPath(line, view.cwd, hits)) return false
+  if (!reading.literalShellScriptsOnly || hasPipe(reading)) return true
+  const evidence: string[] = []
+  let hasReader = false
+  for (const command of reading.commands) {
+    const script = command.literalShellScript
+    if (script === undefined) { evidence.push(ownerEvidence(command)); continue }
+    for (const cwd of command.cwds) {
+      const nested = readCommand(script, cwd, view.home ?? '', codexHomeOf(view))
+      if (nested.unparsed || hasPipe(nested)) return true
+      if (nested.commands.some(inner => ownerCommandReason(inner, script, view, hits))) return true
+      const paths = nested.commands.map(inner => {
+        if (!OWNER_READERS.has(inner.argv[0] ?? '')) return ownerEvidence(inner)
+        hasReader = true
+        return ownerEvidence(inner, '')
+      }).join('\n')
+      if (mentionsOwnerPath(paths, cwd, hits)) return true
+      evidence.push(ownerEvidence(command, paths))
+    }
+  }
+  return !hasReader || mentionsOwnerPath(evidence.join('\n'), view.cwd, hits)
 }
 
 function findReason(words: Word[], cwd: string, view: SafetyView, plans: Plan[]): string | undefined {
@@ -782,8 +815,8 @@ export function assess(line: string, view: SafetyView): Assessment {
     if (reason) return denied(PREFIX + reason)
   }
   if (reading.unparsed) {
-    // Not plain commands: nothing about it can be proven, so only the mention rule decides.
-    if (mentionsOwnerPath(reading.stdinShell ? line : stripHeredocs(line), view.cwd, hits)) {
+    // The owner check can inspect literal shell scripts. The other guards use the mention fallback.
+    if (mentionsOwnerOutsideShellReads(reading.stdinShell ? line : stripHeredocs(line), reading, view, hits)) {
       return denied(PREFIX + OWNER_INSTRUCTIONS + ' ' + unparsedHint(reading.unparsed, 'путь к AGENTS.md'))
     }
     const piped = reading.stdinShell ? pipedScriptReason(reading.commands) : undefined

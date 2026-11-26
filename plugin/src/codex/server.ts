@@ -89,6 +89,7 @@ import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, safeModeStop
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
 import { RestartNotices } from './restart-notice.js'
 import { createTelegramStack, ownerNoticeSender } from './telegram-stack.js'
+import { ownerInstructionsHome, reportOwnerInstructionsAtStartup } from './owner-instructions-lock.js'
 import { GUARD_FILE, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
 import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodexRecord, recoverCodexUpdate, stagedCodexProbe } from './codex-update.js'
 import { KeySpike, keyspikeUrl } from './keyspike.js'
@@ -249,6 +250,8 @@ async function main(): Promise<void> {
   })
   const bridgeRepo = join(import.meta.dir, '..', '..', '..')
   const sendOwner = (text: string) => reliableTelegram.sendMessage(String(ownerId), redactSecrets(text, secrets), {})
+  void reportOwnerInstructionsAtStartup(ownerInstructionsHome(process.env, workspace), text => log.warn(text), sendOwner)
+    .catch((error: unknown) => warnError(error, 'Could not send the owner instructions protection notice'))
   restartNotices = new RestartNotices({
     stateDir: paths.root,
     send: ownerNoticeSender(reliableTelegram, String(ownerId), secrets),

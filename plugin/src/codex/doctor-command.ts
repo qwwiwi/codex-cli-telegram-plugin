@@ -9,6 +9,7 @@ import { type ErrorEntry, type ErrorSummary, repeatedWarnLimit } from './error-l
 import { readFatal, type FatalFile } from './exit-codes.js'
 import type { PendingUpdate } from './self-update.js'
 import type { CodexUpdateRecord } from './codex-update.js'
+import { OWNER_INSTRUCTIONS_CHECK_PREFIX } from './owner-instructions-lock.js'
 
 // The /doctor Telegram command: the doctor script's self-check plus a comparison of the installed
 // bridge with its GitHub repository and the recent entries of the bridge's error journal. Read-only:
@@ -20,6 +21,8 @@ export interface DoctorReport {
   problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string
   /** The passed checks of the Codex hooks pack (installed, trusted), shown as a fact line. */
   hooks?: string
+  /** Passed immutable-flag checks, shown one per instruction file. */
+  ownerInstructions?: string[]
   /** A fact line with the error journal's counts when none of its entries counts as a problem. */
   errorJournal?: string
   /** A fact line: the Codex version the last /update codex replaced, kept for /update codex rollback. */
@@ -339,6 +342,7 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   for (const check of await options.doctor()) {
     if (check.status !== 'ok') report.problems.push({ text: check.message })
     else if (check.message.startsWith(HOOKS_CHECK_PREFIX)) hooks.push(check.message)
+    else if (check.message.startsWith(OWNER_INSTRUCTIONS_CHECK_PREFIX)) (report.ownerInstructions ??= []).push(check.message)
   }
   if (hooks.length) report.hooks = hooks.join(' ')
   await compareWithGitHub(options.repo, options.env, report, options.secrets ?? [])
@@ -416,6 +420,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
     report.commit ? `Версия моста: ${report.commit}` + (report.upstream ? ` (сравнение с ${report.upstream}).` : '.') : '',
     report.codexVersion ? `Codex CLI: ${report.codexVersion}.` : '',
     report.hooks ?? '',
+    ...(report.ownerInstructions ?? []),
     report.errorJournal ?? '',
     report.codexPrevious ?? '',
     report.boot ?? '',
@@ -433,6 +438,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
 function redactReport(report: DoctorReport, secrets: readonly string[]): DoctorReport {
   return {
     ...report,
+    ...(report.ownerInstructions ? { ownerInstructions: report.ownerInstructions.map(line => redactSecrets(line, secrets)) } : {}),
     problems: report.problems.map(problem => ({
       text: redactSecrets(problem.text, secrets),
       ...(problem.fix === undefined ? {} : { fix: redactSecrets(problem.fix, secrets) }),

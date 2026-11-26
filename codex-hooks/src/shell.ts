@@ -38,6 +38,8 @@ export interface SimpleCommand {
   reads: Word[]
   // True when stdin comes from a `<` redirect, a heredoc or a here-string.
   stdinRedirect: boolean
+  // A direct sh/bash -c with a literal script argument, available for the owner-file check.
+  literalShellScript?: string
   raw: string
 }
 
@@ -251,6 +253,8 @@ export interface Reading {
   // Set when the line is not plain commands (literal words joined by && || ; | and literal
   // redirects): why the strict reader gave up. The commands are then a best-effort split only.
   unparsed?: string
+  // All unsupported syntax was direct sh/bash -c with a literal argument.
+  literalShellScriptsOnly?: boolean
 }
 
 // The strict reader. Only plain commands parse; subshells, groups, keywords, substitutions,
@@ -259,7 +263,8 @@ export function readCommand(input: string, cwd: string, home = '', codexHome = '
   const line = stripHeredocs(input)
   const commands: SimpleCommand[] = []
   let unparsed: string | undefined
-  const give = (why: string) => { unparsed ??= why }
+  let opaque = false
+  const give = (why: string, literalShell = false) => { unparsed ??= why; opaque ||= !literalShell }
   for (const match of line.matchAll(/<<-?\s*(['"]?)([A-Za-z_][\w-]*)\1/g)) {
     if (match[0].startsWith('<<<')) continue
     const before = line.slice(0, match.index).split('\n').at(-1)?.trim().split(/\s+/) ?? []
@@ -282,8 +287,10 @@ export function readCommand(input: string, cwd: string, home = '', codexHome = '
       const argv = words.map(word => word.text)
       const piped = joinedBy === '|' || joinedBy === '|&'
       const cwds = [...new Set(dirs.map(candidate => wrapperDir(argv, candidate, home, codexHome)))]
+      const script = argv.length === 3 && (argv[0] === 'sh' || argv[0] === 'bash') && argv[1] === '-c' ? words[2] : undefined
       const command: SimpleCommand = {
         words, argv, joinedBy, cwd: cwds[0] ?? cwd, cwds, shellCwds: [...new Set(dirs)], stdoutToFile, raw: raws.join(' '), writes, reads, stdinRedirect,
+        ...(script && !script.variable && !script.glob ? { literalShellScript: script.text } : {}),
         pipedFrom: piped && previousArgv?.[0] ? basename(previousArgv[0]) : undefined,
         pipedFromArgv: piped ? previousArgv : undefined,
       }
@@ -294,7 +301,9 @@ export function readCommand(input: string, cwd: string, home = '', codexHome = '
       if (basename(args[0] ?? '') === 'eval') give('eval')
       // A shell running a script string anywhere in the argv (bash -c, find -exec sh -c, xargs sh -c).
       argv.forEach((arg, index) => {
-        if (SHELLS.has(basename(arg)) && argv.slice(index + 1).some(flag => /^-[a-z]*c[a-z]*$/.test(flag))) give('shell -c script')
+        if (SHELLS.has(basename(arg)) && argv.slice(index + 1).some(flag => /^-[a-z]*c[a-z]*$/.test(flag))) {
+          give('shell -c script', index === 0 && command.literalShellScript !== undefined)
+        }
       })
       if (SHELLS.has(basename(args[0] ?? '')) && (piped || stdinRedirect) && shellReadsStdin(args)) {
         stdinShell = true
@@ -333,7 +342,7 @@ export function readCommand(input: string, cwd: string, home = '', codexHome = '
   }
   flush('')
   if (!unparsed) return { commands }
-  return stdinShell ? { commands, unparsed, stdinShell } : { commands, unparsed }
+  return { commands, unparsed, ...(stdinShell ? { stdinShell } : {}), ...(!opaque ? { literalShellScriptsOnly: true } : {}) }
 }
 
 // The best-effort split of a line, for hooks that only need directories (never for a guard).

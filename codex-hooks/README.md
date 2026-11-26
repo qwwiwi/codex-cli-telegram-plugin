@@ -155,6 +155,16 @@ Doctor (`bun run doctor`, and the `/doctor` command in the chat) checks the pack
 `KROT_CODEX_HOOKS=1`: hooks registered for every event and trusted by Codex. `/doctor` lists a
 missing or untrusted pack as a problem and shows a healthy one as a line under the report.
 
+The PreToolUse hook's deny for `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md` is a best-effort
+early warning. The Linux immutable flag is the enforcement boundary. At deployment, the owner
+sets it on each existing file with `sudo chattr +i "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"`.
+Set the same flag on `AGENTS.override.md` if present. Bot startup warns the
+owner once when it finds an unprotected file, and `/doctor` shows each file's protection status.
+
+To edit the file, the owner runs `sudo chattr -i "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"`, makes the
+edit, and runs `sudo chattr +i "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"` to restore protection.
+Use the override's path when editing it.
+
 ## The Codex hook contract (verified)
 
 Codex CLI 0.172.0 could not be run inside the job that built this pack, so the contract was read
