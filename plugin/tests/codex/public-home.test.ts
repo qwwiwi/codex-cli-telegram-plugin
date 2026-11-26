@@ -265,6 +265,38 @@ test('S4 R4: a permission hook command that is not the plain validated shape is 
   }
 })
 
+const withOwnerHook = (owner: string, command: string) => writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG +
+  '[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ' + JSON.stringify(command) + '\n')
+
+// Each command is otherwise of the valid shape, so exactly one guard of the shape check refuses it.
+test('S4 R4: each single guard of the hook command shape refuses on its own', () => {
+  const { policy, owner, home } = setup()
+  for (const [guard, command] of [
+    ['a shell character in an argument', '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/$(id) --thread-role'],
+    ['a .. path segment', '/opt/krot/bun /opt/krot/../tmp/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role'],
+    ['an invalid scope name', '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token bad.scope --thread-role'],
+    ['a port above 65535', '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 65536 /opt/krot/token --thread-role'],
+  ] as const) {
+    withOwnerHook(owner, command)
+    expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner }), guard)
+      .toThrow('is not of the form')
+  }
+  // A valid scope and the top port pass, so each case above fails on its own guard only.
+  withOwnerHook(owner, '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 65535 /opt/krot/token main --thread-role')
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).not.toThrow()
+})
+
+test('S4 R4: two different valid permission hook commands (config.toml and hooks.json) are refused', () => {
+  const { policy, owner, home } = setup()
+  const hooksJson = (command: string) => writeFileSync(join(owner, 'hooks.json'),
+    JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command }] }] } }))
+  hooksJson(HOOK_COMMAND.replace('8092', '8093'))
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('2 different')
+  // The same command in both places is one command.
+  hooksJson(HOOK_COMMAND)
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).not.toThrow()
+})
+
 test('S4 R4: features.hooks is forced on in the public home even when the owner turned it off', () => {
   const { policy, owner, home } = setup()
   writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG + OWNER_HOOK + '[features]\nhooks = false\n')
