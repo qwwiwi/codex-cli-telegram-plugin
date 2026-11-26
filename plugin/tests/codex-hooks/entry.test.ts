@@ -147,7 +147,7 @@ test('[R17] a hook process crash reports its cause, denies PreToolUse with exit 
   expect(pre.stderr).toContain(failure)
   expect(pre.stderr).not.toContain(secret)
   const stop = await runMain('Stop', '{}', { HOME: home, TEST_TOKEN: secret }, noProcess, crash)
-  expect(stop).toEqual({ stdout: '{}', code: 0, stderr: pre.stderr })
+  expect(stop).toEqual({ stdout: '{}', code: 0, ...(pre.stderr === undefined ? {} : { stderr: pre.stderr }) })
   expect(await runMain('Stop', '{}', { HOME: home }, noProcess)).toEqual({ stdout: '{}', code: 0 })
 })
 
