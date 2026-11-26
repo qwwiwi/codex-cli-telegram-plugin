@@ -10,8 +10,8 @@ export function inboundRoute(fromId: number, ownerId: number, accessEnabled: boo
   return accessEnabled ? 'access' : 'drop'
 }
 
-/** Owner commands the access controller answers; undefined leaves the name to the existing handlers. */
-export function accessCommand(name: string, accessEnabled: boolean): 'users' | 'start' | undefined {
+/** Owner commands the access layer answers; undefined leaves the name to the existing handlers. */
+export function accessCommand(name: string, accessEnabled: boolean): 'users' | 'start' | 'chats' | undefined {
   if (!accessEnabled) return undefined
-  return name === 'users' || name === 'start' ? name : undefined
+  return name === 'users' || name === 'start' || name === 'chats' ? name : undefined
 }
