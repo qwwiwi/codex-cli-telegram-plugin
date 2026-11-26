@@ -39,10 +39,10 @@ import { CardCleanup } from './card-cleanup.js'
 import { extractAttachments, sendAttachment } from './attachments.js'
 import { formatReminderEnabled, ownerTurn, questionFollowUpTurn, sideOwnerTurn } from './format-reminder.js'
 import { codexAgentName, codexCommandSet, isBuiltInCommand, isStatusQuestion, parseCodexCommand } from './commands.js'
-import { chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
+import { brainHookStatus, chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
 import { collectUsage, usageCommand } from './usage-command.js'
 import { startupSandbox } from './full-access.js'
-import { ETC_CODEX, fullAccessGuards } from '../../../codex-hooks/src/install.js'
+import { ETC_CODEX, defaultPaths as hookPaths, fullAccessGuards, listedHooks } from '../../../codex-hooks/src/install.js'
 import { listHooksViaAppServer } from '../../scripts/doctor.js'
 import {
   directOwnerTask, followUpInstructions, hideContinuationMarker, normalizeChatReply, ownerExecutionTask,
@@ -76,6 +76,12 @@ import { ackInbound, ackReactionMode, parseReactionPalette, reactionInstructions
 import { InboundWatcher } from '../telegram/watcher.js'
 import { CodexLeases, goalLeasePrefix, hideLeaseCompletions, type LeaseTicket } from './lease.js'
 import { LearningMemory } from './learning.js'
+import { createBrainBridge } from './brain-bridge.js'
+import { BRAIN_CALLBACK, BRAIN_UNAVAILABLE, MEMORY_REFUSED } from './brain-commands.js'
+import { classifyBrainOrigin, hasMemoryCue, isOwnerPrivateChat } from './brain-origin.js'
+import { createBrainSummarizer, listCodexModels, structuredRequest } from './brain-summarizer.js'
+import { bridgeScope, resolveBrainHome } from '../../../codex-brain/src/store/paths.js'
+import type { MemoryReply, TurnOutcome, TurnTicket } from '../../../codex-brain/src/contract.js'
 import { requestStructured, reviewLearning } from './learning-review.js'
 import { legacyCommand } from './legacy-command.js'
 import { sideQuestion, sideReply, sideReplySchema } from './side-reply.js'
@@ -187,6 +193,14 @@ async function main(): Promise<void> {
   // A caught error logged at warn with its name, code and redacted description.
   const warnError = (error: unknown, message: string, context: Record<string, unknown> = {}): void =>
     log.warn(message, { ...context, error: errorDetail(error, secrets) })
+  const brainHome = resolveBrainHome(process.env)
+  const brainScope = bridgeScope(String(env.TELEGRAM_EXPECTED_BOT_ID), String(ownerId))
+  const brain = createBrainBridge({
+    brainHome, scope: brainScope,
+    legacyRoot: join(paths.root, 'learning'), secrets, warn: text => log.warn(text),
+    summarizer: (prompt, schema, signal) => summarizeBrain(prompt, schema, signal),
+  })
+  let summarizeBrain: ReturnType<typeof createBrainSummarizer>
   const bot = new Bot(env.TELEGRAM_BOT_TOKEN)
   bot.use(richInboundMiddleware(undefined, () => log.warn('Could not normalize Telegram rich content')))
   const { safeTelegram, reliableTelegram } = createTelegramStack({
@@ -354,7 +368,7 @@ async function main(): Promise<void> {
       errors: () => errorJournal.recent(),
       pendingUpdate: () => selfUpdate.pending(),
       codexUpdate: () => readCodexRecord(paths.root),
-      stateDir: paths.root,
+      stateDir: paths.root, brain: () => brain.status(),
     })
   }
 
@@ -473,6 +487,7 @@ async function main(): Promise<void> {
         questionStore.set({ chatId, messageId, askedAtMs, code: 'AQ_CARD', snippet, remindersSent: 0 })
       }
       await leases.recordQuestion(messageId, snippet)
+      syncBrainQuestions()
     },
   }, cards, config.ask_user_question.enabled ? (intent, cardId, messageId) =>
     leases.grantFromQuestion(intent, cardId, messageId) : undefined)
@@ -501,6 +516,13 @@ async function main(): Promise<void> {
   let stopping = false
   let session: CodexSession | undefined
   let task: Promise<void> | undefined
+  function syncBrainQuestions(): void {
+    if (!brain.enabled || !session?.currentThread) return
+    const chat = String(ownerId)
+    const snippet = questionStore.get(chat)?.snippet
+    const open = loadAutonomyState(paths, chat, log).questions.filter(question => question.status === 'open').map(question => question.summary)
+    void brain.openQuestions(session.currentThread, [...new Set([...(snippet ? [snippet] : []), ...open])])
+  }
   let externalTasks: Awaited<ReturnType<typeof startExternalTasks>> | undefined
   let agentWebhook: ReturnType<typeof startAgentWebhook> | undefined
   let externalQuestion = false
@@ -522,6 +544,7 @@ async function main(): Promise<void> {
     startup?.ready()
     health.cancel()
     learningAbort.abort()
+    brain.stop()
     albums.flushAll()
     clearInterval(outboxTimer)
     clearInterval(watchdogTimer)
@@ -563,6 +586,12 @@ async function main(): Promise<void> {
     const controls = new ControlState(paths.root, config.tmux_mirror.enabled)
     const codexEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => codexEnvironment.test(name)))
     if (riskyApprovals) codexEnv.KROT_CODEX_APPROVAL_MODE = 'risky'
+    const modelCommand = proxy ? ['/usr/bin/sudo', '-n', '--', proxy] as const : undefined
+    summarizeBrain = createBrainSummarizer({
+      brainHome, clock: brain.clock,
+      listModels: () => listCodexModels(workspace, codexEnv, modelCommand),
+      request: structuredRequest(workspace, codexEnv, modelCommand),
+    })
     const autoSaveLearning = process.env.KROT_CODEX_LEARNING_AUTO_SAVE === '1'
     let learning: LearningMemory | undefined
     if (process.env.KROT_CODEX_LEARNING === '1') {
@@ -573,7 +602,7 @@ async function main(): Promise<void> {
         if (!Number.isInteger(interval) || interval < 1 || interval > 30) throw new Error('Invalid learning interval')
         learning = new LearningMemory(root, interval, secrets,
           prompt => reviewLearning(root, codexEnv, prompt, learningAbort.signal, process.env.KROT_CODEX_LEARNING_MODEL),
-          autoSaveLearning)
+          autoSaveLearning, () => !brain.enabled && !stopping)
       } catch (error) { warnError(error, 'Could not start Codex learning. Check the learning state directory and interval.') }
     }
     const quotedAttachments = new Map<number, Message>()
@@ -661,6 +690,7 @@ async function main(): Promise<void> {
         }
       },
       onActivity: (event, thread) => {
+        brain.observe(event)
         work.receive(event, thread)
         const sideThread = event.params.threadId
         const card = typeof sideThread === 'string' ? sideCards.get(sideThread) : undefined
@@ -785,7 +815,7 @@ async function main(): Promise<void> {
       },
       ...sessionApprovalOptions(approvalSetup, approvals),
       ...(sandbox.sandbox ? { sandbox: sandbox.sandbox } : {}),
-      ask: (input, signal) => questions.ask(input, signal),
+      ask: (input, signal) => askWithBrain(input, signal),
       chatAction: (key, args, current, tool) => {
         const epoch = stopEpoch
         const result = isComponentTool(tool)
@@ -801,6 +831,14 @@ async function main(): Promise<void> {
       if (!stopping) process.exitCode = 1
       shutdown()
     })
+    const brainRpc = brain.attach(codex)
+    async function refreshBrainHooks(): Promise<void> {
+      const current = await brainHookStatus(hookPaths(process.env),
+        async () => listedHooks(await brainRpc('hooks/list', {}, 2000)))
+      brain.setHooks(current)
+      const config = await brainRpc('config/read', { cwd: workspace, includeLayers: false }, 2000).catch(() => undefined)
+      brain.setNativeMemories(object(object(config?.config).features).memories === true)
+    }
     if (codex.currentThread) controls.remember(codex.currentThread)
     const modelMenu = new ModelMenu({
       ownerId, chat: ownerChat, telegram, controls, models: () => codex.models(), efforts: !proxy,
@@ -829,6 +867,11 @@ async function main(): Promise<void> {
     maintenanceActive = () => updateCommands.maintenance()
     await codex.initialize()
     health.handshake()
+    if (brain.enabled) {
+      await refreshBrainHooks().catch(() => log.warn('Brain hook status could not be checked'))
+      await brain.start()
+      syncBrainQuestions()
+    }
     workerStatusTimer = setInterval(() => {
       if (!stopping) {
         void work.reconcileChildren(child => codex.threadIsIdle(child))
@@ -848,7 +891,7 @@ async function main(): Promise<void> {
       log,
       deleteOnComplete: config.status.delete_on_complete,
     })
-    await memory?.snapshotStartup()
+    if (!brain.enabled) await memory?.snapshotStartup()
     if (outbox) {
       outboxTimer = setInterval(() => {
         if (!flushing) flushing = outbox.flushDue(Date.now()).finally(() => { flushing = undefined })
@@ -858,7 +901,8 @@ async function main(): Promise<void> {
 
     // Every enabled command is accepted and listed in /help; Telegram's menu
     // shows only the short list (KROT_MENU_COMMANDS or the default).
-    const commands = codexCommandSet(config, !!learning, process.env.KROT_MENU_COMMANDS, log)
+    const buildCommands = () => codexCommandSet(config, !!learning, process.env.KROT_MENU_COMMANDS, log, [], brain.enabled)
+    let commands = buildCommands()
     // Account limits for the HUD: cached for a minute and refreshed in the
     // background, so a slow or failing read never delays or breaks the HUD.
     const codexLimits = new CodexLimitsCache(() => codex.usageLimits(), {
@@ -893,6 +937,36 @@ async function main(): Promise<void> {
       await hudAnchor.settled()
       await telegram.sendMessage(ownerChat, text, {})
     }
+    async function sendMemory(reply: MemoryReply): Promise<void> {
+      if (!reply.text) return
+      await hudAnchor.settled()
+      await telegram.sendMessage(ownerChat, reply.text, reply.buttons.length ? { reply_markup: {
+        inline_keyboard: reply.buttons.map(row => row.map(button => ({ text: button.label, callback_data: button.data }))),
+      } } : {})
+    }
+
+    type BrainExecution = ReturnType<typeof brain.execution>
+    const brainKey = (message: Message) => brainScope + ':' + message.message_id
+    const brainDate = (message: Message) => new Date(message.date * 1000).toISOString()
+    function brainInput(message: Message, origin: ReturnType<typeof classifyBrainOrigin>, input?: string, error?: string) {
+      return {
+        ...origin, key: brainKey(message), sessionId: '', tsIn: brainDate(message),
+        cue: origin.origin === 'owner-direct' && hasMemoryCue(input ?? ''),
+        ...(input === undefined ? {} : { input }), ...(error === undefined ? {} : { error }),
+      }
+    }
+    function brainRecovery(message: Message) {
+      return brain.recover(brainKey(message), brainDate(message).slice(0, 10))
+    }
+    async function recordBrainDelivery(ticket: TurnTicket | undefined, outcome: TurnOutcome,
+      execution?: BrainExecution, notify = false): Promise<void> {
+      const notice = ticket ? await brain.turnDelivered(ticket, outcome) : undefined
+      if (!notify || !brain.enabled || stopping) return
+      const warning = notice?.unavailable || execution?.unavailable || (!execution && !ticket)
+      const reply = warning ? { text: BRAIN_UNAVAILABLE, buttons: [] } : brain.notice(notice?.saved ?? [])
+      await sendMemory(reply).catch((error: unknown) => warnError(error, 'Could not send the Brain receipt'))
+    }
+
     // The «В очереди» line about one queued owner message: a silent reply to it, so it is no extra ping. Sent only if
     // the message still waits once the HUD card landed; on pickup a still-queued send is cancelled through the rate
     // limiter's signal, a sent one deleted.
@@ -906,9 +980,9 @@ async function main(): Promise<void> {
     })
     let learningRetryAfter = 0
     function runLearning(force = false): void {
-      if (!learning || stopping || !force && Date.now() < learningRetryAfter) return
+      if (brain.enabled || !learning || stopping || !force && Date.now() < learningRetryAfter) return
       void learning.review(force).then(count => {
-        if (stopping) return undefined
+        if (brain.enabled || stopping) return undefined
         if (count && !autoSaveLearning) return send('💾 Обновление памяти · ' + count + '. /memory pending · /memory list')
         if (count && force) return send('💾 Сохранено записей · ' + count + '. /memory list')
         if (count) log.info('Codex learning saved entries', { count })
@@ -923,6 +997,7 @@ async function main(): Promise<void> {
       }).catch((error: unknown) => warnError(error, 'Could not send learning status'))
     }
     async function recordMemory(sessionId: string | null, userText: string, agentText: string, durationMs: number): Promise<void> {
+      if (brain.enabled) return
       try {
         await memory?.recordTurn({
           sessionId, userText: redactSecrets(userText, secrets), agentText: redactSecrets(agentText, secrets), durationMs,
@@ -947,6 +1022,7 @@ async function main(): Promise<void> {
           await leases.recordQuestion(messageId, question.snippet).catch((error: unknown) => warnError(error, 'Could not save an open question'))
         }
         else if (questionStore.get(ownerChat)?.code !== 'AQ_CARD') questionStore.clear(ownerChat)
+        syncBrainQuestions()
       }
       if (messageId !== undefined) {
         const richEligible = sendsAsRich(text, ownerChat, config.richMessages, containsFiles)
@@ -1070,6 +1146,7 @@ async function main(): Promise<void> {
         const done = await leases.agentAction(action, id, resolution)
         if (done && messageId !== undefined && questionStore.get(ownerChat)?.messageId === messageId) {
           questionStore.clear(ownerChat)
+          syncBrainQuestions()
         }
         return done
       },
@@ -1086,6 +1163,7 @@ async function main(): Promise<void> {
       if (questionConfig.enabled && item.question) {
         const { code, snippet } = item.question
         questionStore.set({ chatId: ownerChat, messageId: id, askedAtMs: Date.now(), code, snippet, remindersSent: 0 })
+        syncBrainQuestions()
         void leases.recordQuestion(id, snippet).catch((error: unknown) => warnError(error, 'Could not save an open question'))
       }
     }
@@ -1358,7 +1436,7 @@ async function main(): Promise<void> {
         }
         const completion = mode !== 'resume' || !previousTicket ? leases.completion() : undefined
         try {
-          const learned = mode === 'resume' ? '' : learning?.context(args)
+          const learned = brain.enabled || mode === 'resume' ? '' : learning?.context(args)
           const goalContext = [
             ...(completion ? [goalLeasePrefix, leases.instructions(), completion.instructions, agentChatInstructions,
               'Если в карточке нужны несколько ответов, напиши в заголовке вопроса «Выбери несколько».'] : []),
@@ -1519,7 +1597,7 @@ async function main(): Promise<void> {
       const result = codex.compact()
       task = (async () => {
         const [status] = await Promise.all([result, send('🗜 Сжимаю контекст.').catch(() => undefined)])
-        if (status === 'completed') await memory?.snapshotBoundary('compact')
+        if (status === 'completed' && !brain.enabled) await memory?.snapshotBoundary('compact')
         if (stopping) return
         await send(status === 'completed' ? 'Контекст сжат.' :
           status === 'interrupted' ? 'Сжатие остановлено.' : 'Codex не смог сжать контекст.')
@@ -1575,7 +1653,46 @@ async function main(): Promise<void> {
       }
     }
 
+    const legacyForget = new Map<string, () => string>()
+    async function handleMemory(args: string): Promise<void> {
+      const enabled = brain.enabled
+      const brainCommand = enabled || /^(?:on|off|status)$/u.test(args) || (!args && !learning)
+      if (brainCommand) {
+        const result = await brain.memoryCommand({ args, ownerPrivateChat: true })
+        if (enabled !== brain.enabled) {
+          legacyForget.clear()
+          commands = buildCommands()
+          void registerOwnerScopedCommands(bot.api, commands.menu, [ownerId], log)
+          if (brain.enabled) void refreshBrainHooks().catch(() => log.warn('Brain hook status could not be checked'))
+          else await memory?.snapshotStartup().catch((error: unknown) => warnError(error, 'Could not resume legacy memory'))
+        }
+        await sendMemory(result)
+        return
+      }
+      if (args === 'review') {
+        await send('Проверю недавний диалог в фоне.')
+        runLearning(true)
+        return
+      }
+      const forget = /^forget\s+(\S+)$/u.exec(args)
+      if (forget) {
+        const confirm = learning?.confirmForget(forget[1]!)
+        if (!confirm) return send('Запись не найдена.')
+        const data = 'krot:memory:' + randomUUID()
+        if (legacyForget.size >= 20) legacyForget.delete(legacyForget.keys().next().value!)
+        legacyForget.set(data, confirm)
+        await sendMemory({ text: 'Забыть «' + forget[1] + '»?', buttons: [[{ label: 'Подтвердить удаление', data }]] })
+        return
+      }
+      if (learning) await send(learning.command(args))
+    }
+
     async function handleCommand(name: string, args: string, messageId?: number): Promise<void> {
+      if (name === 'memory') {
+        if (commands.accepts(name) || /^(?:|status|on|off)$/u.test(args)) return handleMemory(args)
+        await send(brain.enabled ? 'Команда недоступна. Список команд: /help.' : 'Brain выключен. /memory on')
+        return
+      }
       if (!commands.accepts(name)) {
         await send('Команда недоступна. Список команд: /help.')
         return
@@ -1605,15 +1722,6 @@ async function main(): Promise<void> {
       }
       if (name === 'cc') return handleCc(args, messageId)
       if (name === 'goal') return handleGoal(args)
-      if (name === 'memory' && learning) {
-        if (args === 'review') {
-          await send('Проверю недавний диалог в фоне.')
-          runLearning(true)
-        } else {
-          await send(learning.command(args))
-        }
-        return
-      }
       if (name === 'lease' && messageId !== undefined) {
         await send(await leases.command(args, messageId))
         void hud.updateNow(ownerChat)
@@ -1680,7 +1788,7 @@ async function main(): Promise<void> {
           }
         }
         cancelPendingBridgeRestart()
-        await memory?.snapshotBoundary('clear')
+        if (!brain.enabled) await memory?.snapshotBoundary('clear')
         codex.reset()
         plans = []
         if (name === 'new') await telegram.sendMessage(ownerChat, '<b>Новая сессия</b> — контекст очищен.', { parse_mode: 'HTML' })
@@ -1699,6 +1807,23 @@ async function main(): Promise<void> {
       await handleCommand(name, '')
     })
     void registerOwnerScopedCommands(bot.api, commands.menu, [ownerId], log)
+
+    bot.callbackQuery(BRAIN_CALLBACK, async ctx => {
+      const owner = isOwnerPrivateChat(ownerId, ctx.from, ctx.chat)
+      if (stopping || !owner) {
+        await ctx.answerCallbackQuery({ text: MEMORY_REFUSED }).catch(() => undefined)
+        return
+      }
+      await ctx.answerCallbackQuery().catch(() => undefined)
+      const callback = ctx.callbackQuery.data
+      const legacy = legacyForget.get(callback)
+      legacyForget.delete(callback)
+      if (!brain.enabled && legacy) {
+        await send(legacy())
+        return
+      }
+      await sendMemory(await brain.memoryCommand({ args: '', ownerPrivateChat: true, callback }))
+    })
 
     bot.callbackQuery(APPROVAL_CALLBACK, async ctx => {
       if (ctx.from.id !== ownerId || ctx.chat?.type !== 'private' || ctx.chat.id !== ownerId) return
@@ -1770,7 +1895,7 @@ async function main(): Promise<void> {
       albums.push(id, message, () => {
         try {
           const turnId = codex.steerableTurn
-          const batch = !stopping && !recoveringInbox && turnId ? inbox.claimAlbumFollowUp(id) : undefined
+          const batch = !brain.enabled && !stopping && !recoveringInbox && turnId ? inbox.claimAlbumFollowUp(id) : undefined
           if (batch && turnId) {
             void steerClaimed(batch, turnId).catch((error: unknown) => warnError(error, 'Could not route Telegram album'))
             return
@@ -1781,7 +1906,7 @@ async function main(): Promise<void> {
     }
 
     function launchSideReply(message: Message, epoch: number): boolean {
-      if (process.env.KROT_CODEX_SIDE_REPLY !== '1' || message.forward_origin ||
+      if (brain.enabled || process.env.KROT_CODEX_SIDE_REPLY !== '1' || message.forward_origin ||
           message.reply_to_message || !message.text) return false
       const question = sideQuestion(message.text)
       if (!question) return false
@@ -1856,6 +1981,7 @@ async function main(): Promise<void> {
       let cardThread: string | undefined
       void (async () => {
         let started = false
+        let brainTurn: BrainExecution | undefined
         // `thread` set: Codex accepted the turn, keep it as a side job; unset: drop the follow-up.
         const release = (thread?: string) => {
           if (started) return
@@ -1874,37 +2000,55 @@ async function main(): Promise<void> {
             release()
             return
           }
+          const origin = classifyBrainOrigin(message, ownerId, { agent, side: true })
           if (input.kind === 'error') {
             release()
+            const ticket = await brain.turnStarting({ ...brainInput(message, origin, undefined, input.text), sessionId: 'unbound' })
+            if (ticket) await brain.turnDelivered(ticket, { status: 'failed', error: input.text })
             await send(input.text)
             return
           }
+          const isolated = brain.enabled
+          const summary = isolated ? { title: 'основная задача', elapsedMs: 0 } : mainSummary()
           const prompt = agent
-            ? [sideInstructions(mainSummary(), provenance), input.text].filter(Boolean).join('\n\n')
+            ? [sideInstructions(summary, provenance), input.text].filter(Boolean).join('\n\n')
             : sideOwnerTurn(formatReminderOn,
-              [sideInstructions(mainSummary(), provenance), agentChatInstructions, chatContext([message]), input.text])
+              [sideInstructions(summary, provenance), ...(isolated ? [] : [agentChatInstructions]), chatContext([message]), input.text])
           card?.show(sideThinking)
-          const result = await codex.runSide(prompt, agent ? [] : input.images, reuse, thread => {
+          const safeReuse = !isolated || !reuse || await brain.isSafeSide(reuse) ? reuse : undefined
+          brainTurn = brain.execution(agent ? 'guest' : 'side', brainInput(message, origin, input.text))
+          const result = await brainTurn.run(() => codex.runSide(prompt, agent ? [] : input.images, safeReuse, thread => {
             sides.attach(id, thread)
             if (card) {
               cardThread = thread
               sideCards.set(thread, card)
             }
             release(thread)
-          }, { untrusted: agent })
+          }, { untrusted: agent || isolated }))
           if (stopping) return
           // Stopped while the side thread was still opening: Codex never took the turn.
           if (!started) release()
           if (result.status === 'completed' && result.text.trim()) {
             // A finished answer is delivered even if the main task was stopped meanwhile.
-            await sendFinalText(redactSecrets(hideLeaseCompletions(result.text), secrets), false, id > 0 ? id : undefined, undefined,
-              sent => sides.remember(sent, result.threadId))
+            const text = redactSecrets(hideLeaseCompletions(result.text), secrets)
+            if (brainTurn.ticket) await brain.turnAnswered(brainTurn.ticket, text)
+            let sent = false
+            await sendFinalText(text, false, id > 0 ? id : undefined, undefined, messageId => {
+              sent = true
+              sides.remember(messageId, result.threadId)
+            })
+            await recordBrainDelivery(brainTurn.ticket, sent ? { status: 'delivered' } :
+              { status: 'failed', error: 'Side reply delivery could not be confirmed' }, brainTurn, !agent)
             settleSide()
             log.info('Codex side reply delivered')
           } else {
             // A turn that answered through its tools (reaction, component, interim reply) ends silently.
             // Counted for this turn's ID: a late receipt of an earlier turn on a reused thread is not this turn's.
             const delivered = sideDeliveries.count(result.threadId, result.turnId)
+            if (delivered && brainTurn.ticket) await brain.turnAnswered(brainTurn.ticket, result.text)
+            await recordBrainDelivery(brainTurn.ticket, delivered ? { status: 'delivered' } :
+              result.status === 'interrupted' ? { status: 'cancelled' } :
+                { status: 'failed', error: 'Codex did not produce a side reply' }, brainTurn, !agent)
             // A failed side turn is an error worth the journal; a finished or stopped one is not.
             const ended = { area: 'side-turn', status: result.status, delivered, threadId: result.threadId, messageId: id }
             if (result.status === 'failed') log.warn('Codex side turn ended without text', ended)
@@ -1914,6 +2058,7 @@ async function main(): Promise<void> {
           }
         } catch (error) {
           warnError(error, 'Could not finish a parallel Codex turn', { area: 'side-turn', messageId: id })
+          await recordBrainDelivery(brainTurn?.ticket, { status: 'failed', error: 'Side turn failed' }, brainTurn, !agent)
           if (stopping) return
           if (!started && inbox.uncertainFollowUp?.message_id === id) {
             // Codex never took it: queue it for the main thread as before.
@@ -1961,6 +2106,11 @@ async function main(): Promise<void> {
 
     async function steerClaimed(messages: Message[], turnId: string): Promise<void> {
       const id = messages[0]!.message_id
+      if (brain.enabled) {
+        inbox.finishFollowUp(id, true)
+        resumeInbox(messages[0])
+        return
+      }
       const epoch = stopEpoch
       let accepted = false
       let completedRequest = false
@@ -2007,6 +2157,15 @@ async function main(): Promise<void> {
       }
     }
 
+    async function askWithBrain(raw: unknown, signal?: AbortSignal) {
+      const thread = codex.currentThread
+      if (brain.enabled && thread && Array.isArray(raw)) {
+        const titles = raw.map(question => object(question).question).filter(title => typeof title === 'string')
+        await brain.openQuestions(thread, titles)
+      }
+      try { return await questions.ask(raw, signal) } finally { syncBrainQuestions() }
+    }
+
     async function answerAsyncQuestion(thread: string, raw: unknown[], epoch: number): Promise<void> {
       const inputs = raw.slice(0, 4).map((value, index) => {
         const request = object(value)
@@ -2016,7 +2175,7 @@ async function main(): Promise<void> {
           multiSelect: typeof request.title === 'string' &&
             /(?:выбери|выберите|отметь|отметьте) несколько|select multiple|select all that apply/iu.test(request.title) }
       })
-      const answers = await questions.ask(inputs)
+      const answers = await askWithBrain(inputs)
       if (stopping || epoch !== stopEpoch || thread !== codex.currentThread) return
       const values = inputs.flatMap(input => answers[input.id]?.answers.map(answer => ({
         question: input.question, answer,
@@ -2026,7 +2185,7 @@ async function main(): Promise<void> {
         : 'Асинхронный вопрос закрыт без ответа. Продолжай всё, что возможно без него.'
       const id = Date.now()
       try {
-        if (await codex.steer(content, id)) return
+        if (!brain.enabled && await codex.steer(content, id)) return
       } catch {
         if (stopping) return
       }
@@ -2051,7 +2210,12 @@ async function main(): Promise<void> {
       })) await next()
     })
     bot.on('message', async ctx => {
-      if (stopping || ctx.chat.type !== 'private' || ctx.from.is_bot || ctx.from.id !== ownerId) return
+      if (stopping) return
+      if (!isOwnerPrivateChat(ownerId, ctx.from, ctx.chat)) {
+        const command = !ctx.message.forward_origin && parseCodexCommand(ctx.message.text, bot.botInfo.username ?? '')
+        if (command && command.name === 'memory' && !ctx.from?.is_bot) await ctx.reply(MEMORY_REFUSED).catch(() => undefined)
+        return
+      }
       const decision = gateTelegramMessage({
         chatType: ctx.chat.type,
         chatId: String(ctx.chat.id),
@@ -2062,7 +2226,10 @@ async function main(): Promise<void> {
       acknowledge(ctx.message)
 
       const text = ctx.message.text?.trim()
-      if (text && !ctx.message.forward_origin) questionStore.clear(ownerChat)
+      if (text && !ctx.message.forward_origin) {
+        questionStore.clear(ownerChat)
+        syncBrainQuestions()
+      }
       if (!ctx.message.forward_origin && ownerTaskWithdrawn(text)) {
         await stop()
         return
@@ -2115,7 +2282,7 @@ async function main(): Promise<void> {
           } catch (error) { warnError(error, 'Could not persist the Telegram message for a parallel turn') }
         }
       }
-      if (!action && text && !ctx.message.forward_origin && !ctx.message.reply_to_message &&
+      if (!brain.enabled && !action && text && !ctx.message.forward_origin && !ctx.message.reply_to_message &&
           (task || goalActive || codex.isRunning) && process.env.KROT_CODEX_SIDE_REPLY === '1' &&
           (!turnId || /^(?:отдельный|быстрый) вопрос:/iu.test(text)) && sideQuestion(text)) {
         try {
@@ -2125,7 +2292,7 @@ async function main(): Promise<void> {
           if (outcome === 'accepted' && launchSideReply(ctx.message, stopEpoch)) return
         } catch (error) { warnError(error, 'Could not persist the Telegram side question') }
       }
-      if (!action && !ctx.message.media_group_id && turnId &&
+      if (!brain.enabled && !action && !ctx.message.media_group_id && turnId &&
           (text || hasMedia(ctx.message) || hasRichBody(ctx.message) || unhandledContentKeys(ctx.message).length)) {
         try {
           const outcome = inbox.beginFollowUp(ctx.message, ownerProvenance)
@@ -2235,11 +2402,17 @@ async function main(): Promise<void> {
       // A sender name only the message text claims stays marked wherever it is shown.
       const agent = agentLabel(sender)
       inbox.start(id)
-      const result = await codex.run([agentTurnInstructions(sender), text].join('\n\n'), [], turnId => {
+      const prompt = [agentTurnInstructions(sender), text].join('\n\n')
+      const brainTurn = brain.execution('guest', brainInput(first, classifyBrainOrigin(first, ownerId, { agent: true }), text))
+      const save = (turnId: string) => {
         try { inbox.assignTurn(id, turnId) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
-      }, { untrusted: true })
+      }
+      const result = await brainTurn.run(() => brain.enabled ? codex.runSide(prompt, [], undefined, undefined, { untrusted: true })
+        : codex.run(prompt, [], save, { untrusted: true }))
       if (stopping) return
       if (result.status !== 'completed' || !result.text.trim()) {
+        await recordBrainDelivery(brainTurn.ticket, result.status === 'interrupted' ? { status: 'cancelled' } :
+          { status: 'failed', error: 'Codex did not produce an agent reply' })
         await send(result.status === 'interrupted' ? 'Задача от агента ' + agent + ' остановлена.'
           : 'Codex не вернул ответ на сообщение агента ' + agent + '.')
         inbox.finish(id)
@@ -2247,7 +2420,7 @@ async function main(): Promise<void> {
       }
       const reply = hideQuestionMarker(hideContinuationMarker(hideLeaseCompletions(result.text)))
       inbox.complete(id, { text: redactSecrets(agentReplyText(sender, reply), secrets), files: [] })
-      await finishOrdinaryReply(epoch)
+      await finishOrdinaryReply(epoch, false, brainTurn)
       log.info('Codex answered an agent message', { agent })
     }
 
@@ -2258,7 +2431,7 @@ async function main(): Promise<void> {
       }
     }
 
-    async function finishOrdinaryReply(epoch: number, recovering = false): Promise<void> {
+    async function finishOrdinaryReply(epoch: number, recovering = false, brainTurn?: BrainExecution): Promise<void> {
       const active = inbox.active
       if (active?.outcome.stage !== 'ready') return
       const id = active.messages[0]!.message_id
@@ -2268,6 +2441,8 @@ async function main(): Promise<void> {
       const continueGoal = fromOwner && active.outcome.continueGoal === true
       const restartBridge = fromOwner && active.outcome.restartBridge === true
       const restartVerification = fromOwner && active.outcome.restartVerification === true
+      const ticket = brainTurn ? brainTurn.ticket : (await brainRecovery(active.messages[0]!)) ?? undefined
+      if (ticket) await brain.turnAnswered(ticket, reply.text)
       let delivered: boolean
       try {
         delivered = await deliverReply(reply, id)
@@ -2275,8 +2450,11 @@ async function main(): Promise<void> {
       } catch (error) {
         const limited = parse429(error)
         if (limited) deliveryRetryAt = Date.now() + limited.retryAfter * 1000
+        await recordBrainDelivery(ticket, { status: 'failed', error: 'Telegram could not deliver the reply' })
         throw error
       }
+      await recordBrainDelivery(ticket, delivered ? { status: 'delivered' } :
+        { status: 'failed', error: 'Telegram delivery could not be confirmed' }, brainTurn, fromOwner)
       if (stopping) return
       if (continueGoal && active.work?.continuation) {
         const thread = codex.currentThread
@@ -2325,6 +2503,7 @@ async function main(): Promise<void> {
       mainStartedAt = Date.now()
       task = (async () => {
         let progressResult = 'Работа завершена'
+        let brainTurn: BrainExecution | undefined
         if (controls.mirror) {
           mirror = new CodexMirror(telegram, ownerChat, secrets, agentName)
           mirror.event('turn')
@@ -2347,6 +2526,11 @@ async function main(): Promise<void> {
             return
           }
           if (input.kind === 'error') {
+            const failed = brainInput(first, classifyBrainOrigin(first, ownerId, {
+              agent: inbox.provenance(first.message_id).origin === 'agent',
+            }), undefined, input.text)
+            const ticket = await brain.turnStarting({ ...failed, sessionId: codex.currentThread ?? 'unbound' })
+            if (ticket) await brain.turnDelivered(ticket, { status: 'failed', error: input.text })
             await send(input.text)
             inbox.finish(first.message_id)
             return
@@ -2356,6 +2540,23 @@ async function main(): Promise<void> {
             await runAgentTurn(first, input.text, sender, epoch)
             return
           }
+          let confirmedVoice: string | undefined
+          if (brain.enabled && input.ownerTranscript && input.ownerTranscript.length <= 2000 && classifyBrainOrigin(first, ownerId, {
+            confirmedVoice: input.ownerTranscript,
+          }).origin === 'owner-direct') {
+            const yes = 'Подтвердить'
+            const confirmation = await questions.ask([{
+              id: 'brain-voice', question: 'Подтвердите расшифровку голосового сообщения:\n' + input.ownerTranscript,
+              options: [{ label: yes }, { label: 'Продолжить без памяти' }], isOther: false,
+            }])
+            if (stopping || epoch !== stopEpoch) {
+              if (!stopping) inbox.finish(first.message_id)
+              return
+            }
+            if (confirmation['brain-voice']?.answers[0] === yes) confirmedVoice = input.ownerTranscript
+          }
+          const brainOrigin = classifyBrainOrigin(first, ownerId, { confirmedVoice, continuation: verification })
+          const isolate = brain.enabled && (brainOrigin.origin === 'owner-forward' || brainOrigin.origin === 'agent')
           const editTarget = first.text && first.reply_to_message && !first.forward_origin &&
             requestedChatAction(first.text, agentName) === 'edit' ? first.reply_to_message : undefined
           const ownerText = !editTarget && !first.forward_origin ? (first.text ?? first.caption)?.trim() : undefined
@@ -2385,7 +2586,7 @@ async function main(): Promise<void> {
             turnIds.push(turnId)
             try { inbox.assignTurn(first.message_id, turnId) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
           }
-          const handoff = memory && config.memory.workspace_path && !codex.status.hasThread
+          const handoff = !brain.enabled && memory && config.memory.workspace_path && !codex.status.hasThread
             ? await readHandoffContext(config.memory.workspace_path, secrets).catch(() => '') : ''
           if (origin) {
             const ready = origin.threadId === codex.currentThread && await codex.previousTurnIdle().catch(() => false)
@@ -2399,10 +2600,14 @@ async function main(): Promise<void> {
               return
             }
           }
-          let result = await codex.run(ownerTurn(formatReminderOn, [
-            leases.instructions(), agentChatInstructions, chatContext(messages),
-            handoff,
-            learning?.context(ownerText ?? input.text) ?? '',
+          const voiceError = first.voice && !input.ownerTranscript ? 'Автоматическая расшифровка недоступна.' : undefined
+          const journalInput = voiceError ? undefined : brainOrigin.origin === 'owner-direct'
+            ? (confirmedVoice ?? first.text ?? input.text) : input.text
+          brainTurn = brain.execution(isolate ? 'guest' : 'owner', brainInput(first, brainOrigin, journalInput, voiceError))
+          const prompt = ownerTurn(formatReminderOn, [
+            ...(isolate ? [] : [leases.instructions(), agentChatInstructions]),
+            chatContext(messages), handoff,
+            brain.enabled ? '' : learning?.context(ownerText ?? input.text) ?? '',
             config.ask_user_question.enabled
               ? 'Чтобы предложить мандат, начни вопрос с [LEASE: точный объём; ttl=24h] и дай отдельные варианты «Да» и «Нет».'
               : '',
@@ -2414,20 +2619,30 @@ async function main(): Promise<void> {
                 'Изменения выполняй после того, как мост подтвердит, что отчёт относится к сохранённому поручению.',
               !editTarget && question.instructions].filter(Boolean).join(' '), input.text,
             ...(editTarget ? ['Для редактирования верни только готовый новый текст цитируемого сообщения в нужном формате.'] : []),
-          ]), input.images, saveTurn)
+          ])
+          let result: Awaited<ReturnType<CodexSession['run']>> & { threadId?: string } = await brainTurn.run(() => isolate
+            ? codex.runSide(prompt, input.images, undefined, undefined, { untrusted: true })
+            : codex.run(prompt, input.images, saveTurn))
           await agentChat.flush()
           for (let count = 0; count < 4 && !stopping && epoch === stopEpoch && result.status === 'completed'; count++) {
             const requested = !editTarget && question.take(result.text)
             if (!requested) break
-            const answers = (await questions.ask(requested)).fallback?.answers
+            const answers = (await askWithBrain(requested)).fallback?.answers
             if (!answers?.length || stopping || epoch !== stopEpoch) {
               if (!stopping) {
-                await send('Продолжение ожидает ответа. Уточнение можно отправить новым сообщением.')
+                const text = 'Продолжение ожидает ответа. Уточнение можно отправить новым сообщением.'
+                if (brainTurn.ticket) await brain.turnAnswered(brainTurn.ticket, text)
+                await send(text)
+                await recordBrainDelivery(brainTurn.ticket, { status: 'delivered' }, brainTurn, true)
                 inbox.finish(first.message_id)
               }
               return
             }
-            result = await codex.run(questionFollowUpTurn(formatReminderOn, leases.instructions(), answers), [], saveTurn)
+            const followUp = questionFollowUpTurn(formatReminderOn, isolate ? '' : leases.instructions(), answers)
+            result = await brain.execution(isolate ? 'guest' : 'owner').run(() => isolate
+              ? codex.runSide(followUp, [], result.threadId,
+                undefined, { untrusted: true })
+              : codex.run(followUp, [], saveTurn))
           }
           await agentChat.flush()
           if (stopping) return
@@ -2437,6 +2652,8 @@ async function main(): Promise<void> {
               finalAfterComponents(result.text, componentDelivery, componentTexts) === 'drop') {
             // The component was the answer: no second message, not even a "no answer" notice.
             log.info('Codex turn ended with a component and an empty final answer')
+            if (brainTurn.ticket) await brain.turnAnswered(brainTurn.ticket, componentTexts.join('\n\n'))
+            await recordBrainDelivery(brainTurn.ticket, { status: 'delivered' }, brainTurn, true)
             inbox.finish(first.message_id)
             return
           }
@@ -2446,6 +2663,8 @@ async function main(): Promise<void> {
             if (result.status === 'interrupted') log.info('Codex turn ended without an answer', ended)
             else log.warn('Codex turn ended without an answer', ended)
             progressResult = result.status === 'interrupted' ? 'Задача остановлена' : 'Ответ не получен'
+            await recordBrainDelivery(brainTurn.ticket, result.status === 'interrupted' ? { status: 'cancelled' } :
+              { status: 'failed', error: 'Codex did not produce a reply' }, brainTurn, true)
             await send(result.status === 'interrupted' ? 'Задача остановлена.' : 'Codex не вернул готовый ответ.')
             inbox.finish(first.message_id)
             return
@@ -2472,15 +2691,20 @@ async function main(): Promise<void> {
             interim !== undefined, restart.requested && epoch === stopEpoch, restart.verify)
           await recordMemory(codex.currentThread, input.text, reply.text, Date.now() - began)
           if (reply.text && editTarget) {
+            if (brainTurn.ticket) await brain.turnAnswered(brainTurn.ticket, reply.text)
             try {
               await send(await executeChatAction(actionApi, ownerChat, bot.botInfo.id, 'edit', editTarget, reply.text,
                 text => redactSecrets(text, secrets)))
-            } catch { await send('Telegram отклонил изменение сообщения.') }
+              await recordBrainDelivery(brainTurn.ticket, { status: 'delivered' }, brainTurn, true)
+            } catch {
+              await recordBrainDelivery(brainTurn.ticket, { status: 'failed', error: 'Telegram declined the edit' }, brainTurn, true)
+              await send('Telegram отклонил изменение сообщения.')
+            }
             inbox.finish(first.message_id)
             return
           }
-          await finishOrdinaryReply(epoch)
-          if (learning && ownerText && first.message_id > 0 && !interim && !stopping) {
+          await finishOrdinaryReply(epoch, false, brainTurn)
+          if (!brain.enabled && learning && ownerText && first.message_id > 0 && !interim && !stopping) {
             try {
               learning.observe(ownerText, reply.text)
               runLearning()
@@ -2493,7 +2717,10 @@ async function main(): Promise<void> {
         } catch (error) {
           warnError(error, 'Codex turn failed', { area: 'codex-turn', messageId: first.message_id })
           progressResult = 'Работа завершилась с ошибкой'
-          if (!stopping && inbox.active?.outcome.stage !== 'ready') await send('Не удалось завершить задачу Codex.')
+          if (!stopping && inbox.active?.outcome.stage !== 'ready') {
+            await recordBrainDelivery(brainTurn?.ticket, { status: 'failed', error: 'Codex turn failed' }, brainTurn, true)
+            await send('Не удалось завершить задачу Codex.')
+          }
         } finally {
           // A running side turn may be waiting on its own approval card.
           if (!goalActive && codex.sideRunning === 0) approvals?.cancelAll()

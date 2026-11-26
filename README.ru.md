@@ -112,7 +112,7 @@ git clone https://github.com/qwwiwi/codex-cli-telegram-plugin && cd codex-cli-te
 - По желанию — параллельные ответы: новый вопрос во время долгой задачи получает свой отдельный диалог.
 - Ответы-виджеты: цифры, графики, шаги, планы и сравнения Codex может показать виджетом Telegram из [html-components](https://github.com/qwwiwi/html-components); если виджет не показать, те же данные приходят текстом.
 - Сохранённые диалоги: `/cc resume`, выгрузка в файл, выбор модели.
-- По желанию — память уроков и навыков (`/memory`), см. [plugin/docs/learning.md](plugin/docs/learning.md).
+- Codex Brain включён по умолчанию. Факты, задачи, предложения и контекст сжатия доступны через `/memory` в личном чате владельца. [Руководство по памяти](plugin/docs/learning.md)
 
 ## Голосовые сообщения
 
@@ -142,7 +142,7 @@ Codex пишет ответ в Markdown — это простая разметк
 | `/lease <задача>[; ttl=48h]`, `/lease revoke <ID>`, `/lease consume <ID>` | выдать, посмотреть или отозвать мандат автономии |
 | `/cc` | `compact`, `context`, `status`, `model [имя]`, `resume [номер или ID]`, `export`, `cost`, `clear` |
 | `/goal <результат>` | поставить длинную цель; `/goal`, `/goal status`, `/goal pause`, `/goal resume`, `/goal cancel` |
-| `/memory` | предложения памяти и навыки; только при `KROT_CODEX_LEARNING=1` |
+| `/memory` | факты, задачи, предложения и контекст сжатия Brain. Команда `off` выключает Brain |
 | `/pin`, `/unpin` | закрепить или открепить сообщение, на которое вы ответили |
 | `/react <эмодзи>` | поставить реакцию на сообщение, на которое вы ответили |
 | `/edit <текст>` | заменить текст сообщения бота, на которое вы ответили |
@@ -249,7 +249,7 @@ grep -h '"level":"error"' ~/.local/state/krotov-plugin/errors-*.jsonl | tail -n 
 - [plugin/docs/quickstart.md](plugin/docs/quickstart.md): ручная установка на VPS
 - [plugin/docs/install.md](plugin/docs/install.md): развёртывание и команды Telegram (на английском)
 - [plugin/docs/root-backend.md](plugin/docs/root-backend.md): отдельный Codex App Server через локальное реле
-- [plugin/docs/learning.md](plugin/docs/learning.md): память уроков
+- [Codex Brain и перенос старых записей](plugin/docs/learning.md)
 - [CHANGES.md](CHANGES.md): изменения в этом форке (на английском)
 
 Тесты разработчика: `bun test` в папке `plugin/`.

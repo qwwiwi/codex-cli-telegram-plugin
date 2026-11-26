@@ -1,0 +1,302 @@
+import { afterEach, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DaySchema } from '../../../codex-brain/src/contract.js'
+import { remember } from '../../../codex-brain/src/permit/remember.js'
+import { CodexRpc } from '../../src/codex/rpc.js'
+
+const day = DaySchema.parse('2026-01-12')
+const roots: string[] = []
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+const owner = { message_id: 7, from: { id: 42 }, chat: { type: 'private', id: 42 }, text: 'Поправка: отчёт по пятницам' }
+
+async function fixture() {
+  const { createBrainBridge } = await import('../../src/codex/brain-bridge.js')
+  const root = mkdtempSync(join(tmpdir(), 's6-brain-'))
+  roots.push(root)
+  const bridge = createBrainBridge({
+    brainHome: join(root, 'brain'), scope: 'test', legacyRoot: join(root, 'learning'),
+    clock: { now: () => new Date(day + 'T12:00:00Z') },
+  })
+  return { root, bridge }
+}
+
+const direct = (n = 1) => ({
+  key: 'test:' + n, origin: 'owner-direct' as const, inputKind: 'text' as const,
+  input: owner.text, cue: true, sessionId: 'main',
+})
+const fact = { id: 'reports', kind: 'correction' as const, description: 'Friday reports', body: owner.text }
+const cmd = (args: string, callback?: string) => ({
+  args, ownerPrivateChat: true, ...(callback === undefined ? {} : { callback }),
+})
+
+test('binds before the fake app server receives turn/start', async () => {
+  const { bridge } = await fixture()
+  const turn = bridge.execution('owner', direct())
+  const rpc = Object.create(CodexRpc.prototype) as CodexRpc
+  rpc.request = async (method, params) => {
+    if (method === 'thread/start') {
+      expect(await bridge.sessions.claim('main', new Date(day + 'T12:00:00Z'))).toMatchObject({ role: 'owner' })
+      expect(params).toEqual({})
+      return { thread: { id: 'main' } }
+    }
+    expect(method).toBe('turn/start')
+    expect(await bridge.journal.reader.fold(day)).toMatchObject([{ key: 'test:1', status: 'bound' }])
+    return { turn: { id: 'turn-1' } }
+  }
+  bridge.attach({ rpc })
+  await turn.run(async () => {
+    await rpc.request('thread/start', {})
+    await rpc.request('turn/start', { threadId: 'main', input: [{ type: 'text', text: 'run' }] })
+    expect(await bridge.permits.get('turn-1')).toMatchObject({ origin: 'owner-direct', cue: true })
+  })
+  expect(await bridge.permits.get('turn-1')).toBeNull()
+})
+
+test('Telegram failure after answered retries the same exchange after restart', async () => {
+  const { root, bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  const ticket = (await bridge.turnStarting(direct()))!
+  await bridge.turnStarted(ticket, 'turn-1')
+  await bridge.turnAnswered(ticket, 'Answer')
+  expect(await bridge.journal.reader.fold(day)).toMatchObject([{ status: 'answered' }])
+  await bridge.turnDelivered(ticket, { status: 'failed', error: 'Telegram refused' })
+  const { createBrainBridge } = await import('../../src/codex/brain-bridge.js')
+  const restarted = createBrainBridge({ brainHome: join(root, 'brain'), scope: 'test' })
+  const recovered = (await restarted.recover(ticket.key, day))!
+  await restarted.turnDelivered(recovered, { status: 'delivered' })
+  expect(await restarted.journal.reader.fold(day)).toMatchObject([{ status: 'delivered', reply: 'Answer' }])
+})
+
+test('typed correction saves a fact and receipt, forwarded correction becomes a proposal', async () => {
+  const { bridge } = await fixture()
+  const { classifyBrainOrigin, hasMemoryCue } = await import('../../src/codex/brain-origin.js')
+  await bridge.sessionStarted('main', 'owner')
+  expect(hasMemoryCue(owner.text)).toBe(true)
+  const typed = classifyBrainOrigin(owner, 42)
+  const ticket = (await bridge.turnStarting({ ...direct(), ...typed }))!
+  await bridge.turnStarted(ticket, 'turn-1')
+  expect((await remember(bridge, { input: fact })).outcome).toBe('fact')
+  await bridge.turnAnswered(ticket, 'Done')
+  const notice = await bridge.turnDelivered(ticket, { status: 'delivered' })
+  expect(notice.saved).toMatchObject([{ id: 'reports', revision: 1 }])
+  expect(bridge.notice(notice.saved)).toMatchObject({ text: '💾 Сохранено: Friday reports', buttons: [[{ label: 'Забыть' }]] })
+  expect(await bridge.facts.indexText()).toBe('- reports · correction · Friday reports\n')
+  const forwarded = classifyBrainOrigin({ ...owner, forward_origin: {} }, 42)
+  const ref = (await bridge.turnStarting({ ...direct(2), ...forwarded }))!
+  await bridge.turnStarted(ref, 'turn-2')
+  expect(await bridge.permits.get('turn-2')).toBeNull()
+  expect((await remember(bridge, { input: { ...fact, id: 'forwarded' } })).outcome).toBe('proposal')
+  expect(await bridge.facts.get('forwarded')).toBeNull()
+  expect(await bridge.proposals.list()).toHaveLength(1)
+})
+
+test('group, foreign, agent, quote, unconfirmed voice, side and unclaimed guest get no owner rights', async () => {
+  const { bridge } = await fixture()
+  const { classifyBrainOrigin } = await import('../../src/codex/brain-origin.js')
+  for (const input of [
+    classifyBrainOrigin({ ...owner, chat: { ...owner.chat, type: 'group' } }, 42),
+    classifyBrainOrigin({ ...owner, from: { id: 13 } }, 42),
+    classifyBrainOrigin(owner, 42, { agent: true }),
+    classifyBrainOrigin({ ...owner, quote: {} }, 42),
+    classifyBrainOrigin({ ...owner, entities: [{ type: 'blockquote' }] }, 42),
+    classifyBrainOrigin({ ...owner, reply_to_message: {} }, 42),
+    classifyBrainOrigin({ ...owner, external_reply: {} }, 42),
+    classifyBrainOrigin({ ...owner, text: undefined, voice: {} }, 42),
+    classifyBrainOrigin(owner, 42, { side: true }),
+    classifyBrainOrigin(owner, 42, { guest: true }),
+    classifyBrainOrigin(owner, 42, { continuation: true }),
+  ]) expect(input.origin).not.toBe('owner-direct')
+  expect(classifyBrainOrigin({ ...owner, text: undefined, voice: {} }, 42, { confirmedVoice: 'yes' }).origin)
+    .toBe('owner-direct')
+  for (const [n, sessionId] of ['unknown', 'guest', 'side'].entries()) {
+    if (sessionId !== 'unknown') await bridge.sessionStarted(sessionId, sessionId === 'guest' ? 'guest' : 'side')
+    const ticket = (await bridge.turnStarting({ ...direct(n + 1), sessionId }))!
+    await bridge.turnStarted(ticket, sessionId)
+    expect(await bridge.permits.get(sessionId)).toBeNull()
+    expect(await bridge.firstTurnContext(sessionId)).toBe('')
+  }
+})
+
+test('owner lists, opens, edits, confirms forget, pins and closes a task with revision checks', async () => {
+  const { bridge } = await fixture()
+  await bridge.facts.writer({ turnId: 'fixture' }).put({ ...fact, source: 'tg-command' })
+  await bridge.facts.writer({ turnId: 'fixture' }).put({
+    ...fact, id: 'task-1', kind: 'task', status: 'open', source: 'tg-command',
+  })
+  expect((await bridge.memoryCommand({ args: 'forget reports', ownerPrivateChat: false })).text).toContain('личном')
+  expect((await bridge.memoryCommand(cmd('list'))).text).toContain('reports')
+  const card = await bridge.memoryCommand(cmd('show reports'))
+  expect(card.text).toContain('tg-command')
+  const oldForget = (await bridge.memoryCommand(cmd('forget reports'))).buttons[0]![0]!.data
+  expect(await bridge.facts.get('reports')).not.toBeNull()
+  await bridge.memoryCommand(cmd('edit reports r1 Weekly reports'))
+  expect((await bridge.memoryCommand(cmd('', oldForget))).text).toContain('этот факт изменился')
+  expect(await bridge.facts.get('reports')).toMatchObject({ body: 'Weekly reports' })
+  const confirm = (await bridge.memoryCommand(cmd('forget reports'))).buttons[0]![0]!.data
+  await bridge.memoryCommand(cmd('', confirm))
+  expect(await bridge.facts.get('reports')).toBeNull()
+  await bridge.memoryCommand(cmd('pin standing rule'))
+  expect(await bridge.facts.list('pinned')).toHaveLength(1)
+  expect((await bridge.memoryCommand(cmd('tasks'))).text).toContain('task-1')
+  await bridge.memoryCommand(cmd('done task-1'))
+  expect(await bridge.facts.get('task-1')).toMatchObject({ status: 'done' })
+})
+
+test('with hooks absent, first owner turn gets HOT and status explains degraded handoff', async () => {
+  const { bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  await bridge.facts.writer({ turnId: 'fixture' }).put({ ...fact, source: 'tg-command' })
+  expect(await bridge.firstTurnContext('main')).toContain('Friday reports')
+  expect((await bridge.memoryCommand(cmd(''))).text).toContain('degraded: no handoff inside a turn')
+})
+
+test('ten owner turns add identical empty memory bytes after the boundary', async () => {
+  const { bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  expect(await bridge.firstTurnContext('main')).not.toBe('')
+  const hashes = new Set<string>()
+  for (let i = 0; i < 10; i++) {
+    hashes.add(createHash('sha256').update(await bridge.firstTurnContext('main')).digest('hex'))
+  }
+  expect([...hashes]).toEqual([createHash('sha256').update('').digest('hex')])
+})
+
+test('legacy entries and skill triggers migrate once and old commands still work', async () => {
+  const { bridge, root } = await fixture()
+  mkdirSync(join(root, 'learning'))
+  writeFileSync(join(root, 'learning', 'learning.json'), JSON.stringify({
+    exchanges: [{ user: 'Question', assistant: 'Answer' }],
+    pending: [{ kind: 'user', key: 'reports', text: 'Sunday reports', triggers: [] }],
+    approved: [{ kind: 'skill', key: 'weekly', text: 'Make a chart', triggers: ['weekly checklist'] }],
+  }))
+  expect(await bridge.migrate()).toEqual({ facts: 1, proposals: 1, exchanges: 1 })
+  expect((await bridge.facts.get('legacy-skill-weekly'))?.body).toContain('weekly checklist')
+  expect(await bridge.migrate()).toEqual({ facts: 0, proposals: 0, exchanges: 0 })
+  expect((await bridge.memoryCommand(cmd('pending'))).text).toContain('Sunday reports')
+  await bridge.memoryCommand(cmd('approve user/reports'))
+  expect(await bridge.facts.get('legacy-user-reports')).toMatchObject({ body: 'Sunday reports' })
+  expect((await bridge.memoryCommand(cmd('forget user/reports'))).buttons).toHaveLength(1)
+  expect(await bridge.migrate()).toEqual({ facts: 0, proposals: 0, exchanges: 0 })
+})
+
+test('off survives restart and leaves legacy-shaped app-server requests untouched', async () => {
+  const { root, bridge } = await fixture()
+  await bridge.memoryCommand(cmd('off'))
+  const { createBrainBridge } = await import('../../src/codex/brain-bridge.js')
+  const restarted = createBrainBridge({ brainHome: join(root, 'brain'), scope: 'test' })
+  expect(restarted.enabled).toBe(false)
+  expect(await restarted.turnStarting(direct())).toBeNull()
+  const params = { threadId: 'main', input: [{ type: 'text', text: 'original' }] }
+  await restarted.execution('owner', direct()).run(() => restarted.request(async (_, sent) => {
+    expect(sent).toBe(params)
+    return { turn: { id: 'original' } }
+  }, 'turn/start', params))
+  expect(await restarted.journal.reader.fold(day)).toEqual([])
+  await restarted.memoryCommand(cmd('on'))
+  expect(restarted.enabled).toBe(true)
+})
+
+test('store failure leaves the model answer available and reports unsaved memory', async () => {
+  const { root } = await fixture()
+  const { createBrainBridge } = await import('../../src/codex/brain-bridge.js')
+  const blocked = join(root, 'file')
+  writeFileSync(blocked, 'not a directory')
+  const bridge = createBrainBridge({ brainHome: blocked, scope: 'test' })
+  const turn = bridge.execution('owner', direct())
+  const answer = await turn.run(() => bridge.request(async () => ({ turn: { id: 'ran' } }),
+    'turn/start', { threadId: 'main' }))
+  expect(answer).toEqual({ turn: { id: 'ran' } })
+  expect(turn.unavailable).toBe(true)
+})
+
+test('the latest completed compaction exports a fresh handoff for the next owner turn', async () => {
+  const { bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  await bridge.firstTurnContext('main')
+  await bridge.openQuestions('main', ['First question'])
+  await bridge.compactionSeen({ sessionId: 'main', phase: 'started' })
+  await bridge.compactionSeen({ sessionId: 'main', phase: 'completed' })
+  await bridge.openQuestions('main', ['Replacement question'])
+  await bridge.planUpdated({ sessionId: 'main', turnId: 'prior', steps: [{ step: 'Next action', status: 'pending' }] })
+  await bridge.compactionSeen({ sessionId: 'main', phase: 'started' })
+  await bridge.compactionSeen({ sessionId: 'main', phase: 'completed' })
+  const text = await bridge.firstTurnContext('main')
+  expect(text).toContain('Replacement question')
+  expect(text).toContain('Next action')
+  expect(text).not.toContain('First question')
+  expect(await bridge.firstTurnContext('main')).toBe('')
+  expect((await bridge.memoryCommand(cmd('handoff'))).text).toContain('Replacement question')
+})
+
+test('a concurrent guest turn cannot borrow the live owner permit', async () => {
+  const { bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  await bridge.sessionStarted('side', 'side')
+  await bridge.execution('owner', direct()).run(async () => {
+    await bridge.request(async () => ({ turn: { id: 'owner-turn' } }), 'turn/start', { threadId: 'main' })
+    expect(await bridge.permits.get('owner-turn')).not.toBeNull()
+    await bridge.execution('side', { ...direct(2), origin: 'agent' }).run(() =>
+      bridge.request(async () => {
+        expect(await bridge.permits.live(bridge.clock.now())).toEqual([])
+        expect((await remember(bridge, { input: fact })).outcome).toBe('proposal')
+        return { turn: { id: 'side-turn' } }
+      }, 'turn/start', { threadId: 'side' }))
+    expect(await bridge.facts.list()).toEqual([])
+  })
+})
+
+test('a replay cannot raise the origin of an existing forwarded exchange', async () => {
+  const { bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  await bridge.turnStarting({ ...direct(), origin: 'owner-forward', inputKind: 'forward' })
+  const replay = (await bridge.turnStarting(direct()))!
+  await bridge.turnStarted(replay, 'replayed')
+  expect(replay.origin).toBe('owner-forward')
+  expect(await bridge.permits.get('replayed')).toBeNull()
+})
+
+test('a guest startup classified as terminal never reaches turn/start', async () => {
+  const { bridge } = await fixture()
+  let starts = 0
+  const turn = bridge.execution('guest', { ...direct(), origin: 'agent' })
+  await turn.run(async () => {
+    const opened = await bridge.request(async () => {
+      const session_id = ++starts === 1 ? 'wrong' : 'guest'
+      if (starts === 1) {
+        await bridge.sessions.register({ session_id, role: 'terminal', scope: 'local', registered: day + 'T12:00:00Z' })
+      }
+      return { thread: { id: session_id } }
+    }, 'thread/start', {})
+    const thread = opened.thread as { id: string }
+    await bridge.request(async (_, params) => {
+      expect(params.threadId).toBe('guest')
+      expect(await bridge.firstTurnContext('guest')).toBe('')
+      return { turn: { id: 'guest-turn' } }
+    }, 'turn/start', { threadId: thread.id })
+  })
+  expect(starts).toBe(2)
+  expect(await bridge.permits.live(bridge.clock.now())).toEqual([])
+})
+
+test('the default Brain menu exposes memory and rollback restores the release menu', async () => {
+  const { codexCommandSet } = await import('../../src/codex/commands.js')
+  const { AppConfigSchema } = await import('../../src/config.js')
+  const config = AppConfigSchema.parse({})
+  const log = { info() {} }
+  expect(codexCommandSet(config, false, undefined, log, [], true).menu.map(item => item.command)).toContain('memory')
+  expect(codexCommandSet(config, false, undefined, log).menu.map(item => item.command)).not.toContain('memory')
+})
+
+test('plain edit and pin address the existing fact through its revision', async () => {
+  const { bridge } = await fixture()
+  await bridge.facts.writer({ turnId: 'fixture' }).put({ ...fact, source: 'tg-command' })
+  expect((await bridge.memoryCommand(cmd('edit reports Revised report rule'))).text).toBe('Запись изменена.')
+  expect((await bridge.memoryCommand(cmd('pin reports'))).text).toBe('Запись закреплена.')
+  expect(await bridge.facts.get('reports')).toMatchObject({ body: 'Revised report rule', kind: 'pinned', revision: 3 })
+  expect(await bridge.facts.list()).toHaveLength(1)
+})

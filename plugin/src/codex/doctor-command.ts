@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
 
-import { HOOKS_CHECK_PREFIX } from '../../../codex-hooks/src/install.js'
+import type { BrainStatus } from '../../../codex-brain/src/contract.js'
+import { checkHooksPack, HOOKS_CHECK_PREFIX, managedListing, managedSourcePath, packCommand, type ListedHook, type PackPaths } from '../../../codex-hooks/src/install.js'
 import { redactSecrets } from '../safety/redact.js'
 import { readBootSummary, type BootSummary } from './boot-ledger.js'
 import { type ErrorEntry, type ErrorSummary, repeatedWarnLimit } from './error-log.js'
@@ -22,6 +23,7 @@ export interface DoctorReport {
   localStatusInfo?: string
   /** Passed and informational Codex hook checks, shown as fact lines. */
   hooks?: string
+  brain?: string
   /** Owner instruction lock facts, including when the check does not apply. */
   ownerInstructions?: string[]
   /** A fact line with the error journal's counts when none of its entries counts as a problem. */
@@ -235,6 +237,7 @@ export interface DoctorOptions {
   env: Record<string, string | undefined>
   doctor: () => Promise<DoctorCheck[]>
   codexVersion?: () => Promise<string | undefined>
+  brain?: () => Promise<BrainStatus>
   minimumCodexVersion?: string
   /** Configured secret values, masked in local file names before the names are quoted. */
   secrets?: readonly string[]
@@ -363,6 +366,15 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
     else if (check.message.startsWith(OWNER_INSTRUCTIONS_CHECK_PREFIX)) (report.ownerInstructions ??= []).push(check.message)
   }
   if (hooks.length) report.hooks = hooks.join('\n')
+  if (options.brain) {
+    const brain = await options.brain().catch(() => undefined)
+    report.brain = brain === undefined ? 'Brain: хранилище недоступно.' : [
+      'Brain: ' + (brain.enabled ? 'включён' : 'выключен'),
+      'записи ' + brain.facts,
+      brain.hooks,
+      brain.degraded ? 'degraded: no handoff inside a turn' : '',
+    ].filter(Boolean).join(' · ')
+  }
   await compareWithGitHub(options.repo, options.env, report, options.secrets ?? [])
   const drift = dependencyDrift(join(options.repo, 'plugin'))
   if (drift) report.problems.push(drift)
@@ -440,6 +452,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
     report.localStatusInfo ?? '',
     report.codexVersion ? `Codex CLI: ${report.codexVersion}.` : '',
     report.hooks ?? '',
+    report.brain ?? '',
     ...(report.ownerInstructions ?? []),
     report.errorJournal ?? '',
     report.codexPrevious ?? '',
@@ -546,4 +559,27 @@ export class DoctorCommand {
       this.running = false
     }
   }
+}
+
+export async function brainHookStatus(paths: PackPaths, list: () => Promise<ListedHook[]>):
+  Promise<Pick<BrainStatus, 'hooks' | 'precompact'>> {
+  const listing = list()
+  const checks = await checkHooksPack(paths, () => listing)
+  const hooks = await listing.catch((): ListedHook[] => [])
+  const state = managedListing(hooks).ok ? 'managed' : checks.some(check => check.status === 'error') ? 'none'
+    : checks.some(check => check.status === 'warning') ? 'user-needs-review' : 'user-trusted'
+  const event = (hook: ListedHook) => String(hook.eventName).replace(/[^a-z]/gi, '').toLowerCase()
+  const userSource = join(paths.codexHome, 'hooks.json')
+  const startup = state === 'managed'
+    ? hooks.find(hook => event(hook) === 'sessionstart' && managedSourcePath(hook.sourcePath) &&
+      hook.trustStatus === 'managed' && hook.isManaged === true && typeof hook.command === 'string' && hook.command.endsWith("/run' SessionStart"))
+    : undefined
+  const command = (typeof startup?.command === 'string' ? startup.command : packCommand(paths, 'SessionStart'))
+    .replace(/ SessionStart$/u, ' PreCompact')
+  const installed = (state === 'managed' || state === 'user-trusted') && hooks.some(hook =>
+    event(hook) === 'precompact' && hook.command === command && hook.enabled !== false &&
+    (state === 'managed' ? managedSourcePath(hook.sourcePath) && hook.trustStatus === 'managed' &&
+      hook.isManaged === true && hook.enabled === true && hook.handlerType === 'command'
+      : hook.sourcePath === userSource && hook.trustStatus === 'trusted'))
+  return { hooks: state, precompact: installed ? 'installed' : 'not-installed' }
 }

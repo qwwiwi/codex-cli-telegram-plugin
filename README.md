@@ -90,7 +90,7 @@ Manual setup on Ubuntu or Debian: [plugin/docs/quickstart.md](plugin/docs/quicks
 - Optional parallel answers: a new question while a long task runs gets its own side conversation.
 - Widget answers: Codex can show numbers, charts, steps, plans and comparisons as a Telegram widget built from [html-components](https://github.com/qwwiwi/html-components), with a plain-text fallback ([details](docs/ARCHITECTURE.md#widget-components)).
 - Saved conversations: `/cc resume`, export to a file, model choice.
-- Optional learning memory (`/memory`), see [plugin/docs/learning.md](plugin/docs/learning.md).
+- Codex Brain is on by default. Manage facts, tasks, suggestions, and handoffs from `/memory` in the owner’s private chat. [Memory guide](plugin/docs/learning.md)
 
 ## Voice messages
 
@@ -115,7 +115,7 @@ Codex writes Markdown. The bridge first tries a **Rich Message**: Telegram's `se
 | `/lease <task>[; ttl=48h]`, `/lease revoke <ID>`, `/lease consume <ID>` | give, list or revoke an autonomy mandate |
 | `/cc` | `compact`, `context`, `status`, `model [name]`, `resume [number or ID]`, `export`, `cost`, `clear` |
 | `/goal <result>` | set a long goal; `/goal`, `/goal status`, `/goal pause`, `/goal resume`, `/goal cancel` |
-| `/memory` | learning suggestions and skills; only with `KROT_CODEX_LEARNING=1` |
+| `/memory` | manage Brain facts, tasks, suggestions and handoffs. Use `off` to disable Brain |
 | `/pin`, `/unpin` | pin or unpin the message you reply to |
 | `/react <emoji>` | put a reaction on the message you reply to |
 | `/edit <text>` | replace the text of a bot message you reply to |
@@ -217,7 +217,7 @@ grep -h '"level":"error"' ~/.local/state/krotov-plugin/errors-*.jsonl | tail -n 
 - [plugin/docs/quickstart.md](plugin/docs/quickstart.md): manual installation on a VPS (Russian)
 - [plugin/docs/install.md](plugin/docs/install.md): deployment guide and Telegram commands
 - [plugin/docs/root-backend.md](plugin/docs/root-backend.md): separate Codex App Server through a local relay
-- [plugin/docs/learning.md](plugin/docs/learning.md): learning memory
+- [Codex Brain and legacy memory migration](plugin/docs/learning.md)
 - [CHANGES.md](CHANGES.md): changes in this fork
 
 Developer tests: `bun test` in `plugin/`.
