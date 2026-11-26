@@ -148,7 +148,7 @@ const pileLines = [
 ]
 const pile = pileLines.join('\n')
 
-test('[R11] single-newline prose lines are grouped into paragraphs with a bold heading on top', () => {
+test('[R81] single-newline prose lines are grouped into paragraphs with a bold heading on top', () => {
   expect(pile.length).toBeGreaterThan(600)
   const split = splitLongBlock(pile)
   const blocks = split.split('\n\n')
@@ -162,7 +162,7 @@ test('[R11] single-newline prose lines are grouped into paragraphs with a bold h
   expect(split.replace(/\n\n/gu, '\n')).toBe(pile)
 })
 
-test('[R12] a list in a single-newline answer stays contiguous with a blank line around it, code stays as written', () => {
+test('[R82] a list in a single-newline answer stays contiguous with a blank line around it, code stays as written', () => {
   const list = ['- первый пункт списка проверен', '- второй пункт списка проверен', '- третий пункт списка проверен']
   const code = '```sh\necho one\necho two\n```'
   const text = [...pileLines.slice(1, 6), ...list, ...pileLines.slice(6), code].join('\n')
