@@ -12,10 +12,18 @@ export async function recallHook(ctx: HookContext): Promise<HookResult> {
   if (!ctx.gbrain) throw new Error('recall: gbrain is not configured')
   const spec = ctx.config.gbrain.tools.recall
   // The owner's message leaves the machine only scrubbed.
-  const answer = await ctx.gbrain.call(spec.server, spec.name, { ...spec.arguments, query: scrub(ctx, message).slice(0, 500) })
+  const answer = await ctx.gbrain.call(spec.server, spec.name, { ...spec.arguments, query: recallQuery(ctx, message) })
   const facts = answer.split('\n').map(line => line.trim()).filter(Boolean).slice(0, 5)
   if (!facts.length) return {}
   return { context: `Из памяти gbrain по сообщению владельца:\n${facts.map(fact => `- ${scrub(ctx, fact).slice(0, 300)}`).join('\n')}` }
+}
+
+// The words of a message that may leave the machine as a recall query: known secrets and token
+// shapes masked, then every path, link, address, number-carrying or long token-like word dropped.
+export function recallQuery(ctx: Pick<HookContext, 'secrets'>, message: string): string {
+  return scrub(ctx, message).split(/\s+/)
+    .filter(word => word && !/[\d/\\@=]|\[REDACTED\]|:\/\//.test(word) && word.length <= 32)
+    .join(' ').slice(0, 500)
 }
 
 const CORRECTION = /не\s+надо|так\s+не\s+работает|неправильно|я\s+же\s+просил[аи]?/i

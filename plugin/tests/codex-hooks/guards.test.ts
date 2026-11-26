@@ -98,7 +98,6 @@ describe('safety guard', () => {
     ['cat README.md', 'printing a normal file'],
     ['cat .env.example', 'printing the env example'],
     ['grep -q TOKEN .env', 'quiet grep on .env'],
-    ['cat .env > /tmp/copy', 'redirecting .env to a file'],
     ['echo "sudo is a word"', 'sudo inside a quoted string'],
     ['env FOO=1 bun test', 'env as a runner'],
   ]

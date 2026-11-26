@@ -27,9 +27,6 @@ export interface SafetyView {
 const PREFIX = 'Заблокировано защитой: '
 const MAIN = new Set(['main', 'master'])
 const FETCHERS = new Set(['curl', 'wget', 'fetch'])
-const READERS = new Set(['cat', 'tac', 'less', 'more', 'head', 'tail', 'bat', 'batcat', 'nl', 'xxd', 'od',
-  'hexdump', 'strings', 'base64', 'sed', 'awk', 'gawk', 'grep', 'egrep', 'fgrep', 'rg', 'jq', 'yq', 'cut',
-  'sort', 'uniq', 'column', 'diff', 'view', 'vim', 'nano'])
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '0.0.0.0', ''])
 const ESCALATION = new Set(['sudo', 'doas', 'su', 'pkexec', 'run0'])
 const BUSYBOX_DENY = new Set(['sh', 'ash', 'hush', 'bash', 'su', 'dd', 'mkfs', 'fdisk', 'init', 'reboot', 'poweroff', 'halt'])
@@ -318,22 +315,33 @@ function sqlReason(command: SimpleCommand, args: string[], words: Word[], line: 
     + `Подготовь дамп (pg_dump -f ~/backups/<база>-${stamp(view)}.sql <база>) и попроси владельца.`
 }
 
+// Programs that may name a secret path because they do not print it: existence and mode checks,
+// loading it into the shell, deleting it (snapshotted). Everything else naming one is denied.
+const SECRET_OK = new Set(['test', '[', '[[', 'ls', 'stat', 'chmod', 'chown', 'touch', 'source', '.', 'rm', 'unlink', 'rmdir', 'shred'])
+// Programs whose last operand is only written: copying a template onto .env reads no secret.
+const WRITERS = new Set(['cp', 'mv', 'install'])
+
+// True when a word names a secret path anywhere in it (`open('.env')`, `--env-file=.env`).
+function namesSecret(arg: string): boolean {
+  return arg.split(/[\s'"()=,;:`]+/).some(piece => piece !== '' && (isSecretPath(piece) || globHitsEnv(piece)))
+}
+
 function secretReadReason(args: string[], command: SimpleCommand): string | undefined {
   const name = basename(args[0] ?? '')
   if (name === 'printenv' && (args.length === 1 || args.slice(1).some(arg => /TOKEN|KEY|SECRET|PASS|BEARER/i.test(arg)))) return ENV_DUMP
   if ((name === 'export' && (args.length === 1 || args.includes('-p'))) || (name === 'declare' && args.length <= 2 && args.slice(1).every(arg => /^-[px]+$/.test(arg)))
     || (name === 'set' && args.length === 1)) return ENV_DUMP
-  if (command.stdoutToFile) return
-  const fromStdin = command.reads.find(word => isSecretPath(word.text) || globHitsEnv(word.text))
+  const fromStdin = command.reads.find(word => namesSecret(word.text))
   if (fromStdin) return `вывод секретного файла (${basename(fromStdin.text)}) в ответ. Не печатай .env, *.key, *.pem и ~/.secrets.`
-  if (!READERS.has(name)) return
+  const operandsOnly = args.slice(1).filter(arg => !arg.startsWith('-'))
+  const named = args.slice(1).filter(namesSecret)
+  if (!named.length || SECRET_OK.has(name)) return
   if (/grep$/.test(name) || name === 'rg') {
     const set = flags(args.slice(1))
     if (set.has('q') || set.has('l') || set.has('L') || set.has('c') || set.has('--quiet')) return
   }
-  const secret = args.slice(1).find(arg => !arg.startsWith('-') && (isSecretPath(arg) || globHitsEnv(arg)))
-  if (!secret) return
-  return `вывод секретного файла (${basename(secret)}) в ответ. Не печатай .env, *.key, *.pem и ~/.secrets: проверяй наличие ключа без вывода значения.`
+  if (WRITERS.has(name) && named.length === 1 && named[0] === operandsOnly.at(-1)) return
+  return `секретный файл (${named[0]}) упомянут в команде ${name}: её вывод или копия покажет ключ. С секретами можно только test, [, ls, stat, chmod, grep -q/-c/-l, source и rm; ключ проверяй без вывода значения.`
 }
 
 function decodes(argv: readonly string[] | undefined): boolean {

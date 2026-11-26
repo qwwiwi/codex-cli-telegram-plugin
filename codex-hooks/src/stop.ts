@@ -23,12 +23,11 @@ export async function hangingPrsHook(ctx: HookContext): Promise<HookResult> {
 }
 
 const CLAIM = /(?<!\p{L})(?:готово|сделано|сделала?|выполнено|исправлено|исправила?|done|fixed|completed)(?!\p{L})/iu
-const EVIDENCE = /\b(?:test|tests|pytest|vitest|jest|check\.sh|tsc|lint|ruff|mypy|manifest-check)\b|\bcargo\s+test\b|\bgo\s+test\b|\bmake\s+check\b/
 
 export function doneEvidenceHook(ctx: HookContext): HookResult {
   if (!CLAIM.test(text(ctx.input.last_assistant_message))) return {}
   const turn = readTurn(ctx)
-  if (turn.tools === 0 || turn.commands.some(command => EVIDENCE.test(command))) return {}
+  if (turn.tools === 0 || turn.checked) return {}
   return { block: 'Ты пишешь, что готово, но в этом ходе не запускалась ни одна проверка. Запусти тесты или scripts/check.sh и приложи вывод как доказательство; если проверить нельзя, прямо так и напиши владельцу.' }
 }
 

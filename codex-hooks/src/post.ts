@@ -1,12 +1,11 @@
-// PostToolUse: the turn record (always on; Stop hooks read it), 6 secret warning and 7 activity log. Commands are stored
-// only scrubbed (known secret values and token shapes masked).
+// PostToolUse: the turn record (always on; Stop hooks read it), 6 secret warning and 7 activity log. Command text is never
+// stored: the turn keeps only whether a check ran, the activity log only program names.
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { findSecretKinds } from '../../plugin/src/safety/redact.js'
 import { shellCommand } from './pre.js'
 import { cwdOf, toplevelOf } from './repo.js'
-import { scrub } from './secrets.js'
-import { parseCommand } from './shell.js'
+import { basename, parseCommand, program, readCommand } from './shell.js'
 import { updateTurn } from './state.js'
 import { record, type HookContext, type HookResult } from './types.js'
 
@@ -28,14 +27,15 @@ function commandDir(ctx: HookContext, command: string): string {
   return parsed.at(-1)?.cwd ?? cwdOf(ctx)
 }
 
+export const EVIDENCE = /\b(?:test|tests|pytest|vitest|jest|check\.sh|tsc|lint|ruff|mypy|manifest-check)\b|\bcargo\s+test\b|\bgo\s+test\b|\bmake\s+check\b/
+
 export function recordTurn(ctx: HookContext): HookResult {
   const command = shellCommand(ctx)
-  const tool = typeof ctx.input.tool_name === 'string' ? ctx.input.tool_name : 'tool'
   const dir = command ? commandDir(ctx, command) : cwdOf(ctx)
   const top = toplevelOf(ctx, dir)
   updateTurn(ctx, turn => {
     turn.tools += 1
-    if (turn.commands.length < 100) turn.commands.push(scrub(ctx, command ?? `tool:${tool}`).slice(0, 300))
+    if (command && EVIDENCE.test(command)) turn.checked = true
     if (top && !turn.repos.includes(top)) turn.repos.push(top)
   })
   return {}
@@ -48,7 +48,16 @@ export function secretWarningHook(ctx: HookContext): HookResult {
   return { context: `В выводе инструмента похоже есть секрет (${kinds.join(', ')}). Не повторяй его в ответе, не пересылай в Telegram и не сохраняй в файлы; если нужно сослаться, пиши [REDACTED].` }
 }
 
-export function activityLogHook(ctx: HookContext): HookResult {
+// The program names of a shell command (no arguments, no text), and whether it parsed.
+function programsOf(command: string): { programs: string[]; unparsed?: true } {
+  const reading = readCommand(command, '/', '')
+  const programs = reading.commands.map(item => basename(program(item.argv)[0] ?? '')).filter(Boolean)
+  return reading.unparsed ? { programs, unparsed: true } : { programs }
+}
+
+// One activity line: tool metadata, program names, verdict and exit code. Never the command text,
+// the tool input values or the output.
+export function appendActivity(ctx: HookContext, verdict: 'ran' | 'denied'): void {
   const command = shellCommand(ctx)
   const input = record(ctx.input.tool_input)
   const entry = {
@@ -57,8 +66,9 @@ export function activityLogHook(ctx: HookContext): HookResult {
     turn: ctx.input.turn_id,
     tool: ctx.input.tool_name,
     cwd: ctx.input.cwd,
-    ...(command ? { command: scrub(ctx, command).slice(0, 300) } : { input: Object.keys(input) }),
-    exit: exitCode(ctx.input.tool_response),
+    ...(command ? programsOf(command) : { input: Object.keys(input) }),
+    verdict,
+    exit: verdict === 'ran' ? exitCode(ctx.input.tool_response) : undefined,
   }
   const line = JSON.stringify(entry) + '\n'
   mkdirSync(ctx.stateDir, { recursive: true, mode: 0o700 })
@@ -67,5 +77,9 @@ export function activityLogHook(ctx: HookContext): HookResult {
   try { size = statSync(file).size } catch { /* first line */ }
   if (size > 0 && size + Buffer.byteLength(line) > ctx.config.activityMaxBytes) renameSync(file, `${file}.1`)
   appendFileSync(file, line, { mode: 0o600 })
+}
+
+export function activityLogHook(ctx: HookContext): HookResult {
+  appendActivity(ctx, 'ran')
   return {}
 }

@@ -4,7 +4,7 @@
 // context = hookSpecificOutput.additionalContext; Stop continuation = decision "block" + reason.
 import { GBRAIN_HOOKS, type HookId } from './config.js'
 import { briefsAtFirstPrompt, briefsAtStart } from './briefs.js'
-import { activityLogHook, recordTurn, secretWarningHook } from './post.js'
+import { activityLogHook, appendActivity, recordTurn, secretWarningHook } from './post.js'
 import { gitGateHook, mainBranchEditHook, repoBaselineHook, safetyHook } from './pre.js'
 import { correctionHook, recallHook, subagentNudgeHook } from './prompt.js'
 import { gbrainInboxHook, sessionSanityHook } from './session.js'
@@ -91,6 +91,9 @@ export async function dispatch(ctx: HookContext): Promise<Json> {
   }
   const results = await runSteps(ctx, PLAN[event])
   const deny = event === 'PreToolUse' ? join(results, 'deny') : undefined
+  if (deny && ctx.config.enabled['activity-log']) {
+    try { appendActivity(ctx, 'denied') } catch (error) { ctx.log(`activity-log: ${error instanceof Error ? error.message : String(error)}`) }
+  }
   const context = join(results, 'context')
   if (!deny && !context) return {}
   return {

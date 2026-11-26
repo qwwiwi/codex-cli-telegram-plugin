@@ -1,5 +1,5 @@
 // Small JSON files under the state directory (default ~/.local/state/krotov-plugin/codex-hooks). Each hook process
-// is short-lived, so everything a later hook needs (the turn's commands, check receipts, which
+// is short-lived, so everything a later hook needs (whether the turn ran a check, which
 // reminders already fired) lives here. Writes go through a temp file and a rename.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -29,7 +29,8 @@ export function prune(entries: Json, limit: number): Json {
 
 export interface Turn {
   at: number
-  commands: string[]
+  // True once a test, type check or check.sh ran this turn (the command text is not stored).
+  checked: boolean
   repos: string[]
   tools: number
   stopReturned: boolean
@@ -48,7 +49,7 @@ export function readTurn(ctx: HookContext): Turn {
   const strings = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
   return {
     at: typeof turn.at === 'number' ? turn.at : ctx.now(),
-    commands: strings(turn.commands),
+    checked: turn.checked === true,
     repos: strings(turn.repos),
     tools: typeof turn.tools === 'number' ? turn.tools : 0,
     stopReturned: turn.stopReturned === true,
