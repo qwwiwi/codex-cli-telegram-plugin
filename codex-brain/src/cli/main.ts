@@ -174,10 +174,15 @@ function oneArg(ctx: Context, what: string): string {
   return value
 }
 
-/** A slug of the ASCII words of the description, or a hash when there are too few of them. */
+/**
+ * Id for a fact given without `--id`: a slug of the ASCII words of the description plus a hash of
+ * the whole description, so two descriptions that share only their ASCII part (Russian text with
+ * the same digits) never land on the same id, while the same description always does.
+ */
 export function deriveFactId(description: string): string {
-  const slug = description.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 48).replace(/-+$/, '')
-  return slug.length >= 3 ? slug : `f-${createHash('sha256').update(description, 'utf8').digest('hex').slice(0, 12)}`
+  const hash = createHash('sha256').update(description, 'utf8').digest('hex').slice(0, 8)
+  const slug = description.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 40).replace(/-+$/, '')
+  return slug.length >= 3 ? `${slug}-${hash}` : `f-${hash}`
 }
 
 function stores(ctx: Context): GateContext {

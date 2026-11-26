@@ -64,7 +64,7 @@ export async function remember(ctx: GateContext, request: RememberRequest): Prom
   // Validate with a placeholder source: the real one is known only after the gate.
   const parsed = FactInputSchema.safeParse({ ...input, source: 'tg-command' })
   if (!parsed.success) return { outcome: 'error', error: 'invalid', message: parsed.error.issues.map(i => `${i.path.join('.') || 'fact'}: ${i.message}`).join('; ') }
-  const secret = findSecretText([input.description, input.body, input.owner_message_id ?? ''])
+  const secret = findSecretText([input.id, input.description, input.body, input.owner_message_id ?? ''])
   if (secret !== null) return { outcome: 'error', error: 'secret', message: `the text contains a secret (${secret}); it is not stored` }
 
   const decision = await right(ctx)

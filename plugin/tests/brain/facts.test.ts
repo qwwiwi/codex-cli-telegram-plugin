@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { type FactInput, formatIndexLine, ManifestSchema, ReceiptSchema } from '../../../codex-brain/src/contract.js'
+import { type Fact, type FactInput, formatIndexLine, type IndexLine, ManifestSchema, ReceiptSchema } from '../../../codex-brain/src/contract.js'
 import { parseFact, serializeFact } from '../../../codex-brain/src/facts/format.js'
 import { FactStore } from '../../../codex-brain/src/facts/store.js'
 import { ensureScope, scopePaths } from '../../../codex-brain/src/store/paths.js'
@@ -114,6 +114,17 @@ test('a kill between the fact replace and the index update is repaired by reinde
   expect(read(paths.index)).toBe('- one · user · First\n- two · user · Second\n')
 })
 
+test('a reader that lands between the manifest and the fact file write still sees the fact (waits for the writer)', async () => {
+  const during: { list?: Promise<IndexLine[]>; priority?: Promise<Fact[]> } = {}
+  const store: FactStore = new FactStore(home, SCOPE, {
+    clock: fixedClock('2026-11-26T10:00:00Z'),
+    faults: { afterManifest: () => { during.list ??= store.list(); during.priority ??= store.priority() } },
+  })
+  await store.writer(TURN).put(fact('pin-a', 'pinned', 'Never push to main'))
+  expect(await during.list).toEqual([{ id: 'pin-a', kind: 'pinned', description: 'Never push to main' }])
+  expect(((await during.priority) ?? []).map(f => f.id)).toEqual(['pin-a'])
+})
+
 test('a fact file written around the API is excluded from the index and reported; so is an edited one', async () => {
   const store = new FactStore(home, SCOPE, { clock: fixedClock('2026-11-26T10:00:00Z') })
   await store.writer(TURN).put(fact('real', 'user', 'Real fact'))
@@ -143,6 +154,8 @@ test('a secret in the text is rejected: no fact file, no receipt', async () => {
   const paths = scopePaths(home, SCOPE)
   expect(existsSync(paths.fact('token'))).toBe(false)
   expect(existsSync(paths.receipt('turn-1'))).toBe(false)
+  expect(await store.writer(TURN).put(fact('sk-abcdefghijklmnop0123456789', 'user', 'harmless'))).toMatchObject({ ok: false, error: 'secret' })
+  expect(existsSync(paths.factsDir) ? readdirSync(paths.factsDir) : []).toEqual([])
   expect(await store.writer(TURN).put(fact('bad id', 'user', 'x'))).toMatchObject({ ok: false, error: 'invalid' })
   expect(await store.writer(TURN).put(fact('multi', 'task', 'x', { owner_message_id: 'a\nb' }))).toMatchObject({ ok: false, error: 'invalid' })
 })

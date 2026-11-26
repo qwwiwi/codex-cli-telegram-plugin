@@ -15,7 +15,8 @@ import { FileProposalStore } from '../../../codex-brain/src/permit/proposals.js'
 import { FileReceiptStore } from '../../../codex-brain/src/permit/receipts.js'
 import { closeTask, forgetFact, remember } from '../../../codex-brain/src/permit/remember.js'
 import { FileSessionRegistry } from '../../../codex-brain/src/permit/sessions.js'
-import { scopePaths } from '../../../codex-brain/src/store/paths.js'
+import { LockTimeoutError, withLock } from '../../../codex-brain/src/store/lock.js'
+import { ensureHome, homePaths, scopePaths } from '../../../codex-brain/src/store/paths.js'
 import { fixedClock } from './fakes.js'
 
 const SCOPE = 'b-0123456789abcdef'
@@ -209,4 +210,28 @@ test('the audit flags writes whose turn the bridge did not issue, and fact revis
     { problem: 'no-receipt', id: 'sneaky', revision: 1 },
   ])
   expect(await auditFactWrites(ctx.facts, new FileReceiptStore(home, SCOPE), () => true)).toEqual([{ problem: 'no-receipt', id: 'sneaky', revision: 1 }])
+})
+
+test('the audit flags a write in a turn the bridge issued without owner rights (permit origin forged)', async () => {
+  const ctx = context()
+  // The bridge issues turn-9 for an agent message; the agent rewrites the permit as owner-direct.
+  await ctx.permits.put(permit('turn-9', 'agent'))
+  const issuedOrigins = new Map<string, BrainOrigin>([['turn-9', 'agent'], ['turn-1', 'owner-direct']])
+  writeFileSync(scopePaths(home, SCOPE).permit('turn-9'), JSON.stringify(permit('turn-9', 'owner-direct')))
+  expect(await remember(ctx, { input: correction })).toMatchObject({ outcome: 'fact' })
+  const ownerTurn = (turn: string): boolean => issuedOrigins.get(turn) === 'owner-direct'
+  expect(await auditFactWrites(ctx.facts, new FileReceiptStore(home, SCOPE), ownerTurn)).toEqual([
+    { problem: 'unknown-turn', id: 'report-day', revision: 1, action: 'put', turn_id: 'turn-9' },
+  ])
+})
+
+test('register takes the home lock, so a concurrent claim cannot overwrite the bridge entry', async () => {
+  const lockDir = homePaths(home).lockDir
+  ensureHome(home)
+  const sessions = new FileSessionRegistry(home, { timeoutMs: 50, pollMs: 10 })
+  await withLock(lockDir, async () => {
+    await expect(sessions.register({ session_id: 's1', scope: SCOPE, role: 'owner', registered: NOW })).rejects.toThrow(LockTimeoutError)
+  })
+  await sessions.register({ session_id: 's1', scope: SCOPE, role: 'owner', thread_id: 'th', registered: NOW })
+  expect(await sessions.claim('s1', new Date(NOW))).toMatchObject({ role: 'owner', thread_id: 'th' })
 })

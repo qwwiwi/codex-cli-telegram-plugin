@@ -25,10 +25,18 @@ export class FileSessionRegistry implements SessionRegistry {
     this.home = homePaths(brainHome)
   }
 
+  /**
+   * Under the home lock: `claim` checks and writes under the same lock, so a bridge `register`
+   * (which wins over a claim) can never be overwritten by a claim that checked before it.
+   */
   async register(entry: SessionEntry): Promise<void> {
     const value = SessionEntrySchema.parse(entry)
     const home = ensureHome(this.brainHome)
-    writeFileAtomic(home.session(value.session_id), `${JSON.stringify(value)}\n`)
+    await withLock(home.lockDir, async () => this.writeEntry(home, value), this.lock)
+  }
+
+  private writeEntry(home: HomePaths, entry: SessionEntry): void {
+    writeFileAtomic(home.session(entry.session_id), `${JSON.stringify(SessionEntrySchema.parse(entry))}\n`)
   }
 
   async resolve(sessionId: string): Promise<SessionEntry | null> {
@@ -69,7 +77,7 @@ export class FileSessionRegistry implements SessionRegistry {
       } else {
         entry = { session_id: sessionId, scope: oldest.scope, role: 'guest', registered }
       }
-      await this.register(entry)
+      this.writeEntry(home, entry)
       return entry
     }, this.lock)
   }

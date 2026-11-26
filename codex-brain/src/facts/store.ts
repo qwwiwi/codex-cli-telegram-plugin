@@ -23,7 +23,7 @@ import {
 } from '../contract.js'
 import { appendReceiptLocked } from '../permit/receipts.js'
 import { writeFileAtomic } from '../store/atomic.js'
-import { type LockOptions, withLock } from '../store/lock.js'
+import { type LockOptions, LockTimeoutError, withLock } from '../store/lock.js'
 import { ensureScope, type ScopePaths, scopePaths } from '../store/paths.js'
 import { findSecretText } from './secrets.js'
 import { parseFact, serializeFact } from './format.js'
@@ -32,7 +32,7 @@ export interface FactStoreOptions {
   clock?: Clock
   lock?: LockOptions
   /** Test seam: runs after the fact file is replaced and before INDEX.md is written (a "kill"). */
-  faults?: { afterFactFile?: () => void }
+  faults?: { afterManifest?: () => void; afterFactFile?: () => void }
 }
 
 /** The turn a write belongs to; its id must be one the bridge issued (or a live permit's). */
@@ -120,12 +120,30 @@ export class FactStore implements FactReader {
     return { facts, manifest, manifestOk: ok, issues }
   }
 
+  /**
+   * `load()` for readers. A writer replaces the manifest before the fact file, so a reader that
+   * lands in between sees a hash mismatch and would drop the fact (from HOT, for a whole session).
+   * On a mismatch or a missing file the reader waits once for the scope lock and reads again; if
+   * the lock cannot be had in time, the first view stands and `integrity()` reports it.
+   */
+  private async loadSettled(): Promise<Loaded> {
+    const first = this.load()
+    if (!first.issues.some(issue => issue.problem === 'hash-mismatch' || issue.problem === 'missing-file')) return first
+    if (!existsSync(this.paths.lockDir)) return first
+    try {
+      return await withLock(this.paths.lockDir, async () => this.load(), this.options.lock ?? {})
+    } catch (error) {
+      if (error instanceof LockTimeoutError) return first
+      throw error
+    }
+  }
+
   async get(id: FactId): Promise<Fact | null> {
-    return this.load().facts.get(id) ?? null
+    return (await this.loadSettled()).facts.get(id) ?? null
   }
 
   async list(kind?: FactKind): Promise<IndexLine[]> {
-    return [...this.load().facts.values()]
+    return [...(await this.loadSettled()).facts.values()]
       .filter(fact => isActive(fact) && (kind === undefined || fact.kind === kind))
       .map(indexLine)
       .sort(compareIndexLines)
@@ -134,14 +152,14 @@ export class FactStore implements FactReader {
   /** Active facts whose description or body contains `query`, case-insensitive, in index order. */
   async search(query: string): Promise<IndexLine[]> {
     const needle = query.toLocaleLowerCase()
-    return [...this.load().facts.values()]
+    return [...(await this.loadSettled()).facts.values()]
       .filter(fact => isActive(fact) && `${fact.description}\n${fact.body}`.toLocaleLowerCase().includes(needle))
       .map(indexLine)
       .sort(compareIndexLines)
   }
 
   async priority(): Promise<Fact[]> {
-    const facts = [...this.load().facts.values()]
+    const facts = [...(await this.loadSettled()).facts.values()]
     return [
       ...facts.filter(fact => fact.kind === 'pinned').sort(byId),
       ...facts.filter(fact => fact.kind === 'task' && fact.status === 'open').sort(byId),
@@ -149,7 +167,7 @@ export class FactStore implements FactReader {
   }
 
   async indexText(): Promise<string> {
-    return renderIndex(this.load().facts.values())
+    return renderIndex((await this.loadSettled()).facts.values())
   }
 
   async manifest(): Promise<Manifest> {
@@ -157,7 +175,7 @@ export class FactStore implements FactReader {
   }
 
   async integrity(): Promise<IntegrityIssue[]> {
-    return this.load().issues
+    return (await this.loadSettled()).issues
   }
 
   /** Rebuilds INDEX.md from the facts that match the manifest. */
@@ -195,7 +213,8 @@ export class FactStore implements FactReader {
     if (!parsed.success) return failure('invalid', parsed.error.issues.map(issue => `${issue.path.join('.') || 'fact'}: ${issue.message}`).join('; '))
     const data = parsed.data
     if (data.owner_message_id !== undefined && /[\r\n]/.test(data.owner_message_id)) return failure('invalid', 'owner_message_id must be one line')
-    const secret = findSecretText([data.description, data.body, data.owner_message_id ?? ''])
+    // The id is a file name, an index line and a manifest key: a token-shaped id is a secret too.
+    const secret = findSecretText([data.id, data.description, data.body, data.owner_message_id ?? ''])
     if (secret !== null) return failure('secret', `the fact contains a secret (${secret}); facts never store secrets`)
 
     return this.locked(paths => {
@@ -217,6 +236,7 @@ export class FactStore implements FactReader {
       appendReceiptLocked(paths, turn.turnId, turn.journalRef, this.receiptWrite(fact, revision, action))
       const manifest: Manifest = { version: 1, facts: { ...loaded.manifest.facts, [fact.id]: { revision, sha256: sha256(text) } } }
       writeFileAtomic(paths.manifest, `${JSON.stringify(ManifestSchema.parse(manifest))}\n`)
+      this.options.faults?.afterManifest?.()
       writeFileAtomic(paths.fact(fact.id), text)
       this.options.faults?.afterFactFile?.()
       loaded.facts.set(fact.id, fact)

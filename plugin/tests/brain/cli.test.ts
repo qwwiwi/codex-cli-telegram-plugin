@@ -86,6 +86,15 @@ test('pin, task, done and forget manage the priority layer', async () => {
   expect(refused).toEqual({ code: 1, value: expect.objectContaining({ ok: false, outcome: 'refused', reason: 'no-permit' }) })
 })
 
+test('derived ids of different descriptions never collide, even when only digits are ASCII', async () => {
+  await new FilePermitStore(home, SCOPE).put(ownerPermit())
+  for (const description of ['Встреча в 10:00 по вторникам', 'Созвон с Олегом в 10:00', 'Купить iPhone 15', 'Продать iPhone 15']) {
+    expect((await brain('remember', description)).code).toBe(0)
+  }
+  expect((await json('list')).value.facts).toHaveLength(4)
+  expect((await brain('remember', 'Купить iPhone 15')).code).toBe(1)
+})
+
 test('search matches description and body, case-insensitive', async () => {
   await new FilePermitStore(home, SCOPE).put(ownerPermit())
   await brain('remember', 'Отчёт по пятницам', '--id', 'report', '--body', 'Owner reviews numbers on Friday evening')
