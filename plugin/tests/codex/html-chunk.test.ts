@@ -4,7 +4,7 @@
 
 import { expect, test } from 'bun:test'
 
-import { splitMessage } from '../../src/format/chunk.js'
+import { splitMessage, splitPlainMessage } from '../../src/format/chunk.js'
 import { escapeHtml, markdownToTelegramHtml } from '../../src/format/html.js'
 import { validateTelegramHtml } from '../../src/safety/html-validator.js'
 
@@ -105,6 +105,19 @@ test('a cut never lands inside an opening tag or an entity', () => {
     const html = 'x'.repeat(30 + offset) + '<b>bold &amp; more</b> tail &quot;quoted&quot; end'
     expectSafeParts(html, 32)
   }
+})
+
+test('plain text splits by its raw length and never gets tags inserted', () => {
+  const text = ('<b>не тег</b> &amp; ' + 'слово '.repeat(10) + '\n').repeat(60)
+  const parts = splitPlainMessage(text, 200)
+  expect(parts.length).toBeGreaterThan(1)
+  for (const part of parts) expect(part.length).toBeLessThanOrEqual(200)
+  expect(parts.join('')).toBe(text)
+})
+
+test('a paragraph cut keeps the closing tags that follow it in the same part', () => {
+  const html = '<b>' + 'a'.repeat(30) + '\n\n</b>' + 'b'.repeat(30)
+  expect(splitMessage(html, 40)).toEqual(['<b>' + 'a'.repeat(30) + '\n\n</b>', 'b'.repeat(30)])
 })
 
 test('the plain fallback of a downgraded part is no longer than its Telegram length', () => {

@@ -48,11 +48,12 @@ function decodeEntity(match: RegExpExecArray): string | undefined {
   return String.fromCodePoint(code)
 }
 
-function tokenize(html: string): Token[] {
+// `markup` false: plain text, where every code point is literal (no tags, no entities).
+function tokenize(html: string, markup = true): Token[] {
   const tokens: Token[] = []
   let i = 0
   while (i < html.length) {
-    const char = html[i]
+    const char = markup ? html[i] : undefined
     if (char === '<') {
       TAG_RE.lastIndex = i
       const match = TAG_RE.exec(html)
@@ -131,8 +132,15 @@ function chooseCut(tokens: readonly Token[], start: number, max: number): number
     previous = token.plain
   }
   if (end >= tokens.length) return tokens.length
-  let cut = lastParagraph > start ? lastParagraph : lastLine > start ? lastLine : end
+  const boundary = lastParagraph > start ? lastParagraph : lastLine > start ? lastLine : -1
+  if (boundary > 0) {
+    // Closing tags right after a line break still belong to this chunk.
+    let cut = boundary
+    while (cut < end && tokens[cut]!.tag?.closing === true) cut += 1
+    return cut
+  }
   // An opening tag right before a hard cut belongs to the next chunk.
+  let cut = end
   while (cut > start + 1 && tokens[cut - 1]!.tag?.closing === false) cut -= 1
   return Math.max(cut, start + 1)
 }
@@ -144,9 +152,21 @@ function chooseCut(tokens: readonly Token[], start: number, max: number): number
  * only whitespace is dropped (Telegram refuses an empty message).
  */
 export function splitMessage(text: string, max: number = DEFAULT_MAX): string[] {
+  return splitTokens(text, tokenize(text), max)
+}
+
+/**
+ * Split text sent WITHOUT parse_mode HTML (plain or MarkdownV2) by its raw
+ * length: `<b>` and `&amp;` are literal there, so no tag is balanced and no
+ * entity is decoded. Same boundary preference as splitMessage.
+ */
+export function splitPlainMessage(text: string, max: number = DEFAULT_MAX): string[] {
+  return splitTokens(text, tokenize(text, false), max)
+}
+
+function splitTokens(text: string, tokens: readonly Token[], max: number): string[] {
   if (max <= 0) throw new Error(`splitMessage: max must be positive, got ${max}`)
   if (text.length === 0) return []
-  const tokens = tokenize(text)
   if (tokens.reduce((sum, token) => sum + token.plain.length, 0) <= max) return [text]
 
   const chunks: string[] = []

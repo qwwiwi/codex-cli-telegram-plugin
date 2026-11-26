@@ -50,7 +50,7 @@ import {
   isTelegramHtmlParseError,
   markdownToTelegramHtml,
 } from '../format/html.js'
-import { splitMessage } from '../format/chunk.js'
+import { htmlToPlainText, splitMessage, splitPlainMessage } from '../format/chunk.js'
 import { buildRichMessagePayload, contentFitsRichLimits } from '../format/rich.js'
 import type { RichLatch } from '../safety/rich-latch.js'
 import { WidgetPreSendError } from '../safety/pre-send-error.js'
@@ -942,7 +942,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           const guestFormat = args.format === 'rich' ? 'html' : args.format
           const body = guestFormat === 'html' ? markdownToTelegramHtml(args.text) : args.text
 
-          const chunks = splitMessage(body)
+          const chunks = guestFormat === 'html' ? splitMessage(body) : splitPlainMessage(body)
           const single = chunks[0]
           if (single === undefined) {
             return toolError(name, 'guest reply rendered to an empty message — nothing to send')
@@ -951,7 +951,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // Plain-text fallback body: the PRE-render text — a parse failure
           // means our markup was bad, and raw <b> tag soup in a public
           // foreign chat reads worse than unrendered markdown.
-          const plainBody = splitMessage(args.text)[0] ?? single
+          const plainBody = splitPlainMessage(args.text)[0] ?? single
           const guestParseMode: AnswerGuestQueryOpts['parse_mode'] | undefined =
             guestFormat === 'html' ? 'HTML' : guestFormat === 'markdownv2' ? 'MarkdownV2' : undefined
 
@@ -1446,7 +1446,8 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
                 const plainOpts: SendMessageOpts = {}
                 if (i === 0 && replyToId !== undefined) plainOpts.reply_to_message_id = replyToId
                 if (threadId !== undefined) plainOpts.message_thread_id = threadId
-                const out = await telegramApi.sendMessage(args.chat_id, chunk, plainOpts)
+                // The text Telegram would have shown: never longer than the chunk's Telegram length.
+                const out = await telegramApi.sendMessage(args.chat_id, htmlToPlainText(chunk), plainOpts)
                 sentIds.push(out.message_id)
               } else {
                 throw err
@@ -1460,7 +1461,7 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           // chunk.ts' tag-balancing is HTML-specific; for text/markdownv2 we
           // still rely on the same paragraph/line/hard-cut preference order
           // (the tag-balance path is a no-op when no <pre>/<code> tags).
-          const chunks = splitMessage(args.text)
+          const chunks = splitPlainMessage(args.text)
           for (let i = 0; i < chunks.length; i++) {
             const chunkOpts: SendMessageOpts = {}
             if (i === 0 && replyToId !== undefined) chunkOpts.reply_to_message_id = replyToId
