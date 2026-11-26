@@ -239,8 +239,12 @@ function ownerTransfer(name: string, words: Word[], cwd: string, view: SafetyVie
   const directory = real(view, resolveDir(dest.text, cwd, view.home ?? '', codexHome), false)
   if (!explicitDir && !implicitDir && !dest.text.endsWith('/') && !view.isDir?.(directory)
     && (!codexHome || directory !== real(view, codexHome, false))) return false
-  return sources.some(source => hits({ ...dest, glob: dest.glob || source.glob,
-    text: `${dest.text.replace(/\/$/, '')}/${basename(source.text.replace(/\/+$/, ''))}` }, cwd))
+  const { glob: destGlob, ...destination } = dest
+  return sources.some(source => {
+    const glob = destGlob || source.glob
+    return hits({ ...destination, ...(glob === undefined ? {} : { glob }),
+      text: `${dest.text.replace(/\/$/, '')}/${basename(source.text.replace(/\/+$/, ''))}` }, cwd)
+  })
 }
 
 const OWNER_OPERANDS = new Set(['tee', 'rm', 'rmdir', 'unlink', 'shred', 'truncate', 'chmod', 'chown', 'chgrp', 'touch'])
