@@ -198,3 +198,35 @@ test('[R89] journal text in the /doctor fix turn is quoted as data, stripped of 
   expect(quoted.endsWith('…"')).toBe(true)
   expect(quoted.length).toBe(200 + 2)
 })
+
+test('[R88] a provider rejection that echoes a credential keeps only masked diagnostic fields in the journal and recent()', () => {
+  const dir = stateDir()
+  const journal = new ErrorJournal({ dir, now: () => noon })
+  const leaks = ['hdrsecret42', 'Qz7', 'qtokenvalue', 'jsonkeyvalue', 'cookieval9', 'pw-hunter2', '0a1b', '4c5d']
+  const rejection = Object.assign(new Error('Request rejected'), {
+    name: 'GrammyError', error_code: 401, status: 401,
+    description: 'Unauthorized: x-api-key: hdrsecret42; Authorization: Bearer Qz7; ' +
+      'GET https://api.example.com/v1/send?chat=1&token=qtokenvalue failed; body {"api_key":"jsonkeyvalue","ok":false} ' +
+      'Cookie: session=cookieval9 password=pw-hunter2 ref opaque-0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d',
+    payload: { text: 'private message body' },
+  })
+  journal.record('error', 'telegram', 'Telegram refused x-api-key: hdrsecret42', { error: rejection })
+  journal.record('warn', 'telegram', 'Could not send', { error: errorDetail(rejection) })
+  const raw = readFileSync(join(dir, 'errors-2026-11-26.jsonl'), 'utf8')
+  const summary = JSON.stringify(journal.recent())
+  for (const leak of leaks) {
+    expect(raw).not.toContain(leak)
+    expect(summary).not.toContain(leak)
+  }
+  expect(raw).not.toContain('private message body')
+  const entries = lines(join(dir, 'errors-2026-11-26.jsonl'))
+  // The diagnostic shape survives: name, Telegram error_code, the header names and the host.
+  expect(entries[0]?.error).toMatchObject({ name: 'GrammyError', code: 401 })
+  const description = String((entries[0]?.error as Record<string, unknown>).description)
+  expect(description).toContain('Unauthorized')
+  expect(description).toContain('x-api-key: [REDACTED]')
+  expect(description).toContain('Bearer [REDACTED]')
+  expect(description).toContain('https://api.example.com/v1/send?[REDACTED]')
+  expect(description).toContain('"api_key":"[REDACTED]"')
+  expect(entries[1]?.error).toEqual(entries[0]?.error)
+})
