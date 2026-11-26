@@ -20,7 +20,7 @@ function harness() {
   const sent: string[] = []
   const sleeps: number[] = []
   let codexStarts = 0
-  async function boot(options: { healthy?: boolean; onSafe?: (mode: SafeMode) => Promise<void> } = {}) {
+  async function boot(options: { healthy?: boolean; onSafe?: (mode: SafeMode, ledger: BootLedger) => Promise<void> } = {}) {
     now += 10_000
     const ledger = new BootLedger(dir, { now: () => now })
     let safe: SafeMode | undefined
@@ -38,7 +38,7 @@ function harness() {
           restart: () => { restarts++ }, doctor: async () => 'doctor report', inbox: new SafeModeInbox(dir),
         })
         await safe.announce()
-        await options.onSafe?.(safe)
+        await options.onSafe?.(safe, ledger)
         return 'safe' as const
       },
     })
@@ -130,4 +130,14 @@ test('[S4] more than five boots in 120 s sleep before connecting', async () => {
   const h = harness()
   for (let i = 0; i < 6; i++) await h.boot()
   expect(h.sleeps).toEqual([10_000])
+})
+
+test('[S5] stopping the service in safe mode does not leave safe mode; only /restart does', async () => {
+  const h = harness()
+  for (let i = 0; i < 2; i++) await h.boot()
+  // The third boot is in safe mode and the operator stops it (exit 0).
+  await h.boot({ onSafe: async (_safe, ledger) => { ledger.recordExit(0) } })
+  expect((await h.boot()).result).toBe('safe')
+  expect(h.codexStarts).toBe(2)
+  expect(h.sent).toHaveLength(1)
 })

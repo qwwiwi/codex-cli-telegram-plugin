@@ -143,3 +143,47 @@ test('[S3] a boot the operator stopped cleanly (exit 0) ends the chain', () => {
   state.boots[1]!.exit = 1
   expect(chainLength(state)).toBe(3)
 })
+
+test('[S5] a clean stop of a safe-mode boot keeps the chain', () => {
+  const state = ledgerOf({ at: T0 }, { at: T0 + 10_000 }, { at: T0 + 20_000 }, { at: T0 + 30_000 })
+  state.boots[2]!.safe = true
+  state.boots[2]!.exit = 0
+  expect(chainLength(state)).toBe(4)
+})
+
+test('[S5] a backwards clock past clearedAt after a failed trial does not crash', () => {
+  const dir = stateDir()
+  let now = T0
+  const at = () => now
+  new BootLedger(dir, { now: at }).begin({ commit: 'c', invocation: 'a' })
+  const safe = new BootLedger(dir, { now: at })
+  now += 10_000
+  safe.begin({ commit: 'c', invocation: 'b' })
+  now += 10_000
+  safe.clearForTrial()
+  now += 10_000
+  new BootLedger(dir, { now: at }).begin({ commit: 'c', invocation: 'trial' })
+  now = T0 - 3_600_000
+  const back = new BootLedger(dir, { now: at })
+  back.begin({ commit: 'c', invocation: 'after' })
+  expect(() => back.safeMode()).not.toThrow()
+  expect(back.safeMode()?.reason).toBe('trial')
+})
+
+test('[S5] a trial boot the operator stopped cleanly does not send the bridge back to safe mode', () => {
+  const dir = stateDir()
+  let now = T0
+  const at = () => now
+  const first = new BootLedger(dir, { now: at })
+  first.begin({ commit: 'c', invocation: 'a' })
+  now += 10_000
+  first.clearForTrial()
+  now += 10_000
+  const trial = new BootLedger(dir, { now: at })
+  trial.begin({ commit: 'c', invocation: 'trial' })
+  trial.recordExit(0)
+  now += 10_000
+  const next = new BootLedger(dir, { now: at })
+  next.begin({ commit: 'c', invocation: 'next' })
+  expect(next.safeMode()).toBeUndefined()
+})

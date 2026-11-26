@@ -28,7 +28,9 @@ export async function bootBridge<T>(deps: BootBridgeDeps<T>): Promise<T> {
     await deps.sleep(start.delayMs)
   }
   const entry = deps.ledger.safeMode()
-  return entry ? deps.safe(entry) : deps.normal()
+  if (!entry) return deps.normal()
+  deps.ledger.markSafe()
+  return deps.safe(entry)
 }
 
 /** Owner messages received in safe mode: kept in <state>/safe-mode-messages.jsonl, never run. */

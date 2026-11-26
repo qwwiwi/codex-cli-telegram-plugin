@@ -23,6 +23,8 @@ const BootSchema = z.object({
   exit: z.number().int().optional(),
   // The first boot after the owner's /restart in safe mode (S5).
   trial: z.boolean().optional(),
+  // This boot ran in safe mode: stopping it does not end the chain, only the owner's /restart does.
+  safe: z.boolean().optional(),
 })
 const LedgerSchema = z.object({
   v: z.literal(1),
@@ -50,8 +52,8 @@ export function chainLength(state: LedgerState): number {
   let length = 0
   for (let i = state.boots.length - 1; i >= 0; i--) {
     const boot = state.boots[i]!
-    // A healthy boot or an operator stop (exit 0) is not part of a crash loop.
-    if (boot.healthyAt !== undefined || boot.exit === 0) break
+    // A healthy boot or an operator stop (exit 0) is not part of a crash loop; a stopped safe-mode boot still is.
+    if (boot.healthyAt !== undefined || (boot.exit === 0 && !boot.safe)) break
     if (state.clearedAt !== undefined && boot.at <= state.clearedAt) break
     const next = state.boots[i + 1]
     if (next && next.at - boot.at > CHAIN_GAP_MS) break
@@ -190,17 +192,28 @@ export class BootLedger {
     const chain = chainLength(this.state)
     const boots = this.state.boots
     const previous = boots.at(-2)
-    const trialFailed = previous?.trial === true && previous.healthyAt === undefined
+    // An operator's clean stop of the trial boot (exit 0) is not a failed trial.
+    const trialFailed = previous?.trial === true && previous.healthyAt === undefined && previous.exit !== 0
     if (chain < SAFE_MODE_CHAIN && !trialFailed) return
-    const chainStartedAt = boots[boots.length - chain]!.at
+    // chain is 0 only when the clock went back past clearedAt; the current boot then starts the chain.
+    const chainStartedAt = (chain > 0 ? boots[boots.length - chain] : boots.at(-1))?.at ?? this.now()
     return { reason: trialFailed ? 'trial' : 'chain', chain, notify: this.state.noticedChainAt !== chainStartedAt }
   }
 
   /** Records that the owner was told about the current chain. */
   noticeSent(): void {
     const chain = chainLength(this.state)
-    if (chain === 0) return
-    this.state.noticedChainAt = this.state.boots[this.state.boots.length - chain]!.at
+    const start = chain > 0 ? this.state.boots[this.state.boots.length - chain] : this.state.boots.at(-1)
+    if (!start) return
+    this.state.noticedChainAt = start.at
+    this.write()
+  }
+
+  /** Marks the current boot as a safe-mode boot. */
+  markSafe(): void {
+    const boot = this.current()
+    if (!boot) return
+    boot.safe = true
     this.write()
   }
 
