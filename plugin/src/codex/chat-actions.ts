@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 import { atomicWriteInRoot } from '../autonomy/store.js'
 import type { DownloadResult, TelegramApi } from '../channel/tools.js'
+import { isTelegramHtmlParseError, markdownToTelegramHtml } from '../format/html.js'
 import { stripAgentAddress } from './commands.js'
 import { componentInstructions, componentTools, sameText, type AgentComponents } from './components.js'
 import { normalizeChatReply } from './continuation.js'
@@ -334,6 +335,17 @@ export class AgentChatActions {
     return execution
   }
 
+  // An edit of a message that is not a Rich Message, rendered like the HTML reply path: Markdown becomes Telegram HTML
+  // and blank lines stay as written; text Telegram cannot parse as HTML is resent plain.
+  private async editAsHtml(id: number, text: string): Promise<void> {
+    try {
+      await this.api.editMessageText(this.ownerChat, id, markdownToTelegramHtml(text), { parse_mode: 'HTML' })
+    } catch (error) {
+      if (!isTelegramHtmlParseError(error)) throw error
+      await this.api.editMessageText(this.ownerChat, id, text, {})
+    }
+  }
+
   private enqueue(args: ActionArguments, current: () => boolean, details: ActionDetails,
     download?: DownloadAction): Promise<boolean> {
     const execution = this.pending.then(async () => {
@@ -380,7 +392,7 @@ export class AgentChatActions {
           if (message.rich) {
             if (!this.options.editRich) return false
             await this.options.editRich(id, text)
-          } else await this.api.editMessageText(this.ownerChat, id, text, {})
+          } else await this.editAsHtml(id, text)
         } else if (action === 'pin') {
           await this.api.pinChatMessage(this.ownerChat, id, { disable_notification: true })
         } else if (action === 'unpin') {
