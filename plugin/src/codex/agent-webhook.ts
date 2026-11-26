@@ -38,6 +38,7 @@ export interface AgentDelivery {
   input: string
   /** Short owner-facing Telegram notice. */
   notice: string
+  /** Display-safe name of the sender (see agentSender), not the body agentId. */
   agentId: string
   deliveryId?: string
 }
@@ -50,7 +51,9 @@ const payloadSchema = z.object({
   message: z.string().refine(text => text.trim().length > 0, 'empty message'),
   // Routing always goes to the owner's chat; chatId is accepted and ignored.
   chatId: z.union([z.number(), z.string()]).optional(),
+  // The gbrain worker sends the RECIPIENT here (or nothing); never the sender.
   agentId: z.string().max(256).optional(),
+  fromAgent: z.string().max(256).optional(),
 })
 
 const deliveryIdPattern = /^[\w.:@/+=-]{1,200}$/u
@@ -78,20 +81,61 @@ function normalizeIp(address: string): string {
   return trimmed.startsWith('::ffff:') && trimmed.includes('.') ? trimmed.slice(7) : trimmed
 }
 
+function safeAgentName(name: string | null | undefined): string {
+  return (name ?? '').replace(/[^\p{L}\p{N}_.@-]+/gu, '_').replace(/^_+|_+$/gu, '').slice(0, 64)
+}
+
 /** A display-safe agent name: one line, no brackets, bounded length. */
-export function agentName(agentId: string | undefined): string {
-  const safe = (agentId ?? '').replace(/[^\p{L}\p{N}_.@-]+/gu, '_').replace(/^_+|_+$/gu, '').slice(0, 64)
-  return safe || 'unknown'
+export function agentName(name: string | null | undefined): string {
+  return safeAgentName(name) || 'unknown'
 }
 
-/** Frames an agent message as untrusted data for Codex. */
-export function frameAgentMessage(message: string, agentId?: string): string {
-  return agentFramePrefix + agentName(agentId) +
-    '; the owner did not write this]\n\n' + message
+// The gbrain worker's header line; trusted only at the very start of the message.
+const workerHeaderPattern = /^\[Inter-agent от ([^\s\]]+) → [^\s\]]+\]/u
+
+export interface SenderSource {
+  /** Body field fromAgent, set by the worker from the authenticated outbox row. */
+  fromAgent?: string | undefined
+  /** X-From-Agent request header. */
+  fromHeader?: string | null | undefined
+  message: string
 }
 
-function ownerNotice(message: string, agentId: string | undefined): string {
-  return 'Сообщение от агента ' + agentName(agentId) + ': ' + Array.from(message.trim()).slice(0, noticeChars).join('')
+/**
+ * The display-safe sender of a delivery: fromAgent, else X-From-Agent, else the
+ * worker header line at position 0, else 'unknown'. The body agentId names the
+ * recipient and is never used.
+ */
+export function agentSender(source: SenderSource): string {
+  const candidates = [source.fromAgent, source.fromHeader, workerHeaderPattern.exec(source.message)?.[1]]
+  for (const candidate of candidates) {
+    const name = safeAgentName(candidate)
+    if (name) return name
+  }
+  return 'unknown'
+}
+
+// The worker appends its delivery steps after a --- separator; the last such
+// block is the worker's, earlier look-alikes stay the sender's words. The
+// header may carry a variant note, e.g. "ПОРЯДОК ДЕЙСТВИЙ (ack-only fast path, …):".
+const protocolStartPattern = /^---[ \t]*\r?\n(?:[ \t]*\r?\n)*(?=ПОРЯДОК ДЕЙСТВИЙ(?: \([^)\n]*\))?:[ \t]*\r?$)/gmu
+const protocolLabel = '[протокол доставки gbrain (служебный, не просьба отправителя)]\n'
+
+/** Labels the worker's delivery protocol block so Codex does not read it as the sender's request. */
+function labelDeliveryProtocol(message: string): string {
+  let start: number | undefined
+  for (const match of message.matchAll(protocolStartPattern)) start = match.index + match[0].length
+  return start === undefined ? message : message.slice(0, start) + protocolLabel + message.slice(start)
+}
+
+/** Frames an agent message as untrusted data for Codex; sender is the resolved sender name. */
+export function frameAgentMessage(message: string, sender?: string): string {
+  return agentFramePrefix + agentName(sender) +
+    '; the owner did not write this]\n\n' + labelDeliveryProtocol(message)
+}
+
+function ownerNotice(message: string, sender: string): string {
+  return 'Сообщение от агента ' + agentName(sender) + ': ' + Array.from(message.trim()).slice(0, noticeChars).join('')
 }
 
 /**
@@ -188,11 +232,11 @@ export function startAgentWebhook(settings: AgentWebhookSettings,
         if (pending.has(deliveryId)) return json(503, { ok: false, error: 'delivery in progress' })
         pending.add(deliveryId)
       }
-      const { message, agentId } = parsed.data
-      const name = agentName(agentId)
+      const { message, fromAgent } = parsed.data
+      const name = agentSender({ fromAgent, fromHeader: request.headers.get('x-from-agent'), message })
       try {
         const outcome = await deliver({
-          input: frameAgentMessage(message, agentId), notice: ownerNotice(message, agentId), agentId: name,
+          input: frameAgentMessage(message, name), notice: ownerNotice(message, name), agentId: name,
           ...(deliveryId !== undefined ? { deliveryId } : {}),
         })
         if (outcome === 'full' || outcome === 'stopping') {
