@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Writable } from 'node:stream'
 
 import { collectDoctorReport, DoctorCommand } from '../../src/codex/doctor-command.js'
-import { errorDetail, ErrorJournal, errorLogDays } from '../../src/codex/error-log.js'
+import { errorDetail, ErrorJournal, errorLogDays, maskDiagnostic } from '../../src/codex/error-log.js'
 import { createLogger } from '../../src/log.js'
 
 const dirs: string[] = []
@@ -229,4 +229,13 @@ test('[R88] a provider rejection that echoes a credential keeps only masked diag
   expect(description).toContain('https://api.example.com/v1/send?[REDACTED]')
   expect(description).toContain('"api_key":"[REDACTED]"')
   expect(entries[1]?.error).toEqual(entries[0]?.error)
+})
+
+test('[R88] quoted credential values, every cookie and a Digest header are masked; numbers, error codes, UUIDs and model names stay', () => {
+  const masked = maskDiagnostic('password="hunter2" api_key=\'abc123\' token: "tok9" Cookie: a=1; b=cookiesecret ' +
+    'Authorization: Digest username="u", response="digestsecret"')
+  for (const leak of ['hunter2', 'abc123', 'tok9', 'cookiesecret', 'digestsecret']) expect(masked).not.toContain(leak)
+  const kept = 'max_tokens: 5000 > 4096; session: ENOENT; Token expired; Basic plan; thread 0198f2a4-7c1e-4b2a-9d3e-1f2a3b4c5d6e; ' +
+    'model claude-sonnet-4-5-20250929 not found'
+  expect(maskDiagnostic(kept)).toBe(kept)
 })

@@ -27,17 +27,29 @@ export const errorJournalPattern = 'errors-YYYY-MM-DD.jsonl'
 
 // Names whose value is a credential when they appear as a header, a key=value pair or a JSON field.
 const secretName = String.raw`[A-Za-z0-9_-]*(?:key|token|secret|password|passwd|pwd|cookie|session|signature|credential|authorization)[A-Za-z0-9_-]*`
-// `x-api-key: value`, `Cookie: a=b`, `password=value`: the value runs to the next separator; an auth scheme stays.
-const authScheme = String.raw`(?:(?:Bearer|Basic|Token)\s+)?`
-const headerValueRe = new RegExp(String.raw`(\b${secretName}\s*[:=]\s*)(?!${authScheme}\[REDACTED\])(${authScheme})[^\s;,&"'{}]+`, 'giu')
+// `x-api-key: value`, `password="value"`, `token: 'value'`: a bare value runs to the next separator, a quoted one to
+// its closing quote; an auth scheme stays. A bare number or an upper-case error code (`max_tokens: 5000`,
+// `session: ENOENT`) is a diagnostic, not a credential.
+const authScheme = String.raw`(?:(?:Bearer|Basic|Token|Digest)\s+)?`
+const bareValue = String.raw`[^\s;,&"'{}]+`
+const headerValueRe = new RegExp(String.raw`(\b${secretName}\s*[:=]\s*)(?!${authScheme}\[REDACTED\])` +
+  String.raw`(${authScheme})("[^"\n]*"|'[^'\n]*'|${bareValue})`, 'giu')
+const maskHeaderValue = (match: string, name: string, scheme: string, value: string): string =>
+  /^(?:\d+|[A-Z][A-Z_]*)$/u.test(value) ? match : name + scheme + '[REDACTED]'
+// Headers whose whole value is a credential (every cookie, every Digest parameter): masked up to the next
+// `Header: ` or the end of the line.
+const wholeHeaderRe = /(\b(?:Set-)?Cookie\s*:\s*|\b(?:Proxy-)?Authorization\s*:\s*Digest\s+)(?!\s*\[REDACTED\])[^\n]*?(?=\s+[A-Za-z][A-Za-z0-9-]*:\s|\n|$)/giu
 // `"api_key":"value"` or `'token': 'value'` in an echoed JSON body.
 const jsonValueRe = new RegExp(String.raw`(["']${secretName}["']\s*:\s*)(["'])(?:\\.|(?!\2).)*\2`, 'giu')
-// Auth schemes with a value of any length (the shared redactor only catches 8+ characters).
-const schemeRe = /\b(Bearer|Basic|Token)\s+(?!\[REDACTED\])[^\s;,"']+/gu
+// A Bearer value of any length (the shared redactor only catches 8+ characters); other schemes count only in an
+// Authorization header, so prose like "Basic plan" or "Token expired" stays.
+const schemeRe = /\b(Bearer)\s+(?!\[REDACTED\])[^\s;,"']+/giu
 // Everything after `?` or `#` in a URL: query strings carry signed parameters under any name.
 const urlQueryRe = /(https?:\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/giu
-// A long opaque run (24+ characters mixing letters and digits, hyphens allowed) is a token, not prose.
+// A long opaque run (24+ characters mixing letters and digits) with a hyphen-free stretch of 16+ characters is a
+// token; UUIDs and dated model names (`claude-sonnet-4-5-20250929`) are short segments and stay readable.
 const opaqueRe = /(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_-])/gu
+const maskOpaque = (run: string): string => run.split('-').some(part => part.length >= 16) ? '[REDACTED]' : run
 
 /**
  * Masks what a provider may echo back in an error before it is journaled: header values, key=value pairs and JSON
@@ -48,9 +60,10 @@ export function maskDiagnostic(value: string, secrets: readonly string[] = []): 
   const masked = value
     .replace(urlQueryRe, '$1?[REDACTED]')
     .replace(jsonValueRe, '$1$2[REDACTED]$2')
+    .replace(wholeHeaderRe, '$1[REDACTED]')
     .replace(schemeRe, '$1 [REDACTED]')
-    .replace(headerValueRe, '$1$2[REDACTED]')
-    .replace(opaqueRe, '[REDACTED]')
+    .replace(headerValueRe, maskHeaderValue)
+    .replace(opaqueRe, maskOpaque)
   return redactSecrets(masked, secrets)
 }
 
