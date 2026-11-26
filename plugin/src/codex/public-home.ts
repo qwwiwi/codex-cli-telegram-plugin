@@ -212,6 +212,10 @@ export function preparePublicHome(input: {
     '',
     '[features]',
     ...PUBLIC_FEATURES_OFF.map(feature => feature + ' = false'),
+    '',
+    '# Account (ChatGPT) connectors off for every app, on top of features.apps = false.',
+    '[apps._default]',
+    'enabled = false',
     ...mcpLines,
     '',
   ].join('\n')

@@ -20,14 +20,17 @@ export const PUBLIC_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.fr
   Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => ['features.' + name, false])),
 )
 
+/** Web search of a public thread (Codex 0.172 `web_search`): guests always disabled, members live only when allowed. */
+export type PublicWebSearch = 'disabled' | 'live'
+
 /** thread/start and thread/resume parameters of a public thread. */
-export function publicThreadParams(cwd: string, instructions: string): Record<string, unknown> {
+export function publicThreadParams(cwd: string, instructions: string, webSearch: PublicWebSearch = 'disabled'): Record<string, unknown> {
   return {
     cwd,
     sandbox: 'read-only',
     approvalPolicy: 'never',
     // developer_instructions replaces the owner's config-level instructions in this thread.
-    config: { ...PUBLIC_THREAD_CONFIG, developer_instructions: instructions },
+    config: { ...PUBLIC_THREAD_CONFIG, web_search: webSearch, developer_instructions: instructions },
   }
 }
 

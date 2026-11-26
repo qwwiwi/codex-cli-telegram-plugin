@@ -97,8 +97,10 @@ function sameSet(seen: readonly string[], expected: readonly string[], what: str
 /**
  * Checks what a fresh public thread can reach against the allowlist of its
  * role: exactly the listed MCP servers (disabled entries do not count; a listed
- * server that failed to start is still listed) and exactly the listed skills;
- * an apps (connectors) answer must be empty. Anything unreadable fails closed.
+ * server that failed to start is still listed), exactly the listed skills
+ * (Codex's bundled scope "system" skills aside; no role gets them listed, and
+ * with shell, apply_patch and image generation off they have no tool to drive)
+ * and an empty app/list. Anything unreadable or missing fails closed.
  */
 export function publicCapabilitiesProblem(
   probe: { mcp: Record<string, unknown>; skills?: Record<string, unknown>; apps?: Record<string, unknown> },
@@ -121,21 +123,25 @@ export function publicCapabilitiesProblem(
   if (!Array.isArray(groups)) return 'Codex returned an unreadable skills list for a public thread'
   const skills: string[] = []
   for (const group of groups) {
-    const list = object(group).skills
-    if (!Array.isArray(list)) return 'Codex returned an unreadable skills list for a public thread'
+    const { skills: list, errors } = object(group)
+    if (!Array.isArray(list) || !Array.isArray(errors)) return 'Codex returned an unreadable skills list for a public thread'
+    // A skill Codex could not load is one the probe cannot check.
+    if (errors.length) return 'Codex reported ' + errors.length + ' skill loading error(s) for a public thread'
     for (const entry of list) {
       const skill = object(entry)
       if (typeof skill.name !== 'string' || !skill.name) return 'Codex returned a skill without a name for a public thread'
+      // Codex's own bundled skills (unpacked into $CODEX_HOME/skills/.system/ at every start)
+      // are not part of the allowlist; every other scope (user, repo, admin) must be listed.
+      if (skill.scope === 'system') continue
       if (skill.enabled !== false) skills.push(skill.name)
     }
   }
   const skillsProblem = sameSet(skills, expected.skills, 'skills')
   if (skillsProblem) return skillsProblem
-  if (probe.apps) {
-    const apps = probe.apps.data
-    if (!Array.isArray(apps)) return 'Codex returned an unreadable apps (connector) list for a public thread'
-    if (apps.length) return 'A public thread can reach ' + apps.length + ' ChatGPT app connector(s); public threads get none'
-  }
+  if (!probe.apps) return 'Codex did not return the apps (connector) list (app/list) of a public thread, so its connectors cannot be checked'
+  const apps = probe.apps.data
+  if (!Array.isArray(apps) || probe.apps.nextCursor != null) return 'Codex returned an unreadable apps (connector) list for a public thread'
+  if (apps.length) return 'A public thread can reach ' + apps.length + ' ChatGPT app connector(s); public threads get none'
   return undefined
 }
 

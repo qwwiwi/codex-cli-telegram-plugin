@@ -21,6 +21,8 @@ class FakeRpc {
   readonly calls: Call[] = []
   private turns = 0
   failResume = false
+  appsFail = false
+  mcpPages: Array<{ data: Json[]; nextCursor: string | null }> = [{ data: [{ name: 'probe', runtimeStatus: 'disabled' }], nextCursor: null }]
   async initialize(): Promise<void> {}
   request(method: string, params: Json): Promise<Json> {
     this.calls.push({ method, params })
@@ -29,9 +31,15 @@ class FakeRpc {
     if (method === 'thread/start') return Promise.resolve({ thread: { id: 'thread-' + this.calls.length }, model: 'gpt-test' })
     if (method === 'thread/resume') return Promise.resolve({ thread: { id: (params as { threadId: string }).threadId } })
     if (method === 'turn/start') return Promise.resolve({ turn: { id: 'turn-' + ++this.turns } })
-    if (method === 'mcpServerStatus/list') return Promise.resolve({ data: [{ name: 'probe', runtimeStatus: 'disabled' }], nextCursor: null })
+    if (method === 'mcpServerStatus/list') {
+      const cursor = (params as { cursor?: string }).cursor
+      const page = this.mcpPages[cursor ? Number(cursor) : 0]
+      return page ? Promise.resolve(page) : Promise.reject(new Error('bad cursor'))
+    }
     if (method === 'skills/list') return Promise.resolve({ data: [] })
-    if (method === 'app/list') return Promise.reject(new Error('Codex rejected the request'))
+    if (method === 'app/list') {
+      return this.appsFail ? Promise.reject(new Error('Codex rejected the request')) : Promise.resolve({ data: [], nextCursor: null })
+    }
     return Promise.resolve({})
   }
   of(method: string): Record<string, unknown>[] {
@@ -46,7 +54,7 @@ interface SessionInternals {
   requestApproval(request: CodexServerRequest): Promise<Json | undefined>
 }
 
-function fixture(rpc: FakeRpc) {
+function fixture(rpc: FakeRpc, extra: { publicWebSearch?: 'disabled' | 'live' } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-public-'))
   dirs.push(cwd)
   const approvals: ApprovalRequest[] = []
@@ -57,6 +65,7 @@ function fixture(rpc: FakeRpc) {
     approve: async request => { approvals.push(request); return 'accept' },
     ask: async () => ({ q: { answers: ['yes'] } }),
     chatAction: async () => { chatActions++; return { contentItems: [{ type: 'inputText', text: 'ok' }], success: true } },
+    ...extra,
   }, () => {})
   sessions.push(session)
   const internals = session as unknown as SessionInternals
@@ -167,11 +176,53 @@ test('S4: the startup probe opens one ephemeral public thread and reads what it 
   const threadId = String((probe.reply.thread as { id: string }).id)
   expect(session.threadRole(threadId)).toBe('public')
   expect(rpc.of('mcpServerStatus/list')).toEqual([{ threadId }])
-  expect(rpc.of('skills/list')).toEqual([{ cwds: [publicDir] }])
+  expect(rpc.of('skills/list')).toEqual([{ cwds: [publicDir], forceReload: true }])
+  expect(rpc.of('app/list')).toEqual([{ threadId }])
   expect(probe.mcp).toEqual({ data: [{ name: 'probe', runtimeStatus: 'disabled' }], nextCursor: null })
   expect(probe.skills).toEqual({ data: [] })
-  // apps/list is refused by this fake: the probe says so instead of failing.
-  expect(probe.apps).toBeUndefined()
+  expect(probe.apps).toEqual({ data: [], nextCursor: null })
+})
+
+test('S4: the probe follows mcpServerStatus/list nextCursor and joins every page', async () => {
+  const rpc = new FakeRpc()
+  const entry = { authStatus: 'unsupported', tools: {}, resources: [], resourceTemplates: [] }
+  rpc.mcpPages = [
+    { data: [{ name: 'docs', ...entry }], nextCursor: '1' },
+    { data: [{ name: 'gbrain', ...entry, runtimeStatus: 'connected' }], nextCursor: null },
+  ]
+  const { session, publicDir } = fixture(rpc)
+  const probe = await session.probePublicProfile(publicDir)
+  const threadId = String((probe.reply.thread as { id: string }).id)
+  expect(rpc.of('mcpServerStatus/list')).toEqual([{ threadId }, { threadId, cursor: '1' }])
+  expect((probe.mcp.data as Array<{ name: string }>).map(server => server.name)).toEqual(['docs', 'gbrain'])
+  expect(probe.mcp.nextCursor).toBeNull()
+})
+
+test('S4: a refused app/list leaves the probe without an apps answer (the check then fails closed)', async () => {
+  const rpc = new FakeRpc()
+  rpc.appsFail = true
+  const { session, publicDir } = fixture(rpc)
+  expect((await session.probePublicProfile(publicDir)).apps).toBeUndefined()
+})
+
+test('S4: web search per public thread: disabled by default, live only when the session is set to live', async () => {
+  const rpc = new FakeRpc()
+  const { session, complete, publicDir } = fixture(rpc)
+  await session.probePublicProfile(publicDir)
+  const run = session.runPublic('a', { cwd: publicDir, instructions: 'x' })
+  await until(() => rpc.of('turn/start').length === 1)
+  expect(rpc.of('thread/start').length).toBe(2)
+  for (const start of rpc.of('thread/start')) expect((start.config as Record<string, unknown>).web_search).toBe('disabled')
+  complete(String(rpc.of('turn/start')[0]!.threadId), 'turn-1')
+  await run
+
+  const liveRpc = new FakeRpc()
+  const live = fixture(liveRpc, { publicWebSearch: 'live' })
+  const liveRun = live.session.runPublic('a', { cwd: live.publicDir, instructions: 'x', threadId: 'saved-1' })
+  await until(() => liveRpc.of('turn/start').length === 1)
+  expect((liveRpc.of('thread/resume')[0]!.config as Record<string, unknown>).web_search).toBe('live')
+  live.complete('saved-1', 'turn-1')
+  await liveRun
 })
 
 test('S4: the public profile config no longer pretends an empty mcp_servers keeps servers out', () => {

@@ -109,7 +109,8 @@ test('S4 probe: the public thread must see exactly the allowlisted MCP servers a
   expect(publicCapabilitiesProblem({ mcp: mcp(['docs', 'connected'], ['gbrain', 'connected']), skills: skills('faq') }, expected)).toContain('gbrain')
   expect(publicCapabilitiesProblem({ mcp: mcp(['codex_apps', 'starting']), skills: skills('faq') }, { mcp: [], skills: ['faq'] })).toContain('codex_apps')
   // A disabled entry is not reachable; an allowlisted server that failed to start is not "more".
-  expect(publicCapabilitiesProblem({ mcp: mcp(['gbrain', 'disabled'], ['docs', 'failed']), skills: skills('faq') }, expected)).toBeUndefined()
+  expect(publicCapabilitiesProblem({ mcp: mcp(['gbrain', 'disabled'], ['docs', 'failed']), skills: skills('faq'), apps: { data: [], nextCursor: null } }, expected))
+    .toBeUndefined()
   expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills('faq', 'superpowers') }, { mcp: [], skills: ['faq'] })).toContain('superpowers')
   expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills() }, { mcp: [], skills: ['faq'] })).toContain('faq')
   expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills(), apps: { data: [{ id: 'gmail' }] } }, { mcp: [], skills: [] })).toContain('connector')
@@ -123,8 +124,10 @@ test('S4 probe: anything unreadable fails closed', () => {
   // No skills answer at all: the skills cannot be checked, so multi-user does not start.
   expect(publicCapabilitiesProblem({ mcp: mcp() }, expected)).toContain('skills')
   expect(publicCapabilitiesProblem({ mcp: mcp(), skills: { data: 'x' } }, expected)).toBeDefined()
-  // apps/list missing from this Codex is fine; an answer must be empty.
-  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills() }, expected)).toBeUndefined()
+  // app/list exists on 0.172: no answer (an RPC error) fails closed; an answer must be empty.
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills() }, expected)).toContain('app/list')
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills(), apps: { data: [], nextCursor: null } }, expected)).toBeUndefined()
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills(), apps: { data: [], nextCursor: 'more' } }, expected)).toBeDefined()
 })
 
 test('S4 probe: checkPublicProfile runs the probe in a fresh folder and joins both checks', async () => {
@@ -133,11 +136,39 @@ test('S4 probe: checkPublicProfile runs the probe in a fresh folder and joins bo
   const cwd = join(base, '_probe')
   const good = { probePublicProfile: async (dir: string) => ({
     reply: { thread: { id: 't' }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never', cwd: dir },
-    mcp: mcp(), skills: skills('faq'),
+    mcp: mcp(), skills: skills('faq'), apps: { data: [], nextCursor: null },
   }) }
   expect(await checkPublicProfile(good, cwd, { mcp: [], skills: ['faq'] })).toBeUndefined()
   const leaky = { probePublicProfile: async (dir: string) => ({ ...(await good.probePublicProfile(dir)), mcp: mcp(['gbrain', 'connected']) }) }
   expect(await checkPublicProfile(leaky, cwd, { mcp: [], skills: ['faq'] })).toContain('gbrain')
   const down = { probePublicProfile: async () => { throw new Error('closed') } }
   expect(await checkPublicProfile(down, cwd, { mcp: [], skills: [] })).toContain('probe')
+})
+
+// Live 0.172: skills/list entries carry scope; Codex unpacks its bundled skills into $CODEX_HOME/skills/.system/.
+const SYSTEM_SKILLS = ['create-statusline', 'imagegen', 'openai-docs', 'review-agent', 'skill-creator', 'skill-installer']
+const scoped = (entries: Array<[string, string]>, errors: unknown[] = []) => ({
+  data: [{ cwd: '/p', errors, skills: entries.map(([name, scope]) =>
+    ({ name, description: 'd', enabled: true, path: '/h/' + name + '/SKILL.md', scope })) }],
+})
+const noApps = { data: [], nextCursor: null }
+
+test('S4 probe: Codex bundled system skills do not count against the allowlist; user, repo and admin skills do', () => {
+  const expected = { mcp: [], skills: ['faq'] }
+  const live = scoped([['faq', 'user'], ...SYSTEM_SKILLS.map((name): [string, string] => [name, 'system'])])
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: live, apps: noApps }, expected)).toBeUndefined()
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: scoped([['faq', 'user'], ['owner-notes', 'repo']]), apps: noApps }, expected))
+    .toContain('owner-notes')
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: scoped([['faq', 'user'], ['policy', 'admin']]), apps: noApps }, expected))
+    .toContain('policy')
+  // A system skill does not stand in for an allowlisted one.
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: scoped([['imagegen', 'system']]), apps: noApps }, { mcp: [], skills: ['imagegen'] }))
+    .toContain('imagegen')
+})
+
+test('S4 probe: a skills/list group with errors fails closed', () => {
+  const broken = scoped([['faq', 'user']], [{ path: '/h/bad/SKILL.md', message: 'invalid frontmatter' }])
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: broken, apps: noApps }, { mcp: [], skills: ['faq'] })).toContain('error')
+  const unreadable = { data: [{ cwd: '/p', skills: [], errors: 'x' }] }
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: unreadable, apps: noApps }, { mcp: [], skills: [] })).toBeDefined()
 })

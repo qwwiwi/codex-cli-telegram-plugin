@@ -58,6 +58,8 @@ test('S4 allowlist: the public home has no owner MCP server, only the login, and
   expect(config).not.toContain('gpt-owner')
   const parsed = Bun.TOML.parse(config) as { features: Record<string, boolean> }
   for (const key of ['shell_tool', 'unified_exec', 'apply_patch_freeform', 'apps', 'plugins']) expect(parsed.features[key]).toBe(false)
+  // Account connectors off twice: features.apps and the default of every app.
+  expect((Bun.TOML.parse(config) as { apps?: { _default?: { enabled?: boolean } } }).apps?._default?.enabled).toBe(false)
   expect(readFileSync(join(home('member'), 'auth.json'), 'utf8')).toBe('{"tokens":"owner-login"}')
   expect(statSync(join(home('member'), 'auth.json')).mode & 0o777).toBe(0o600)
   expect(statSync(home('member')).mode & 0o777).toBe(0o700)

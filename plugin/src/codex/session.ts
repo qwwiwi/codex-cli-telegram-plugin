@@ -7,7 +7,7 @@ import { agentTools, type AgentChatActions } from './chat-actions.js'
 import { isRoutineServerCommand } from './server-approval-policy.js'
 import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
-import { publicThreadParams, publicTurnParams } from './public-profile.js'
+import { publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
 
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel'
 
@@ -72,11 +72,11 @@ export interface PublicTurnProfile {
 /** What the startup probe read from a fresh public thread. */
 export interface PublicProbe {
   reply: Record<string, unknown>
-  /** mcpServerStatus/list; {} when Codex refused it (fails the check). */
+  /** mcpServerStatus/list, every nextCursor page joined; {} when Codex refused a page (fails the check). */
   mcp: Record<string, unknown>
-  /** skills/list; absent when Codex refused it. */
+  /** skills/list; absent when Codex refused it (fails the check). */
   skills?: Record<string, unknown>
-  /** app/list; absent when this Codex has no such RPC. */
+  /** app/list; absent when Codex refused it (fails the check). */
   apps?: Record<string, unknown>
 }
 
@@ -124,7 +124,12 @@ type Settings = {
   onMain?: (threadId: string) => Promise<boolean>
   /** Wraps the thread/start, thread/resume or thread/fork that opens the main conversation. */
   aroundMainOpen?: <T>(open: () => Promise<T>) => Promise<T>
+  // Public app-server only: `web_search` of its threads (default disabled; live for members that have it).
+  publicWebSearch?: PublicWebSearch
 }
+
+// Upper bound of mcpServerStatus/list pages the probe follows; more fails the check.
+const MCP_STATUS_PAGES = 20
 
 type Result = { status: 'completed' | 'interrupted' | 'failed'; text: string }
 type SessionStatus = {
@@ -602,11 +607,11 @@ export class CodexSession {
    * Startup and /doctor check: opens an ephemeral public thread and returns
    * Codex's reply (sandbox, approvalPolicy, cwd) and what that thread can
    * reach: MCP servers, skills and apps (connectors). A list RPC this Codex
-   * refuses comes back undefined; publicCapabilitiesProblem decides.
+   * refuses comes back undefined; publicCapabilitiesProblem fails it closed.
    */
   async probePublicProfile(cwd: string): Promise<PublicProbe> {
     const reply = await this.rpc.request('thread/start', {
-      ...publicThreadParams(cwd, 'Проверка профиля.'), ephemeral: true,
+      ...publicThreadParams(cwd, 'Проверка профиля.', this.settings.publicWebSearch), ephemeral: true,
     })
     const id = object(reply.thread).id
     if (typeof id !== 'string' || !id) return { reply, mcp: {} }
@@ -614,15 +619,32 @@ export class CodexSession {
     const optional = (method: string, params: Record<string, unknown>) =>
       this.rpc.request(method, params, 10_000).catch(() => undefined)
     const [mcp, skills, apps] = await Promise.all([
-      optional('mcpServerStatus/list', { threadId: id }),
-      optional('skills/list', { cwds: [cwd] }),
+      this.mcpServerStatus(id),
+      optional('skills/list', { cwds: [cwd], forceReload: true }),
       optional('app/list', { threadId: id }),
     ])
-    return { reply, mcp: mcp ?? {}, ...(skills ? { skills } : {}), ...(apps ? { apps } : {}) }
+    return { reply, mcp, ...(skills ? { skills } : {}), ...(apps ? { apps } : {}) }
+  }
+
+  // mcpServerStatus/list with every nextCursor page joined; {} on a refused page, a non-null
+  // nextCursor when there are more than MCP_STATUS_PAGES pages (both fail the check).
+  private async mcpServerStatus(threadId: string): Promise<Record<string, unknown>> {
+    const data: unknown[] = []
+    let cursor: unknown = null
+    for (let page = 0; page < MCP_STATUS_PAGES; page++) {
+      const params = typeof cursor === 'string' ? { threadId, cursor } : { threadId }
+      const reply = await this.rpc.request('mcpServerStatus/list', params, 10_000).catch(() => undefined)
+      if (!reply || !Array.isArray(reply.data)) return {}
+      data.push(...reply.data)
+      cursor = reply.nextCursor
+      if (cursor == null) return { data, nextCursor: null }
+      if (typeof cursor !== 'string' || !cursor) return {}
+    }
+    return { data, nextCursor: cursor }
   }
 
   private async openPublicThread(profile: PublicTurnProfile): Promise<string> {
-    const params = publicThreadParams(profile.cwd, profile.instructions)
+    const params = publicThreadParams(profile.cwd, profile.instructions, this.settings.publicWebSearch)
     const saved = profile.threadId
     if (saved && saved !== this.threadId && !this.sideThreads.has(saved)) {
       if (this.publicThreads.has(saved)) return saved

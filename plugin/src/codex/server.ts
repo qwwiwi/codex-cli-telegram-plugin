@@ -959,6 +959,8 @@ async function main(): Promise<void> {
           stateFile: join(prepared.home, 'bridge-thread.json'),
           env: publicCodexEnv(process.env, prepared.home, prepared.envVars),
           onWarning: message => log.warn(message),
+          // Per thread too (thread/start config), not only the home's config.toml; guests are never live.
+          publicWebSearch: prepared.webSearch ? 'live' : 'disabled',
         }, () => {
           alive = false
           // Never a fallback to the owner's app-server: this role's messages get «временно недоступно».
