@@ -620,15 +620,19 @@ export function createRateLimitedTelegramApi(
     pendingEdits.set(key, pending)
 
     const state = getChatState(chatId)
-    const prev = state.editTail
+    const prev = state.editTail.catch(() => {})
     let release!: () => void
-    state.editTail = new Promise<void>((r) => {
+    const mine = new Promise<void>((r) => {
       release = r
     })
+    // The next edit waits for everything ahead of this one AND for this one,
+    // so a cancelled edit leaves the queue without letting the next edit
+    // overtake an older one still in flight (edits finish in order).
+    state.editTail = Promise.all([prev, mine]).then(() => undefined)
     try {
       let waited: number
       try {
-        await unlessCancelled(prev.catch(() => {}), signal)
+        await unlessCancelled(prev, signal)
         waited = await waitForCapacity(state, 'edit', signal)
         if (signal?.aborted === true) {
           // Cancelled between taking the slot and the call: hand the slot back.

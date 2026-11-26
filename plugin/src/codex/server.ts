@@ -743,6 +743,8 @@ async function main(): Promise<void> {
       }),
       reactionPalette,
       redact: text => redactSecrets(text, secrets),
+      // Interim replies wait for the HUD card like every answer, so they never land above it.
+      beforeReply: (): Promise<void> => hudAnchor.settled(),
       replyPolicy: text => leases.replyPolicy(redactSecrets(text, secrets), resolveAskGuardMode(config, log)),
       root: paths.root,
       sendFile: (path, target) => sendAttachment(telegram, ownerChat, workspace, path, target),

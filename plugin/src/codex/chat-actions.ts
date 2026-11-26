@@ -160,6 +160,8 @@ type AgentChatOptions = {
   reactionPalette?: readonly string[]
   // Masks configured secrets in edit text before it is rendered to HTML (rendering escapes them past exact matching).
   redact?: (text: string) => string
+  // Resolves once an interim reply may be sent: the HUD card of the owner's message has landed (HudAnchor.settled).
+  beforeReply?: () => Promise<void>
 }
 
 function parseAction(raw: unknown, legacy = false): ActionArguments | undefined {
@@ -375,6 +377,9 @@ export class AgentChatActions {
             (files !== undefined && (!sendFile || !Array.isArray(files) || paths.length > 10 ||
               paths.some(path => typeof path !== 'string' || path.length === 0 || path.length > 4096))) ||
             (!validText && !paths.length)) return false
+        // The answer lands below the HUD card of the message it answers, like the final reply.
+        await this.options.beforeReply?.()
+        if (!current()) return false
         if (validText) {
           const policy = this.options.replyPolicy?.(text)
           if (policy) details.hint = policy.hint.slice(0, 2048)
