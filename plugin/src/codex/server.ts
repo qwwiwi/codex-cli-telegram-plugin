@@ -300,6 +300,7 @@ async function main(): Promise<void> {
         repo: bridgeRepo, env: process.env,
         doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), process.env),
         errors: () => errorJournal.recent(),
+        pendingUpdate: () => selfUpdate.pending(),
       }), chatReportChars),
       inbox: new SafeModeInbox(paths.root),
     })
@@ -1348,6 +1349,7 @@ async function main(): Promise<void> {
         repo: bridgeRepo, env: process.env,
         doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), process.env),
         errors: () => errorJournal.recent(),
+        pendingUpdate: () => selfUpdate.pending(),
       }),
       send, repo: bridgeRepo, selfRestart: selfRestartEnabled, secrets,
     })

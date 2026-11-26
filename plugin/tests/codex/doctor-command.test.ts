@@ -253,3 +253,18 @@ test('[R21] ten long local paths keep the chat report within 3500 characters and
   for (const name of names) expect(turns[0]).toContain(name)
   expect(turns[0]).toContain('0.200.0')
 })
+
+test('[S11] doctor reports an update under trial and a failed automatic rollback', async () => {
+  const { repo } = fixture()
+  const sha = (c: string) => c.repeat(40)
+  const trial = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion,
+    pendingUpdate: async () => ({ phase: 'trial', from: sha('a'), to: sha('b'), boots: 1, at: 1 }) })
+  expect(trial.problems.map(problem => problem.text).join('\n')).toContain('проверяется')
+  const failed = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion,
+    pendingUpdate: async () => ({ phase: 'rollback_failed', from: sha('a'), to: sha('b'), boots: 1, at: 1 }) })
+  const problem = failed.problems.find(item => item.text.includes('aaaaaaaaaaaa'))
+  expect(problem?.text).toContain('bbbbbbbbbbbb')
+  expect(problem?.fix).toContain('git status')
+  const none = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion, pendingUpdate: async () => undefined })
+  expect(none.problems).toEqual([])
+})

@@ -4,6 +4,7 @@ import { z } from 'zod'
 
 import { redactSecrets } from '../safety/redact.js'
 import type { ErrorEntry, ErrorSummary } from './error-log.js'
+import type { PendingUpdate } from './self-update.js'
 
 // The /doctor Telegram command: the doctor script's self-check plus a comparison of the installed
 // bridge with its GitHub repository and the recent entries of the bridge's error journal. Read-only:
@@ -184,6 +185,24 @@ export interface DoctorOptions {
   minimumCodexVersion?: string
   /** The error journal's recent entries; reading it must not throw. */
   errors?: () => ErrorSummary
+  /** The /update trial record (S9); reading it must not throw. */
+  pendingUpdate?: () => Promise<PendingUpdate | undefined>
+}
+
+/** An unfinished or failed /update as a /doctor problem (S11). */
+export function pendingUpdateProblem(pending: PendingUpdate): DoctorProblem {
+  const range = pending.from.slice(0, 12) + ' → ' + pending.to.slice(0, 12)
+  if (pending.phase === 'rollback_failed') {
+    return {
+      text: `Обновление ${range} не заработало, и автоматический откат не завершился.`,
+      fix: 'На сервере в папке моста проверьте git status, затем git reset --keep ' + pending.from.slice(0, 12) +
+        ' и (cd plugin && bun install --frozen-lockfile), потом перезапустите службу.',
+    }
+  }
+  return {
+    text: `Обновление ${range} ещё проверяется (этап ${pending.phase}).`,
+    fix: 'Подождите пару минут: если новая версия не заработает, мост сам вернёт прежнюю. Откат вручную: /update rollback.',
+  }
 }
 
 async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report: DoctorReport): Promise<void> {
@@ -264,6 +283,8 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
       fix: 'Обновите Codex CLI по официальной инструкции от пользователя службы и проверьте codex --version.',
     })
   }
+  const pending = await options.pendingUpdate?.().catch(() => undefined)
+  if (pending && pending.phase !== 'rolled_back') report.problems.push(pendingUpdateProblem(pending))
   const errors = options.errors?.()
   if (errors && errors.week > 0) report.problems.push(errorJournalProblem(errors))
   else if (errors) report.errorJournal = `Журнал ошибок моста: за 7 дней ошибок нет (${errors.path}).`
