@@ -99,6 +99,33 @@ export function dayEntries(entries: readonly ArchiveEntry[], day: Day): ArchiveE
     .map(item => item.entry)
 }
 
+const byName = ([a]: [string, unknown], [b]: [string, unknown]): number => (a < b ? -1 : a > b ? 1 : 0)
+
+/**
+ * The folded content of journal bytes in order (by key, the last value of each field wins), as one
+ * comparable string. Lines that do not parse are skipped, as the journal reader skips them.
+ */
+export function foldKey(chunks: readonly Uint8Array[]): string {
+  const decoder = new TextDecoder()
+  const byKey = new Map<string, Record<string, unknown>>()
+  for (const chunk of chunks) {
+    for (const raw of decoder.decode(chunk).split('\n')) {
+      if (raw.trim() === '') continue
+      let value: unknown
+      try {
+        value = JSON.parse(raw)
+      } catch {
+        continue
+      }
+      if (typeof value !== 'object' || value === null) continue
+      const record = value as Record<string, unknown>
+      if (typeof record.key !== 'string') continue
+      byKey.set(record.key, { ...byKey.get(record.key), ...record })
+    }
+  }
+  return JSON.stringify([...byKey.entries()].sort(byName).map(([key, record]) => [key, Object.entries(record).sort(byName)]))
+}
+
 /**
  * Moves the plain journal files of `days` (all in `month`) into the month archive. Throws
  * `ArchiveError` and keeps every plain file when anything fails before the read-back passed.
@@ -130,7 +157,10 @@ export async function archiveMonth(paths: ScopePaths, month: Month, days: readon
     const earlier = dayEntries(existing, day)
     toRemove.push({ day, hash })
     // Already archived with these exact bytes (a crash after the archive, before the removal).
-    if (earlier.some(entry => sha256(entry.data) === hash)) continue
+    // Only the latest revision counts: bytes equal to an earlier one (A, B, then A again) are new
+    // lines of the day, and dropping them would let the archive fold return B.
+    const latest = earlier.at(-1)
+    if (latest !== undefined && sha256(latest.data) === hash) continue
     const revision = Math.max(0, ...earlier.map(entry => parseArchiveEntryName(entry.name)?.revision ?? 0)) + 1
     entries.push({ name: archiveEntryName(day, revision), data })
   }
@@ -159,10 +189,21 @@ export async function archiveMonth(paths: ScopePaths, month: Month, days: readon
         writeFileAtomic(paths.archiveChecksum(month), checksumLine(month, startHash))
       }
       // Remove a plain file only if it still holds the archived bytes: a late append keeps it.
+      const kept: Day[] = []
       for (const { day, hash } of toRemove) {
         const plain = paths.journal(day)
-        if (existsSync(plain) && sha256(readFileSync(plain)) === hash && covered(day)) rmSync(plain)
+        if (!existsSync(plain)) continue
+        const data = readFileSync(plain)
+        if (sha256(data) !== hash || !covered(day)) continue
+        // The archive alone must fold to what the archive plus the plain file folds to.
+        const archived = dayEntries(entries, day).map(entry => entry.data)
+        if (foldKey(archived) !== foldKey([...archived, data])) {
+          kept.push(day)
+          continue
+        }
+        rmSync(plain)
       }
+      if (kept.length > 0) throw new ArchiveError(month, `the archived fold of ${kept.join(', ')} differs from the journal; plain files kept`)
     }, { timeoutMs: options.lockTimeoutMs })
   } catch (error) {
     if (staging !== null) rmSync(staging, { force: true })

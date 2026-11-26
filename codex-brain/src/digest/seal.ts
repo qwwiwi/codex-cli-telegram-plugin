@@ -177,6 +177,8 @@ async function digestDay(deps: SealDeps, read: DayRead, chunks: readonly Exchang
   // Proposals before publishing: content-derived ids make a retry harmless.
   await addProposals('reviewer', candidates, deps)
   await withLock(deps.paths.lockDir, async () => {
+    // A line appended while the model ran makes this digest describe a day that no longer exists.
+    if (readDay(deps.paths, read.day).inputHash !== read.inputHash) throw new Error('the journal day changed while its digest was generated; retried next run')
     // The .md is a rendered view; the .json is what readers trust, so it is written last.
     writeFileAtomic(deps.paths.digest(read.day), renderDigest(digest))
     writeFileAtomic(deps.paths.digestMeta(read.day), `${JSON.stringify(digest, null, 2)}\n`)
