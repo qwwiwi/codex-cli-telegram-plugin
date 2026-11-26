@@ -57,19 +57,142 @@ A user-level install (the handlers in the installing user's own `hooks.json`, no
 The launcher changes to `/etc/codex/hooks` and starts the root-owned bun with `--no-env-file` and
 the empty bunfig. It passes the invoker's home variables in a clean environment with fixed
 `PATH`, `TMPDIR` and `LANG`. Overrides such as `CODEX_HOOKS_CONFIG`, `XDG_*`, `GBRAIN_*`, and
-`TELEGRAM_WORKSPACE_ROOT` are stripped. Managed handlers have a 30-second timeout and PreToolUse
-uses `onFailure = "block"`. A crash or timeout blocks the tool call. Hook errors report the failing
-operation when available, with recognized secrets redacted.
+`TELEGRAM_WORKSPACE_ROOT` are stripped. Managed handlers have a 30-second Codex timeout.
+Codex 0.172 command handlers have no `onFailure` setting: a PreToolUse hook that crashes, exits
+with another code, is killed or times out lets the tool run. So the pack fails closed by itself,
+with the blocking form Codex honours (exit code 2, the reason on stderr).
+
+What blocks a PreToolUse call in Codex rust-v0.172.0 (codex-rs/hooks/src/events/pre_tool_use.rs
+204-298, engine/command_runner.rs 292-382, engine/output_parser.rs 121-181):
+
+| Hook result | Codex 0.172 |
+|---|---|
+| exit 2 with a nonblank stderr (stdout ignored) | block, stderr is the reason |
+| exit 2 with a blank stderr | failed: **the tool runs** |
+| exit 0, valid JSON `hookSpecificOutput.permissionDecision: "deny"` with a nonblank `permissionDecisionReason` (or legacy `decision: "block"` + `reason`) | block |
+| exit 0 with `{}`, empty stdout, malformed JSON | **the tool runs** |
+| any other exit code, a signal, a spawn error, a timeout | **the tool runs** |
+| an `onFailure` field | does not exist |
+
+So the managed launcher owns the verdict of the bridge user's PreToolUse. The bundle only reports
+it, and the launcher answers Codex itself; no JSON of the bundle that could be a deny is forwarded.
+
+The contract between the bundle and the launcher (`run` starts `codex-hooks.js PreToolUse
+launcher-verdict`, with the envelope it drained from Codex as the bundle's stdin, the bundle's
+stdout in a temporary file and its stderr dropped). An allow is always explicit: the bundle's
+first line is the fixed word `ALLOW`, also for a no-op of a user that is not the bridge. An exit 0
+without it is no verdict and blocks:
+
+| Bundle | Launcher answers Codex |
+|---|---|
+| exit 3 (a code only the bundle's deny uses), the bare reason on stdout | exit 2, stdout empty, stderr `Заблокировано защитой Тиранды: <reason>` |
+| exit 3 with a reason that has no visible character (empty, line breaks, NBSP and other Unicode spaces, control characters) | exit 2, stderr `Заблокировано защитой Тиранды: причина не указана` |
+| exit 0, stdout exactly the line `ALLOW` | exit 0, stdout empty |
+| exit 0, the line `ALLOW`, then exactly the line `{}` | exit 0, `{}` |
+| exit 0, the line `ALLOW`, then exactly one line `{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"<text>"}}` whose text has no `"`, no raw control character (a tab included), and a backslash only as `\uXXXX` with four lowercase hex digits | exit 0, that line |
+| exit 0 with anything else: an empty stdout, `{}` or the context line without `ALLOW` before it, deny JSON in any form, truncated JSON, trailing objects, a third line, a line without its line break or with two, a NUL or another control byte anywhere, more than 65536 bytes | exit 2, stderr `Заблокировано защитой Тиранды: хук защиты Codex не сработал (<cause>), …` |
+| any other exit code (1, 2, 124, 137, …), a signal, a missing bun, no temporary directory | the same exit 2 with the cause |
+| the judge (the drain of the envelope, bun, the read of its answer and the verdict together) not done in 25 seconds | the same exit 2 with the cause |
+| the envelope on stdin longer than 4194304 bytes (4 MiB), or not read to its end in 2 seconds | the same exit 2 with the cause; bun is not started |
+
+Every block is exit 2 with nothing on stdout and one stderr line that starts with the fixed
+prefix `Заблокировано защитой Тиранды: `, so the reason Codex reads is never blank. The reason is
+the first 8192 bytes of the bundle's stdout as one line: line breaks and tabs become spaces and
+control characters are removed. It counts as visible when it has an ASCII graphic character or a
+Cyrillic letter; otherwise the fallback text is used.
+
+The launcher checks the raw bytes of an exit-0 answer before the shell reads them: the file is at
+most 65536 bytes, it has one or two line breaks, and deleting every control byte except the line
+break (`tr -d`, then `wc -c`) leaves the same byte count. A command substitution alone would drop
+a NUL byte and trailing line breaks without a trace. After the read, exactly one byte (the final
+line break) may be missing.
+
+The context line and `{}` are the only JSON the launcher passes. Its shape can be checked in `sh`: the
+bundle writes every `"`, backslash and control character of the text as `\uXXXX`, so a text
+without a `"` cannot end the JSON string early and the object cannot carry another key. The
+launcher also rejects a malformed escape (`\uZZZZ`, a short or uppercase one, any other backslash)
+and a raw control character, so the line it passes is always valid JSON.
+
+How the pieces fit:
+- the hook gives up after 18 seconds and denies; the deadline starts before stdin is read and
+  the scope is resolved; a crash inside the hook does the same. Only PreToolUse has this deadline:
+  SessionStart, UserPromptSubmit, PostToolUse and Stop run to the end within the 30-second Codex
+  timeout and fail open;
+- an envelope the guard cannot judge (no or blank `tool_name`, a `tool_input` that is not an
+  object, apply_patch without a readable nonblank patch, a shell tool without a command) is denied;
+- in verdict mode the bundle turns its own answer into the contract above: a deny, a failed run
+  and every answer it does not know as an allow leave with exit 3;
+- a PreToolUse call of the bridge user has one absolute deadline. The launcher Codex waits for
+  does no file work of its own: after the `bridge-uid` lookup it runs itself again as the judge
+  (`run PreToolUse judge <its pid>`) under one `timeout` of 25 seconds (killed 1 second later).
+  Everything that touches `/tmp` (`mktemp`, the drain, `wc`, bun, the read of the answer) happens
+  inside that judge, so a stalled `/tmp` ends as a block, not as a Codex timeout;
+- the judge makes one owner-only directory `/tmp/codex-hooks.<launcher pid>.*` and drains
+  Codex's stdin into it: at most 4 MiB is kept and the rest is read and dropped, under a `timeout`
+  of 2 seconds (killed 1 second later). An envelope above the cap or one that does not end in time
+  blocks. Then the judge closes its stdin (`exec 0</dev/null`) and bun reads the envelope from the
+  file. Codex waits for its write of the envelope as well as for the hook result
+  (command_runner.rs 296), so nothing that runs later, including a bun that outlives its timeout,
+  may hold that pipe;
+- inside the judge bun is stopped after 20 seconds (killed 1 second later), and the answer is read
+  from the file with a size cap (`head -c`), so no read happens outside the watchdog;
+- the directory is removed after the verdict is written, by the outer launcher, in a detached
+  process with closed stdio (`rm -rf … &`): the launcher exits right after its answer and never
+  waits for the cleanup. The same removal runs when the watchdog had to stop the judge;
+- the `bridge-uid` lookup (`find`, `cat`, `wc`, `id`) runs under its own timeout (2 seconds,
+  killed 1 second later); a lookup that does not finish counts as "cannot tell" (safety guard).
+  The whole launcher stays within 29 seconds (lookup 2 + 1, judge 25 + 1 with the drain 2 + 1 and
+  bun 20 + 1 inside it), below the 30-second Codex timeout.
+
+Known limits (by design, fail closed):
+- under heavy load a call can be blocked although nothing is wrong with it: the envelope must be
+  drained within 2 seconds and bun must answer within 20 seconds (the hook itself gives up after
+  18). The block names the cause; repeat the call when the host is less busy;
+- an envelope above 4 MiB (4194304 bytes) is always refused, for example a very large
+  `apply_patch`. Split the change into smaller calls;
+- an `lstat` error other than "no such file" (a transient I/O error, no permission) on a path a
+  command or patch would overwrite denies the call: the guard cannot tell whether a file is there
+  to snapshot.
+
+A user-level install (`bun main.ts PreToolUse` from `hooks.json`, no launcher) keeps the JSON
+form: deny JSON at exit 0, and deny JSON plus the reason on stderr at exit 2 after a crash or the
+deadline.
+
+What the pack cannot cover: the launcher shell itself killed (out of memory, a signal from
+outside, Codex killing it) ends as a signal, which Codex 0.172 treats as "the tool runs"; and
+synchronous work inside bun cannot be interrupted by the 18-second deadline (the launcher's
+timeout then ends it). A launcher killed from outside leaves its `/tmp/codex-hooks.<pid>.*`
+directory behind (owner-only, at most the 4 MiB envelope and the answer), and a bun that ignores
+the stop signal can outlive the answer by a few seconds. In the managed
+install the bundle's stderr (a crash trace) is not shown; `hooks.log` in the state directory
+keeps the pack's own log.
+
+The launcher needs GNU coreutils (`timeout`, `mktemp`, `head`, `tr`, `cat`, `wc`, `id`, `rm`), `sed`
+and GNU findutils (`find -perm /022`); it uses `/usr/bin/timeout` when present. Without `timeout`
+the launcher cannot start bun or prove another user, so it blocks every PreToolUse call, of every user.
+
+`bridge-uid` must hold 1 to 10 digits and at most one trailing newline, nothing else (no spaces,
+no NUL), with a value from 1 to 4294967294; the launcher and the TypeScript reader apply the same
+rule. Anything else means "cannot tell": the safety guard runs.
+
+A user a trusted `bridge-uid` proves is not the bridge gets exit 0 and no output from the
+launcher, which then does not start bun at all. Other events keep failing open. Hook errors report
+the failing operation when available, with recognized secrets redacted.
 
 Codex runs system-layer hooks without a trust step and the agent cannot edit them. The installer
 prints one `sudo install …` line for the owner. For an existing managed installation it stages any
-changed bundle, launcher or `bridge-uid` and prints the replacement command. Run
+changed bundle, launcher or `bridge-uid` and prints the replacement command. The guards (and so
+full access, at install and at bridge start-up) count as active only when the installed launcher
+is byte-identical to the current one and `/etc/codex/requirements.toml` is byte-identical to the
+generated file (the pack's five handlers with `timeout = 30` and nothing else: a file that only
+contains that text somewhere does not count); otherwise the installer stages the whole pack again. Run
 `./install.sh --hooks` again after the sudo line: it then drops the user-level copy from
 `hooks.json` and, in mode `never`, writes `KROT_CODEX_SANDBOX=danger-full-access` to
 `plugin/.env`. Full access is written only when every managed file and its directory is
 root-owned and a live self-test passes: the exact PreToolUse command, started from a hostile
-working directory, must deny `rm -rf /`, allow `ls` and load nothing from that directory (a
-timeout, a missing executable, another exit code or malformed output fails). While the guards are
+working directory, must block `rm -rf /` the launcher's way (exit 2, the prefixed reason on
+stderr, nothing on stdout), allow `ls` and load nothing from that directory (a timeout, a missing
+executable, another exit code or a deny left as JSON on stdout fails). While the guards are
 not active, a `danger-full-access` line left by an earlier install is removed. The self-test does
 not prove that Codex loads `requirements.toml`, so full access also needs Codex's own App Server
 `hooks/list` to show the managed handler of every event from `/etc/codex/requirements.toml`

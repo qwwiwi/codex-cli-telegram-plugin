@@ -49,6 +49,8 @@ export interface HookContext {
   safetyOnly?: boolean
   // Snapshot caps (file count, bytes copied); default snapshot.ts DEFAULT_LIMITS.
   snapshotLimits?: Limits
+  // The lstat behind the guard's "does this path exist" (default node:fs lstatSync; tests inject errors).
+  lstat?: (path: string) => unknown
 }
 
 // What one hook asks for. dispatch.ts merges the results of all hooks of an event into the

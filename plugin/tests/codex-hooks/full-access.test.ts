@@ -43,6 +43,25 @@ describe('v0.4 control: full access only with live guards', () => {
     expect(managedListing([], etc).ok).toBe(false)
   })
 
+  test('[R17] Codex 0.172 lists managed hooks with sourcePath = the managed_dir and that counts', () => {
+    // Live shape on Codex 0.172: sourcePath is [hooks].managed_dir, not requirements.toml.
+    expect(managedListing(managed({ sourcePath: `${etc}/hooks` }), etc)).toEqual({ ok: true, why: 'ok' })
+    // Same path after normalisation.
+    expect(managedListing(managed({ sourcePath: `${etc}/hooks/` }), etc).ok).toBe(true)
+    expect(managedListing(managed({ sourcePath: `${etc}//hooks` }), etc).ok).toBe(true)
+    // Every other check still applies with the managed_dir source.
+    expect(managedListing(managed({ sourcePath: `${etc}/hooks`, isManaged: false }), etc).ok).toBe(false)
+    expect(managedListing(managed({ sourcePath: `${etc}/hooks`, trustStatus: 'trusted' }), etc).ok).toBe(false)
+    expect(managedListing(managed({ sourcePath: `${etc}/hooks`, command: "'/tmp/run' PreToolUse" }), etc).ok).toBe(false)
+  })
+
+  test('[R17] a managed hook from any other sourcePath is not loaded', () => {
+    for (const sourcePath of [etc, `${etc}/hooks/run`, `${etc}/hooks/../hooks2`, `${etc}/hooks2`, '/tmp/hooks',
+      '/etc/codex-evil/hooks', `${etc}/config.toml`, 'etc/codex/hooks', '', null]) {
+      expect(managedListing(managed({ sourcePath }), etc).ok).toBe(false)
+    }
+  })
+
   test('[R17] a managed hook that Codex lists as disabled or untrusted does not count', () => {
     expect(managedListing(managed({ enabled: false }), etc).ok).toBe(false)
     expect(managedListing(managed({ trustStatus: 'untrusted' }), etc).ok).toBe(false)

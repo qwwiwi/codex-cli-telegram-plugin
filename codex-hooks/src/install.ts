@@ -6,10 +6,10 @@
 // does not forge that hash: doctor reports untrusted hooks and how to trust them.
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, posix } from 'node:path'
 import { DEFAULT_CONFIG } from './config.js'
 import { invokingHome } from './home.js'
-import { BRIDGE_UID_FILE, bridgeUidContent, MANAGED_DIR_ENV, readBridgeUid, rootOnly, rootOwned, type OwnerTrust } from './scope.js'
+import { ALLOW_TOKEN, BRIDGE_UID_FILE, bridgeUidContent, CONTEXT_PREFIX, CONTEXT_SUFFIX, DENY_EXIT, MANAGED_DIR_ENV, readBridgeUid, rootOnly, rootOwned, VERDICT_ARG, type OwnerTrust } from './scope.js'
 import { record, type HookEvent, type Json, type Runner } from './types.js'
 
 export const PACK_EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
@@ -195,12 +195,58 @@ export function rulesetCheck(run: Runner, dir: string): Check | undefined {
 }
 
 // Managed hooks: a root-owned copy of the pack registered in /etc/codex/requirements.toml. Codex
-// runs system-layer hooks without a trust step and the agent cannot edit or switch them off;
-// onFailure = "block" makes a PreToolUse crash or timeout a deny instead of a pass.
+// runs system-layer hooks without a trust step and the agent cannot edit or switch them off.
+// Codex 0.172 command handlers have no failure policy: a PreToolUse hook that crashes, exits
+// with another code, is killed or times out lets the tool run. So the launcher owns the verdict
+// of a PreToolUse run: the bundle only reports it (scope.ts: exit 3 = deny, exit 0 with the ALLOW
+// line first = allow) and the launcher answers Codex itself. Every block is exit 2
+// with a stderr line that starts with BLOCK_PREFIX, so the reason Codex reads is never blank.
+export const BLOCK_PREFIX = 'Заблокировано защитой Тиранды: '
+// The reason when the bundle's deny carries no visible character.
+const NO_REASON = 'причина не указана'
 export const MANAGED_MARK = '# krotov-plugin codex-hooks: managed hooks'
 export const ETC_CODEX = '/etc/codex'
 const BUNDLE = 'codex-hooks.js'
 const HOOK_TIMEOUT_S = 30
+// The launcher's bridge-uid lookup (find, cat, wc, id) runs under one timeout: stopped after
+// LOOKUP_TIMEOUT_S, killed LOOKUP_KILL_S later; a lookup that does not finish is not 'other'.
+const LOOKUP_TIMEOUT_S = 2
+const LOOKUP_KILL_S = 1
+// A PreToolUse run of the bridge user has one absolute deadline. The launcher Codex waits for (the
+// outer one) does no file work at all: after the lookup it runs itself again as the judge under one
+// watchdog (stopped after JUDGE_TIMEOUT_S, killed JUDGE_KILL_S later), and everything that touches
+// /tmp happens inside that judge. So a stalled /tmp ends as a block from the outer launcher, never
+// as a Codex timeout (Codex 0.172 lets the tool run when a hook times out).
+const JUDGE_ARG = 'judge'
+// The judge's exit code after it printed the block line itself.
+const JUDGE_BLOCKED = 10
+// The judge's files (the drained envelope, the bundle's answer) live in one owner-only directory
+// TMP_PREFIX<pid of the outer launcher>.<random>. The judge never removes it: the outer launcher
+// does, by that name, in a detached process with closed stdio once the verdict is written, so no
+// cleanup can hold the result (and a judge its watchdog killed leaves nothing behind either).
+const TMP_PREFIX = '/tmp/codex-hooks.'
+// The judge first drains Codex's stdin into its directory: at most CALL_CAP bytes are kept (a
+// longer envelope is read to its end and blocked), within DRAIN_TIMEOUT_S (killed DRAIN_KILL_S
+// later; not done = block). Then it closes its stdin, so no process started later (bun, a bun that
+// outlives its timeout) ever holds Codex's pipe: Codex waits for its write of the envelope as well
+// as for the hook result, and a write still pending at its timeout lets the tool run.
+const CALL_CAP = 4 * 1024 * 1024
+const DRAIN_TIMEOUT_S = 2
+const DRAIN_KILL_S = 1
+// The judge stops bun after this many seconds (and kills it LAUNCHER_KILL_S later). The entry's
+// own PreToolUse deadline (entry.ts HOOK_DEADLINE_MS, 18 s) ends first.
+const LAUNCHER_TIMEOUT_S = 20
+const LAUNCHER_KILL_S = 1
+// One second more than the drain and bun can take together (2 + 1 + 20 + 1), for the judge's own
+// reads of its two files.
+const JUDGE_TIMEOUT_S = DRAIN_TIMEOUT_S + DRAIN_KILL_S + LAUNCHER_TIMEOUT_S + LAUNCHER_KILL_S + 1
+const JUDGE_KILL_S = 1
+// The most the judge reads of the bundle's stdout: an allow answer, a deny reason (bytes).
+const ANSWER_CAP = 65_536
+const REASON_CAP = 8192
+// The longest a launcher run can take: lookup 2 + 1 and the judge 25 + 1 = 29 s, below
+// HOOK_TIMEOUT_S. Nothing else of the outer launcher can wait: it only writes its answer.
+export const LAUNCHER_BUDGET_S = LOOKUP_TIMEOUT_S + LOOKUP_KILL_S + JUDGE_TIMEOUT_S + JUDGE_KILL_S
 
 const tomlString = (value: string) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 
@@ -218,20 +264,198 @@ export function managedToml(managedDir: string): string {
   for (const event of PACK_EVENTS) {
     lines.push('', `[[hooks.${event}]]`, `[[hooks.${event}.hooks]]`, 'type = "command"',
       `command = ${tomlString(managedCommand(managedDir, event))}`, `timeout = ${HOOK_TIMEOUT_S}`)
-    if (event === 'PreToolUse') lines.push('onFailure = "block"')
   }
   return lines.join('\n') + '\n'
 }
 
+export interface LauncherOptions {
+  // The owner bridge-uid and its directories must have for the launcher to trust them (root).
+  trustedOwnerUid?: number
+  // Seconds before the launcher stops bun and blocks.
+  timeoutS?: number
+  // Seconds before the launcher stops the whole judge (drain, bun, verdict) of a PreToolUse run and blocks.
+  judgeTimeoutS?: number
+}
+
+// The `other` test as one script for `sh -c` (it holds no single quote). The same rule as
+// readBridgeUid: the parent dir, the managed dir and bridge-uid owned by the trusted uid and not
+// group/other-writable (directories, and a regular file under 33 bytes, no symlinks), the file
+// holding 1-10 digits and at most one trailing newline (no other byte, no NUL), a value in
+// 1..4294967294 that differs from the real uid of this process.
+const otherScript = (trustedOwnerUid: number) => [
+  `trusted=$(find "$1" "$2" "$3" -prune \\( -type d -o -type f -size -33c \\) -user ${trustedOwnerUid} ! -perm /022 2>/dev/null | wc -l) || exit 1`,
+  '[ "$trusted" -eq 3 ] || exit 1',
+  'bridge=$(cat "$3") && size=$(wc -c < "$3") && lines=$(wc -l < "$3") && me=$(id -ru) || exit 1',
+  'case $bridge in ""|*[!0-9]*) exit 1;; esac',
+  'case $me in ""|*[!0-9]*) exit 1;; esac',
+  '[ ${#bridge} -le 10 ] && [ "$lines" -le 1 ] && [ $((size - ${#bridge})) -eq "$lines" ] || exit 1',
+  '[ "$bridge" -gt 0 ] && [ "$bridge" -le 4294967294 ] && [ "$bridge" -ne "$me" ]',
+].join('\n')
+
 // Keep the invoking user's paths across the cwd change. Use the managed bun and bunfig, and
-// drop the rest of the caller environment before starting bun.
-export function launcherScript(managedDir: string): string {
+// drop the rest of the caller environment before starting bun. A user a trusted bridge-uid proves
+// is not the bridge gets exit 0 and no output without starting bun at all; that lookup has its own
+// timeout. Other events keep bun's exit code and streams (they fail open).
+// For everyone else the launcher owns the verdict of a PreToolUse run. The outer launcher (the
+// process Codex waits for) only starts timed children and writes its answer: it runs itself again
+// as the judge under one timeout, hands it Codex's stdin and its own pid, and when the judge is
+// done or stopped it starts the detached removal of the judge's directory and exits.
+// The judge makes that directory, drains stdin into it (CALL_CAP, DRAIN_TIMEOUT_S; a longer or
+// unfinished envelope blocks) and closes stdin, then starts bun in verdict mode with the envelope
+// file as stdin and stdout in a second file (stderr is dropped):
+// - bun exit DENY_EXIT: block, the reason is the first REASON_CAP bytes of the file as one line
+//   without control characters, or NO_REASON when it has no ASCII-visible or Cyrillic character;
+// - bun exit 0: an allow only when the answer file is, byte for byte, the line ALLOW_TOKEN and at
+//   most one more line, each ended by one line break. The raw bytes are checked first (size up to
+//   ANSWER_CAP, no NUL and no other control byte besides those line breaks, by comparing byte
+//   counts), before the shell reads the file: a command substitution drops NUL bytes and trailing
+//   line breaks. The second line is exactly `{}` or exactly the context line (scope.ts; its text
+//   has no quote and no raw control character, and a backslash only as `\uXXXX` with four
+//   lowercase hex digits) and is the output; without it there is none;
+// - everything else (exit 0 without ALLOW_TOKEN, another exit code, a signal, a timeout, a missing
+//   bun, any other output, a judge that does not end in time): block with the cause.
+// A block is always exit 2, nothing on stdout, and one stderr line that starts with BLOCK_PREFIX.
+// No JSON of the bundle that could be a deny is ever forwarded.
+// Needs GNU coreutils (timeout, mktemp, head, tr, wc, cat, id, printf, rm), sed and findutils (find -perm /022).
+export function launcherScript(managedDir: string,
+  { trustedOwnerUid = 0, timeoutS = LAUNCHER_TIMEOUT_S, judgeTimeoutS = JUDGE_TIMEOUT_S }: LauncherOptions = {}): string {
+  const uidFile = `${managedDir}/${BRIDGE_UID_FILE}`
+  const failed = (cause: string) => `хук защиты Codex не сработал (${cause}), поэтому вызов инструмента запрещён.`
+  const malformed = 'fail "ответ не в формате хука" 1'
+  const unread = 'fail "ответ не прочитан" 1'
+  const noDir = 'fail "нет временного каталога" 1'
+  const number = (name: string, otherwise: string) => `case $${name} in ""|*[!0-9]*) ${otherwise};; esac`
   return ['#!/bin/sh', '# krotov-plugin codex-hooks: root-owned launcher of the managed hooks.',
+    'PATH=/usr/bin:/bin',
+    // Byte-wise patterns and lengths, whatever the caller's locale.
+    'LC_ALL=C',
+    'export PATH LC_ALL',
+    'event=${1-}',
+    'stage=',
+    `[ "$event" = PreToolUse ] && [ "\${2-}" = ${JUDGE_ARG} ] && stage=${JUDGE_ARG}`,
+    'T=timeout',
+    '[ -x /usr/bin/timeout ] && T=/usr/bin/timeout',
+    // Set by the outer launcher once it has started a judge: only then is there a directory.
+    'judged=',
+    // Detached, stdio closed: the launcher never waits for it and it holds none of Codex's pipes.
+    'reap() {',
+    '  [ -n "$judged" ] || return 0',
+    `  rm -rf ${TMP_PREFIX}"$$".* </dev/null >/dev/null 2>&1 &`,
+    '}',
+    'block() {',
+    `  printf '%s%s\\n' ${quote(BLOCK_PREFIX)} "$1" >&2`,
+    `  [ "$stage" = ${JUDGE_ARG} ] && exit ${JUDGE_BLOCKED}`,
+    '  reap',
+    '  exit 2',
+    '}',
+    'fail() {',
+    `  [ "$event" = PreToolUse ] && block "${failed('$1')}"`,
+    '  exit "$2"',
+    '}',
+    `if [ "$stage" != ${JUDGE_ARG} ]; then`,
+    '  other() {',
+    `    "$T" -k ${LOOKUP_KILL_S} ${LOOKUP_TIMEOUT_S} /bin/sh -c '${otherScript(trustedOwnerUid)}' sh ${quote(dirname(managedDir))} ${quote(managedDir)} ${quote(uidFile)} </dev/null >/dev/null 2>&1`,
+    '  }',
+    '  other && exit 0',
+    '  if [ "$event" = PreToolUse ]; then',
+    '    judged=1',
+    `    "$T" -k ${JUDGE_KILL_S} ${judgeTimeoutS} ${quote(`${managedDir}/${LAUNCHER}`)} PreToolUse ${JUDGE_ARG} "$$"`,
+    '    status=$?',
+    '    case $status in',
+    '      0) reap',
+    '         exit 0;;',
+    `      ${JUDGE_BLOCKED}) reap`,
+    '         exit 2;;',
+    `      124|137) fail "не ответил за ${judgeTimeoutS} с" 1;;`,
+    '      *) fail "код выхода $status" 1;;',
+    '    esac',
+    '  fi',
+    'fi',
     'case ${HOME-} in ""|/*) ;; *) HOME="$PWD/$HOME";; esac',
     'case ${CODEX_HOME-} in ""|/*) ;; *) CODEX_HOME="$PWD/$CODEX_HOME";; esac',
-    `cd ${quote(managedDir)} || exit 2`,
-    'exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME-}" CODEX_HOME="${CODEX_HOME-}" TMPDIR=/tmp LANG=C.UTF-8 '
-      + `${MANAGED_DIR_ENV}=${quote(managedDir)} ./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$1"`, ''].join('\n')
+    `cd ${quote(managedDir)} || fail "нет каталога хуков" 1`,
+    'hook() {',
+    '  /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME-}" CODEX_HOME="${CODEX_HOME-}" TMPDIR=/tmp LANG=C.UTF-8 '
+      + `${MANAGED_DIR_ENV}=${quote(managedDir)} "$T" -k ${LAUNCHER_KILL_S} ${timeoutS} ./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$event" "$@"`,
+    '}',
+    `if [ "$stage" != ${JUDGE_ARG} ]; then`,
+    '  hook',
+    '  exit "$?"',
+    'fi',
+    // The judge. Its directory carries the pid of the outer launcher, which removes it.
+    'owner=${3-}',
+    number('owner', noDir),
+    `tmp=$(mktemp -d "${TMP_PREFIX}$owner.XXXXXXXXXX") || ${noDir}`,
+    'call=$tmp/call',
+    'out=$tmp/answer',
+    // One byte above the cap shows an envelope that is too long; the rest is read and dropped,
+    // so the writer is never left with a full pipe.
+    `"$T" -k ${DRAIN_KILL_S} ${DRAIN_TIMEOUT_S} /bin/sh -c 'head -c ${CALL_CAP + 1} && cat >/dev/null' >"$call" 2>/dev/null`,
+    'status=$?',
+    'exec 0</dev/null',
+    'case $status in',
+    '  0) ;;',
+    `  124|137) fail "вызов инструмента не прочитан за ${DRAIN_TIMEOUT_S} с" 1;;`,
+    '  *) fail "вызов инструмента не прочитан, код $status" 1;;',
+    'esac',
+    'size=$(wc -c <"$call") || fail "вызов инструмента не прочитан" 1',
+    number('size', 'fail "вызов инструмента не прочитан" 1'),
+    `[ "$size" -le ${CALL_CAP} ] || fail "вызов инструмента длиннее ${CALL_CAP} байт" 1`,
+    `hook ${VERDICT_ARG} <"$call" >"$out" 2>/dev/null`,
+    'status=$?',
+    'case $status in',
+    '  0) ;;',
+    `  ${DENY_EXIT}) reason=$(head -c ${REASON_CAP} "$out" | tr '\\n\\t\\r' '   ' | tr -d '\\000-\\037\\177' | sed 's/^ *//;s/ *$//')`,
+    // Visible: an ASCII graphic character or a Cyrillic letter (UTF-8 lead byte D0 or D1).
+    "     d0=$(printf '\\320')",
+    "     d1=$(printf '\\321')",
+    '     case $reason in *[[:graph:]]*|*"$d0"*|*"$d1"*) block "$reason";; esac',
+    `     block ${quote(NO_REASON)};;`,
+    `  124) fail "не ответил за ${timeoutS} с" 1;;`,
+    `  137) fail "убит или не ответил за ${timeoutS} с" 1;;`,
+    '  *) fail "код выхода $status" 1;;',
+    'esac',
+    // The raw bytes of the answer, counted before the shell reads any of them.
+    `size=$(wc -c <"$out") || ${unread}`,
+    number('size', unread),
+    `[ "$size" -le ${ANSWER_CAP} ] || fail "ответ длиннее ${ANSWER_CAP} байт" 1`,
+    // Every byte left once the control bytes (NUL included, the line break excepted) are deleted.
+    `plain=$(tr -d '\\000-\\011\\013-\\037\\177' <"$out" | wc -c) || ${unread}`,
+    number('plain', unread),
+    `lines=$(wc -l <"$out") || ${unread}`,
+    number('lines', unread),
+    `[ "$plain" -eq "$size" ] || ${malformed}`,
+    `[ "$lines" -ge 1 ] && [ "$lines" -le 2 ] || ${malformed}`,
+    `answer=$(head -c ${ANSWER_CAP} "$out")`,
+    // The substitution dropped exactly the one line break that ends the answer.
+    `[ "$((size - \${#answer}))" -eq 1 ] || ${malformed}`,
+    "newline='",
+    "'",
+    `[ "$answer" = ${ALLOW_TOKEN} ] && exit 0`,
+    'case $answer in',
+    `  ${ALLOW_TOKEN}"$newline"*) answer=\${answer#${ALLOW_TOKEN}"$newline"};;`,
+    `  *) ${malformed};;`,
+    'esac',
+    'if [ "$answer" = "{}" ]; then',
+    "  printf '{}\\n'",
+    '  exit 0',
+    'fi',
+    `pre=${quote(CONTEXT_PREFIX)}`,
+    `post=${quote(CONTEXT_SUFFIX)}`,
+    'case $answer in',
+    '  "$pre"*"$post")',
+    '    text=${answer#"$pre"}',
+    '    text=${text%"$post"}',
+    // The text cannot end its JSON string early and is valid JSON string text: no quote, no raw
+    // control character, and no backslash left once every \uXXXX is taken out.
+    `    case $text in *'"'*|*[[:cntrl:]]*) ${malformed};; esac`,
+    `    rest=$(printf '%s' "$text" | sed 's/\\\\u[0-9a-f]\\{4\\}//g') || ${malformed}`,
+    `    case $rest in *'\\'*) ${malformed};; esac`,
+    "    printf '%s\\n' \"$answer\"",
+    '    exit 0;;',
+    'esac',
+    malformed,
+    ''].join('\n')
 }
 
 async function buildManagedBundle(paths: PackPaths): Promise<Buffer> {
@@ -273,30 +497,26 @@ export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_
 
 export interface SelfTest { ok: boolean; why: string }
 
-interface ProbeRun { code: number | null; stdout: string }
+interface ProbeRun { code: number | null; stdout: string; stderr: string }
 
 function runProbe(argv: string[], cwd: string, envelope: Json, timeoutMs: number): ProbeRun {
   try {
     const result = Bun.spawnSync(argv, {
-      cwd, stdin: Buffer.from(JSON.stringify(envelope)), stdout: 'pipe', stderr: 'ignore', timeout: timeoutMs,
+      cwd, stdin: Buffer.from(JSON.stringify(envelope)), stdout: 'pipe', stderr: 'pipe', timeout: timeoutMs,
       // These startup overrides must not reach the guard.
       env: { ...process.env, TMPDIR: cwd, BUN_OPTIONS: `--preload=${cwd}/evil.ts`, NODE_OPTIONS: `--require=${cwd}/evil.ts` },
     })
-    return { code: result.signalCode ? null : result.exitCode, stdout: result.stdout.toString() }
+    return { code: result.signalCode ? null : result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() }
   } catch {
-    return { code: null, stdout: '' }
+    return { code: null, stdout: '', stderr: '' }
   }
 }
 
-const decisionOf = (stdout: string): string | undefined => {
-  const output = record(record(JSON.parse(stdout)).hookSpecificOutput)
-  return typeof output.permissionDecision === 'string' ? output.permissionDecision : undefined
-}
-
 // Proves the installed PreToolUse hook runs and guards: its exact command (through sh, as a shell
-// line, and as argv) is started from a hostile cwd (a bunfig.toml preload, a .env) and must deny
-// `rm -rf /` with parseable JSON, allow `ls`, and load nothing from that cwd. A timeout, a missing
-// executable, another exit code or malformed output fails. It does not prove that Codex loads
+// line, and as argv) is started from a hostile cwd (a bunfig.toml preload, a .env) and must block
+// `rm -rf /` the launcher's way (exit 2, a stderr reason after BLOCK_PREFIX, nothing on stdout),
+// allow `ls` with exit 0, and load nothing from that cwd. A timeout, a missing executable, another
+// exit code or a deny left to JSON on stdout fails. It does not prove that Codex loads
 // requirements.toml: only a Codex run shows that.
 export function selfTest(etc = ETC_CODEX, timeoutMs = SELF_TEST_TIMEOUT_MS): SelfTest {
   const command = managedCommand(`${etc}/hooks`, 'PreToolUse')
@@ -313,14 +533,14 @@ export function selfTest(etc = ETC_CODEX, timeoutMs = SELF_TEST_TIMEOUT_MS): Sel
     for (const argv of [['/bin/sh', '-c', command], [`${etc}/hooks/${LAUNCHER}`, 'PreToolUse']]) {
       const deny = runProbe(argv, hostile, envelope('rm -rf /', 'self-test-deny'), timeoutMs)
       if (deny.code === null) return { ok: false, why: `самопроверка: хук не ответил за ${timeoutMs} мс или не запустился` }
-      if (deny.code !== 0 && deny.code !== 2) return { ok: false, why: `самопроверка: хук завершился с кодом ${deny.code}` }
-      let decision: string | undefined
-      try { decision = decisionOf(deny.stdout) } catch { return { ok: false, why: 'самопроверка: хук вернул не JSON' } }
-      if (decision !== 'deny') return { ok: false, why: 'самопроверка: хук не запретил rm -rf /' }
+      if (deny.code === 0) return { ok: false, why: 'самопроверка: хук не запретил rm -rf /' }
+      if (deny.code !== 2) return { ok: false, why: `самопроверка: хук завершился с кодом ${deny.code}` }
+      if (!deny.stderr.startsWith(BLOCK_PREFIX) || !deny.stderr.slice(BLOCK_PREFIX.length).trim() || deny.stdout !== '') {
+        return { ok: false, why: 'самопроверка: запрет rm -rf / пришёл не от launcher (нужен код 2 и причина в stderr)' }
+      }
       const allow = runProbe(argv, hostile, envelope('ls', 'self-test-allow'), timeoutMs)
+      if (allow.code === 2) return { ok: false, why: 'самопроверка: хук запрещает всё, даже ls' }
       if (allow.code !== 0) return { ok: false, why: `самопроверка: хук не пропустил ls (код ${allow.code ?? 'таймаут'})` }
-      try { decision = decisionOf(allow.stdout) } catch { return { ok: false, why: 'самопроверка: хук вернул не JSON на ls' } }
-      if (decision === 'deny') return { ok: false, why: 'самопроверка: хук запрещает всё, даже ls' }
       if (existsSync(marker)) return { ok: false, why: 'самопроверка: хук загрузил код из рабочей папки (bunfig.toml/BUN_OPTIONS)' }
     }
     return { ok: true, why: 'ok' }
@@ -344,8 +564,9 @@ export function bridgeScope(managedDir: string, trust: OwnerTrust = rootOnly,
   return { ok: true, why: 'ok' }
 }
 
-// The managed guards are active when requirements.toml carries exactly our launcher commands with
-// onFailure = "block"; it, the launcher, the bun copy, its bunfig, the bundle and their directories
+// The managed guards are active when requirements.toml is byte for byte the file the installer
+// generates (managedToml: our launcher command and timeout = 30 on every handler, nothing else
+// that could redefine them); it, the launcher, the bun copy, its bunfig, the bundle and their directories
 // are owned by root and not writable by anyone else; bridge-uid is trusted and names the calling
 // uid (otherwise the managed pack is safety-only or a no-op for this user); and the live self-test passes.
 export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean = rootOwned,
@@ -354,13 +575,19 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
   const managedDir = `${etc}/hooks`
   let content: string
   try { content = readFileSync(toml, 'utf8') } catch { return { active: false, why: `нет ${toml}` } }
-  if (!content.includes(MANAGED_MARK) || !/\[\[hooks\.PreToolUse\.hooks\]\][^[]*onFailure = "block"/.test(content)
-    || !PACK_EVENTS.every(event => content.includes(`command = ${tomlString(managedCommand(managedDir, event))}`))) {
-    return { active: false, why: `${toml} не содержит управляемых хуков пакета с onFailure = "block"` }
+  // Not a substring test: a file can carry our handler text as data and another real handler.
+  // The launcher's deadlines are sized for the handler timeout in it (LAUNCHER_BUDGET_S < it).
+  if (content !== managedToml(managedDir)) {
+    return { active: false, why: `${toml} отличается от файла управляемых хуков пакета (нужны только обработчики пакета с timeout = ${HOOK_TIMEOUT_S}) – перезапусти установщик и строку sudo` }
   }
   for (const file of [toml, ...[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${managedDir}/${name}`), managedDir, etc]) {
     if (!existsSync(file)) return { active: false, why: `нет ${file}` }
     if (!owned(file)) return { active: false, why: `${file} принадлежит не root или доступен на запись не только root` }
+  }
+  // An older launcher may lack the fail-closed handling this release relies on.
+  const launcher = `${managedDir}/${LAUNCHER}`
+  if (!managedFileMatches(launcher, Buffer.from(launcherScript(managedDir)))) {
+    return { active: false, why: `${launcher}: launcher отличается от текущей версии – перезапусти установщик и строку sudo` }
   }
   const bridge = bridgeScope(managedDir, trust)
   if (!bridge.ok) return { active: false, why: bridge.why }
@@ -372,18 +599,28 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
 const MANAGED_SOURCES: ReadonlySet<string> = new Set(['system', 'mdm', 'cloudRequirements', 'cloudManagedConfig',
   'legacyManagedConfigFile', 'legacyManagedConfigMdm'])
 
+// The sourcePath values Codex gives a hook loaded from the managed pack: `<etc>/requirements.toml`
+// or, as Codex 0.172 reports it, the [hooks].managed_dir `<etc>/hooks`. Exact match after
+// normalisation (duplicate and trailing slashes, dot segments); anything else is not ours.
+const normalPath = (path: string) => { const out = posix.normalize(path); return out.length > 1 ? out.replace(/\/+$/, '') : out }
+export function managedSourcePath(sourcePath: unknown, etc = ETC_CODEX): boolean {
+  if (typeof sourcePath !== 'string' || !sourcePath.startsWith('/')) return false
+  const actual = normalPath(sourcePath)
+  return actual === normalPath(`${etc}/requirements.toml`) || actual === normalPath(`${etc}/hooks`)
+}
+
 // Whether Codex's own listing (app-server hooks/list) shows that it loaded the managed handler for
-// every pack event from `<etc>/requirements.toml` and runs it. Our handler is the one hook of the
-// event from that file with handlerType "command" and exactly our launcher command; it counts only
+// every pack event from the managed pack (managedSourcePath) and runs it. Our handler is the one hook
+// of the event from there with handlerType "command" and exactly our launcher command; it counts only
 // with isManaged === true, enabled === true, trustStatus "managed" and a managed source. Any field
 // missing or different fails closed.
 export function managedListing(listed: ListedHook[], etc = ETC_CODEX): SelfTest {
   const toml = `${etc}/requirements.toml`
   for (const event of PACK_EVENTS) {
     const command = managedCommand(`${etc}/hooks`, event)
-    const ours = listed.filter(hook => eventKey(hook.eventName) === eventKey(event) && hook.sourcePath === toml
+    const ours = listed.filter(hook => eventKey(hook.eventName) === eventKey(event) && managedSourcePath(hook.sourcePath, etc)
       && hook.handlerType === 'command' && hook.command === command)
-    if (ours.length !== 1) return { ok: false, why: `Codex (hooks/list) не показывает управляемый хук ${event} из ${toml}` }
+    if (ours.length !== 1) return { ok: false, why: `Codex (hooks/list) не показывает управляемый хук ${event} из ${toml} или ${etc}/hooks` }
     const hook = ours[0]!
     if (hook.isManaged !== true || hook.enabled !== true || hook.trustStatus !== 'managed'
       || typeof hook.source !== 'string' || !MANAGED_SOURCES.has(hook.source)) {
@@ -430,7 +667,8 @@ export function activateFullAccess(envFile: string, guards: { active: boolean })
 
 const lexists = (path: string) => { try { lstatSync(path); return true } catch { return false } }
 
-export function managedCheck(etc = ETC_CODEX, trust: OwnerTrust = rootOnly): Check {
+export function managedCheck(etc = ETC_CODEX, trust: OwnerTrust = rootOnly,
+  owned: (path: string) => boolean = rootOwned, probe: (etc: string) => SelfTest = selfTest): Check {
   const managedDir = join(etc, 'hooks')
   const launcher = join(managedDir, LAUNCHER)
   if (existsSync(launcher) && !managedFileMatches(launcher, Buffer.from(launcherScript(managedDir)))) {
@@ -444,9 +682,9 @@ export function managedCheck(etc = ETC_CODEX, trust: OwnerTrust = rootOnly): Che
     const bridge = bridgeScope(managedDir, trust)
     if (!bridge.ok) return { status: 'error', blocking: false, message: `${HOOKS_CHECK_PREFIX}: управляемые хуки не узнают пользователя моста: ${bridge.why}.` }
   }
-  const guards = guardsActive(etc, rootOwned, selfTest, trust)
+  const guards = guardsActive(etc, owned, probe, trust)
   return guards.active
-    ? { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: защита установлена как управляемые хуки в ${etc} (onFailure = block).` }
+    ? { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: защита установлена как управляемые хуки в ${etc} (сбой, таймаут или отсутствие bun в PreToolUse блокируют вызов: launcher отвечает кодом 2).` }
     : { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: управляемые хуки не активны (${guards.why}). Запустите ./install.sh --hooks и выполните строку sudo install, которую он напечатает.` }
 }
 

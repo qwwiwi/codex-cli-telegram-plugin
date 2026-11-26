@@ -65,7 +65,21 @@ export interface SnapshotEnv {
 // A deny reason the guard shows as is; any other error is reported generically.
 export class SnapshotRefused extends Error {}
 
-const exists = (path: string) => { try { lstatSync(path); return true } catch { return false } }
+// Whether `path` is there (a dangling symlink counts). Only "no such file" (ENOENT, ENOTDIR) means
+// absent: any other lstat error (EIO, EACCES, ELOOP, ...) is thrown, so a file that may exist is
+// never taken for a new one and left without its snapshot.
+export function pathExists(path: string, lstat: (path: string) => unknown = lstatSync): boolean {
+  try {
+    lstat(path)
+    return true
+  } catch (error) {
+    const code = error !== null && typeof error === 'object' && 'code' in error ? error.code : undefined
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false
+    throw error
+  }
+}
+
+const exists = (path: string) => pathExists(path)
 
 function existingAncestor(path: string): string {
   let current = path
