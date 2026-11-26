@@ -12,7 +12,8 @@
 import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, sep } from 'node:path'
 
-import type { Runner } from './self-update.js'
+import { CodexRpc, object } from './rpc.js'
+import { updateChildEnv, type Runner } from './self-update.js'
 
 export const CHANGELOG_URL = 'https://developers.openai.com/codex/changelog.md'
 export const RELEASES_URL = 'https://api.github.com/repos/openai/codex/releases?per_page=30'
@@ -93,6 +94,28 @@ export function releaseNotesSince(json: string, installed: string, latest: strin
 
 /** An App Server handshake plus model/list with the given codex binary. */
 export type CodexProbe = (codex: string) => Promise<{ ok: true; models: string[] } | { ok: false; detail: string }>
+
+/**
+ * The staged-binary probe: a separate short-lived App Server of that binary, handshake plus model/list.
+ * It runs code /update codex has just downloaded, before anything switched to it, so it gets the same
+ * credential-free environment as every other /update child (updateChildEnv): no GBRAIN_BEARER, no token.
+ */
+export function stagedCodexProbe(cwd: string, env: NodeJS.ProcessEnv = process.env): CodexProbe {
+  return async codexBin => {
+    const rpc = new CodexRpc(cwd, updateChildEnv(env),() => undefined, () => undefined, [codexBin, 'app-server', '--listen', 'stdio://'])
+    try {
+      await rpc.initialize()
+      const reply = await rpc.request('model/list', { limit: 100, includeHidden: false })
+      const models = Array.isArray(reply.data)
+        ? reply.data.map(object).flatMap(item => typeof item.model === 'string' ? [item.model] : []) : []
+      return { ok: true, models }
+    } catch (error) {
+      return { ok: false, detail: error instanceof Error ? error.message : 'App Server did not answer' }
+    } finally {
+      rpc.close()
+    }
+  }
+}
 
 export interface CodexUpdateOptions {
   run: Runner

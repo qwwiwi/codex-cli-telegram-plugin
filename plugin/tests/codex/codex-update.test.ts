@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { CodexUpdate, compareVersions, changelogSince, CHANGELOG_URL, readCodexRecord, recoverCodexUpdate, RELEASES_URL } from '../../src/codex/codex-update.js'
+import { CodexUpdate, compareVersions, changelogSince, CHANGELOG_URL, readCodexRecord, recoverCodexUpdate, RELEASES_URL, stagedCodexProbe } from '../../src/codex/codex-update.js'
 import type { Runner } from '../../src/codex/self-update.js'
 
 const temporary: string[] = []
@@ -183,4 +183,19 @@ test('[S9c] an up-to-date Codex and a Codex outside the home npm prefix change n
   const outside = await new CodexUpdate({ ...system, home: box.root, stateDir: box.root, codexPath: () => '/usr/local/bin/codex' }).check()
   expect(outside).toMatchObject({ kind: 'refused' })
   expect(system.calls.some(call => call.startsWith('npm install'))).toBe(false)
+})
+
+test('the staged Codex probe runs without any bridge credential in its environment', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'krot-probe-'))
+  temporary.push(dir)
+  const codex = join(dir, 'codex')
+  writeFileSync(codex, `#!/bin/sh\nexec '${process.execPath}' '${join(import.meta.dir, 'fake-env-app-server.ts')}' "$@"\n`, { mode: 0o755 })
+  const bridgeEnv = { ...process.env, GBRAIN_BEARER: 'synthetic-bearer', TELEGRAM_BOT_TOKEN: 'synthetic-token',
+    KROT_AGENT_WEBHOOK_TOKEN: 'synthetic-webhook' }
+  const result = await stagedCodexProbe(dir, bridgeEnv)(codex)
+  if (!result.ok) throw new Error(result.detail)
+  expect(result.models).toContain('PATH')
+  expect(result.models).not.toContain('GBRAIN_BEARER')
+  expect(result.models).not.toContain('TELEGRAM_BOT_TOKEN')
+  expect(result.models).not.toContain('KROT_AGENT_WEBHOOK_TOKEN')
 })

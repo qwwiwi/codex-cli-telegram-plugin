@@ -62,6 +62,34 @@ export function chainLength(state: LedgerState): number {
   return length
 }
 
+/** What /doctor shows of the ledger (S11). */
+export interface BootSummary {
+  /** Boots kept in the ledger (at most MAX_BOOTS). */
+  boots: number
+  /** Unhealthy boots in a row, the running one included. */
+  chain: number
+  /** The latest boot that recorded its exit code, with the time it started. */
+  lastExit?: { code: number; at: number }
+  /** The latest boot runs in safe mode. */
+  safe: boolean
+}
+
+/** Reads <state>/boot-ledger.json for /doctor; a missing or corrupt ledger reads as empty. Never throws. */
+export function readBootSummary(stateDir: string): BootSummary {
+  let state = emptyLedger()
+  try {
+    const parsed = LedgerSchema.safeParse(JSON.parse(readFileSync(join(stateDir, 'boot-ledger.json'), 'utf8')))
+    if (parsed.success) state = parsed.data
+  } catch { /* missing or unreadable: nothing recorded */ }
+  const exited = state.boots.findLast(boot => boot.exit !== undefined)
+  return {
+    boots: state.boots.length,
+    chain: chainLength(state),
+    ...(exited?.exit !== undefined ? { lastExit: { code: exited.exit, at: exited.at } } : {}),
+    safe: state.boots.at(-1)?.safe === true,
+  }
+}
+
 /** Delay before connecting when more than five boots fell into the last 120 s: min(300, 5·2^(n−5)) s. */
 export function backoffDelayMs(bootsInWindow: number): number {
   if (bootsInWindow <= BACKOFF_FREE_BOOTS) return 0

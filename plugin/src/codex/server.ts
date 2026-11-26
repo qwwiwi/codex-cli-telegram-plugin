@@ -78,12 +78,14 @@ import { legacyCommand } from './legacy-command.js'
 import { sideQuestion, sideReply, sideReplySchema } from './side-reply.js'
 import { SideDeliveries, sideEndNotice } from './side-delivery.js'
 import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
-import { EXIT, exitCodeDuringTrial, exitCodeFor, fatalReason, recordFatal } from './exit-codes.js'
+import { EXIT } from './exit-codes.js'
+import { startupFailureExit } from './startup-failure.js'
+import { TurnAdmission } from './turn-admission.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
 import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, type SafeModeEntry } from './safe-mode.js'
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
 import { GUARD_FILE, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
-import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodexRecord, recoverCodexUpdate } from './codex-update.js'
+import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodexRecord, recoverCodexUpdate, stagedCodexProbe } from './codex-update.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
 import { armShutdownWatchdog, armStartupWatchdog } from './watchdogs.js'
 import { busyNotice, parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle } from './parallel.js'
@@ -92,7 +94,7 @@ import { CodexMirror } from './mirror.js'
 import { CodexSession } from './session.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
-import { CodexRpc, object } from './rpc.js'
+import { object } from './rpc.js'
 import type { TodoItem } from '../schemas.js'
 
 const autonomyInstructions = 'Для большой задачи составь план и обновляй его по мере работы. ' +
@@ -338,6 +340,7 @@ async function main(): Promise<void> {
         errors: () => errorJournal.recent(),
         pendingUpdate: () => selfUpdate.pending(),
         codexUpdate: () => readCodexRecord(paths.root),
+        stateDir: paths.root,
       }), chatReportChars),
       codexRollback: () => {
         const result = codexRollback(paths.root)
@@ -533,12 +536,18 @@ async function main(): Promise<void> {
     let lastNativePlan: { turnId: string; pending: boolean } | undefined
     const selfRestartEnabled = process.platform === 'linux' && process.env.KROT_CODEX_SELF_RESTART === '1'
     const restartHandoff = selfRestartEnabled && !proxy ? new BridgeRestartHandoff(paths.root, randomUUID(), ownerId) : undefined
+    // Bound to the /restart and /update reservation once UpdateCommands exists (startNext may run earlier).
+    let maintenanceActive: () => boolean = () => false
+    // One admission rule for inbox turns (startNext) and /goal starts: busy or under maintenance, nothing starts.
+    const admission = new TurnAdmission({
+      running: () => Boolean(task || stopping || resetting || recoveringInbox || recoveringGoal || deliveringGoal ||
+        goalActive || externalQuestion || codex.isRunning),
+      maintenance: () => maintenanceActive(),
+    })
     const bridgeIdle = () => !stopping && !task && !work.busy && !codex.isRunning && !goalActive && !externalQuestion &&
       !resetting && !recoveringInbox && !recoveringGoal && !deliveringGoal && !approvals?.isPending &&
       !questions.isPending && !inbox.active && inbox.size === 0 && !inbox.uncertainFollowUp &&
-      Object.keys(inbox.recoveredAlbums).length === 0 && sides.size === 0
-    // Bound to the /restart and /update reservation once UpdateCommands exists (startNext may run earlier).
-    let maintenanceActive: () => boolean = () => false
+      Object.keys(inbox.recoveredAlbums).length === 0 && sides.size === 0 && !admission.claiming
     // The owner message whose turn asked for the agent-marker restart (S6 intent).
     let agentRestartOwnerId: number | undefined
     function plannedRestart(kind: RestartIntent['kind'], ownerMessageId: number | undefined, toCommit?: string): RestartAdmission {
@@ -738,7 +747,7 @@ async function main(): Promise<void> {
       busy: () => !bridgeIdle(),
       // Queued messages do not count: no turn is admitted during maintenance, they run after the restart.
       turnActive: () => Boolean(task || work.busy || codex.isRunning || goalActive || externalQuestion || recoveringInbox ||
-        recoveringGoal || deliveringGoal || sides.size > 0),
+        recoveringGoal || deliveringGoal || sides.size > 0 || admission.claiming),
       sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
       onIdle: () => startNext(),
       restart: plannedRestart,
@@ -748,20 +757,7 @@ async function main(): Promise<void> {
         run: runCommand, fetchText: fetchTextOrUndefined, home: process.env.HOME ?? workspace, stateDir: paths.root,
         codexPath: () => findOnPath('codex', process.env.PATH),
         // A separate short-lived App Server of the staged binary: handshake plus model/list.
-        probe: async codexBin => {
-          const rpc = new CodexRpc(workspace, codexEnv, () => undefined, () => undefined, [codexBin, 'app-server', '--listen', 'stdio://'])
-          try {
-            await rpc.initialize()
-            const reply = await rpc.request('model/list', { limit: 100, includeHidden: false })
-            const models = Array.isArray(reply.data)
-              ? reply.data.map(object).flatMap(item => typeof item.model === 'string' ? [item.model] : []) : []
-            return { ok: true, models }
-          } catch (error) {
-            return { ok: false, detail: error instanceof Error ? error.message : 'App Server did not answer' }
-          } finally {
-            rpc.close()
-          }
-        },
+        probe: stagedCodexProbe(workspace),
       }),
     })
     maintenanceActive = () => updateCommands.maintenance()
@@ -1236,10 +1232,30 @@ async function main(): Promise<void> {
           await send(mode === 'cancel' ? 'Цель отменена.' : 'Цель на паузе. Продолжить: /goal resume.')
           return
         }
-        if (task || codex.isRunning || goalActive || recoveringGoal || deliveringGoal) {
-          await send('Сначала дождись завершения текущей задачи или приостанови её через /stop.')
+        // Claimed before the first await: /restart and /update cannot start in the gap before the goal counts as active.
+        const blocked = admission.blocker()
+        const release = blocked ? undefined : admission.claim()
+        if (!release) {
+          await send(blocked === 'maintenance'
+            ? 'Сейчас мост перезапускается или обновляется. Цель не запускаю: повтори /goal, когда он вернётся.'
+            : 'Сначала дождись завершения текущей задачи или приостанови её через /stop.')
           return
         }
+        try {
+          await startGoal(mode, args)
+        } finally {
+          release()
+          // A message that arrived while the start held admission runs now unless the goal took over.
+          if (!goalActive) startNext()
+        }
+      } catch (error) {
+        warnError(error, 'Codex could not run /goal')
+        await send('Codex не смог выполнить команду /goal.')
+      }
+    }
+
+    async function startGoal(mode: string, args: string): Promise<void> {
+      {
         const thread = await codex.attachGoalThread()
         if (mode === 'resume' && controls.goalThread !== thread) {
           await send('В этом диалоге нет сохранённой цели.')
@@ -1277,9 +1293,6 @@ async function main(): Promise<void> {
         }
         await send(mode === 'resume' ? 'Продолжаю работу по цели.' :
           '🎯 Цель принята. Продолжу работу самостоятельно и сообщу о вехах. /stop ставит цель на паузу.')
-      } catch (error) {
-        warnError(error, 'Codex could not run /goal')
-        await send('Codex не смог выполнить команду /goal.')
       }
     }
 
@@ -1411,6 +1424,7 @@ async function main(): Promise<void> {
         errors: () => errorJournal.recent(),
         pendingUpdate: () => selfUpdate.pending(),
         codexUpdate: () => readCodexRecord(paths.root),
+        stateDir: paths.root,
       }),
       send, repo: bridgeRepo, selfRestart: selfRestartEnabled, secrets,
     })
@@ -2182,8 +2196,7 @@ async function main(): Promise<void> {
 
     function startNext(): void {
       // A restart or an update holds the maintenance reservation: messages wait in the inbox.
-      if (task || stopping || resetting || recoveringInbox || recoveringGoal || deliveringGoal ||
-          goalActive || externalQuestion || codex.isRunning || maintenanceActive()) return
+      if (admission.blocker()) return
       try { restartHandoff?.recover(inbox) } catch (error) { warnError(error, 'Could not restore a saved restart verification') }
       let messages: Message[] | undefined
       try { messages = inbox.take() } catch (error) {
@@ -2595,30 +2608,23 @@ await main().then(() => {
   // Avoid printing validation payloads or dependency errors containing secrets.
   const safe = error instanceof Error && /^(Run the Codex pilot|The pilot requires|Set absolute|The Codex workspace|Telegram state must|A bot already|This private pilot|A Codex proxy requires|Configured Telegram token)/.test(error.message)
   console.error(safe ? error.message : 'Krot Codex pilot could not start')
-  const classified = exitCodeFor(error)
   // A fatal configuration error on the trial boot of an /update is the update's fault: exit 1, so
   // systemd starts again and the boot guard rolls back at once (outcome=crash), instead of exit 78,
-  // which systemd never restarts.
-  const trial = recordTrialOutcome(bridgeRepoRoot,
-    trialOutcomeFor(exitCodeDuringTrial(classified, true), startupWatchdogFired))
-  const code = exitCodeDuringTrial(classified, trial !== undefined)
-  if (classified === EXIT.fatalConfig) {
-    const reason = fatalReason(error)
-    const token = process.env.TELEGRAM_BOT_TOKEN
-    const chat = process.env.TELEGRAM_ALLOWED_CHAT_IDS?.split(',')[0]?.trim()
-    await recordFatal({
-      stateDir: process.env.TELEGRAM_STATE_DIR, reason,
-      ...(trial ? { update: { from: trial.from, to: trial.to } } : {}),
-      send: async text => {
-        if (!token || !chat) return
-        const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-          method: 'POST', headers: { 'content-type': 'application/json' }, redirect: 'error',
-          body: JSON.stringify({ chat_id: chat, text }), signal: AbortSignal.timeout(10_000),
-        })
-        if (!response.ok) throw new Error('Telegram answered ' + response.status)
-      },
-    })
-  }
+  // which systemd never restarts (startup-failure.ts, tested there).
+  const token = process.env.TELEGRAM_BOT_TOKEN
+  const chat = process.env.TELEGRAM_ALLOWED_CHAT_IDS?.split(',')[0]?.trim()
+  const code = await startupFailureExit({
+    error, watchdog: startupWatchdogFired, stateDir: process.env.TELEGRAM_STATE_DIR,
+    recordTrial: outcome => recordTrialOutcome(bridgeRepoRoot, outcome),
+    send: async text => {
+      if (!token || !chat) return
+      const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, redirect: 'error',
+        body: JSON.stringify({ chat_id: chat, text }), signal: AbortSignal.timeout(10_000),
+      })
+      if (!response.ok) throw new Error('Telegram answered ' + response.status)
+    },
+  })
   activeLedger?.recordExit(code)
   process.exitCode = code
 })

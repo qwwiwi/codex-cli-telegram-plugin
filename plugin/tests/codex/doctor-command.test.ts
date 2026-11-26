@@ -268,3 +268,34 @@ test('[S11] doctor reports an update under trial and a failed automatic rollback
   const none = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion, pendingUpdate: async () => undefined })
   expect(none.problems).toEqual([])
 })
+
+test('[S11] doctor shows the boot ledger, the last exit, the safe-mode flag and fatal.json', async () => {
+  const { root, repo } = fixture()
+  const state = join(root, 'state')
+  mkdirSync(state)
+  writeFileSync(join(state, 'boot-ledger.json'), JSON.stringify({ v: 1, boots: [
+    { at: Date.parse('2026-11-26T10:00:00Z'), commit: 'c1', invocation: 'i1', planned: false, exit: 1 },
+    { at: Date.parse('2026-11-26T10:00:20Z'), commit: 'c1', invocation: 'i2', planned: false, exit: 78 },
+    { at: Date.parse('2026-11-26T10:00:40Z'), commit: 'c1', invocation: 'i3', planned: false, safe: true },
+  ] }))
+  writeFileSync(join(state, 'fatal.json'), JSON.stringify({ v: 1, at: '2026-11-26T10:00:30.000Z',
+    reason: 'plugin/.env failed validation: TELEGRAM_ALLOWED_CHAT_IDS' }))
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion, stateDir: state })
+  const text = formatDoctorReport(report)
+  expect(text).toContain('Журнал запусков: 3')
+  expect(text).toContain('неудачных подряд: 3')
+  expect(text).toContain('последний выход: код 78 (2026-11-26 10:00 UTC)')
+  expect(text).toContain('безопасный режим: да')
+  expect(report.problems.map(problem => problem.text).join('\n')).toContain('безопасном режиме')
+  expect(text).toContain('fatal.json')
+  expect(text).toContain('TELEGRAM_ALLOWED_CHAT_IDS')
+
+  const clean = join(root, 'clean')
+  mkdirSync(clean)
+  const empty = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion, stateDir: clean })
+  const emptyText = formatDoctorReport(empty)
+  expect(empty.problems).toEqual([])
+  expect(emptyText).toContain('Журнал запусков: 0')
+  expect(emptyText).toContain('безопасный режим: нет')
+  expect(emptyText).toContain('fatal.json нет')
+})

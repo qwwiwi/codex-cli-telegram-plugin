@@ -3,7 +3,9 @@ import { dirname, join } from 'node:path'
 import { z } from 'zod'
 
 import { redactSecrets } from '../safety/redact.js'
+import { readBootSummary, type BootSummary } from './boot-ledger.js'
 import type { ErrorEntry, ErrorSummary } from './error-log.js'
+import { readFatal, type FatalFile } from './exit-codes.js'
 import type { PendingUpdate } from './self-update.js'
 import type { CodexUpdateRecord } from './codex-update.js'
 
@@ -19,6 +21,26 @@ export interface DoctorReport {
   errorJournal?: string
   /** A fact line: the Codex version the last /update codex replaced, kept for /update codex rollback. */
   codexPrevious?: string
+  /** A fact line from <state>/boot-ledger.json: boots, unhealthy chain, last exit code, safe-mode flag (S11). */
+  boot?: string
+  /** A fact line about <state>/fatal.json, the record of the last stop on a configuration error (S11). */
+  fatal?: string
+}
+
+const utcMinute = (at: number | string): string => new Date(at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+
+/** The boot ledger as a /doctor fact line. */
+export function bootLine(summary: BootSummary): string {
+  const exit = summary.lastExit ? `код ${summary.lastExit.code} (${utcMinute(summary.lastExit.at)})` : 'не записан'
+  return `Журнал запусков: ${summary.boots}, неудачных подряд: ${summary.chain}; последний выход: ${exit}; ` +
+    `безопасный режим: ${summary.safe ? 'да' : 'нет'}.`
+}
+
+/** <state>/fatal.json as a /doctor fact line. */
+export function fatalLine(fatal: FatalFile | 'missing' | 'unreadable'): string {
+  if (fatal === 'missing') return 'fatal.json нет: остановок из-за ошибки настройки не записано.'
+  if (fatal === 'unreadable') return 'fatal.json есть, но не читается.'
+  return `fatal.json: последняя остановка из-за ошибки настройки ${utcMinute(fatal.at)}: ${fatal.reason}.`
 }
 
 const errorLineMax = 220
@@ -192,6 +214,8 @@ export interface DoctorOptions {
   pendingUpdate?: () => Promise<PendingUpdate | undefined>
   /** The /update codex record (<state>/codex-update.json); reading it must not throw. */
   codexUpdate?: () => CodexUpdateRecord | undefined
+  /** The bridge state directory: boot-ledger.json and fatal.json are read from it. */
+  stateDir?: string
 }
 
 /** The /update codex record as a /doctor fact (finished) or problem (cut off and not repaired). */
@@ -308,6 +332,17 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
     if ('fact' in line) report.codexPrevious = line.fact
     else report.problems.push(line.problem)
   }
+  if (options.stateDir) {
+    const boot = readBootSummary(options.stateDir)
+    report.boot = bootLine(boot)
+    if (boot.safe) {
+      report.problems.push({
+        text: `Мост работает в безопасном режиме: неудачных запусков подряд ${boot.chain}.`,
+        fix: 'Посмотрите причину в журнале ошибок и в fatal.json ниже, исправьте её и отправьте /restart.',
+      })
+    }
+    report.fatal = fatalLine(readFatal(options.stateDir))
+  }
   const errors = options.errors?.()
   if (errors && errors.week > 0) report.problems.push(errorJournalProblem(errors))
   else if (errors) report.errorJournal = `Журнал ошибок моста: за 7 дней ошибок нет (${errors.path}).`
@@ -351,6 +386,8 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
     report.codexVersion ? `Codex CLI: ${report.codexVersion}.` : '',
     report.errorJournal ?? '',
     report.codexPrevious ?? '',
+    report.boot ?? '',
+    report.fatal ?? '',
   ].filter(Boolean)
   if (!report.problems.length) return ['🩺 Доктор: всё в порядке.', ...facts].join('\n')
   const head = [`🩺 Доктор нашёл проблемы: ${report.problems.length}.`, '']

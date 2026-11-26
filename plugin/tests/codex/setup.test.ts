@@ -251,6 +251,31 @@ test('update validates upstream in isolation and leaves the checkout untouched o
   expect(readFileSync(env.SETUP_CALLS, 'utf8')).not.toContain('systemctl')
 })
 
+test('update.sh refuses an upstream that starts tracking an ignored local file instead of overwriting it', () => {
+  const { root, repo, env, git } = checkout()
+  const remote = join(root, 'remote.git')
+  const publisher = join(root, 'publisher')
+  git('init', '--bare', '-q', '-b', 'main', remote)
+  git('remote', 'add', 'origin', remote)
+  git('push', '-qu', 'origin', 'main')
+  git('clone', '-q', remote, publisher)
+  const old = git('rev-parse', 'HEAD')
+  writeFileSync(join(repo, 'plugin/.env'), 'saved fixture\n', { mode: 0o600 })
+  const publish = (...args: string[]) => {
+    const result = command(publisher, env, 'git', ...args)
+    if (result.code !== 0) throw Error(result.text)
+    return result.text.trim()
+  }
+  writeFileSync(join(publisher, 'plugin/.env'), 'upstream template\n')
+  publish('add', '-f', 'plugin/.env')
+  publish('commit', '-qm', 'track the env file')
+  publish('push', '-q')
+  const result = command(repo, env, 'bash', './update.sh')
+  expect(result.code, result.text).not.toBe(0)
+  expect(readFileSync(join(repo, 'plugin/.env'), 'utf8')).toBe('saved fixture\n')
+  expect(git('rev-parse', 'HEAD')).toBe(old)
+})
+
 test('[S2] install writes a unit that ends restart loops and a one-message failure notifier', () => {
   const { repo, env, home } = checkout()
   const result = command(repo, env, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321')

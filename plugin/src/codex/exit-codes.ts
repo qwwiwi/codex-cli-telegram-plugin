@@ -1,10 +1,10 @@
 // Exit-code contract between the bridge and its systemd unit (see docs/design/self-update-spec.md, S1).
 // 0 = operator stop, 1 = crash (restart with spacing), 75 = planned restart (always restarted),
 // 78 = fatal configuration (RestartPreventExitStatus: never restarted, the owner must fix it).
-import { existsSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { GrammyError } from 'grammy'
-import { ZodError } from 'zod'
+import { z, ZodError } from 'zod'
 
 import { PollerFatalError } from '../telegram/poller.js'
 
@@ -66,6 +66,24 @@ export interface FatalRecord {
 /** The exit code for a startup error: 78 becomes 1 during an /update trial, so the guard can roll back. */
 export function exitCodeDuringTrial(code: number, trial: boolean): number {
   return trial && code === EXIT.fatalConfig ? EXIT.crash : code
+}
+
+const FatalSchema = z.object({ v: z.literal(1), at: z.string(), reason: z.string() })
+export type FatalFile = z.infer<typeof FatalSchema>
+
+/**
+ * <state>/fatal.json for /doctor: `missing` when there is none, `unreadable` when it exists but cannot
+ * be parsed. Never throws.
+ */
+export function readFatal(stateDir: string): FatalFile | 'missing' | 'unreadable' {
+  const path = join(stateDir, 'fatal.json')
+  if (!existsSync(path)) return 'missing'
+  try {
+    const parsed = FatalSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
+    return parsed.success ? parsed.data : 'unreadable'
+  } catch {
+    return 'unreadable'
+  }
 }
 
 /** Before exit 78: writes <state>/fatal.json {v:1, at, reason} and tries one owner message. Never throws. */
