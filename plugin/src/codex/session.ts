@@ -7,6 +7,7 @@ import { agentTools, type AgentChatActions } from './chat-actions.js'
 import { isRoutineServerCommand } from './server-approval-policy.js'
 import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
+import { publicThreadParams, publicTurnParams } from './public-profile.js'
 
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel'
 
@@ -56,6 +57,19 @@ export interface CodexModel {
 }
 
 const effortName = /^[a-z]{1,16}$/
+// A member or guest thread: its own folder, the role instructions, and the
+// thread ID saved for that chat key (undefined starts a fresh thread).
+export interface PublicTurnProfile {
+  cwd: string
+  instructions: string
+  threadId?: string
+}
+
+/** Who a Codex thread belongs to, as the permission hook asks it. */
+export type ThreadRole = 'owner' | 'agent' | 'public' | 'unknown'
+
+// Item types that are conversation, not a tool call.
+const conversationItems = new Set(['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'])
 
 export type PolicyApprovalRequest = ApprovalRequest & {
   kind: 'command' | 'file'
@@ -114,6 +128,8 @@ type Execution = {
 type Turn = Execution & {
   stop: boolean
   untrusted?: true
+  // Tool items (commands, patches, MCP calls...) a public turn started; it should have none.
+  toolItems: number
   lastText: string
   finalText?: string
   children: Map<string, Execution>
@@ -197,6 +213,10 @@ export class CodexSession {
   private readonly startingSides = new Set<{ stop: boolean }>()
   // Threads whose last turn ran restricted; Codex keeps turn overrides for later turns.
   private readonly restrictedThreads = new Set<string>()
+  // Member and guest threads (public lane). They never fork, never become the
+  // main thread, and every request from them is declined.
+  private readonly publicThreads = new Set<string>()
+  private readonly publicTurns = new Map<string, Turn>()
 
   constructor(private readonly settings: Settings, onClose: () => void) {
     this.threadId = readSavedMainThread(settings.stateFile)
@@ -205,6 +225,7 @@ export class CodexSession {
     this.rpc = new CodexRpc(settings.cwd, settings.env, event => this.receive(event), () => {
       this.active?.finish({ status: 'failed', text: '' })
       for (const side of this.sides.values()) side.finish({ status: 'failed', text: '' })
+      for (const turn of this.publicTurns.values()) turn.finish({ status: 'failed', text: '' })
       onClose()
     }, settings.command, request => this.requestApproval(request))
   }
@@ -480,7 +501,7 @@ export class CodexSession {
     let finish!: Turn['finish']
     const completed = new Promise<Result>(resolve => { finish = resolve })
     const turn: Turn = {
-      threadId, stop: false, lastText: '', fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
+      threadId, stop: false, toolItems: 0, lastText: '', fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
       ...(options.untrusted ? { untrusted: true as const } : {}),
     }
     this.sides.set(threadId, turn)
@@ -505,6 +526,84 @@ export class CodexSession {
     } finally {
       if (this.sides.get(threadId) === turn) this.sides.delete(threadId)
     }
+  }
+
+  /**
+   * Runs one member or guest turn on its own thread with the public profile
+   * (read-only, no approvals, no shell, no MCP, no dynamic tools, own folder).
+   * A saved thread is resumed with the same profile; one Codex lost starts fresh.
+   */
+  async runPublic(text: string, profile: PublicTurnProfile):
+    Promise<Result & { threadId: string; toolItems: number }> {
+    const threadId = await this.openPublicThread(profile)
+    if (this.publicTurns.has(threadId)) throw new Error('This public thread is busy')
+    let finish!: Turn['finish']
+    const completed = new Promise<Result>(resolve => { finish = resolve })
+    const turn: Turn = {
+      threadId, stop: false, untrusted: true, toolItems: 0, lastText: '',
+      fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
+    }
+    this.publicTurns.set(threadId, turn)
+    try {
+      const response = await this.rpc.request('turn/start', {
+        threadId,
+        ...publicTurnParams(profile.cwd),
+        input: [{ type: 'text', text, text_elements: [] }],
+      })
+      const id = object(response.turn).id
+      if (typeof id !== 'string') throw new Error('Codex did not return a public turn ID')
+      if (!turn.id) this.setTurnId(turn, id)
+      const result = await completed
+      return { ...result, threadId, toolItems: turn.toolItems }
+    } finally {
+      if (this.publicTurns.get(threadId) === turn) this.publicTurns.delete(threadId)
+    }
+  }
+
+  /** Interrupts the running public turn of this thread; true when there was one. */
+  async stopPublic(threadId: string): Promise<boolean> {
+    const turn = this.publicTurns.get(threadId)
+    if (!turn || turn.stop) return false
+    turn.stop = true
+    if (turn.id) await this.rpc.request('turn/interrupt', { threadId, turnId: turn.id })
+    return true
+  }
+
+  /** The role of a thread for the permission hook; only the bridge's own threads are known. */
+  threadRole(threadId: string): ThreadRole {
+    if (this.publicThreads.has(threadId)) return 'public'
+    if (threadId === this.threadId) return 'owner'
+    const side = this.sides.get(threadId)
+    if (side) return side.untrusted ? 'agent' : 'owner'
+    if (this.sideThreads.has(threadId)) return 'owner'
+    for (const turn of this.runningTurns()) {
+      if (turn.children.has(threadId)) return turn.untrusted ? 'agent' : 'owner'
+    }
+    return 'unknown'
+  }
+
+  private async openPublicThread(profile: PublicTurnProfile): Promise<string> {
+    const params = publicThreadParams(profile.cwd, profile.instructions)
+    const saved = profile.threadId
+    if (saved && saved !== this.threadId && !this.sideThreads.has(saved)) {
+      if (this.publicThreads.has(saved)) return saved
+      try {
+        const reply = await this.rpc.request('thread/resume', { ...params, threadId: saved, excludeTurns: true })
+        if (object(reply.thread).id === saved) {
+          this.publicThreads.add(saved)
+          return saved
+        }
+      } catch {
+        this.settings.onWarning?.('Could not resume a public thread; it starts fresh')
+      }
+    }
+    const reply = await this.rpc.request('thread/start', params)
+    const id = object(reply.thread).id
+    if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id)) {
+      throw new Error('Codex did not return a public thread ID')
+    }
+    this.publicThreads.add(id)
+    return id
   }
 
   // Interrupts every running side turn; true when there was one.
@@ -598,7 +697,7 @@ export class CodexSession {
       let finish!: Turn['finish']
       const completed = new Promise<Result>(resolve => { finish = resolve })
       const turn: Turn = {
-        threadId, stop: false, lastText: '', fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
+        threadId, stop: false, toolItems: 0, lastText: '', fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
       }
       this.active = turn
       await start(threadId, turn)
@@ -728,6 +827,12 @@ export class CodexSession {
         }
       }
     }
+    // Public threads never reach the owner's progress, HUD or mirror, nor become subagents of an owner turn.
+    if (typeof event.params.threadId === 'string' && this.publicThreads.has(event.params.threadId)) {
+      const turn = this.publicTurns.get(event.params.threadId)
+      if (turn) this.receiveTurnEvent(turn, event.method, event.params, false)
+      return
+    }
     this.settings.onActivity?.(event, this.threadId)
     const { method, params } = event
     if (typeof params.threadId === 'string' && method !== 'thread/status/changed' &&
@@ -769,7 +874,7 @@ export class CodexSession {
       const threadId = params.threadId
       if (this.goalTurn?.id !== observedId) {
         this.goalTurn = {
-          threadId, id: observedId, lastText: '', stop: false,
+          threadId, id: observedId, lastText: '', stop: false, toolItems: 0,
           fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(),
           finish: result => {
             if (this.goalTurn?.id === observedId) this.goalTurn = undefined
@@ -803,6 +908,7 @@ export class CodexSession {
       if (active.id && params.turnId !== active.id) return
       const item = object(params.item)
       if (progress && typeof item.type === 'string') this.settings.onProgress?.(item.type)
+      if (typeof item.type === 'string' && !conversationItems.has(item.type)) active.toolItems++
       recordFileChange(active, item)
     } else if (method === 'item/completed') {
       if (active.id && params.turnId !== active.id) return
@@ -826,7 +932,7 @@ export class CodexSession {
   }
 
   private runningTurns(): Turn[] {
-    return [this.active, this.goalTurn, ...this.sides.values()].filter((turn): turn is Turn => !!turn?.id && !turn.stop)
+    return [this.active, this.goalTurn, ...this.sides.values(), ...this.publicTurns.values()].filter((turn): turn is Turn => !!turn?.id && !turn.stop)
   }
 
   private async approveInTurn(

@@ -1,0 +1,161 @@
+import { afterEach, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import type { CodexEvent, CodexServerRequest, Json } from '../../src/codex/rpc.js'
+import { CodexSession, type ApprovalRequest } from '../../src/codex/session.js'
+import { PUBLIC_THREAD_CONFIG } from '../../src/codex/public-profile.js'
+
+const dirs: string[] = []
+const sessions: CodexSession[] = []
+
+afterEach(() => {
+  for (const session of sessions.splice(0)) session.close()
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+type Call = { method: string; params: Json }
+
+class FakeRpc {
+  readonly calls: Call[] = []
+  private turns = 0
+  failResume = false
+  async initialize(): Promise<void> {}
+  request(method: string, params: Json): Promise<Json> {
+    this.calls.push({ method, params })
+    if (method === 'thread/resume' && this.failResume) return Promise.reject(new Error('no such thread'))
+    if (method === 'account/read') return Promise.resolve({ account: { type: 'chatgpt' } })
+    if (method === 'thread/start') return Promise.resolve({ thread: { id: 'thread-' + this.calls.length }, model: 'gpt-test' })
+    if (method === 'thread/resume') return Promise.resolve({ thread: { id: (params as { threadId: string }).threadId } })
+    if (method === 'turn/start') return Promise.resolve({ turn: { id: 'turn-' + ++this.turns } })
+    return Promise.resolve({})
+  }
+  of(method: string): Record<string, unknown>[] {
+    return this.calls.filter(call => call.method === method).map(call => call.params as Record<string, unknown>)
+  }
+  close(): void {}
+}
+
+interface SessionInternals {
+  rpc: { close(): void }
+  receive(event: CodexEvent): void
+  requestApproval(request: CodexServerRequest): Promise<Json | undefined>
+}
+
+function fixture(rpc: FakeRpc) {
+  const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-public-'))
+  dirs.push(cwd)
+  const approvals: ApprovalRequest[] = []
+  let chatActions = 0
+  const session = new CodexSession({
+    cwd, stateFile: join(cwd, 'thread.json'), env: process.env, sandbox: 'danger-full-access',
+    command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
+    approve: async request => { approvals.push(request); return 'accept' },
+    ask: async () => ({ q: { answers: ['yes'] } }),
+    chatAction: async () => { chatActions++; return { contentItems: [{ type: 'inputText', text: 'ok' }], success: true } },
+  }, () => {})
+  sessions.push(session)
+  const internals = session as unknown as SessionInternals
+  internals.rpc.close()
+  internals.rpc = rpc
+  const complete = (threadId: string, turnId: string, text = 'done') => {
+    internals.receive({ method: 'item/completed', params: { threadId, turnId,
+      item: { type: 'agentMessage', phase: 'final_answer', text } } })
+    internals.receive({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })
+  }
+  const publicDir = mkdtempSync(join(tmpdir(), 'krot-public-chat-'))
+  dirs.push(publicDir)
+  return { session, internals, complete, cwd, publicDir, approvals, chats: () => chatActions }
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5))
+  expect(check()).toBe(true)
+}
+
+test('S3: a public thread starts with the no-shell read-only profile in its own folder, never a fork', async () => {
+  const rpc = new FakeRpc()
+  const { session, complete, publicDir } = fixture(rpc)
+  const run = session.runPublic('привет', { cwd: publicDir, instructions: 'role block' })
+  await until(() => rpc.of('turn/start').length === 1)
+  expect(rpc.of('thread/fork')).toEqual([])
+  const start = rpc.of('thread/start')[0]!
+  expect(start).toMatchObject({ cwd: publicDir, sandbox: 'read-only', approvalPolicy: 'never' })
+  expect(start.dynamicTools).toBeUndefined()
+  const config = start.config as Record<string, unknown>
+  expect(config['features.shell_tool']).toBe(false)
+  expect(config['features.unified_exec']).toBe(false)
+  expect(config.mcp_servers).toEqual({})
+  // The owner's developer instructions are replaced by the role block.
+  expect(config.developer_instructions).toBe('role block')
+  expect(config).toEqual(expect.objectContaining(PUBLIC_THREAD_CONFIG))
+  const turn = rpc.of('turn/start')[0]!
+  expect(turn).toMatchObject({ approvalPolicy: 'never', cwd: publicDir, sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+  const threadId = String(turn.threadId)
+  expect(session.currentThread).not.toBe(threadId)
+  expect(session.threadRole(threadId)).toBe('public')
+  complete(threadId, 'turn-1', 'ответ')
+  expect(await run).toMatchObject({ status: 'completed', text: 'ответ', threadId, toolItems: 0 })
+})
+
+test('S3: a public turn declines approvals, questions and chat actions', async () => {
+  const rpc = new FakeRpc()
+  const { session, internals, complete, publicDir, approvals, chats } = fixture(rpc)
+  const run = session.runPublic('сделай', { cwd: publicDir, instructions: 'x' })
+  await until(() => rpc.of('turn/start').length === 1)
+  const threadId = String(rpc.of('turn/start')[0]!.threadId)
+  expect(await internals.requestApproval({ id: 1, method: 'item/commandExecution/requestApproval',
+    params: { threadId, turnId: 'turn-1', itemId: 'i1', command: 'id', cwd: publicDir } })).toEqual({ decision: 'decline' })
+  expect(await internals.requestApproval({ id: 2, method: 'item/tool/call', params: {
+    threadId, turnId: 'turn-1', callId: 'c1', namespace: null, tool: 'telegram_action', arguments: {} } })).toBeUndefined()
+  expect(await internals.requestApproval({ id: 3, method: 'item/tool/requestUserInput', params: {
+    threadId, turnId: 'turn-1', questions: [] } })).toEqual({ answers: {} })
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd: publicDir,
+    operation: { threadId, turnId: 'turn-1', itemId: 'i1' } })).toBe('decline')
+  expect(approvals).toEqual([])
+  expect(chats()).toBe(0)
+  internals.receive({ method: 'item/started', params: { threadId, turnId: 'turn-1', item: { type: 'commandExecution', id: 'c' } } })
+  complete(threadId, 'turn-1')
+  expect((await run).toolItems).toBe(1)
+})
+
+test('S3: a saved public thread is resumed with the same profile; a lost one starts fresh', async () => {
+  const rpc = new FakeRpc()
+  const { session, complete, publicDir } = fixture(rpc)
+  const first = session.runPublic('a', { cwd: publicDir, instructions: 'x', threadId: 'saved-1' })
+  await until(() => rpc.of('turn/start').length === 1)
+  expect(rpc.of('thread/resume')[0]).toMatchObject({ threadId: 'saved-1', sandbox: 'read-only', approvalPolicy: 'never', cwd: publicDir })
+  expect(rpc.of('thread/resume')[0]!.config).toEqual(expect.objectContaining(PUBLIC_THREAD_CONFIG))
+  complete('saved-1', 'turn-1')
+  expect((await first).threadId).toBe('saved-1')
+  rpc.failResume = true
+  const second = session.runPublic('b', { cwd: publicDir, instructions: 'x', threadId: 'gone' })
+  await until(() => rpc.of('turn/start').length === 2)
+  const threadId = String(rpc.of('turn/start')[1]!.threadId)
+  expect(threadId).not.toBe('gone')
+  complete(threadId, 'turn-2')
+  expect((await second).threadId).toBe(threadId)
+})
+
+test('S4: thread roles: main is owner, public is public, an unseen thread is unknown', async () => {
+  const rpc = new FakeRpc()
+  const { session, complete, publicDir } = fixture(rpc)
+  const owner = session.run('owner')
+  await until(() => rpc.of('turn/start').length === 1)
+  const main = String(rpc.of('turn/start')[0]!.threadId)
+  expect(session.threadRole(main)).toBe('owner')
+  const run = session.runPublic('a', { cwd: publicDir, instructions: 'x' })
+  await until(() => rpc.of('turn/start').length === 2)
+  const pub = String(rpc.of('turn/start')[1]!.threadId)
+  // A public thread that starts while the owner turn runs is never taken for its subagent.
+  const internals = session as unknown as SessionInternals
+  internals.receive({ method: 'turn/started', params: { threadId: pub, turn: { id: 'turn-2' } } })
+  expect(session.threadRole(pub)).toBe('public')
+  complete(main, 'turn-1')
+  await owner
+  expect(session.threadRole('never-seen')).toBe('unknown')
+  complete(pub, 'turn-2')
+  await run
+  expect(session.threadRole(pub)).toBe('public')
+})
