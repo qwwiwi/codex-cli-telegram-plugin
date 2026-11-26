@@ -6,7 +6,7 @@ import { existsSync, readdirSync } from 'node:fs'
 
 import { type Day, DaySchema, type Exchange, ExchangeSchema, formatJournalRef, type JournalLine } from '../contract.js'
 import type { ScopePaths } from '../store/paths.js'
-import { readDayLines } from '../journal/fold.js'
+import { readDayLinesStable } from '../journal/fold.js'
 import { sha256 } from './archive.js'
 
 export interface DayRead {
@@ -48,6 +48,6 @@ function canonical(exchange: Exchange): unknown[] {
 /** Reads and folds one day. Throws `ArchiveError` when the day's month archive cannot be read. */
 export function readDay(paths: ScopePaths, day: Day): DayRead {
   // The journal's own archive-aware reader: one path for the writer, the reader and the digest.
-  const exchanges = foldLines(day, readDayLines(paths, day))
+  const exchanges = foldLines(day, readDayLinesStable(paths, day))
   return { day, exchanges, inputHash: sha256(JSON.stringify(exchanges.map(canonical))) }
 }

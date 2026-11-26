@@ -186,6 +186,7 @@ export async function runRollingSummary(deps: RollingSummaryDeps, signal: AbortS
     const batch: JournalRef[] = []
     const exchanges: Exchange[] = []
     const oversized: JournalRef[] = []
+    const missing: JournalRef[] = []
     let tokens = 0
     let failed = false
     for (const [ref] of candidates) {
@@ -196,9 +197,9 @@ export async function runRollingSummary(deps: RollingSummaryDeps, signal: AbortS
         failed = true // An unreadable archive: retried later, never marked done unread.
         break
       }
-      // A ref the journal does not hold has nothing to summarize; it leaves the queue on publish.
+      // A null lookup is never "done": the ref stays queued for a later run (see below).
       if (exchange === null) {
-        batch.push(ref)
+        missing.push(ref)
         continue
       }
       const size = exchangeTokens(exchange)
@@ -213,6 +214,16 @@ export async function runRollingSummary(deps: RollingSummaryDeps, signal: AbortS
     }
     await mark(deps, oversized, 'skipped', 'oversized')
     if (oversized.length > 0) result.skipped = (result.skipped ?? 0) + oversized.length
+    // Not found now: a failed attempt, retried by a later run; given up only after
+    // `ROLLING_MAX_ATTEMPTS` runs, as `skipped` with the reason, never as `summarized`.
+    for (const ref of missing) {
+      backlog.delete(ref)
+      await mark(deps, [ref], 'failed', 'not found in the journal')
+      if ((state.get(ref)?.failures ?? 0) + 1 >= ROLLING_MAX_ATTEMPTS) {
+        await mark(deps, [ref], 'skipped', `not found in the journal ${ROLLING_MAX_ATTEMPTS} times`)
+        result.skipped = (result.skipped ?? 0) + 1
+      }
+    }
     if (failed) break
     if (batch.length === 0) continue
 

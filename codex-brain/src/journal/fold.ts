@@ -9,7 +9,7 @@
 // allocation keep one identity per exchange after archiving. Archiving removes the plain file
 // under the scope lock the writer appends under, so a reader under that lock never sees a gap.
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 
 import {
   type Day, DaySchema, type Exchange, ExchangeSchema, formatJournalRef, type JournalLine, JournalLineSchema,
@@ -61,19 +61,50 @@ export function compareRefs(a: JournalRef, b: JournalRef): number {
  * has neither. Throws `ArchiveError` when the day's month archive cannot be read: the identity of
  * that day's exchanges is unknown, so nothing may be bound or appended against a partial view.
  */
-export function readDayLines(paths: ScopePaths, day: Day): JournalLine[] {
+export function readDayLines(paths: ScopePaths, day: Day, hooks: JournalReadHooks = {}): JournalLine[] {
   const lines: JournalLine[] = []
   if (existsSync(paths.archive(monthOf(day)))) {
     const decoder = new TextDecoder()
     for (const entry of dayEntries(readArchive(paths, monthOf(day)), day)) lines.push(...parseJournalText(decoder.decode(entry.data)))
   }
+  hooks.afterArchiveRead?.()
   const file = paths.journal(day)
   if (existsSync(file)) lines.push(...parseJournalText(readFileSync(file, 'utf8')))
   return lines
 }
 
-export function foldDay(paths: ScopePaths, day: Day): Exchange[] {
-  return foldLines(day, readDayLines(paths, day))
+export interface JournalReadHooks {
+  /** Test seam: runs between the archive read and the plain-file read of one day. */
+  afterArchiveRead?: () => void
+}
+
+/** Reads of one day a lockless reader retries when the month archive changed under it. */
+export const STABLE_READ_ATTEMPTS = 5
+
+// Identity of the month archive file: archiving renames a new file over it, so it changes.
+function archiveIdentity(paths: ScopePaths, day: Day): string {
+  const stat = statSync(paths.archive(monthOf(day)), { throwIfNoEntry: false })
+  return stat === undefined ? 'none' : `${stat.ino}:${stat.size}:${stat.mtimeMs}`
+}
+
+/**
+ * `readDayLines` for a reader that does not hold the scope lock. Archiving swaps the month archive
+ * and unlinks the plain file under the lock; a read that straddles the swap could see neither copy
+ * of a day. The read is repeated until the archive was the same file before and after it, so the
+ * result is one consistent view. Throws when it never settles: a partial day is never returned.
+ */
+export function readDayLinesStable(paths: ScopePaths, day: Day, hooks: JournalReadHooks = {}): JournalLine[] {
+  for (let attempt = 0; attempt < STABLE_READ_ATTEMPTS; attempt++) {
+    const before = archiveIdentity(paths, day)
+    const lines = readDayLines(paths, day, hooks)
+    if (archiveIdentity(paths, day) === before) return lines
+  }
+  throw new Error(`journal day ${day} kept changing during the read; try again`)
+}
+
+/** Folds one day from a consistent lockless view (see `readDayLinesStable`). */
+export function foldDay(paths: ScopePaths, day: Day, hooks: JournalReadHooks = {}): Exchange[] {
+  return foldLines(day, readDayLinesStable(paths, day, hooks))
 }
 
 /** Days that have a plain journal file, ascending (archived days are reached through `readDayLines`). */
@@ -88,12 +119,15 @@ export function journalDays(paths: ScopePaths): Day[] {
   return days.sort()
 }
 
-/** Journal reader of one scope. Reads take no lock: every line is appended whole. */
+/**
+ * Journal reader of one scope. Reads take no lock: every line is appended whole, and a read that
+ * overlaps an archive replacement is repeated (`readDayLinesStable`).
+ */
 export class FileJournalReader implements JournalReader {
-  constructor(private readonly paths: ScopePaths) {}
+  constructor(private readonly paths: ScopePaths, private readonly hooks: JournalReadHooks = {}) {}
 
   async fold(day: Day): Promise<Exchange[]> {
-    return foldDay(this.paths, DaySchema.parse(day))
+    return foldDay(this.paths, DaySchema.parse(day), this.hooks)
   }
 
   async tail(n: number): Promise<Exchange[]> {
@@ -102,7 +136,7 @@ export class FileJournalReader implements JournalReader {
     const days = journalDays(this.paths)
     for (let i = days.length - 1; i >= 0 && out.length < n; i--) {
       const day = days[i]
-      if (day !== undefined) out.unshift(...foldDay(this.paths, day))
+      if (day !== undefined) out.unshift(...foldDay(this.paths, day, this.hooks))
     }
     return out.slice(-n)
   }
@@ -110,7 +144,7 @@ export class FileJournalReader implements JournalReader {
   async get(ref: JournalRef): Promise<Exchange | null> {
     const parsed = parseJournalRef(ref)
     if (parsed === null) return null
-    return foldDay(this.paths, parsed.day).find(exchange => exchange.n === parsed.n) ?? null
+    return foldDay(this.paths, parsed.day, this.hooks).find(exchange => exchange.n === parsed.n) ?? null
   }
 
   async days(): Promise<Day[]> {
