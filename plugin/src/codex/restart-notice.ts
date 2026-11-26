@@ -76,7 +76,8 @@ export class RestartNotices {
     const stoppedAt = file.stoppedAt
     if (stoppedAt !== undefined) {
       delete file.stoppedAt
-      this.write(file)
+      // Still on disk: the next boot would report the same stop again, so this one stays silent.
+      if (!this.write(file)) return
     }
     if (state.safe) return
     if (stoppedAt !== undefined) this.pending = { kind: 'restart', stoppedAt }
@@ -165,13 +166,16 @@ export class RestartNotices {
     return { v: 1, durations: [] }
   }
 
-  private write(file: TimingsFile): void {
+  /** True once the new content replaced the file; false (reported) when the write or the rename failed. */
+  private write(file: TimingsFile): boolean {
     const temp = this.path + '.' + process.pid + '.tmp'
     try {
       writeFileSync(temp, JSON.stringify(file) + '\n', { mode: 0o600 })
       renameSync(temp, this.path)
+      return true
     } catch (error) {
       this.onError(error, 'write')
+      return false
     }
   }
 }

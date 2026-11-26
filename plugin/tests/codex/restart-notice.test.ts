@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -101,6 +101,20 @@ test('after a planned stop the next boot reports the measured restart time once'
   h.advance(60_000)
   await h.process().back()
   expect(h.sent).toHaveLength(2)
+})
+
+test('a boot that cannot take the recorded stop off disk stays silent, so one stop is reported once', async () => {
+  const h = harness()
+  await h.process().stopping()
+  h.advance(5_000)
+  // The state dir refuses the rewrite (the rename of the consumed marker is denied) during this boot.
+  chmodSync(h.dir, 0o500)
+  let denied: RestartNotices
+  try { denied = h.process() } finally { chmodSync(h.dir, 0o700) }
+  await denied.back()
+  h.advance(5_000)
+  await h.process().back()
+  expect(h.sent.filter(text => text.startsWith('Мост снова'))).toEqual(['Мост снова на связи. Перезапуск занял 10 секунд'])
 })
 
 test('the restart time uses the right Russian plural form', async () => {
