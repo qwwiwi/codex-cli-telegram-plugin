@@ -75,6 +75,7 @@ import { LearningMemory } from './learning.js'
 import { requestStructured, reviewLearning } from './learning-review.js'
 import { legacyCommand } from './legacy-command.js'
 import { sideQuestion, sideReply, sideReplySchema } from './side-reply.js'
+import { SideDeliveries, sideEndNotice } from './side-delivery.js'
 import { busyNotice, parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle } from './parallel.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
@@ -322,6 +323,8 @@ async function main(): Promise<void> {
     // Parallel side threads (KROT_CODEX_PARALLEL=1); off keeps the single-thread flow.
     const parallel = parallelSettings(process.env)
     const sides = new SideRegistry()
+    // What each Codex thread put in the chat through its tools: a side turn that answered that way ends silently.
+    const sideDeliveries = new SideDeliveries()
     let mainStartedAt = 0
     let milestoneThread = ''
     let lastNativePlan: { turnId: string; pending: boolean } | undefined
@@ -490,9 +493,13 @@ async function main(): Promise<void> {
       ask: (input, signal) => questions.ask(input, signal),
       chatAction: (key, args, current, tool) => {
         const epoch = stopEpoch
-        if (isComponentTool(tool)) return agentChat.component(key, tool, args, () => !stopping && epoch === stopEpoch && current())
-        return agentChat.call(key, args, () => !stopping && epoch === stopEpoch && current(),
-          id => downloadQuotedAttachment(telegram, quotedAttachments.get(id), ownerChat, paths.inbox))
+        const result = isComponentTool(tool)
+          ? agentChat.component(key, tool, args, () => !stopping && epoch === stopEpoch && current())
+          : agentChat.call(key, args, () => !stopping && epoch === stopEpoch && current(),
+            id => downloadQuotedAttachment(telegram, quotedAttachments.get(id), ownerChat, paths.inbox))
+        // Counted before Codex sees the result, so before the turn that made the call can finish.
+        void result.then(value => sideDeliveries.record(key, value), () => undefined)
+        return result
       },
       ...(proxy ? { command: ['/usr/bin/sudo', '-n', '--', proxy] } : {}),
     }, () => {
@@ -1496,6 +1503,8 @@ async function main(): Promise<void> {
             ? [sideInstructions(mainSummary(), provenance), input.text].filter(Boolean).join('\n\n')
             : sideOwnerTurn(formatReminderOn,
               [sideInstructions(mainSummary(), provenance), agentChatInstructions, chatContext([message]), input.text])
+          // A reused side thread runs one turn at a time: what it delivers past this count belongs to this turn.
+          const deliveredBefore = reuse === undefined ? 0 : sideDeliveries.count(reuse)
           const result = await codex.runSide(prompt, agent ? [] : input.images, reuse, thread => {
             sides.attach(id, thread)
             release(thread)
@@ -1509,9 +1518,12 @@ async function main(): Promise<void> {
               sent => sides.remember(sent, result.threadId))
             settleSide()
             log.info('Codex side reply delivered')
-          } else if (epoch === stopEpoch) {
-            await send(result.status === 'interrupted' ? 'Параллельная задача остановлена.'
-              : 'Параллельный поток не вернул ответ. Отправь сообщение ещё раз.')
+          } else {
+            // A turn that answered through its tools (reaction, component, interim reply) ends silently.
+            const delivered = sideDeliveries.count(result.threadId) - deliveredBefore
+            log.info('Codex side turn ended without text', { status: result.status, delivered })
+            const notice = sideEndNotice(result.status, delivered)
+            if (notice && epoch === stopEpoch) await send(notice)
           }
         } catch {
           log.warn('Could not finish a parallel Codex turn')
