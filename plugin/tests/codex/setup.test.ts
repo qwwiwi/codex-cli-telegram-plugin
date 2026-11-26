@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -160,6 +160,28 @@ test('[R01] the installer offers never and keeps standard selectable, on a fresh
   expect(switched.code, switched.text).toBe(0)
   expect(approvalEnv(file)).toEqual({ KROT_CODEX_APPROVALS: '1', KROT_CODEX_APPROVAL_MODE: 'never' })
   expect(command(repo, env, 'bash', './install.sh', '--approval-mode', 'sometimes').code).not.toBe(0)
+})
+
+test('[R17] a fresh autonomous install sets up the Codex hooks pack; standard and --no-hooks do not', () => {
+  const hooksOn = (repo: string) => readFileSync(join(repo, 'plugin/.env'), 'utf8').includes('KROT_CODEX_HOOKS=1')
+  const autonomous = checkout()
+  const result = command(autonomous.repo, autonomous.env, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321')
+  expect(result.code, result.text).toBe(0)
+  expect(readFileSync(autonomous.env.SETUP_CALLS, 'utf8')).toContain('codex-hooks/src/install.ts')
+  expect(hooksOn(autonomous.repo)).toBe(true)
+  // No leftover copy of plugin/.env (it holds the bot token).
+  expect(readdirSync(join(autonomous.repo, 'plugin')).filter(name => name.startsWith('.env.'))).toEqual([])
+  const standard = checkout()
+  expect(command(standard.repo, standard.env, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321',
+    '--approval-mode', 'standard').code).toBe(0)
+  expect(hooksOn(standard.repo)).toBe(false)
+  const optedOut = checkout()
+  expect(command(optedOut.repo, optedOut.env, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321',
+    '--no-hooks').code).toBe(0)
+  expect(hooksOn(optedOut.repo)).toBe(false)
+  // An existing install gets the pack only on request.
+  expect(command(standard.repo, standard.env, 'bash', './install.sh', '--hooks').code).toBe(0)
+  expect(hooksOn(standard.repo)).toBe(true)
 })
 
 test('[R18] the generated agent profile explains subagents and parallel side threads', () => {

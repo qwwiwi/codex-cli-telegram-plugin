@@ -172,6 +172,7 @@ Shared HTTP helpers for `codex/external.ts` (capped body reads, schema parsing, 
 - `install.sh`, `update.sh`, `plugin/scripts/setup-common.sh`: Linux installer and updater
 - `plugin/scripts/doctor.ts` (`bun run doctor`): environment check
 - `plugin/scripts/codex-permission-hook.ts`: YAML policy hook run inside Codex (see [plugin/docs/claude-compatibility.md](../plugin/docs/claude-compatibility.md))
+- `codex-hooks/`: optional Codex hooks pack, separate from the bridge process. Codex runs `bun codex-hooks/src/main.ts <Event>` for SessionStart, UserPromptSubmit, PreToolUse, PostToolUse and Stop; `dispatch.ts` runs the enabled hooks of the event and renders the Codex output JSON (deny, additionalContext, Stop block). Only `main.ts` spawns programs (git, gh); `entry.ts` and every hook take the runner and the gbrain MCP client from the context, so tests drive them with fakes. State (turn record, check receipts, reminders, activity log) lives in `~/.local/state/tyrande`. It shares `findSecretKinds`/`redactSecrets` with `plugin/src/safety/redact.ts`; `install.ts` registers the hooks and backs the doctor check (`KROT_CODEX_HOOKS=1`). See [codex-hooks/README.md](../codex-hooks/README.md)
 - `plugin/scripts/codex-root-relay.py`, `root_backend.py`, `codex-root-health.py`: relay to a separate app-server (see [plugin/docs/root-backend.md](../plugin/docs/root-backend.md))
 - `examples/`: systemd units and a relay config example
 - `plugin/vendor/html-components/`: the vendored Telegram widget packs (MIT, see its `LICENSE` and `VENDOR.md`)

@@ -1,0 +1,43 @@
+import type { HooksConfig } from './config.js'
+
+export type Json = Record<string, unknown>
+
+// The Codex hook events this pack handles (names as in the hook input `hook_event_name`).
+export type HookEvent = 'SessionStart' | 'UserPromptSubmit' | 'PreToolUse' | 'PostToolUse' | 'Stop'
+
+export interface RunResult { code: number | null; stdout: string }
+
+// Runs a program without a shell. Never throws for a non-zero exit; may throw when it cannot start.
+export type Runner = (argv: readonly string[], options: { cwd?: string; timeoutMs: number }) => RunResult
+
+// A gbrain MCP tool call; resolves to the text content of the result.
+export interface Gbrain {
+  call: (tool: string, args: Json) => Promise<string>
+  // Resolves when the server answers the MCP handshake.
+  ping: () => Promise<void>
+}
+
+export interface HookContext {
+  event: HookEvent
+  input: Json
+  config: HooksConfig
+  home: string
+  codexHome: string
+  stateDir: string
+  now: () => number
+  run: Runner
+  gbrain: Gbrain | undefined
+  log: (message: string) => void
+}
+
+// What one hook asks for. dispatch.ts merges the results of all hooks of an event into the
+// Codex output JSON: `deny` only for PreToolUse, `block` only for Stop.
+export interface HookResult { context?: string; deny?: string; block?: string }
+
+export function text(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+export function record(value: unknown): Json {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Json : {}
+}
