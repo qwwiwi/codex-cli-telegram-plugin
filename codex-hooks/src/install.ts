@@ -195,12 +195,18 @@ export function rulesetCheck(run: Runner, dir: string): Check | undefined {
 }
 
 // Managed hooks: a root-owned copy of the pack registered in /etc/codex/requirements.toml. Codex
-// runs system-layer hooks without a trust step and the agent cannot edit or switch them off;
-// onFailure = "block" makes a PreToolUse crash or timeout a deny instead of a pass.
+// runs system-layer hooks without a trust step and the agent cannot edit or switch them off.
+// Codex 0.172 command handlers have no failure policy: a PreToolUse hook that crashes, exits
+// with another code, is killed or times out lets the tool run. The launcher turns every such
+// failure of a PreToolUse run into exit 2 with the reason on stderr, which Codex treats as a block.
 export const MANAGED_MARK = '# krotov-plugin codex-hooks: managed hooks'
 export const ETC_CODEX = '/etc/codex'
 const BUNDLE = 'codex-hooks.js'
 const HOOK_TIMEOUT_S = 30
+// The launcher stops bun after this many seconds (and kills it LAUNCHER_KILL_S later), safely
+// below HOOK_TIMEOUT_S, so an overrun ends as a block from the launcher, not as a Codex timeout.
+const LAUNCHER_TIMEOUT_S = 24
+const LAUNCHER_KILL_S = 3
 
 const tomlString = (value: string) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 
@@ -218,20 +224,57 @@ export function managedToml(managedDir: string): string {
   for (const event of PACK_EVENTS) {
     lines.push('', `[[hooks.${event}]]`, `[[hooks.${event}.hooks]]`, 'type = "command"',
       `command = ${tomlString(managedCommand(managedDir, event))}`, `timeout = ${HOOK_TIMEOUT_S}`)
-    if (event === 'PreToolUse') lines.push('onFailure = "block"')
   }
   return lines.join('\n') + '\n'
 }
 
+export interface LauncherOptions {
+  // The owner bridge-uid and its directories must have for the launcher to trust them (root).
+  trustedOwnerUid?: number
+  // Seconds before the launcher stops bun and blocks.
+  timeoutS?: number
+}
+
 // Keep the invoking user's paths across the cwd change. Use the managed bun and bunfig, and
-// drop the rest of the caller environment before starting bun.
-export function launcherScript(managedDir: string): string {
+// drop the rest of the caller environment before starting bun. A user a trusted bridge-uid proves
+// is not the bridge gets exit 0 and no output without starting bun at all. For everyone else the
+// launcher fails closed by itself: when bun is missing, crashes, is killed or overruns timeoutS,
+// a PreToolUse run exits 2 with the reason on stderr. The trust test mirrors readBridgeUid
+// (root-owned, not group/other-writable regular file and
+// directories, one positive uid). Other events keep bun's exit code (they fail open).
+export function launcherScript(managedDir: string,
+  { trustedOwnerUid = 0, timeoutS = LAUNCHER_TIMEOUT_S }: LauncherOptions = {}): string {
+  const uidFile = `${managedDir}/${BRIDGE_UID_FILE}`
   return ['#!/bin/sh', '# krotov-plugin codex-hooks: root-owned launcher of the managed hooks.',
+    'PATH=/usr/bin:/bin',
+    'export PATH',
+    'event=${1-}',
+    'other() {',
+    `  trusted=$(find ${quote(dirname(managedDir))} ${quote(managedDir)} ${quote(uidFile)} -prune \\( -type d -o -type f -size -33c \\) -user ${trustedOwnerUid} ! -perm /022 2>/dev/null | wc -l) || return 1`,
+    '  [ "$trusted" -eq 3 ] || return 1',
+    `  bridge=$(cat ${quote(uidFile)}) && me=$(id -ru) || return 1`,
+    '  case $bridge in ""|*[!0-9]*) return 1;; esac',
+    '  [ "$bridge" -gt 0 ] && [ "$bridge" -ne "$me" ]',
+    '}',
+    'other && exit 0',
+    'fail() {',
+    '  if [ "$event" = PreToolUse ]; then',
+    '    echo "Заблокировано: хук защиты Codex не сработал ($1), поэтому вызов инструмента запрещён." >&2',
+    '    exit 2',
+    '  fi',
+    '  exit "$2"',
+    '}',
     'case ${HOME-} in ""|/*) ;; *) HOME="$PWD/$HOME";; esac',
     'case ${CODEX_HOME-} in ""|/*) ;; *) CODEX_HOME="$PWD/$CODEX_HOME";; esac',
-    `cd ${quote(managedDir)} || exit 2`,
-    'exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME-}" CODEX_HOME="${CODEX_HOME-}" TMPDIR=/tmp LANG=C.UTF-8 '
-      + `${MANAGED_DIR_ENV}=${quote(managedDir)} ./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$1"`, ''].join('\n')
+    `cd ${quote(managedDir)} || fail "нет каталога хуков" 1`,
+    '/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME-}" CODEX_HOME="${CODEX_HOME-}" TMPDIR=/tmp LANG=C.UTF-8 '
+      + `${MANAGED_DIR_ENV}=${quote(managedDir)} timeout -k ${LAUNCHER_KILL_S} ${timeoutS} ./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$event"`,
+    'status=$?',
+    'case $status in',
+    '  0|2) exit "$status";;',
+    `  124|137) fail "не ответил за ${timeoutS} с" "$status";;`,
+    '  *) fail "код выхода $status" "$status";;',
+    'esac', ''].join('\n')
 }
 
 async function buildManagedBundle(paths: PackPaths): Promise<Buffer> {
@@ -344,8 +387,8 @@ export function bridgeScope(managedDir: string, trust: OwnerTrust = rootOnly,
   return { ok: true, why: 'ok' }
 }
 
-// The managed guards are active when requirements.toml carries exactly our launcher commands with
-// onFailure = "block"; it, the launcher, the bun copy, its bunfig, the bundle and their directories
+// The managed guards are active when requirements.toml carries exactly our launcher commands;
+// it, the launcher, the bun copy, its bunfig, the bundle and their directories
 // are owned by root and not writable by anyone else; bridge-uid is trusted and names the calling
 // uid (otherwise the managed pack is safety-only or a no-op for this user); and the live self-test passes.
 export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean = rootOwned,
@@ -354,9 +397,9 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
   const managedDir = `${etc}/hooks`
   let content: string
   try { content = readFileSync(toml, 'utf8') } catch { return { active: false, why: `нет ${toml}` } }
-  if (!content.includes(MANAGED_MARK) || !/\[\[hooks\.PreToolUse\.hooks\]\][^[]*onFailure = "block"/.test(content)
+  if (!content.includes(MANAGED_MARK)
     || !PACK_EVENTS.every(event => content.includes(`command = ${tomlString(managedCommand(managedDir, event))}`))) {
-    return { active: false, why: `${toml} не содержит управляемых хуков пакета с onFailure = "block"` }
+    return { active: false, why: `${toml} не содержит управляемых хуков пакета` }
   }
   for (const file of [toml, ...[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${managedDir}/${name}`), managedDir, etc]) {
     if (!existsSync(file)) return { active: false, why: `нет ${file}` }
@@ -440,7 +483,8 @@ export function activateFullAccess(envFile: string, guards: { active: boolean })
 
 const lexists = (path: string) => { try { lstatSync(path); return true } catch { return false } }
 
-export function managedCheck(etc = ETC_CODEX, trust: OwnerTrust = rootOnly): Check {
+export function managedCheck(etc = ETC_CODEX, trust: OwnerTrust = rootOnly,
+  owned: (path: string) => boolean = rootOwned, probe: (etc: string) => SelfTest = selfTest): Check {
   const managedDir = join(etc, 'hooks')
   const launcher = join(managedDir, LAUNCHER)
   if (existsSync(launcher) && !managedFileMatches(launcher, Buffer.from(launcherScript(managedDir)))) {
@@ -454,9 +498,9 @@ export function managedCheck(etc = ETC_CODEX, trust: OwnerTrust = rootOnly): Che
     const bridge = bridgeScope(managedDir, trust)
     if (!bridge.ok) return { status: 'error', blocking: false, message: `${HOOKS_CHECK_PREFIX}: управляемые хуки не узнают пользователя моста: ${bridge.why}.` }
   }
-  const guards = guardsActive(etc, rootOwned, selfTest, trust)
+  const guards = guardsActive(etc, owned, probe, trust)
   return guards.active
-    ? { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: защита установлена как управляемые хуки в ${etc} (onFailure = block).` }
+    ? { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: защита установлена как управляемые хуки в ${etc} (сбой, таймаут или отсутствие bun в PreToolUse блокируют вызов: launcher отвечает кодом 2).` }
     : { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: управляемые хуки не активны (${guards.why}). Запустите ./install.sh --hooks и выполните строку sudo install, которую он напечатает.` }
 }
 

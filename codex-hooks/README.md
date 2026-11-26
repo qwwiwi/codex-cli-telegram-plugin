@@ -57,9 +57,18 @@ A user-level install (the handlers in the installing user's own `hooks.json`, no
 The launcher changes to `/etc/codex/hooks` and starts the root-owned bun with `--no-env-file` and
 the empty bunfig. It passes the invoker's home variables in a clean environment with fixed
 `PATH`, `TMPDIR` and `LANG`. Overrides such as `CODEX_HOOKS_CONFIG`, `XDG_*`, `GBRAIN_*`, and
-`TELEGRAM_WORKSPACE_ROOT` are stripped. Managed handlers have a 30-second timeout and PreToolUse
-uses `onFailure = "block"`. A crash or timeout blocks the tool call. Hook errors report the failing
-operation when available, with recognized secrets redacted.
+`TELEGRAM_WORKSPACE_ROOT` are stripped. Managed handlers have a 30-second Codex timeout.
+Codex 0.172 command handlers have no `onFailure` setting: a PreToolUse hook that crashes, exits
+with another code, is killed or times out lets the tool run. So the pack fails closed by itself,
+with the blocking form Codex honours (exit code 2, the reason on stderr):
+- the hook gives up after 20 seconds and denies (deny JSON, reason on stderr, exit 2); a crash
+  inside the hook does the same;
+- the launcher stops bun after 24 seconds (killed 3 seconds later) and turns a missing bun, any
+  exit code other than 0 and 2, a signal or that timeout into exit 2 with a Russian reason on stderr.
+
+A user a trusted `bridge-uid` proves is not the bridge gets exit 0 and no output from the
+launcher, which then does not start bun at all. Other events keep failing open. Hook errors report
+the failing operation when available, with recognized secrets redacted.
 
 Codex runs system-layer hooks without a trust step and the agent cannot edit them. The installer
 prints one `sudo install …` line for the owner. For an existing managed installation it stages any

@@ -20,7 +20,7 @@ const paths = () => ({
   main: join(import.meta.dir, '..', '..', '..', 'codex-hooks', 'src', 'main.ts'),
 })
 
-test('[R17] the managed TOML blocks on PreToolUse failure and carries a timeout for every handler', () => {
+test('[R17] the managed TOML runs the launcher with a timeout for every handler', () => {
   const toml = managedToml('/etc/codex/hooks')
   expect(toml).toContain('[hooks]\nmanaged_dir = "/etc/codex/hooks"\n')
   expect(toml).toContain([
@@ -29,10 +29,10 @@ test('[R17] the managed TOML blocks on PreToolUse failure and carries a timeout 
     'type = "command"',
     'command = "\'/etc/codex/hooks/run\' PreToolUse"',
     'timeout = 30',
-    'onFailure = "block"',
   ].join('\n'))
   for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop']) expect(toml).toContain(`[[hooks.${event}.hooks]]`)
-  expect(toml.match(/onFailure = "block"/g)).toHaveLength(1)
+  // Codex 0.172 has no onFailure: the launcher itself blocks a failed PreToolUse (fail-closed.test.ts).
+  expect(toml).not.toContain('onFailure')
   expect(toml.match(/timeout = \d+/g)).toHaveLength(5)
 })
 
@@ -275,9 +275,9 @@ describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => 
     expect(readFileSync(join(staging, 'bunfig.toml'), 'utf8')).toBe('')
     const launcher = readFileSync(join(staging, 'run'), 'utf8')
     expect(launcher).toStartWith('#!/bin/sh\n')
-    expect(launcher).toContain(`cd '${etc}/hooks' || exit 2`)
-    expect(launcher).toContain('exec /usr/bin/env -i ')
-    expect(launcher).toContain(`./bun --no-env-file --config=./bunfig.toml ./codex-hooks.js "$1"`)
+    expect(launcher).toContain(`cd '${etc}/hooks' || fail `)
+    expect(launcher).toContain('\n/usr/bin/env -i ')
+    expect(launcher).toContain(`./bun --no-env-file --config=./bunfig.toml ./codex-hooks.js "$event"`)
     expect(readFileSync(join(staging, 'requirements.toml'), 'utf8')).not.toContain(process.execPath)
     for (const name of ['bun', 'bunfig.toml', 'run', 'codex-hooks.js']) expect(staged.command).toContain(`${etc}/hooks/${name}`)
   })

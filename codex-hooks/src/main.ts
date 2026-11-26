@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 // Entry point Codex runs for every hook event: `bun codex-hooks/src/main.ts <Event>`.
 // Reads the hook input JSON on stdin and prints the output JSON on stdout. Fails closed: any crash
-// of a PreToolUse run prints a deny and exits 2; every other event fails open (exit 0).
+// or deadline overrun of a PreToolUse run prints a deny, the reason on stderr and exits 2; every
+// other event fails open (exit 0).
 // The process runner lives only here, so the tests (which drive entry.ts) never spawn programs.
 import { hookFailure, runMain, silentFor } from './entry.js'
 import { hookScope } from './scope.js'
@@ -38,7 +39,9 @@ const result = await Bun.stdin.text()
   .then(stdin => runMain(event, stdin, process.env, run),
     error => silentFor(event, hookScope(process.env)) ? { stdout: '', code: 0 }
       : hookFailure(event, 'хук не смог прочитать вызов инструмента', error, process.env))
-// An empty answer (another user's non-PreToolUse event) prints nothing at all.
-if (result.stdout) console.log(result.stdout)
-if (result.stderr) console.error(result.stderr)
-process.exitCode = result.code
+// An empty answer (another user's event) prints nothing at all. The process exits as soon as the
+// answer is written: work still pending after a deadline must not hold it until Codex kills it.
+const write = (stream: NodeJS.WriteStream, text: string) => new Promise<void>(resolve => { stream.write(`${text}\n`, () => resolve()) })
+if (result.stdout) await write(process.stdout, result.stdout)
+if (result.stderr) await write(process.stderr, result.stderr)
+process.exit(result.code)

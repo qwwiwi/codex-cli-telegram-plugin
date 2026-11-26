@@ -126,17 +126,33 @@ export function hookFailure(eventName: string | undefined, problem: string, erro
 export const silentFor = (eventName: string | undefined, scope: Scope) =>
   scope === 'other' || (scope === 'safety' && eventName !== 'PreToolUse')
 
-// The whole hook process behind one try/catch: a crash denies a PreToolUse call (stdout deny JSON,
-// exit 2) and lets every other event through (empty object, exit 0). Outside the bridge user's
-// scope the other events print nothing and touch nothing, before HOME is even resolved.
+// How long the hook may work before it gives up: below the launcher deadline (24 s) and the
+// Codex handler timeout (30 s), so an overrun ends as the hook's own deny, not as a Codex timeout
+// (Codex 0.172 lets the tool run when a PreToolUse hook times out).
+export const HOOK_DEADLINE_MS = 20_000
+
+// Rejects when `work` has not settled within `ms`; the timer never keeps the process alive.
+function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`хук не ответил за ${ms} мс`)), ms)
+    timer.unref?.()
+  })
+  return Promise.race([work, deadline]).finally(() => clearTimeout(timer))
+}
+
+// The whole hook process behind one try/catch and a deadline: a crash or an overrun denies a
+// PreToolUse call (stdout deny JSON, reason on stderr, exit 2) and lets every other event through
+// (empty object, exit 0). Outside the bridge user's scope the other events print nothing and
+// touch nothing, before HOME is even resolved.
 export async function runMain(eventName: string | undefined, stdin: string, env: Record<string, string | undefined>,
   run: Runner, hook: typeof runHook = runHook,
-  scopeOf: (env: Record<string, string | undefined>) => Scope = hookScope): Promise<MainResult> {
+  scopeOf: (env: Record<string, string | undefined>) => Scope = hookScope, deadlineMs = HOOK_DEADLINE_MS): Promise<MainResult> {
   let scope: Scope = 'safety'
   try {
     scope = scopeOf(env)
     if (silentFor(eventName, scope)) return { stdout: '', code: 0 }
-    return { stdout: await hook(eventName, stdin, env, invokingHome(env), run, scope), code: 0 }
+    return { stdout: await withDeadline(hook(eventName, stdin, env, invokingHome(env), run, scope), deadlineMs), code: 0 }
   } catch (error) {
     if (silentFor(eventName, scope)) return { stdout: '', code: 0 }
     return hookFailure(eventName, 'сбой хука Codex', error, env)
