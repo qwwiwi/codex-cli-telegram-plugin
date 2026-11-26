@@ -58,6 +58,10 @@ for (const [label, command] of [
   ['nested shell write', `bash -c 'echo x >> ~/.codex/AGENTS.md'`],
   ['nested read followed by an owner write', `bash -c 'cat ~/.codex/AGENTS.md && tee ~/.codex/AGENTS.md'`],
   ['nested read with an owner output redirect', `sh -c 'cat ~/.codex/AGENTS.md > ~/.codex/AGENTS.override.md'`],
+  ['nested override write after a variable cd', `bash -c 'ls ~/.codex; base=~; cd "$base"/.codex && printf x >> AGENTS.override.md'`],
+  ['nested main instructions write after a variable cd', `bash -c 'ls ~/.codex; base=~; cd "$base"/.codex && printf x >> AGENTS.md'`],
+  ['nested write inheriting an unresolved directory', `base=~; cd "$base"/.codex && bash -c 'ls ~/.codex; printf x >> AGENTS.md'`],
+  ['nested variable output target after a directory listing', `bash -c 'ls ~/.codex; printf x >> "$file"'`],
   ['nested ambiguous write after a directory listing', `bash -c 'ls ~/.codex; dir="/home/u/.codex"; file=AGENTS.md; echo x > "$dir/$file"'`],
 ] as const) {
   test(`owner instructions deny ${label} with the plain-commands hint`, () => {
@@ -85,6 +89,8 @@ for (const [label, command] of [
   ['cat', 'cat ~/.codex/AGENTS.md'],
   ['cat in sh -c', `sh -c 'cat ~/.codex/AGENTS.md'`],
   ['grep in bash -c', `bash -c 'grep x ~/.codex/AGENTS.md'`],
+  ['grep via stdin in bash -c', `bash -c 'grep x < ~/.codex/AGENTS.md'`],
+  ['grep via stdin with a project output in bash -c', `bash -c 'grep x < ~/.codex/AGENTS.md > AGENTS.md'`],
   ['nested directory listing before a project edit', `sh -c 'ls ~/.codex' && echo x >> AGENTS.md`],
   ['directory listing and project edit in bash -c', `bash -c 'ls ~/.codex && echo x >> AGENTS.md'`],
   ['grep', 'grep owner "${CODEX_HOME}/AGENTS.override.md"'],

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -107,10 +107,15 @@ describe('v0.4 control: full access only with live guards', () => {
   })
 
   test('[R17] /doctor reports the startup fallback', async () => {
-    const checks = await runDoctor({ KROT_CODEX_SANDBOX: 'danger-full-access', KROT_CODEX_SANDBOX_FALLBACK: 'нет /etc/codex/requirements.toml' }, {
+    const ownerInstructionChecks = mock((_home: string) => [])
+    const checks = await runDoctor({
+      HOME: root, KROT_CODEX_SANDBOX: 'danger-full-access', KROT_CODEX_SANDBOX_FALLBACK: 'нет /etc/codex/requirements.toml',
+    }, {
       checkCodex: () => ({ status: 'ok', message: 'Codex CLI готов' }),
+      ownerInstructionChecks,
       telegram: async () => null,
     })
+    expect(ownerInstructionChecks).toHaveBeenCalledWith(join(root, '.codex'))
     const fallback = checks.find(check => check.message.includes('workspace-write'))
     expect(fallback?.status).toBe('error')
     expect(fallback?.message).toContain('нет /etc/codex/requirements.toml')

@@ -26,6 +26,8 @@ export interface SimpleCommand {
   // Every directory the shell itself may be in for this command: redirects resolve here, before
   // a wrapper such as `env -C` changes the program's directory.
   shellCwds: string[]
+  // An earlier `cd` may have moved the shell to a directory the reader cannot resolve.
+  unresolvedCwd?: boolean
   // True when stdout goes to a file (> file, >> file, &> file), not to the terminal.
   stdoutToFile: boolean
   // The program of the previous command when this one reads it through a pipe.
@@ -144,6 +146,11 @@ export function resolveDir(target: string, base: string, home: string, codexHome
   return dir.startsWith('/') ? dir : `${base.replace(/\/$/, '')}/${dir}`
 }
 
+export function resolvePathWord(word: Word, base: string, home: string, codexHome: string): string {
+  const literalPrefix = (!word.tilde && word.text.startsWith('~')) || (!word.variable && word.text.startsWith('$'))
+  return resolveDir(literalPrefix ? `./${word.text}` : word.text, base, home, codexHome)
+}
+
 export const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish'])
 
 export function basename(program: string): string {
@@ -259,7 +266,7 @@ export interface Reading {
 
 // The strict reader. Only plain commands parse; subshells, groups, keywords, substitutions,
 // heredocs into a shell, `&`, `bash -c`, eval and a variable in program position are unparsed.
-export function readCommand(input: string, cwd: string, home = '', codexHome = ''): Reading {
+export function readCommand(input: string, cwd: string, home = '', codexHome = '', unresolvedCwd = false): Reading {
   const line = stripHeredocs(input)
   const commands: SimpleCommand[] = []
   let unparsed: string | undefined
@@ -290,6 +297,7 @@ export function readCommand(input: string, cwd: string, home = '', codexHome = '
       const script = argv.length === 3 && (argv[0] === 'sh' || argv[0] === 'bash') && argv[1] === '-c' ? words[2] : undefined
       const command: SimpleCommand = {
         words, argv, joinedBy, cwd: cwds[0] ?? cwd, cwds, shellCwds: [...new Set(dirs)], stdoutToFile, raw: raws.join(' '), writes, reads, stdinRedirect,
+        ...(unresolvedCwd ? { unresolvedCwd } : {}),
         ...(script && !script.variable && !script.glob ? { literalShellScript: script.text } : {}),
         pipedFrom: piped && previousArgv?.[0] ? basename(previousArgv[0]) : undefined,
         pipedFromArgv: piped ? previousArgv : undefined,
@@ -309,11 +317,17 @@ export function readCommand(input: string, cwd: string, home = '', codexHome = '
         stdinShell = true
         give('script on stdin of a shell')
       }
-      const target = args[0] === 'cd' ? args[args[1] === '--' ? 2 : 1] ?? (home || undefined) : undefined
-      if (target) {
-        const moved = dirs.map(candidate => resolveDir(target, candidate, home, codexHome))
+      if (args[0] === 'cd') {
+        const word = words[argv.length - args.length + (args[1] === '--' ? 2 : 1)]
+        const path = word ? resolvePathWord(word, '.', home, codexHome) : home
+        const unknown = !path || word?.text === '-' || (word?.tilde && /^~[^/]/.test(word.text))
+          || (word?.glob && /[*?[]|\{[^}]*(?:,|\.\.)[^}]*\}/.test(path)) || (word?.variable && path.includes('$'))
+        unresolvedCwd = Boolean(unknown) || (unresolvedCwd && (next !== '&&' || !path.startsWith('/')))
         // Only && proves the cd succeeded; after ; || | or a newline the old directory stays possible.
-        dirs = [...new Set(next === '&&' ? moved : [...moved, ...dirs])]
+        if (path) {
+          const moved = word ? dirs.map(candidate => resolvePathWord(word, candidate, home, codexHome)) : [home]
+          dirs = [...new Set(next === '&&' ? moved : [...moved, ...dirs])]
+        }
       }
       previousArgv = args
     }

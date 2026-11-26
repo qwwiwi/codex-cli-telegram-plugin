@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, mock, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -68,18 +68,24 @@ test('[S9] unit drift reports a unit that does not run the boot guard before eac
 })
 
 test('[S2] doctor warns about drift in an existing unit and stays quiet without one', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krotov-doctor-unit-'))
+  temporary.push(root)
+  const env = { HOME: root }
+  const ownerInstructionChecks = mock((_home: string) => [])
   const probes = {
     checkCodex: () => ({ status: 'ok' as const, message: 'codex' }),
+    ownerInstructionChecks,
     telegram: async () => null,
   }
   const old = '[Unit]\n[Service]\nRestart=on-failure\nRestartSec=10s\n'
-  const drift = await runDoctor({}, { ...probes, unitFile: () => old })
+  const drift = await runDoctor(env, { ...probes, unitFile: () => old })
   const warning = drift.find(check => check.message.includes('RestartPreventExitStatus=78'))
   expect(warning?.status).toBe('warning')
-  const none = await runDoctor({}, { ...probes, unitFile: () => undefined })
+  const none = await runDoctor(env, { ...probes, unitFile: () => undefined })
   expect(none.some(check => check.message.includes('Служба'))).toBe(false)
-  const current = await runDoctor({}, { ...probes, unitFile: () => readFileSync(example, 'utf8') })
+  const current = await runDoctor(env, { ...probes, unitFile: () => readFileSync(example, 'utf8') })
   expect(current.find(check => check.message.includes('перезапуск'))?.status).toBe('ok')
+  expect(ownerInstructionChecks.mock.calls).toEqual(Array.from({ length: 3 }, () => [join(root, '.codex')]))
 })
 
 test('[S2] the failure notifier stays silent after exit 78, which the bridge already reported', () => {

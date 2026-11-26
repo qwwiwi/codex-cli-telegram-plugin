@@ -7,7 +7,7 @@ export const OWNER_INSTRUCTIONS_CHECK_PREFIX = 'Защита инструкци�
 const instructionFiles = ['AGENTS.md', 'AGENTS.override.md']
 
 export function ownerInstructionsHome(env: NodeJS.ProcessEnv, cwd = process.cwd()): string {
-  return resolve(cwd, env.CODEX_HOME ?? join(env.HOME ?? homedir(), '.codex'))
+  return resolve(cwd, env.CODEX_HOME || join(env.HOME ?? homedir(), '.codex'))
 }
 
 function readAttributes(path: string): string {

@@ -2,7 +2,7 @@
 // files to the model, and plans the snapshot (snapshot.ts) a recognised deletion or overwrite needs
 // before it may run. Fails closed: dispatch.ts turns any exception here into a deny.
 import type { CleanModel, Plan } from './snapshot.js'
-import { basename, guardedMention, normalizePath, program, readCommand, resolveDir, SHELLS, stripHeredocs, viaXargs, type Reading, type SimpleCommand, type Word } from './shell.js'
+import { basename, guardedMention, normalizePath, program, readCommand, resolveDir, resolvePathWord, SHELLS, stripHeredocs, viaXargs, type Reading, type SimpleCommand, type Word } from './shell.js'
 
 export interface SafetyView {
   cwd: string
@@ -175,12 +175,8 @@ function ownerTargets(view: SafetyView) {
   const files = codexHome ? AGENTS_FILES.flatMap(name => variants(`${codexHome}/${name}`)) : []
   return (word: Word, cwd: string, mode: 'file' | 'literal' | 'tree' | 'delete' = 'file'): boolean => {
     if (!files.length) return false
-    let text = word.text
-    if (!word.tilde && text.startsWith('~')) text = `./${text}`
-    if (word.variable) {
-      if (!/^\$(?:HOME|CODEX_HOME|\{(?:HOME|CODEX_HOME)\})(?=\/|$)/.test(text)) return false
-    } else if (text.startsWith('$')) text = `./${text}`
-    const path = resolveDir(text, cwd, view.home ?? '', codexHome)
+    if (word.variable && !/^\$(?:HOME|CODEX_HOME|\{(?:HOME|CODEX_HOME)\})(?=\/|$)/.test(word.text)) return false
+    const path = resolvePathWord(word, cwd, view.home ?? '', codexHome)
     const recursive = mode === 'tree' || mode === 'delete'
     const wild = mode === 'literal' || word.glob === false ? -1 : path.search(/[*?[]|\{[^}]*(?:,|\.\.)[^}]*\}/)
     if (wild >= 0) {
@@ -201,9 +197,13 @@ function ownerTargets(view: SafetyView) {
 const literalWord = (text: string): Word => ({ text, variable: false, tilde: text.startsWith('~') })
 type OwnerTarget = ReturnType<typeof ownerTargets>
 
-function mentionsOwnerPath(text: string, cwd: string, hits: OwnerTarget): boolean {
-  const paths = [...Array.from(text.matchAll(/(['"`])([^'"`\n]+)\1/g), match => match[2] ?? ''),
+function mentionedPaths(text: string): string[] {
+  return [...Array.from(text.matchAll(/(['"`])([^'"`\n]+)\1/g), match => match[2] ?? ''),
     ...(text.match(/(?:\$\{(?:CODEX_HOME|HOME)\}|[\w./~$*?{}[\]-])+/g) ?? [])]
+}
+
+function mentionsOwnerPath(text: string, cwd: string, hits: OwnerTarget): boolean {
+  const paths = mentionedPaths(text)
   const matches = (path: string) => hits({ ...literalWord(path), variable: path.startsWith('$') }, cwd)
   if (paths.some(matches)) return true
   // Inline code can join a literal directory or an environment lookup to a separate filename.
@@ -293,27 +293,41 @@ function ownerEvidence(command: SimpleCommand, words = command.raw): string {
 // A literal shell script can contribute the paths it actually uses, without combining a reader's
 // arguments with a later command. Preserve the mention fallback for pipelines and opaque scripts.
 function mentionsOwnerOutsideShellReads(line: string, reading: Reading, view: SafetyView, hits: OwnerTarget): boolean {
-  if (!mentionsOwnerPath(line, view.cwd, hits)) return false
-  if (!reading.literalShellScriptsOnly || hasPipe(reading)) return true
+  const mentionsOwner = mentionsOwnerPath(line, view.cwd, hits)
+  if (!reading.literalShellScriptsOnly || hasPipe(reading)) return mentionsOwner
+  const mentionsHome = mentionsOwner || mentionedPaths(line).some(path => {
+    const file = `${path.replace(/\/$/, '')}/AGENTS.md`
+    return hits({ ...literalWord(file), variable: path.startsWith('$') }, view.cwd, 'literal')
+  })
+  if (!mentionsHome) return false
+  const home = view.home ?? ''
+  const codexHome = codexHomeOf(view)
   const evidence: string[] = []
   let hasReader = false
   for (const command of reading.commands) {
     const script = command.literalShellScript
     if (script === undefined) { evidence.push(ownerEvidence(command)); continue }
     for (const cwd of command.cwds) {
-      const nested = readCommand(script, cwd, view.home ?? '', codexHomeOf(view))
-      if (nested.unparsed || hasPipe(nested)) return true
-      if (nested.commands.some(inner => ownerCommandReason(inner, script, view, hits))) return true
+      const nested = readCommand(script, cwd, home, codexHome, command.unresolvedCwd)
+      const opaque = nested.unparsed || hasPipe(nested)
+      if (opaque && mentionsOwner) return true
+      // A directory mention still matters when a write's path cannot be resolved.
+      if (nested.commands.some(inner => ownerCommandReason(inner, script, view, (word, dir, mode) => {
+        if (hits(word, dir, mode)) return true
+        const path = resolvePathWord(word, '.', home, codexHome)
+        return (word.variable && path.includes('$')) || (inner.unresolvedCwd === true && !path.startsWith('/'))
+      }))) return true
+      if (opaque) continue
       const paths = nested.commands.map(inner => {
         if (!OWNER_READERS.has(inner.argv[0] ?? '')) return ownerEvidence(inner)
         hasReader = true
-        return ownerEvidence(inner, '')
+        return inner.writes.map(write => write.word.text).join(' ')
       }).join('\n')
       if (mentionsOwnerPath(paths, cwd, hits)) return true
       evidence.push(ownerEvidence(command, paths))
     }
   }
-  return !hasReader || mentionsOwnerPath(evidence.join('\n'), view.cwd, hits)
+  return mentionsOwner && (!hasReader || mentionsOwnerPath(evidence.join('\n'), view.cwd, hits))
 }
 
 function findReason(words: Word[], cwd: string, view: SafetyView, plans: Plan[]): string | undefined {

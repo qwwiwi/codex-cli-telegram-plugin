@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runDoctor } from '../../scripts/doctor.js'
+import { ownerInstructionsHome } from '../../src/codex/owner-instructions-lock.js'
 
 let root: string
 let codexHome: string
@@ -18,6 +19,10 @@ function create(name: string): string {
   writeFileSync(path, 'Owner instructions')
   return path
 }
+
+test('an empty CODEX_HOME uses the default directory under HOME', () => {
+  expect(ownerInstructionsHome({ HOME: root, CODEX_HOME: '' }, codexHome)).toBe(join(root, '.codex'))
+})
 
 test('/doctor reports the configured mutable instruction files with owner commands', async () => {
   const main = create('AGENTS.md')
