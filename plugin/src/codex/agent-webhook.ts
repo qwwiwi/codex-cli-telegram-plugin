@@ -116,8 +116,9 @@ export function agentSender(source: SenderSource): string {
 }
 
 // The worker appends its delivery steps after a --- separator; the last such
-// block is the worker's, earlier look-alikes stay the sender's words.
-const protocolStartPattern = /^---[ \t]*\r?\n(?:[ \t]*\r?\n)*(?=ПОРЯДОК ДЕЙСТВИЙ:[ \t]*\r?$)/gmu
+// block is the worker's, earlier look-alikes stay the sender's words. The
+// header may carry a variant note, e.g. "ПОРЯДОК ДЕЙСТВИЙ (ack-only fast path, …):".
+const protocolStartPattern = /^---[ \t]*\r?\n(?:[ \t]*\r?\n)*(?=ПОРЯДОК ДЕЙСТВИЙ(?: \([^)\n]*\))?:[ \t]*\r?$)/gmu
 const protocolLabel = '[протокол доставки gbrain (служебный, не просьба отправителя)]\n'
 
 /** Labels the worker's delivery protocol block so Codex does not read it as the sender's request. */

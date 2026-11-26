@@ -23,6 +23,24 @@ export const workerMessage = [
   protocolBlock,
 ].join('\n')
 
+// The worker's ack-only variant: same --- separator, a parenthetical before the
+// colon. The header line is verbatim; the step line is illustrative.
+export const ackOnlyProtocolHeader = 'ПОРЯДОК ДЕЙСТВИЙ (ack-only fast path, без dual-report):'
+
+export const ackOnlyProtocolBlock = [
+  ackOnlyProtocolHeader,
+  '1. Подтверди получение: swarm.ack с delivery_id из этого сообщения.',
+].join('\n')
+
+export const ackOnlyWorkerMessage = [
+  '[Inter-agent от ' + workerSender + ' → ' + workerRecipient + ']',
+  '',
+  senderWords,
+  '',
+  '---',
+  ackOnlyProtocolBlock,
+].join('\n')
+
 /** The JSON body the worker posts; agentId names the recipient. */
 export function workerBody(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return { message: workerMessage, chatId: 1, agentId: workerRecipient, ...extra }

@@ -6,6 +6,7 @@ import {
 import { parallelSettings, SideRegistry } from '../../src/codex/parallel.js'
 import type { Logger } from '../../src/log.js'
 import {
+  ackOnlyProtocolBlock, ackOnlyProtocolHeader, ackOnlyWorkerMessage,
   protocolBlock, senderWords, workerBody, workerMessage, workerRecipient, workerSender,
 } from '../fixtures/agent-webhook/worker-payload.js'
 
@@ -263,6 +264,15 @@ test('the worker protocol block is framed as gbrain delivery protocol, its text 
   expect(label).toBeGreaterThan(framed.indexOf(senderWords))
   expect(label).toBeLessThan(framed.indexOf('ПОРЯДОК ДЕЙСТВИЙ:'))
   expect(framed).toContain(protocolBlock)
+  expect(framed).toContain(senderWords)
+})
+
+test('the ack-only worker protocol block is framed as gbrain delivery protocol, its text kept', () => {
+  const framed = frameAgentMessage(ackOnlyWorkerMessage, workerSender)
+  const label = framed.indexOf(protocolLabel)
+  expect(label).toBeGreaterThan(framed.indexOf(senderWords))
+  expect(label).toBeLessThan(framed.indexOf(ackOnlyProtocolHeader))
+  expect(framed).toContain(ackOnlyProtocolBlock)
   expect(framed).toContain(senderWords)
 })
 

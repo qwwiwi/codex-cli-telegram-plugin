@@ -235,8 +235,9 @@ The sender shown to the owner and to Codex is `fromAgent`, else the
 `X-From-Agent` header, else a leading `[Inter-agent от <sender> → <recipient>]`
 line at the very start of `message`, else `unknown`. `agentId` is accepted and
 ignored for display: the gbrain worker puts the recipient there. A worker
-`ПОРЯДОК ДЕЙСТВИЙ:` block after a `---` line is labelled for Codex as gbrain
-delivery protocol, not as the sender's request.
+`ПОРЯДОК ДЕЙСТВИЙ:` block after a `---` line, including the ack-only variant
+`ПОРЯДОК ДЕЙСТВИЙ (ack-only fast path, без dual-report):`, is labelled for Codex
+as gbrain delivery protocol, not as the sender's request.
 
 `chatId` is accepted and ignored: the message always goes to the owner's chat
 (the first `TELEGRAM_ALLOWED_CHAT_IDS` entry). `X-Delivery-Id` is the
