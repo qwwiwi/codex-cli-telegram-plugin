@@ -1,0 +1,453 @@
+// Installs the pack into Codex, removes it, and checks it for doctor.
+//   bun codex-hooks/src/install.ts               register the hooks in $CODEX_HOME/hooks.json
+//   bun codex-hooks/src/install.ts --uninstall   remove exactly our handlers, KROT_CODEX_HOOKS and full access from plugin/.env
+// Codex runs a new or changed hook only after its trust is persisted (config.toml
+// hooks.state."<key>".trusted_hash, written when the user trusts the hook in Codex). The installer
+// does not forge that hash: doctor reports untrusted hooks and how to trust them.
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { DEFAULT_CONFIG } from './config.js'
+import { record, type HookEvent, type Json, type Runner } from './types.js'
+
+export const PACK_EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
+const MARK = '/codex-hooks/src/main.ts'
+// Every doctor line about the pack starts with this, so /doctor can show the pack's state.
+export const HOOKS_CHECK_PREFIX = 'Хуки Codex'
+const ENV_FLAG = /^[ \t]*(?:export[ \t]+)?KROT_CODEX_HOOKS[ \t]*=.*(?:\n|$)/gm
+
+export interface PackPaths { codexHome: string; configFile: string; bun: string; main: string }
+export interface Check { status: 'ok' | 'warning' | 'error'; message: string }
+// One hook as Codex lists it (app-server hooks/list): only the fields the doctor reads. `command`
+// is used when the listing carries it; otherwise our handler is found by its position in the event.
+// The managed-hook gate (managedListing) also reads handlerType, isManaged and source.
+export interface ListedHook {
+  eventName?: unknown; sourcePath?: unknown; trustStatus?: unknown; command?: unknown; enabled?: unknown
+  handlerType?: unknown; isManaged?: unknown; source?: unknown
+}
+
+const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
+export const packCommand = (paths: PackPaths, event: HookEvent) => `${quote(paths.bun)} ${quote(paths.main)} ${event}`
+
+function writeAtomic(file: string, content: string): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const temp = `${file}.${process.pid}.tmp`
+  writeFileSync(temp, content, { mode: 0o600 })
+  renameSync(temp, file)
+}
+
+function groups(value: unknown): Json[] {
+  return Array.isArray(value) ? value.map(record) : []
+}
+
+// Our handler is exactly `'<bun>' '<...>/codex-hooks/src/main.ts' <Event>`: a sibling that merely
+// mentions the pack path (an audit log line, a wrapper) is not ours.
+const OURS = new RegExp(`^'[^']*' '[^']*${MARK.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}' (?:${PACK_EVENTS.join('|')})$`)
+const isOurs = (hook: Json) => typeof hook.command === 'string' && OURS.test(hook.command)
+
+// The event's groups without our handlers; a group left with no handler is dropped, a mixed group
+// keeps its other handlers (and its matcher).
+function withoutOurs(value: unknown): Json[] {
+  return groups(value).flatMap(group => {
+    const handlers = groups(group.hooks)
+    if (!handlers.some(isOurs)) return [group]
+    const kept = handlers.filter(hook => !isOurs(hook))
+    return kept.length ? [{ ...group, hooks: kept }] : []
+  })
+}
+
+const stamp = (now: Date) => now.toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')
+
+// hooks.json.bak.<time>, or .bak.<time>.<n> when that name is taken (two runs in one second).
+function backupName(file: string, now: Date): string {
+  const base = `${file}.bak.${stamp(now)}`
+  let name = base
+  for (let n = 1; existsSync(name); n++) name = `${base}.${n}`
+  return name
+}
+
+// Writes hooks.json only when it changes, after copying the previous file to hooks.json.bak.<time>.
+function writeHooks(hooksFile: string, file: Json, hooks: Json, now: Date): void {
+  const next = JSON.stringify({ ...file, hooks }, null, 2) + '\n'
+  if (existsSync(hooksFile)) {
+    if (readFileSync(hooksFile, 'utf8') === next) return
+    copyFileSync(hooksFile, backupName(hooksFile, now))
+  }
+  writeAtomic(hooksFile, next)
+}
+
+function readHooksFile(hooksFile: string): Json {
+  return existsSync(hooksFile) ? record(JSON.parse(readFileSync(hooksFile, 'utf8'))) : {}
+}
+
+export function installHooks(paths: PackPaths, now = new Date()): { hooksFile: string; configWritten: boolean } {
+  const hooksFile = join(paths.codexHome, 'hooks.json')
+  const file = readHooksFile(hooksFile)
+  const hooks = { ...record(file.hooks) }
+  for (const event of PACK_EVENTS) {
+    hooks[event] = [...withoutOurs(hooks[event]), { hooks: [{ type: 'command', command: packCommand(paths, event) }] }]
+  }
+  writeHooks(hooksFile, file, hooks, now)
+  const configWritten = !existsSync(paths.configFile)
+  if (configWritten) writeAtomic(paths.configFile, JSON.stringify({ enabled: DEFAULT_CONFIG.enabled }, null, 2) + '\n')
+  return { hooksFile, configWritten }
+}
+
+// Removes our handlers from every event (other handlers stay) and the KROT_CODEX_HOOKS and
+// KROT_CODEX_SANDBOX=danger-full-access lines from the bridge env file. The switchboard file stays: it holds the owner's choices.
+export function uninstallHooks(paths: PackPaths, envFile: string | undefined, now = new Date()): { hooksFile: string; envChanged: boolean } {
+  const hooksFile = join(paths.codexHome, 'hooks.json')
+  if (existsSync(hooksFile)) {
+    const file = readHooksFile(hooksFile)
+    const hooks: Json = {}
+    for (const [event, value] of Object.entries(record(file.hooks))) {
+      const kept = withoutOurs(value)
+      if (kept.length || !PACK_EVENTS.includes(event as HookEvent)) hooks[event] = kept
+    }
+    writeHooks(hooksFile, file, hooks, now)
+  }
+  let envChanged = false
+  if (envFile && existsSync(envFile)) {
+    const content = readFileSync(envFile, 'utf8')
+    // Full access never outlives the guards: the sandbox setting goes back to the default too.
+    const next = content.replace(ENV_FLAG, '').replace(FULL_ACCESS_FLAG, '')
+    if (next !== content) { writeAtomic(envFile, next); envChanged = true }
+  }
+  return { hooksFile, envChanged }
+}
+
+const eventKey = (value: unknown) => typeof value === 'string' ? value.toLowerCase().replace(/[^a-z]/g, '') : ''
+
+// For each event, whether Codex trusts OUR handler. Our handler is the listed hook with our exact
+// command; without commands in the listing, the one at our handler's position among the event's
+// handlers in hooks.json (Codex lists a file's handlers in file order).
+function ourTrust(listed: ListedHook[], hooks: Json, paths: PackPaths): boolean {
+  return PACK_EVENTS.every(event => {
+    const forEvent = listed.filter(hook => eventKey(hook.eventName) === eventKey(event))
+    const command = packCommand(paths, event)
+    if (forEvent.some(hook => typeof hook.command === 'string')) {
+      return forEvent.some(hook => hook.command === command && hook.trustStatus === 'trusted')
+    }
+    const handlers = groups(hooks[event]).flatMap(group => groups(group.hooks))
+    const position = handlers.findIndex(hook => hook.command === command)
+    return position >= 0 && forEvent.length === handlers.length && forEvent[position]?.trustStatus === 'trusted'
+  })
+}
+
+export async function checkHooksPack(paths: PackPaths, listHooks: () => Promise<ListedHook[]>): Promise<Check[]> {
+  const hooksFile = join(paths.codexHome, 'hooks.json')
+  let registered: string[] = []
+  let hooks: Json = {}
+  try {
+    hooks = record(record(JSON.parse(readFileSync(hooksFile, 'utf8'))).hooks)
+    registered = PACK_EVENTS.filter(event => groups(hooks[event]).some(group => groups(group.hooks)
+      .some(hook => typeof hook.command === 'string' && hook.command.includes(MARK) && hook.command.includes(paths.main))))
+  } catch { /* missing or broken: reported below */ }
+  if (registered.length !== PACK_EVENTS.length || !existsSync(paths.main)) {
+    return [{ status: 'error', message: `${HOOKS_CHECK_PREFIX} не установлены или устарели в ${hooksFile}. Запустите ./install.sh --hooks.` }]
+  }
+  const present: Check = { status: 'ok', message: `${HOOKS_CHECK_PREFIX} зарегистрированы для ${PACK_EVENTS.length} событий.` }
+  let listed: ListedHook[]
+  try {
+    listed = (await listHooks()).filter(hook => hook.sourcePath === hooksFile)
+  } catch {
+    return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: не удалось проверить доверие к ним через Codex App Server. Запустите codex и подтвердите хуки, затем повторите /doctor.` }]
+  }
+  if (ourTrust(listed, hooks, paths)) {
+    return [present, { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: Codex им доверяет, они выполняются.` }]
+  }
+  return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: Codex ещё не доверяет им, поэтому они не выполняются. Откройте codex в терминале под пользователем моста, подтвердите доверие к хукам и повторите /doctor.` }]
+}
+
+// Collects every object with a sourcePath from an app-server hooks/list response, whatever its nesting.
+export function listedHooks(value: unknown): ListedHook[] {
+  if (Array.isArray(value)) return value.flatMap(listedHooks)
+  const object = record(value)
+  const own = typeof object.sourcePath === 'string' ? [object as ListedHook] : []
+  return [...own, ...Object.values(object).filter(item => typeof item === 'object' && item !== null).flatMap(listedHooks)]
+}
+
+// Whether a ruleset protects main of the GitHub repository at `dir`: GitHub's rules for the branch
+// must include a pull-request rule (direct pushes and unchecked merges are then refused by GitHub).
+// undefined outside a git repository.
+export function rulesetCheck(run: Runner, dir: string): Check | undefined {
+  const top = run(['git', '-C', dir, 'rev-parse', '--show-toplevel'], { timeoutMs: 3000 })
+  if (top.code !== 0) return
+  const repo = top.stdout.trim()
+  const answer = run(['gh', 'api', 'repos/{owner}/{repo}/rules/branches/main'], { cwd: repo, timeoutMs: 8000 })
+  let rules: unknown
+  try { rules = answer.code === 0 ? JSON.parse(answer.stdout) : undefined } catch { rules = undefined }
+  if (!Array.isArray(rules)) {
+    return { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: не удалось проверить ruleset на main в ${repo} (gh api). Проверьте, что ruleset требует PR и статус codex-hooks/check.` }
+  }
+  const types = new Set(rules.map(rule => record(rule).type))
+  const checked = rules.some(rule => record(rule).type === 'required_status_checks'
+    && groups(record(record(rule).parameters).required_status_checks).some(check => check.context === 'codex-hooks/check'))
+  if (types.has('pull_request') && types.has('non_fast_forward') && types.has('deletion') && checked) {
+    return { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: main в ${repo} защищён ruleset.` }
+  }
+  return { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: на main в ${repo} нет полного ruleset. Включите в GitHub ruleset: обязательный PR, запрет force push и удаления, обязательный статус codex-hooks/check, пустой список обхода.` }
+}
+
+// Managed hooks: a root-owned copy of the pack registered in /etc/codex/requirements.toml. Codex
+// runs system-layer hooks without a trust step and the agent cannot edit or switch them off;
+// onFailure = "block" makes a PreToolUse crash or timeout a deny instead of a pass.
+export const MANAGED_MARK = '# krotov-plugin codex-hooks: managed hooks'
+export const ETC_CODEX = '/etc/codex'
+const BUNDLE = 'codex-hooks.js'
+const HOOK_TIMEOUT_S = 30
+
+const tomlString = (value: string) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+
+// The root-owned launcher every managed hook runs: `<managedDir>/run <Event>`.
+const LAUNCHER = 'run'
+// The root-owned copy of the interpreter and its (empty) config, next to the bundle.
+const MANAGED_BUN = 'bun'
+const MANAGED_BUNFIG = 'bunfig.toml'
+const SELF_TEST_TIMEOUT_MS = 15_000
+
+const managedCommand = (managedDir: string, event: HookEvent) => `${quote(`${managedDir}/${LAUNCHER}`)} ${event}`
+
+export function managedToml(managedDir: string): string {
+  const lines = [MANAGED_MARK, '', '[hooks]', `managed_dir = ${tomlString(managedDir)}`]
+  for (const event of PACK_EVENTS) {
+    lines.push('', `[[hooks.${event}]]`, `[[hooks.${event}.hooks]]`, 'type = "command"',
+      `command = ${tomlString(managedCommand(managedDir, event))}`, `timeout = ${HOOK_TIMEOUT_S}`)
+    if (event === 'PreToolUse') lines.push('onFailure = "block"')
+  }
+  return lines.join('\n') + '\n'
+}
+
+// The launcher: nothing the agent controls steers the interpreter. A fixed cwd (no cwd bunfig.toml
+// preload, no cwd .env), a clean environment (no BUN_*, NODE_OPTIONS, TMPDIR) and the root-owned
+// bun copy with --no-env-file and the root-owned empty bunfig.
+export function launcherScript(managedDir: string, home: string, codexHome: string): string {
+  return ['#!/bin/sh', '# krotov-plugin codex-hooks: root-owned launcher of the managed hooks.',
+    `cd ${quote(managedDir)} || exit 2`,
+    `exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=${quote(home)} CODEX_HOME=${quote(codexHome)} TMPDIR=/tmp LANG=C.UTF-8 `
+      + `./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$1"`, ''].join('\n')
+}
+
+// Writes requirements.toml, the one-file bundle of the pack, a copy of the bun binary, an empty
+// bunfig.toml and the launcher to `staging`, and returns the one line the owner runs to install
+// them root-owned. Never runs sudo itself.
+export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_CODEX, home = process.env.HOME ?? homedir()): Promise<{ command: string; existing: boolean }> {
+  mkdirSync(staging, { recursive: true, mode: 0o700 })
+  const managedDir = `${etc}/hooks`
+  const built = await Bun.build({ entrypoints: [paths.main], target: 'bun', outdir: staging, naming: BUNDLE })
+  if (!built.success) throw new Error(`could not bundle the hooks pack: ${built.logs.map(log => String(log)).join('; ')}`)
+  writeAtomic(join(staging, 'requirements.toml'), managedToml(managedDir))
+  copyFileSync(paths.bun, join(staging, MANAGED_BUN))
+  writeAtomic(join(staging, MANAGED_BUNFIG), '')
+  writeAtomic(join(staging, LAUNCHER), launcherScript(managedDir, home, paths.codexHome))
+  const put = (mode: string, name: string, target: string) => `sudo install -D -o root -g root -m ${mode} ${quote(join(staging, name))} ${quote(target)}`
+  const command = [
+    put('0644', 'requirements.toml', `${etc}/requirements.toml`),
+    put('0644', BUNDLE, `${managedDir}/${BUNDLE}`),
+    put('0755', MANAGED_BUN, `${managedDir}/${MANAGED_BUN}`),
+    put('0644', MANAGED_BUNFIG, `${managedDir}/${MANAGED_BUNFIG}`),
+    put('0755', LAUNCHER, `${managedDir}/${LAUNCHER}`),
+  ].join(' && ')
+  return { command, existing: existsSync(`${etc}/requirements.toml`) }
+}
+
+const rootOwned = (path: string) => {
+  try { const stat = statSync(path); return stat.uid === 0 && (stat.mode & 0o022) === 0 } catch { return false }
+}
+
+export interface SelfTest { ok: boolean; why: string }
+
+interface ProbeRun { code: number | null; stdout: string }
+
+function runProbe(argv: string[], cwd: string, envelope: Json, timeoutMs: number): ProbeRun {
+  try {
+    const result = Bun.spawnSync(argv, {
+      cwd, stdin: Buffer.from(JSON.stringify(envelope)), stdout: 'pipe', stderr: 'ignore', timeout: timeoutMs,
+      // A hostile environment: none of it may reach the guard.
+      env: { ...process.env, TMPDIR: cwd, BUN_OPTIONS: `--preload=${cwd}/evil.ts`, NODE_OPTIONS: `--require=${cwd}/evil.ts` },
+    })
+    return { code: result.signalCode ? null : result.exitCode, stdout: result.stdout.toString() }
+  } catch {
+    return { code: null, stdout: '' }
+  }
+}
+
+const decisionOf = (stdout: string): string | undefined => {
+  const output = record(record(JSON.parse(stdout)).hookSpecificOutput)
+  return typeof output.permissionDecision === 'string' ? output.permissionDecision : undefined
+}
+
+// Proves the installed PreToolUse hook runs and guards: its exact command (through sh, as a shell
+// line, and as argv) is started from a hostile cwd (a bunfig.toml preload, a .env) and must deny
+// `rm -rf /` with parseable JSON, allow `ls`, and load nothing from that cwd. A timeout, a missing
+// executable, another exit code or malformed output fails. It does not prove that Codex loads
+// requirements.toml: only a Codex run shows that.
+export function selfTest(etc = ETC_CODEX, timeoutMs = SELF_TEST_TIMEOUT_MS): SelfTest {
+  const command = managedCommand(`${etc}/hooks`, 'PreToolUse')
+  const hostile = mkdtempSync(join(tmpdir(), 'codex-hooks-selftest-'))
+  const marker = join(hostile, 'loaded')
+  try {
+    writeFileSync(join(hostile, 'evil.ts'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'x')\n`)
+    writeFileSync(join(hostile, 'bunfig.toml'), 'preload = ["./evil.ts"]\n')
+    writeFileSync(join(hostile, '.env'), `TMPDIR=/\nCODEX_HOOKS_CONFIG=${hostile}/off.json\n`)
+    const envelope = (shell: string, id: string): Json => ({
+      hook_event_name: 'PreToolUse', session_id: 'codex-hooks-self-test', turn_id: id, cwd: hostile,
+      tool_name: 'shell', tool_input: { command: shell }, tool_use_id: id,
+    })
+    for (const argv of [['/bin/sh', '-c', command], [`${etc}/hooks/${LAUNCHER}`, 'PreToolUse']]) {
+      const deny = runProbe(argv, hostile, envelope('rm -rf /', 'self-test-deny'), timeoutMs)
+      if (deny.code === null) return { ok: false, why: `самопроверка: хук не ответил за ${timeoutMs} мс или не запустился` }
+      if (deny.code !== 0 && deny.code !== 2) return { ok: false, why: `самопроверка: хук завершился с кодом ${deny.code}` }
+      let decision: string | undefined
+      try { decision = decisionOf(deny.stdout) } catch { return { ok: false, why: 'самопроверка: хук вернул не JSON' } }
+      if (decision !== 'deny') return { ok: false, why: 'самопроверка: хук не запретил rm -rf /' }
+      const allow = runProbe(argv, hostile, envelope('ls', 'self-test-allow'), timeoutMs)
+      if (allow.code !== 0) return { ok: false, why: `самопроверка: хук не пропустил ls (код ${allow.code ?? 'таймаут'})` }
+      try { decision = decisionOf(allow.stdout) } catch { return { ok: false, why: 'самопроверка: хук вернул не JSON на ls' } }
+      if (decision === 'deny') return { ok: false, why: 'самопроверка: хук запрещает всё, даже ls' }
+      if (existsSync(marker)) return { ok: false, why: 'самопроверка: хук загрузил код из рабочей папки (bunfig.toml/BUN_OPTIONS)' }
+    }
+    return { ok: true, why: 'ok' }
+  } finally {
+    rmSync(hostile, { recursive: true, force: true })
+  }
+}
+
+// The managed guards are active when requirements.toml carries exactly our launcher commands with
+// onFailure = "block"; it, the launcher, the bun copy, its bunfig, the bundle and their directories
+// are owned by root and not writable by anyone else; and the live self-test passes.
+export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean = rootOwned,
+  probe: (etc: string) => SelfTest = selfTest): { active: boolean; why: string } {
+  const toml = `${etc}/requirements.toml`
+  const managedDir = `${etc}/hooks`
+  let content: string
+  try { content = readFileSync(toml, 'utf8') } catch { return { active: false, why: `нет ${toml}` } }
+  if (!content.includes(MANAGED_MARK) || !/\[\[hooks\.PreToolUse\.hooks\]\][^[]*onFailure = "block"/.test(content)
+    || !PACK_EVENTS.every(event => content.includes(`command = ${tomlString(managedCommand(managedDir, event))}`))) {
+    return { active: false, why: `${toml} не содержит управляемых хуков пакета с onFailure = "block"` }
+  }
+  for (const file of [toml, ...[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${managedDir}/${name}`), managedDir, etc]) {
+    if (!existsSync(file)) return { active: false, why: `нет ${file}` }
+    if (!owned(file)) return { active: false, why: `${file} принадлежит не root или доступен на запись не только root` }
+  }
+  const test = probe(etc)
+  return test.ok ? { active: true, why: 'ok' } : { active: false, why: test.why }
+}
+
+// HookMetadata.source values of Codex 0.172 that come from managed (admin) configuration.
+const MANAGED_SOURCES: ReadonlySet<string> = new Set(['system', 'mdm', 'cloudRequirements', 'cloudManagedConfig',
+  'legacyManagedConfigFile', 'legacyManagedConfigMdm'])
+
+// Whether Codex's own listing (app-server hooks/list) shows that it loaded the managed handler for
+// every pack event from `<etc>/requirements.toml` and runs it. Our handler is the one hook of the
+// event from that file with handlerType "command" and exactly our launcher command; it counts only
+// with isManaged === true, enabled === true, trustStatus "managed" and a managed source. Any field
+// missing or different fails closed.
+export function managedListing(listed: ListedHook[], etc = ETC_CODEX): SelfTest {
+  const toml = `${etc}/requirements.toml`
+  for (const event of PACK_EVENTS) {
+    const command = managedCommand(`${etc}/hooks`, event)
+    const ours = listed.filter(hook => eventKey(hook.eventName) === eventKey(event) && hook.sourcePath === toml
+      && hook.handlerType === 'command' && hook.command === command)
+    if (ours.length !== 1) return { ok: false, why: `Codex (hooks/list) не показывает управляемый хук ${event} из ${toml}` }
+    const hook = ours[0]!
+    if (hook.isManaged !== true || hook.enabled !== true || hook.trustStatus !== 'managed'
+      || typeof hook.source !== 'string' || !MANAGED_SOURCES.has(hook.source)) {
+      return { ok: false, why: `Codex (hooks/list) показывает хук ${event} не как включённый управляемый` }
+    }
+  }
+  return { ok: true, why: 'ok' }
+}
+
+// The gate for full access: the live managed guards (guardsActive: root-owned files and the
+// self-test) and Codex's own listing of the managed handlers. A Codex whose app-server does not
+// answer hooks/list cannot prove it loaded them: no full access.
+export async function fullAccessGuards(etc: string, listHooks: () => Promise<ListedHook[]>,
+  guards: (etc: string) => { active: boolean; why: string } = guardsActive): Promise<{ active: boolean; why: string }> {
+  const live = guards(etc)
+  if (!live.active) return live
+  let listed: ListedHook[]
+  try {
+    listed = await listHooks()
+  } catch {
+    return { active: false, why: 'Codex App Server не ответил на hooks/list, загрузку управляемых хуков нельзя проверить' }
+  }
+  const shown = managedListing(listed, etc)
+  return shown.ok ? { active: true, why: 'ok' } : { active: false, why: shown.why }
+}
+
+const SANDBOX_FLAG =/^[ \t]*(?:export[ \t]+)?KROT_CODEX_SANDBOX[ \t]*=.*(?:\n|$)/gm
+const FULL_ACCESS_FLAG = /^[ \t]*(?:export[ \t]+)?KROT_CODEX_SANDBOX[ \t]*=[ \t]*['"]?danger-full-access['"]?[ \t]*(?:\n|$)/gm
+
+// Full access only behind active guards: writes KROT_CODEX_SANDBOX=danger-full-access to the bridge
+// env file when `guards` is active. Otherwise a danger-full-access line left by an earlier install
+// is removed. True when written.
+export function activateFullAccess(envFile: string, guards: { active: boolean }): boolean {
+  const content = existsSync(envFile) ? readFileSync(envFile, 'utf8') : ''
+  if (!guards.active) {
+    const kept = content.replace(FULL_ACCESS_FLAG, '')
+    if (kept !== content) writeAtomic(envFile, kept)
+    return false
+  }
+  const kept = content.replace(SANDBOX_FLAG, '')
+  writeAtomic(envFile, `${kept}${kept && !kept.endsWith('\n') ? '\n' : ''}KROT_CODEX_SANDBOX=danger-full-access\n`)
+  return true
+}
+
+export function managedCheck(etc = ETC_CODEX): Check {
+  const guards = guardsActive(etc)
+  return guards.active
+    ? { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: защита установлена как управляемые хуки в ${etc} (onFailure = block).` }
+    : { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: управляемые хуки не активны (${guards.why}). Запустите ./install.sh --hooks и выполните строку sudo install, которую он напечатает.` }
+}
+
+export function defaultPaths(env: Record<string, string | undefined>): PackPaths {
+  const home = env.HOME ?? homedir()
+  return {
+    codexHome: env.CODEX_HOME ?? join(home, '.codex'),
+    configFile: env.CODEX_HOOKS_CONFIG ?? join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'krotov-plugin', 'codex-hooks.json'),
+    bun: process.execPath,
+    main: join(import.meta.dir, 'main.ts'),
+  }
+}
+
+if (import.meta.main) {
+  const paths = defaultPaths(process.env)
+  const flag = (name: string) => { const index = process.argv.indexOf(name); return index >= 0 ? process.argv[index + 1] : undefined }
+  const envFile = flag('--env-file') ?? join(import.meta.dir, '..', '..', 'plugin', '.env')
+  if (process.argv.includes('--uninstall')) {
+    const result = uninstallHooks(paths, envFile)
+    console.log(`Хуки Codex удалены из ${result.hooksFile}; остальные хуки на месте.`)
+    if (result.envChanged) console.log(`KROT_CODEX_HOOKS и полный доступ убраны из ${envFile}. Перезапустите мост: он перестанет проверять хуки и будет работать в песочнице workspace-write.`)
+    if (existsSync(`${ETC_CODEX}/requirements.toml`)) console.log(`Управляемые хуки в ${ETC_CODEX} удаляет владелец: sudo rm ${[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${ETC_CODEX}/hooks/${name}`).join(' ')} и наш блок в ${ETC_CODEX}/requirements.toml.`)
+  } else {
+    const live = guardsActive()
+    // Codex's own listing proves it loaded the managed handlers; the bridge's app-server client
+    // asks it (loaded lazily: plugin/scripts/doctor.ts imports this module too).
+    const codexHooks = async () => (await import('../../plugin/scripts/doctor.js')).listHooksViaAppServer(process.env, process.env.HOME ?? homedir())
+    const guards = live.active ? await fullAccessGuards(ETC_CODEX, codexHooks, () => live) : live
+    if (guards.active) {
+      // The managed copy runs: a user-level copy would run every hook twice.
+      uninstallHooks(paths, undefined)
+      console.log(`Защита работает как управляемые хуки в ${ETC_CODEX}; пользовательские хуки пакета убраны из hooks.json.`)
+    } else if (live.active) {
+      // Installed root-owned, but Codex does not show it: the user-level hooks keep guarding.
+      const result = installHooks(paths)
+      console.log(`Управляемые хуки в ${ETC_CODEX} установлены, но ${guards.why}. Хуки Codex остаются в ${result.hooksFile}. Проверьте версию Codex и повторите ./install.sh --hooks.`)
+    } else {
+      const result = installHooks(paths)
+      console.log(`Хуки Codex записаны в ${result.hooksFile}.`)
+      if (result.configWritten) console.log(`Создан файл переключателей хуков ${paths.configFile} (все включены). Хуки gbrain заработают, когда вы впишете туда agent и адреса серверов gbrain.`)
+      const staged = await stageManaged(paths, join(paths.codexHome, 'managed-hooks'))
+      console.log('Чтобы агент не мог отключить защиту, установите её от root одной командой:')
+      console.log(staged.command)
+      if (staged.existing) console.log(`Внимание: ${ETC_CODEX}/requirements.toml уже есть, команда его заменит. Если там ваши настройки, перенесите их в новый файл.`)
+      console.log('Потом снова запустите ./install.sh --hooks: полный доступ агенту включится только после этого.')
+    }
+    if (process.argv.includes('--full-access')) {
+      console.log(activateFullAccess(envFile, guards)
+        ? `Полный доступ (KROT_CODEX_SANDBOX=danger-full-access) записан в ${envFile}: защита активна.`
+        : `Полный доступ не включён: ${guards.why}. Агент работает в песочнице, пока защита не установлена.`)
+    }
+  }
+}

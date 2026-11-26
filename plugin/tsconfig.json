@@ -19,6 +19,6 @@
     "verbatimModuleSyntax": false,
     "types": ["bun-types"]
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"],
+  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts", "../codex-hooks/src/**/*.ts"],
   "exclude": ["node_modules", "refs", "state"]
 }

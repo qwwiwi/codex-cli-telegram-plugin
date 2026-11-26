@@ -40,6 +40,9 @@ import { extractAttachments, sendAttachment } from './attachments.js'
 import { formatReminderEnabled, ownerTurn, questionFollowUpTurn, sideOwnerTurn } from './format-reminder.js'
 import { codexAgentName, codexCommandSet, isBuiltInCommand, isStatusQuestion, parseCodexCommand } from './commands.js'
 import { chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
+import { startupSandbox } from './full-access.js'
+import { ETC_CODEX, fullAccessGuards } from '../../../codex-hooks/src/install.js'
+import { listHooksViaAppServer } from '../../scripts/doctor.js'
 import {
   directOwnerTask, followUpInstructions, hideContinuationMarker, normalizeChatReply, ownerExecutionTask,
   ownerTaskBlocked, ownerTaskWithdrawn, publicProgress,
@@ -336,6 +339,18 @@ async function main(): Promise<void> {
     return
   }
 
+  function collectBridgeDoctorReport(sandboxFallback?: string) {
+    const doctorEnv = { ...process.env, KROT_CODEX_SANDBOX_FALLBACK: sandboxFallback }
+    return collectDoctorReport({
+      repo: bridgeRepo, env: process.env, secrets,
+      doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), doctorEnv),
+      errors: () => errorJournal.recent(),
+      pendingUpdate: () => selfUpdate.pending(),
+      codexUpdate: () => readCodexRecord(paths.root),
+      stateDir: paths.root,
+    })
+  }
+
   // Poller and owner commands only: no Codex, no inbox recovery, no handoff verification, no goals.
   async function runSafeMode(entry: SafeModeEntry): Promise<void> {
     const ownerChat = String(ownerId)
@@ -368,14 +383,7 @@ async function main(): Promise<void> {
         process.exitCode = EXIT.restart
         stopSafe()
       },
-      doctor: async () => formatDoctorReport(await collectDoctorReport({
-        repo: bridgeRepo, env: process.env,
-        doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), process.env),
-        errors: () => errorJournal.recent(),
-        pendingUpdate: () => selfUpdate.pending(),
-        codexUpdate: () => readCodexRecord(paths.root),
-        stateDir: paths.root,
-      }), chatReportChars),
+      doctor: async () => formatDoctorReport(await collectBridgeDoctorReport(), chatReportChars),
       codexRollback: () => {
         const result = codexRollback(paths.root)
         return result.ok ? { ok: true, text: 'Вернул Codex ' + result.to + ' (был ' + result.from + ').' } : result
@@ -479,6 +487,11 @@ async function main(): Promise<void> {
     tokenLock.release(paths)
     throw new Error('KROT_CODEX_SANDBOX=danger-full-access cannot be used with KROT_CODEX_PROXY')
   }
+  // Full access only behind live guards: a stale or hand-set danger-full-access falls back to
+  // workspace-write when the managed hooks are not root-owned, self-tested and listed by Codex.
+  const sandbox = await startupSandbox(env.KROT_CODEX_SANDBOX,
+    () => fullAccessGuards(ETC_CODEX, () => listHooksViaAppServer(process.env, workspace)))
+  if (sandbox.fallback) log.warn(`Full access refused at startup, Codex runs in workspace-write: ${sandbox.fallback}`)
   let stopping = false
   let session: CodexSession | undefined
   let task: Promise<void> | undefined
@@ -765,7 +778,7 @@ async function main(): Promise<void> {
         })
       },
       ...sessionApprovalOptions(approvalSetup, approvals),
-      ...(env.KROT_CODEX_SANDBOX ? { sandbox: env.KROT_CODEX_SANDBOX } : {}),
+      ...(sandbox.sandbox ? { sandbox: sandbox.sandbox } : {}),
       ask: (input, signal) => questions.ask(input, signal),
       chatAction: (key, args, current, tool) => {
         const epoch = stopEpoch
@@ -1481,16 +1494,8 @@ async function main(): Promise<void> {
       })
     }
 
-    const bridgeRepo = join(import.meta.dir, '..', '..', '..')
     const doctor = new DoctorCommand({
-      collect: () => collectDoctorReport({
-        repo: bridgeRepo, env: process.env,
-        doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), process.env),
-        errors: () => errorJournal.recent(),
-        pendingUpdate: () => selfUpdate.pending(),
-        codexUpdate: () => readCodexRecord(paths.root),
-        stateDir: paths.root,
-      }),
+      collect: () => collectBridgeDoctorReport(sandbox.fallback),
       send, repo: bridgeRepo, selfRestart: selfRestartEnabled, secrets,
     })
 

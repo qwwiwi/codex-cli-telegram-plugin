@@ -5,6 +5,14 @@ import { type ApprovalSetup, resolveApprovalSetup } from '../src/codex/approval-
 import { ackReactionMode, parseReactionPalette } from '../src/codex/reactions.js'
 import { CodexRpc, object } from '../src/codex/rpc.js'
 import { unitDrift } from '../src/codex/unit-contract.js'
+import { checkHooksPack, defaultPaths, listedHooks, managedCheck, rulesetCheck, type ListedHook } from '../../codex-hooks/src/install.js'
+import type { Runner } from '../../codex-hooks/src/types.js'
+
+// A plain process runner for the ruleset probe (git, gh); never throws for a non-zero exit.
+const spawnRun: Runner = (argv, options) => {
+  const result = Bun.spawnSync([...argv], { ...(options.cwd ? { cwd: options.cwd } : {}), stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: options.timeoutMs })
+  return { code: result.exitCode, stdout: result.stdout.toString() }
+}
 
 type Check = { status: 'ok' | 'warning' | 'error'; message: string }
 type TelegramMethod = 'getMe' | 'getWebhookInfo'
@@ -13,6 +21,10 @@ type Probes = {
   telegram: (method: TelegramMethod, token: string) => Promise<Record<string, unknown> | null>
   // Text of the installed user unit, undefined when there is none; absent skips the unit check.
   unitFile?: (env: NodeJS.ProcessEnv) => string | undefined
+  // Hooks as Codex lists them (App Server hooks/list, trust included); used only with KROT_CODEX_HOOKS=1.
+  listHooks?: (env: NodeJS.ProcessEnv, workspace: string) => Promise<ListedHook[]>
+  // Whether the managed (root-owned) guards are installed; default reads /etc/codex.
+  managedCheck?: () => Check
 }
 
 function readUnitFile(env: NodeJS.ProcessEnv): string | undefined {
@@ -63,6 +75,15 @@ export async function probeProxy(workspace: string, env: NodeJS.ProcessEnv, comm
       : { status: 'error', message: 'Прокси подключается, но в App Server нужен вход через ChatGPT.' }
   } catch {
     return { status: 'error', message: 'Прокси не подключился к App Server. Проверьте sudo -n и статус службы.' }
+  } finally { clearTimeout(timer); rpc.close() }
+}
+
+export async function listHooksViaAppServer(env: NodeJS.ProcessEnv, workspace: string): Promise<ListedHook[]> {
+  const rpc = new CodexRpc(workspace, codexEnv(env), () => undefined, () => undefined)
+  const timer = setTimeout(() => rpc.close(), 8000)
+  try {
+    await rpc.initialize()
+    return listedHooks(await rpc.request('hooks/list', {}))
   } finally { clearTimeout(timer); rpc.close() }
 }
 
@@ -197,6 +218,19 @@ export async function runDoctor(
       'TELEGRAM_STATE_DIR должен находиться за пределами TELEGRAM_WORKSPACE_ROOT.')
   }
   checks.push(await probes.checkCodex(env, workspace))
+  // Set by the bridge when it refused danger-full-access at startup (plugin/src/codex/full-access.ts).
+  if (env.KROT_CODEX_SANDBOX_FALLBACK) {
+    checks.push({ status: 'error', message: `Полный доступ (KROT_CODEX_SANDBOX=danger-full-access) отключён при запуске моста: ${env.KROT_CODEX_SANDBOX_FALLBACK}. Агент работает в песочнице workspace-write. Запустите ./install.sh --hooks --full-access и перезапустите мост.` })
+  }
+  if (env.KROT_CODEX_HOOKS === '1') {
+    const list = probes.listHooks ?? listHooksViaAppServer
+    checks.push(...await checkHooksPack(defaultPaths(env),
+      () => workspace ? list(env, workspace) : Promise.reject(new Error('no workspace'))))
+    // main is protected by GitHub, not by the hooks: warn when the workspace repo has no ruleset.
+    checks.push((probes.managedCheck ?? managedCheck)())
+    const ruleset = workspace ? rulesetCheck(spawnRun, workspace) : undefined
+    if (ruleset) checks.push(ruleset)
+  }
 
   const token = env.TELEGRAM_BOT_TOKEN
   if (!token || !/^\d+:[\w-]+$/.test(token)) {

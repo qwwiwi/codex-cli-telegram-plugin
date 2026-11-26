@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
 
+import { HOOKS_CHECK_PREFIX } from '../../../codex-hooks/src/install.js'
 import { redactSecrets } from '../safety/redact.js'
 import { readBootSummary, type BootSummary } from './boot-ledger.js'
 import { type ErrorEntry, type ErrorSummary, repeatedWarnLimit } from './error-log.js'
@@ -17,6 +18,8 @@ export interface DoctorCheck { status: 'ok' | 'warning' | 'error'; message: stri
 export interface DoctorProblem { text: string; fix?: string }
 export interface DoctorReport {
   problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string
+  /** The passed checks of the Codex hooks pack (installed, trusted), shown as a fact line. */
+  hooks?: string
   /** A fact line with the error journal's counts when none of its entries counts as a problem. */
   errorJournal?: string
   /** A fact line: the Codex version the last /update codex replaced, kept for /update codex rollback. */
@@ -195,7 +198,7 @@ export function dependencyDrift(plugin: string): DoctorProblem | undefined {
   return { text: `Установленные зависимости не совпадают с plugin/bun.lock: ${names}.`, fix }
 }
 
-function localEdits(porcelain: string): DoctorProblem | undefined {
+function localEdits(porcelain: string, secrets: readonly string[]): DoctorProblem | undefined {
   const entries = porcelain.split('\0')
   const names: string[] = []
   let hidden = 0
@@ -206,7 +209,9 @@ function localEdits(porcelain: string): DoctorProblem | undefined {
     const path = entry.slice(3)
     if (path.split('/').filter(Boolean).some(segment => secretSegment.test(segment))) hidden++
     // Quoted as data: a file name may carry newlines or text that reads like an instruction.
-    else names.push(JSON.stringify(path))
+    // Redacted before quoting: JSON escapes a quote or backslash inside a secret, and the escaped
+    // form no longer matches the exact value the report redactor looks for.
+    else names.push(JSON.stringify(redactSecrets(path, secrets)))
   }
   if (!names.length && !hidden) return undefined
   const shown = names.slice(0, listedFiles)
@@ -227,6 +232,8 @@ export interface DoctorOptions {
   doctor: () => Promise<DoctorCheck[]>
   codexVersion?: () => Promise<string | undefined>
   minimumCodexVersion?: string
+  /** Configured secret values, masked in local file names before the names are quoted. */
+  secrets?: readonly string[]
   /** The error journal's recent entries; reading it must not throw. */
   errors?: () => ErrorSummary
   /** The /update trial record (S9); reading it must not throw. */
@@ -264,7 +271,8 @@ export function pendingUpdateProblem(pending: PendingUpdate): DoctorProblem {
   }
 }
 
-async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report: DoctorReport): Promise<void> {
+async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report: DoctorReport,
+  secrets: readonly string[]): Promise<void> {
   const gitEnv = safeEnv({ GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' })
   const git = (args: string[], timeout = 15_000) => run(['git', ...args], repo, timeout, gitEnv)
   const head = await git(['rev-parse', '--short', 'HEAD'])
@@ -279,7 +287,7 @@ async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report
   await compareRemote(git, env, report)
   // Local edits are checked even when the remote cannot be reached or is misconfigured.
   const status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal'])
-  const edits = status.code === 0 ? localEdits(status.stdout) : undefined
+  const edits = status.code === 0 ? localEdits(status.stdout, secrets) : undefined
   if (edits) report.problems.push(edits)
 }
 
@@ -327,10 +335,13 @@ async function compareRemote(git: Git, env: DoctorOptions['env'], report: Doctor
 /** Collects the doctor checks and the GitHub comparison. Never throws on a failed probe. */
 export async function collectDoctorReport(options: DoctorOptions): Promise<DoctorReport> {
   const report: DoctorReport = { problems: [] }
+  const hooks: string[] = []
   for (const check of await options.doctor()) {
     if (check.status !== 'ok') report.problems.push({ text: check.message })
+    else if (check.message.startsWith(HOOKS_CHECK_PREFIX)) hooks.push(check.message)
   }
-  await compareWithGitHub(options.repo, options.env, report)
+  if (hooks.length) report.hooks = hooks.join(' ')
+  await compareWithGitHub(options.repo, options.env, report, options.secrets ?? [])
   const drift = dependencyDrift(join(options.repo, 'plugin'))
   if (drift) report.problems.push(drift)
   const version = await (options.codexVersion ?? localCodexVersion)().catch(() => undefined)
@@ -404,6 +415,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
   const facts = [
     report.commit ? `Версия моста: ${report.commit}` + (report.upstream ? ` (сравнение с ${report.upstream}).` : '.') : '',
     report.codexVersion ? `Codex CLI: ${report.codexVersion}.` : '',
+    report.hooks ?? '',
     report.errorJournal ?? '',
     report.codexPrevious ?? '',
     report.boot ?? '',
