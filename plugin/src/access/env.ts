@@ -9,7 +9,7 @@ export interface AccessSettings {
   startIdReply: boolean
 }
 
-type AccessEnv = Partial<Record<'KROT_MULTIUSER' | 'KROT_MEMBER_USER_IDS' | 'KROT_START_ID_REPLY', string>>
+type AccessEnv = Readonly<Record<string, string | undefined>>
 
 /** Parses the multi-user env; throws on any value it does not understand. */
 export function accessSettings(env: AccessEnv): AccessSettings {
