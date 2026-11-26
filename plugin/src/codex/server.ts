@@ -849,7 +849,8 @@ async function main(): Promise<void> {
         return
       }
       try {
-        await send(await executeChatAction(actionApi, ownerChat, bot.botInfo.id, action, target, args))
+        await send(await executeChatAction(actionApi, ownerChat, bot.botInfo.id, action, target, args,
+          text => redactSecrets(text, secrets)))
       } catch (error) {
         warnError(error, 'Telegram declined an owner chat action', { area: 'telegram' })
         await send('Telegram отклонил действие с этим сообщением.')
@@ -2127,7 +2128,8 @@ async function main(): Promise<void> {
           await recordMemory(codex.currentThread, input.text, reply.text, Date.now() - began)
           if (reply.text && editTarget) {
             try {
-              await send(await executeChatAction(actionApi, ownerChat, bot.botInfo.id, 'edit', editTarget, reply.text))
+              await send(await executeChatAction(actionApi, ownerChat, bot.botInfo.id, 'edit', editTarget, reply.text,
+                text => redactSecrets(text, secrets)))
             } catch { await send('Telegram отклонил изменение сообщения.') }
             inbox.finish(first.message_id)
             return

@@ -39,7 +39,7 @@ type ActionApi = Pick<TelegramApi, 'setMessageReaction' | 'editMessageText'> & {
 
 export async function executeChatAction(
   api: ActionApi, ownerChat: string, botId: number, action: Exclude<ChatAction, 'get'>,
-  target: Message | undefined, args: string,
+  target: Message | undefined, args: string, redact?: (text: string) => string,
 ): Promise<string> {
   if (!safeActionTarget(target) || target.chat.type !== 'private' || String(target.chat.id) !== ownerChat) {
     return 'Выбери обычное сообщение в этой личке через «Ответить».'
@@ -61,7 +61,8 @@ export async function executeChatAction(
   }
   if (target.from?.id !== botId || !target.text) return 'Могу редактировать только свои текстовые сообщения.'
   if (!args || args.length > 3900) return 'Пришли новый текст после /edit, максимум 3900 символов.'
-  await api.editMessageText(ownerChat, id, args, {})
+  // Rendered like every reply, so Markdown in the new text shows as formatting, not as `**` markers.
+  await editAsHtml(api, ownerChat, id, args, redact)
   return 'Сообщение обновлено.'
 }
 
