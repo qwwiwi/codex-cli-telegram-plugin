@@ -27,7 +27,12 @@ export interface DoctorReport {
   fatal?: string
 }
 
-const utcMinute = (at: number | string): string => new Date(at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+// A time a state file holds as an invalid date or one out of the Date range is shown as unavailable, not thrown.
+function utcMinute(at: number | string): string {
+  const date = new Date(at)
+  if (Number.isNaN(date.getTime())) return 'время недоступно'
+  return date.toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+}
 
 /** The boot ledger as a /doctor fact line. */
 export function bootLine(summary: BootSummary): string {

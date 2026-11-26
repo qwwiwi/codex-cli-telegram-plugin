@@ -299,3 +299,20 @@ test('[S11] doctor shows the boot ledger, the last exit, the safe-mode flag and 
   expect(emptyText).toContain('безопасный режим: нет')
   expect(emptyText).toContain('fatal.json нет')
 })
+
+test('[S11] an invalid fatal.json time or boot-ledger exit time shows «время недоступно» and keeps the report', async () => {
+  const { root, repo } = fixture()
+  const state = join(root, 'state')
+  mkdirSync(state)
+  writeFileSync(join(state, 'boot-ledger.json'), JSON.stringify({ v: 1, boots: [
+    { at: 9_000_000_000_000_000, commit: 'c1', invocation: 'i1', planned: false, exit: 1 },
+    { at: Date.parse('2026-11-26T10:00:40Z'), commit: 'c1', invocation: 'i2', planned: false },
+  ] }))
+  writeFileSync(join(state, 'fatal.json'), JSON.stringify({ v: 1, at: 'invalid', reason: 'plugin/.env failed validation: TELEGRAM_BOT_TOKEN' }))
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion, stateDir: state })
+  const text = formatDoctorReport(report)
+  expect(text).toContain('последний выход: код 1 (время недоступно)')
+  expect(text).toContain('безопасный режим: нет')
+  expect(text).toContain('fatal.json: последняя остановка из-за ошибки настройки время недоступно: ' +
+    'plugin/.env failed validation: TELEGRAM_BOT_TOKEN.')
+})
