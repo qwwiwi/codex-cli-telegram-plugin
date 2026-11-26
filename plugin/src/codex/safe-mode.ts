@@ -33,6 +33,43 @@ export async function bootBridge<T>(deps: BootBridgeDeps<T>): Promise<T> {
   return deps.safe(entry)
 }
 
+/** The longest pause between polling attempts in safe mode while another poller holds the token. */
+export const SAFE_MODE_CONFLICT_MAX_MS = 600_000
+
+export interface PollThroughConflictsDeps {
+  /** The poller's start(): resolves when polling stops, rejects on a fatal polling error. */
+  start: () => Promise<void>
+  /** Waits ms; resolves early once signal aborts. */
+  sleep: (ms: number, signal: AbortSignal) => Promise<void>
+  /** Aborted when safe mode ends (owner /restart, SIGTERM). */
+  signal: AbortSignal
+  /** True for a persistent 409 Conflict (another poller owns the token). */
+  isConflict: (error: unknown) => boolean
+  onConflict?: (delayMs: number, attempt: number) => void
+}
+
+/**
+ * Safe mode must stay up: a persistent 409 makes the poller give up, and exiting 75 on that would
+ * restart the bridge forever (starts more than 100 s apart never trip the systemd start limit).
+ * So safe mode backs off in-process (30 s doubling, at most 10 min) and polls again.
+ * Any other polling error still ends the process.
+ */
+export async function pollThroughConflicts(deps: PollThroughConflictsDeps): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await deps.start()
+      return
+    } catch (error) {
+      if (deps.signal.aborted) return
+      if (!deps.isConflict(error)) throw error
+      const delay = Math.min(SAFE_MODE_CONFLICT_MAX_MS, 30_000 * 2 ** Math.min(attempt - 1, 10))
+      deps.onConflict?.(delay, attempt)
+      await deps.sleep(delay, deps.signal)
+      if (deps.signal.aborted) return
+    }
+  }
+}
+
 /** Owner messages received in safe mode: kept in <state>/safe-mode-messages.jsonl, never run. */
 export class SafeModeInbox {
   private readonly path: string

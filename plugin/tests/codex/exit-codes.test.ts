@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { GrammyError } from 'grammy'
 
-import { EXIT, exitCodeFor, fatalReason, recordFatal } from '../../src/codex/exit-codes.js'
+import { EXIT, exitCodeDuringTrial, exitCodeFor, fatalReason, recordFatal } from '../../src/codex/exit-codes.js'
 import { RuntimeEnvSchema } from '../../src/config.js'
 import { PollerFatalError } from '../../src/telegram/poller.js'
 
@@ -92,4 +92,30 @@ test('[S1] the fatal reason names the bad .env fields without their values', () 
   expect(fatalReason(new PollerFatalError('unauthorized', '401', 3))).toContain('401')
   expect(fatalReason(new GrammyError('x', { ok: false, error_code: 404, description: 'Not Found' }, 'getMe', {}))).toContain('BotFather')
   expect(fatalReason(new Error('The Codex workspace must be a directory'))).toBe('The Codex workspace must be a directory')
+})
+
+test('[S1] an invalid KROT_FORMAT_REMINDER is a fatal configuration error (78), not a crash loop', () => {
+  expect(exitCodeFor(new Error('KROT_FORMAT_REMINDER must be on or off'))).toBe(EXIT.fatalConfig)
+})
+
+test('[S9] exit 78 on the trial boot of an /update becomes 1, so systemd starts again and the guard rolls back', () => {
+  expect(exitCodeDuringTrial(EXIT.fatalConfig, true)).toBe(EXIT.crash)
+  expect(exitCodeDuringTrial(EXIT.fatalConfig, false)).toBe(EXIT.fatalConfig)
+  expect(exitCodeDuringTrial(EXIT.restart, true)).toBe(EXIT.restart)
+})
+
+test('[S9] a fatal error on a trial boot names the update to the owner and writes no fatal.json', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'krot-fatal-trial-'))
+  const sent: string[] = []
+  try {
+    await recordFatal({ stateDir: dir, reason: 'plugin/.env failed validation: NEW_FIELD',
+      update: { from: 'a'.repeat(40), to: 'b'.repeat(40) }, send: async text => { sent.push(text) } })
+    expect(existsSync(join(dir, 'fatal.json'))).toBe(false)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain('bbbbbbbbbbbb')
+    expect(sent[0]).toContain('/update')
+    expect(sent[0]).toContain('aaaaaaaaaaaa')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -84,7 +84,7 @@ export interface SelfUpdateOptions {
   bun: string
   /** KROT_UPDATE_BRANCH: fetch this branch of the upstream remote instead of the upstream branch. */
   branch?: string
-  /** True when the service unit runs plugin/scripts/boot-guard.sh before each start. */
+  /** True when the service unit runs the guard copy <state>/boot-guard.sh before each start. */
   guardInstalled: () => Promise<boolean>
   /** The bridge state directory: <state>/boot-guard.sh is refreshed there after a healthy trial. */
   stateDir?: string
@@ -132,22 +132,22 @@ function gitSync(repo: string, ...args: string[]): string | undefined {
 
 /**
  * At the end of the process: when this boot is the trial of an /update (phase=trial for HEAD), writes
- * how it ended into the record for the boot guard and returns true. Synchronous and never throws, so it
- * also runs on a startup error before anything else was set up. A missing outcome (killed, power loss)
- * is counted by the guard as one failed trial boot.
+ * how it ended into the record for the boot guard and returns that record. Synchronous and never throws,
+ * so it also runs on a startup error before anything else was set up. A missing outcome (killed, power
+ * loss) is counted by the guard as one failed trial boot.
  */
-export function recordTrialOutcome(repo: string, outcome: TrialOutcome): boolean {
+export function recordTrialOutcome(repo: string, outcome: TrialOutcome): PendingUpdate | undefined {
   try {
     const gitDir = gitSync(repo, 'rev-parse', '--path-format=absolute', '--git-dir')
     const head = gitSync(repo, 'rev-parse', 'HEAD')
-    if (!gitDir || !head) return false
+    if (!gitDir || !head) return undefined
     const path = join(gitDir, PENDING_FILE)
     const pending = parsePending(readFileSync(path, 'utf8'))
-    if (pending?.phase !== 'trial' || pending.to !== head) return false
+    if (pending?.phase !== 'trial' || pending.to !== head) return undefined
     writeFileAtomic(path, formatPending({ ...pending, outcome }))
-    return true
+    return pending
   } catch {
-    return false
+    return undefined
   }
 }
 
@@ -268,8 +268,8 @@ export class SelfUpdate {
       return { kind: 'refused', reason: 'diverged', text: 'Копия моста разошлась с веткой обновлений (есть свои коммиты). Обновление только fast-forward, разреши расхождение вручную на сервере.' }
     }
     if (!await this.options.guardInstalled()) {
-      return { kind: 'refused', reason: 'no-guard', text: 'Не обновляюсь: в службе нет проверки запуска (boot-guard.sh), без неё неудачную версию нельзя откатить автоматически. ' +
-        'Обнови копию на сервере командой ./update.sh и переустанови службу через ./install.sh, затем /update заработает из чата.' }
+      return { kind: 'refused', reason: 'no-guard', text: 'Не обновляюсь: служба не запускает проверку запуска (boot-guard.sh) из каталога состояния, без неё неудачную версию нельзя откатить автоматически. ' +
+        'На сервере выполни ./update.sh, затем ./install.sh --start (он обновит файл службы), и /update заработает из чата.' }
     }
     const total = Number(await this.gitText('rev-list', '--count', `${from}..${to}`) ?? 0)
     const log = await this.gitText('log', '--no-decorate', '--format=%h %s', '-n', String(maxCommits), `${from}..${to}`) ?? ''

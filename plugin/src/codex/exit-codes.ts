@@ -11,7 +11,7 @@ import { PollerFatalError } from '../telegram/poller.js'
 export const EXIT = { stop: 0, crash: 1, restart: 75, fatalConfig: 78 } as const
 
 // Startup errors a restart cannot fix: the owner has to change the setup.
-const fatalConfig = /^(Run the Codex pilot|The pilot requires|Set absolute|The Codex workspace|Telegram state must|This private pilot|A Codex proxy requires|Configured Telegram token|KROT_CODEX_SANDBOX=danger-full-access cannot|telegram bot_id mismatch)/
+const fatalConfig = /^(Run the Codex pilot|The pilot requires|Set absolute|The Codex workspace|Telegram state must|This private pilot|A Codex proxy requires|Configured Telegram token|KROT_CODEX_SANDBOX=danger-full-access cannot|telegram bot_id mismatch|KROT_FORMAT_REMINDER must be)/
 // Another process owns the token or the state: it may go away, so a spaced restart is right.
 const ownedElsewhere = /^A bot already owns/
 
@@ -55,10 +55,30 @@ export interface FatalRecord {
   reason: string
   send: (text: string) => Promise<unknown>
   now?: () => number
+  /**
+   * Set when this boot is the trial of an /update: the caller exits 1 instead of 78, so systemd starts
+   * again and the boot guard rolls back. No fatal.json then (the old version runs fine) and the owner
+   * is told it is the update that failed, not the setup.
+   */
+  update?: { from: string; to: string }
+}
+
+/** The exit code for a startup error: 78 becomes 1 during an /update trial, so the guard can roll back. */
+export function exitCodeDuringTrial(code: number, trial: boolean): number {
+  return trial && code === EXIT.fatalConfig ? EXIT.crash : code
 }
 
 /** Before exit 78: writes <state>/fatal.json {v:1, at, reason} and tries one owner message. Never throws. */
-export async function recordFatal({ stateDir, reason, send, now = Date.now }: FatalRecord): Promise<void> {
+export async function recordFatal({ stateDir, reason, send, now = Date.now, update }: FatalRecord): Promise<void> {
+  if (update) {
+    try {
+      await send('⚠️ Новая версия ' + update.to.slice(0, 12) + ' после /update не запустилась: ' + reason +
+        '.\n\nНастройку не трогай: сейчас верну прежнюю версию ' + update.from.slice(0, 12) + ' и напишу, когда бот снова заработает.')
+    } catch {
+      console.error('Could not notify the owner about the failed update')
+    }
+    return
+  }
   if (stateDir && existsSync(stateDir)) {
     const path = join(stateDir, 'fatal.json')
     const temp = path + '.' + process.pid + '.tmp'

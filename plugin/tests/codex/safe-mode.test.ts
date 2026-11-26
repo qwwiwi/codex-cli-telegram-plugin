@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { BootLedger } from '../../src/codex/boot-ledger.js'
-import { bootBridge, SafeMode, SafeModeInbox, type SafeModeEntry } from '../../src/codex/safe-mode.js'
+import { bootBridge, pollThroughConflicts, SAFE_MODE_CONFLICT_MAX_MS, SafeMode, SafeModeInbox, type SafeModeEntry } from '../../src/codex/safe-mode.js'
 
 const temporary: string[] = []
 afterEach(() => { for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -170,4 +170,36 @@ test('[S9] /update rollback in safe mode rolls back, leaves safe mode for a tria
   await failing.handle({ text: '/update rollback', messageId: 6 })
   expect(restarts).toBe(1)
   expect(sent.at(-1)).toBe('Нечего откатывать.')
+})
+
+class Conflict extends Error {}
+
+test('[S5] safe mode outlasts a persistent 409: it backs off in-process and polls again instead of exiting', async () => {
+  let starts = 0
+  const delays: number[] = []
+  const control = new AbortController()
+  await pollThroughConflicts({
+    start: async () => { if (++starts <= 12) throw new Conflict('409 Conflict persisted') },
+    sleep: async ms => { delays.push(ms) },
+    signal: control.signal,
+    isConflict: error => error instanceof Conflict,
+  })
+  expect(starts).toBe(13)
+  expect(delays.slice(0, 3)).toEqual([30_000, 60_000, 120_000])
+  expect(Math.max(...delays)).toBe(SAFE_MODE_CONFLICT_MAX_MS)
+})
+
+test('[S5] safe mode still ends on a polling error other than 409, and a stop during the back-off ends the loop', async () => {
+  const control = new AbortController()
+  await expect(pollThroughConflicts({
+    start: async () => { throw new Error('401 Unauthorized') },
+    sleep: async () => undefined, signal: control.signal, isConflict: error => error instanceof Conflict,
+  })).rejects.toThrow()
+  let starts = 0
+  await pollThroughConflicts({
+    start: async () => { starts++; throw new Conflict('409') },
+    sleep: async () => { control.abort() },
+    signal: control.signal, isConflict: error => error instanceof Conflict,
+  })
+  expect(starts).toBe(1)
 })

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 import { Bot } from 'grammy'
 import type { Message } from 'grammy/types'
@@ -30,7 +30,7 @@ import { registerOwnerScopedCommands } from '../telegram/command-scope.js'
 import { AlbumBuffer } from '../telegram/album-buffer.js'
 import { hasRichBody, unhandledContentKeys } from '../telegram/handlers.js'
 import { gateTelegramMessage } from '../telegram/gate.js'
-import { TelegramPoller, tokenLock } from '../telegram/poller.js'
+import { PollerFatalError, TelegramPoller, tokenLock } from '../telegram/poller.js'
 import { richInboundMiddleware } from '../telegram/rich-inbound.js'
 import { ApprovalCards, APPROVAL_CALLBACK } from './approvals.js'
 import { resolveApprovalSetup, sessionApprovalOptions } from './approval-mode.js'
@@ -78,11 +78,11 @@ import { legacyCommand } from './legacy-command.js'
 import { sideQuestion, sideReply, sideReplySchema } from './side-reply.js'
 import { SideDeliveries, sideEndNotice } from './side-delivery.js'
 import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
-import { EXIT, exitCodeFor, fatalReason, recordFatal } from './exit-codes.js'
+import { EXIT, exitCodeDuringTrial, exitCodeFor, fatalReason, recordFatal } from './exit-codes.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
-import { bootBridge, SafeMode, SafeModeInbox, type SafeModeEntry } from './safe-mode.js'
+import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, type SafeModeEntry } from './safe-mode.js'
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
-import { runCommand, SelfUpdate } from './self-update.js'
+import { GUARD_FILE, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
 import { CodexUpdate, fetchTextOrUndefined, findOnPath } from './codex-update.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
 import { armShutdownWatchdog, armStartupWatchdog } from './watchdogs.js'
@@ -107,6 +107,10 @@ const autonomyInstructions = 'Для большой задачи составь 
 
 // The ledger of this process, so the exit code can be recorded after main() ends.
 let activeLedger: BootLedger | undefined
+// The bridge checkout; the exit paths below read the /update trial record from it.
+const bridgeRepoRoot = join(import.meta.dir, '..', '..', '..')
+// Set when the startup watchdog ended this boot: a trial boot that hit it is rolled back at once (S9.5).
+let startupWatchdogFired = false
 
 /** Short commit of the bridge checkout, or "unknown" outside git. */
 function bridgeCommit(): string {
@@ -221,13 +225,15 @@ async function main(): Promise<void> {
   const bridgeRepo = join(import.meta.dir, '..', '..', '..')
   const sendOwner = (text: string) => reliableTelegram.sendMessage(String(ownerId), redactSecrets(text, secrets), {})
   // S9: /update, /update rollback and the trial-boot record shared with plugin/scripts/boot-guard.sh.
+  const guardCopy = join(paths.root, GUARD_FILE)
   const selfUpdate = new SelfUpdate({
-    repo: bridgeRepo, run: runCommand, bun: process.execPath,
+    repo: bridgeRepo, run: runCommand, bun: process.execPath, stateDir: paths.root,
     ...(process.env.KROT_UPDATE_BRANCH ? { branch: process.env.KROT_UPDATE_BRANCH } : {}),
+    // The unit must run the guard copy outside the checkout: an update cannot delete or break that one.
     guardInstalled: async () => {
       const unit = await runCommand('systemctl', ['--user', 'show', '--property=ExecStartPre', '--value', 'krotov-telegram.service'],
         { cwd: bridgeRepo, timeoutMs: 10_000 })
-      return unit.code === 0 && unit.stdout.includes('boot-guard.sh')
+      return unit.code === 0 && unit.stdout.includes(guardCopy) && existsSync(guardCopy)
     },
   })
   const headCommit = (await runCommand('git', ['rev-parse', 'HEAD'], { cwd: bridgeRepo, timeoutMs: 10_000 })).stdout.trim()
@@ -246,9 +252,13 @@ async function main(): Promise<void> {
   // S7: not ready within 180 s → exit 75 (counts in the boot chain; a failed /update trial is rolled back next start).
   const startup = safeEntry ? undefined : armStartupWatchdog({ onTimeout: () => {
     log.warn('Bridge not ready within the startup limit; restarting')
+    startupWatchdogFired = true
     process.exitCode = EXIT.restart
     // Startup may still be before the shutdown state exists; then end the process directly.
-    try { shutdown() } catch { process.exit(EXIT.restart) }
+    try { shutdown() } catch {
+      recordTrialOutcome(bridgeRepoRoot, 'watchdog')
+      process.exit(EXIT.restart)
+    }
   } })
   // The boot after /update until its health mark: a /restart now would make the boot guard roll it back.
   let trialPending = false
@@ -291,6 +301,12 @@ async function main(): Promise<void> {
   async function runSafeMode(entry: SafeModeEntry): Promise<void> {
     const ownerChat = String(ownerId)
     log.warn('Starting in safe mode', { reason: entry.reason, chain: entry.chain })
+    // Ends safe mode: stops the poller and any back-off between polling attempts.
+    const safeStop = new AbortController()
+    const stopSafe = () => {
+      safeStop.abort()
+      void poller.stop()
+    }
     const send = sendOwner
     const safe = new SafeMode({
       ledger, entry, send,
@@ -303,7 +319,7 @@ async function main(): Promise<void> {
       restart: () => {
         log.info('Owner asked to leave safe mode; restarting for a trial boot')
         process.exitCode = EXIT.restart
-        void poller.stop()
+        stopSafe()
       },
       doctor: async () => formatDoctorReport(await collectDoctorReport({
         repo: bridgeRepo, env: process.env,
@@ -320,11 +336,20 @@ async function main(): Promise<void> {
         await safe.handle({ text, messageId: ctx.message.message_id })
       } catch (error) { warnError(error, 'Could not answer the owner in safe mode') }
     })
-    const stop = () => { void poller.stop() }
-    process.once('SIGINT', stop)
-    process.once('SIGTERM', stop)
+    process.once('SIGINT', stopSafe)
+    process.once('SIGTERM', stopSafe)
     await safe.announce().catch((error: unknown) => warnError(error, 'Could not send the safe-mode notice'))
-    await poller.start()
+    await pollThroughConflicts({
+      start: () => poller.start(),
+      signal: safeStop.signal,
+      sleep: (ms, signal) => new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, ms)
+        signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+      }),
+      isConflict: error => error instanceof PollerFatalError && error.kind === 'conflict',
+      onConflict: (delayMs, attempt) => log.warn('Safe mode: another poller holds the token; polling again later',
+        { delay_ms: delayMs, attempt }),
+    })
   }
   const statusApi = {
     sendMessage: reliableTelegram.sendMessage,
@@ -2535,18 +2560,28 @@ async function main(): Promise<void> {
 }
 
 await main().then(() => {
-  activeLedger?.recordExit(typeof process.exitCode === 'number' ? process.exitCode : EXIT.stop)
+  const code = typeof process.exitCode === 'number' ? process.exitCode : EXIT.stop
+  // S9.5: the boot guard judges an /update trial by how its boot ended.
+  recordTrialOutcome(bridgeRepoRoot, trialOutcomeFor(code, startupWatchdogFired))
+  activeLedger?.recordExit(code)
 }, async (error: unknown) => {
   // Avoid printing validation payloads or dependency errors containing secrets.
   const safe = error instanceof Error && /^(Run the Codex pilot|The pilot requires|Set absolute|The Codex workspace|Telegram state must|A bot already|This private pilot|A Codex proxy requires|Configured Telegram token)/.test(error.message)
   console.error(safe ? error.message : 'Krot Codex pilot could not start')
-  const code = exitCodeFor(error)
-  if (code === EXIT.fatalConfig) {
+  const classified = exitCodeFor(error)
+  // A fatal configuration error on the trial boot of an /update is the update's fault: exit 1, so
+  // systemd starts again and the boot guard rolls back at once (outcome=crash), instead of exit 78,
+  // which systemd never restarts.
+  const trial = recordTrialOutcome(bridgeRepoRoot,
+    trialOutcomeFor(exitCodeDuringTrial(classified, true), startupWatchdogFired))
+  const code = exitCodeDuringTrial(classified, trial !== undefined)
+  if (classified === EXIT.fatalConfig) {
     const reason = fatalReason(error)
     const token = process.env.TELEGRAM_BOT_TOKEN
     const chat = process.env.TELEGRAM_ALLOWED_CHAT_IDS?.split(',')[0]?.trim()
     await recordFatal({
       stateDir: process.env.TELEGRAM_STATE_DIR, reason,
+      ...(trial ? { update: { from: trial.from, to: trial.to } } : {}),
       send: async text => {
         if (!token || !chat) return
         const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
