@@ -1526,8 +1526,6 @@ async function main(): Promise<void> {
             ? [sideInstructions(mainSummary(), provenance), input.text].filter(Boolean).join('\n\n')
             : sideOwnerTurn(formatReminderOn,
               [sideInstructions(mainSummary(), provenance), agentChatInstructions, chatContext([message]), input.text])
-          // A reused side thread runs one turn at a time: what it delivers past this count belongs to this turn.
-          const deliveredBefore = reuse === undefined ? 0 : sideDeliveries.count(reuse)
           const result = await codex.runSide(prompt, agent ? [] : input.images, reuse, thread => {
             sides.attach(id, thread)
             release(thread)
@@ -1543,7 +1541,8 @@ async function main(): Promise<void> {
             log.info('Codex side reply delivered')
           } else {
             // A turn that answered through its tools (reaction, component, interim reply) ends silently.
-            const delivered = sideDeliveries.count(result.threadId) - deliveredBefore
+            // Counted for this turn's ID: a late receipt of an earlier turn on a reused thread is not this turn's.
+            const delivered = sideDeliveries.count(result.threadId, result.turnId)
             // A failed side turn is an error worth the journal; a finished or stopped one is not.
             const ended = { area: 'side-turn', status: result.status, delivered, threadId: result.threadId, messageId: id }
             if (result.status === 'failed') log.warn('Codex side turn ended without text', ended)

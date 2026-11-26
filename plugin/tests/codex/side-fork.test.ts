@@ -57,7 +57,7 @@ test('[R14] an owner side thread is an ephemeral fork of the main thread and a r
   const { main } = await mainBusy(session)
   const mainThread = session.currentThread
   const side = await session.runSide('Какая погода?')
-  expect(side).toEqual({ status: 'completed', text: 'side: Какая погода?', threadId: side.threadId })
+  expect(side).toEqual({ status: 'completed', text: 'side: Какая погода?', threadId: side.threadId, turnId: expect.any(String) })
   expect(side.threadId).not.toBe(mainThread)
   expect(session.currentThread).toBe(mainThread)
   const forks = requests('thread/fork')
@@ -79,7 +79,7 @@ test('after a resume an owner side forks at the last finished turn of the resume
   await session.resume('saved-thread')
   const { main } = await mainBusy(session)
   const side = await session.runSide('Какая погода?')
-  expect(side).toEqual({ status: 'completed', text: 'side: Какая погода?', threadId: side.threadId })
+  expect(side).toEqual({ status: 'completed', text: 'side: Какая погода?', threadId: side.threadId, turnId: expect.any(String) })
   // Not a fresh thread: the fork keeps the resumed context up to its last finished turn.
   expect(requests('thread/start')).toHaveLength(0)
   expect(requests('thread/fork')).toHaveLength(1)
@@ -105,7 +105,7 @@ test('a side during the first main turn starts a fresh thread instead of forking
   await session.initialize()
   const { main } = await mainBusy(session)
   const side = await session.runSide('Какая погода?')
-  expect(side).toEqual({ status: 'completed', text: 'side: Какая погода?', threadId: side.threadId })
+  expect(side).toEqual({ status: 'completed', text: 'side: Какая погода?', threadId: side.threadId, turnId: expect.any(String) })
   expect(requests('thread/fork')).toHaveLength(0)
   expect(requests('thread/start')).toHaveLength(2)
   // Not a refusal: later sides may still fork once a main turn has finished.
@@ -120,7 +120,7 @@ test('without fork support a side thread falls back to thread/start once and say
   await session.run('один')
   const { main } = await mainBusy(session)
   const first = await session.runSide('раз')
-  expect(first).toEqual({ status: 'completed', text: 'side: раз', threadId: first.threadId })
+  expect(first).toEqual({ status: 'completed', text: 'side: раз', threadId: first.threadId, turnId: expect.any(String) })
   const second = await session.runSide('два')
   expect(second.status).toBe('completed')
   // One refused fork is enough: later sides go straight to thread/start.

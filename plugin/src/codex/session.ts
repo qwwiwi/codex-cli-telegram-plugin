@@ -431,7 +431,7 @@ export class CodexSession {
   // thread and an untrusted (agent) side starts a fresh one.
   // `onStarted` fires once Codex accepted the turn.
   async runSide(text: string, imagePaths: readonly string[] = [], reuse?: string,
-    onStarted?: (threadId: string) => void, options: TurnOptions = {}): Promise<Result & { threadId: string }> {
+    onStarted?: (threadId: string) => void, options: TurnOptions = {}): Promise<Result & { threadId: string; turnId?: string }> {
     if (reuse !== undefined && (!this.sideThreads.has(reuse) || this.sides.has(reuse))) {
       throw new Error('This side thread is not available')
     }
@@ -471,7 +471,7 @@ export class CodexSession {
       if (sendModel && this.sideThreads.has(threadId)) this.sideThreads.set(threadId, model)
       if (!turn.id) this.setTurnId(turn, id)
       onStarted?.(threadId)
-      return { ...await completed, threadId }
+      return { ...await completed, threadId, turnId: id }
     } finally {
       if (this.sides.get(threadId) === turn) this.sides.delete(threadId)
     }
