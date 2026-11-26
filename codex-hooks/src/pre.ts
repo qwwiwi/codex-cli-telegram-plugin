@@ -5,9 +5,9 @@ import { gitGate } from './git-gate.js'
 import { branchOf, cwdOf, gitRaw, safetyView, toplevelOf } from './repo.js'
 import { assess, assessPatch, type Assessment } from './safety.js'
 import { DEFAULT_LIMITS, SnapshotRefused, takeSnapshots } from './snapshot.js'
-import { commandOf, normalizePath, parseCommand, SHELL_TOOLS } from './shell.js'
+import { commandOf, normalizePath, parseCommand, resolveDir, SHELL_TOOLS } from './shell.js'
 import { readTurn, updateTurn } from './state.js'
-import type { HookContext, HookResult } from './types.js'
+import { record, type HookContext, type HookResult } from './types.js'
 
 export function shellCommand(ctx: HookContext): string | undefined {
   const tool = ctx.input.tool_name
@@ -38,6 +38,8 @@ export function safetyHook(ctx: HookContext): HookResult {
   const patch = patchOf(ctx, command)
   if (!command && patch === undefined) return {}
   const view = safetyView(ctx)
+  const workdir = record(ctx.input.tool_input).workdir
+  if (command && typeof workdir === 'string' && workdir) view.cwd = resolveDir(workdir, view.cwd, ctx.home)
   // A shell call starting with apply_patch is a patch and a shell line: both are checked.
   const verdict: Assessment = patch === undefined ? assess(command ?? '', view) : merge(assessPatch(patch, view), command ? assess(command, view) : { plans: [] })
   if (verdict.deny) return { deny: verdict.deny }

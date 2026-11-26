@@ -2,12 +2,13 @@
 // files to the model, and plans the snapshot (snapshot.ts) a recognised deletion or overwrite needs
 // before it may run. Fails closed: dispatch.ts turns any exception here into a deny.
 import type { CleanModel, Plan } from './snapshot.js'
-import { basename, guardedMention, normalizePath, program, readCommand, resolveDir, SHELLS, viaXargs, type SimpleCommand, type Word } from './shell.js'
+import { basename, guardedMention, normalizePath, program, readCommand, resolveDir, SHELLS, stripHeredocs, viaXargs, type SimpleCommand, type Word } from './shell.js'
 
 export interface SafetyView {
   cwd: string
   // Expands ~ and $HOME in cd and git -C targets; the home directory is never deleted.
   home?: string
+  codexHome?: string
   // The checked-out branch of the repository at `dir`, or undefined outside a repository.
   branchOf: (dir: string) => string | undefined
   // Probes for the deletion rule. A missing probe or an undefined answer is the unsafe answer.
@@ -34,6 +35,8 @@ const SYSTEM = ['/usr', '/etc', '/var', '/opt', '/boot', '/lib', '/lib64', '/bin
 const SCRATCH_DIRS = new Set(['node_modules', 'dist', 'build', '.next', 'target', '__pycache__', '.venv'])
 const DB_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3', 'mongosh', 'sqlcmd', 'clickhouse-client', 'cockroach', 'supabase'])
 const ENV_DUMP = 'печать переменных окружения покажет ключи. Проверяй наличие переменной без вывода значения.'
+const OWNER_INSTRUCTIONS = 'AGENTS.md меняет только владелец. Предложи правку владельцу.'
+const AGENTS_FILES = ['AGENTS.md', 'AGENTS.override.md']
 
 export function isSecretPath(path: string): boolean {
   const name = basename(path)
@@ -157,6 +160,123 @@ function operands(words: Word[], valueOptions: ReadonlySet<string> = new Set()):
     if (word) out.push(word)
   }
   return out
+}
+
+function codexHomeOf(view: SafetyView): string {
+  const home = view.home ?? ''
+  const dir = view.codexHome || (home ? `${home}/.codex` : '')
+  return dir ? resolveDir(dir, view.cwd, home) : ''
+}
+
+// Compare both directory entries and referents. Keep `..` until after resolving symlinks.
+function ownerTargets(view: SafetyView) {
+  const codexHome = codexHomeOf(view)
+  const variants = (path: string) => view.realpath ? [real(view, path, true), real(view, path, false)] : [normalizePath(path)]
+  const files = codexHome ? AGENTS_FILES.flatMap(name => variants(`${codexHome}/${name}`)) : []
+  return (word: Word, cwd: string, mode: 'file' | 'literal' | 'tree' | 'delete' = 'file'): boolean => {
+    if (!files.length) return false
+    let text = word.text
+    if (!word.tilde && text.startsWith('~')) text = `./${text}`
+    if (word.variable) {
+      if (!/^\$(?:HOME|CODEX_HOME|\{(?:HOME|CODEX_HOME)\})(?=\/|$)/.test(text)) return false
+    } else if (text.startsWith('$')) text = `./${text}`
+    const path = resolveDir(text, cwd, view.home ?? '', codexHome)
+    const recursive = mode === 'tree' || mode === 'delete'
+    const wild = mode === 'literal' || word.glob === false ? -1 : path.search(/[*?[]|\{[^}]*(?:,|\.\.)[^}]*\}/)
+    if (wild >= 0) {
+      const slash = path.lastIndexOf('/', wild)
+      const parent = path.slice(0, slash) || '/'
+      return variants(parent).some(dir => {
+        const glob = new Bun.Glob(`${dir.replace(/\/$/, '')}/${path.slice(slash + 1)}`)
+        return files.some(file => glob.match(file) || (recursive && glob.match(file.slice(0, file.lastIndexOf('/')))))
+      })
+    }
+    return variants(path).some(candidate => files.includes(candidate) || (recursive
+      // The deletion guard supplies its own reason for catastrophic targets.
+      && (mode !== 'delete' || !catastrophic(candidate, view, cwd, true))
+      && files.some(file => under(file, candidate))))
+  }
+}
+
+const literalWord = (text: string): Word => ({ text, variable: false, tilde: text.startsWith('~') })
+type OwnerTarget = ReturnType<typeof ownerTargets>
+
+function mentionsOwnerPath(text: string, cwd: string, hits: OwnerTarget): boolean {
+  const paths = [...Array.from(text.matchAll(/(['"`])([^'"`\n]+)\1/g), match => match[2] ?? ''),
+    ...(text.match(/(?:\$\{(?:CODEX_HOME|HOME)\}|[\w./~$*?{}[\]-])+/g) ?? [])]
+  const matches = (path: string) => hits({ ...literalWord(path), variable: path.startsWith('$') }, cwd)
+  if (paths.some(matches)) return true
+  // Inline code can join a literal directory or an environment lookup to a separate filename.
+  const homeLookup = /\b(?:HOME|home|homedir|expanduser)\b/.test(text)
+  return AGENTS_FILES.some(name => paths.includes(name) && paths.some(path => {
+    if (path === 'CODEX_HOME') return matches(`$CODEX_HOME/${name}`)
+    const file = `${path.replace(/\/$/, '')}/${name}`
+    return matches(file) || (homeLookup && matches(`$HOME/${file.replace(/^\/+/, '')}`))
+  }))
+}
+
+const TRANSFER_OPTIONS = new Set(['-t', '--target-directory', '-S', '--suffix', '-m', '--mode', '-o', '--owner', '-g', '--group'])
+
+function ownerTransfer(name: string, words: Word[], cwd: string, view: SafetyView, hits: OwnerTarget): boolean {
+  const end = words.findIndex(word => word.text === '--')
+  const options = words.slice(0, end < 0 ? undefined : end)
+  const option = options.findIndex(word => /^(?:-t|--target-directory=|--target-directory$)/.test(word.text))
+  const targetOption = options[option]
+  const explicitDir = targetOption && (/^(?:-t|--target-directory)$/.test(targetOption.text)
+    ? options[option + 1]
+    : { ...targetOption, text: targetOption.text.replace(/^(?:-t|--target-directory=)/, '') })
+  const ops = operands(words, TRANSFER_OPTIONS)
+  const implicitDir = name === 'ln' && ops.length === 1
+  const dest = explicitDir ?? (implicitDir ? literalWord('.') : ops.at(-1))
+  const sources = explicitDir || implicitDir ? ops : ops.slice(0, -1)
+  if (!dest || !sources.length) return false
+  const set = flags(options.map(word => word.text))
+  if ((name === 'mv' || (name === 'ln' && !set.has('s') && !set.has('--symbolic')))
+    && sources.some(source => hits(source, cwd, name === 'mv' ? 'tree' : 'file'))) return true
+  if (hits(dest, cwd)) return true
+  if (set.has('T') || set.has('--no-target-directory')) return false
+  const codexHome = codexHomeOf(view)
+  const directory = real(view, resolveDir(dest.text, cwd, view.home ?? '', codexHome), false)
+  if (!explicitDir && !implicitDir && !dest.text.endsWith('/') && !view.isDir?.(directory)
+    && (!codexHome || directory !== real(view, codexHome, false))) return false
+  return sources.some(source => hits({ ...dest, glob: dest.glob || source.glob,
+    text: `${dest.text.replace(/\/$/, '')}/${basename(source.text.replace(/\/+$/, ''))}` }, cwd))
+}
+
+const OWNER_OPERANDS = new Set(['tee', 'rm', 'rmdir', 'unlink', 'shred', 'truncate', 'chmod', 'chown', 'chgrp', 'touch'])
+const OWNER_VALUE_OPTIONS: Record<string, ReadonlySet<string>> = {
+  truncate: new Set(['-s', '-r', '--size', '--reference']),
+  shred: new Set(['-n', '-s', '--iterations', '--size']),
+  chmod: new Set(['--reference']), chown: new Set(['--reference', '--from']), chgrp: new Set(['--reference']),
+  touch: new Set(['-r', '--reference', '-d', '--date', '-t']),
+}
+
+function ownerCommandReason(command: SimpleCommand, line: string, view: SafetyView, hits: OwnerTarget): string | undefined {
+  if (command.writes.some(write => command.shellCwds.some(cwd => hits(write.word, cwd)))) return OWNER_INSTRUCTIONS
+  const args = program(command.argv)
+  const name = basename(args[0] ?? '')
+  const words = command.words.slice(command.argv.length - args.length + 1)
+  const end = words.findIndex(word => word.text === '--')
+  const options = words.slice(0, end < 0 ? undefined : end).map(word => word.text)
+  const inline = /^(?:python(?:\d+(?:\.\d+)*)?|node(?:js)?|bun)$/.test(name)
+    && options.some(arg => /^-(?:c|e|p)|^--(?:eval|print)(?:=|$)/.test(arg))
+  const inPlace = (name === 'sed' && options.some(arg => /^-[nEruszi]*i|^--in-place(?:=|$)/.test(arg)))
+    || (name === 'perl' && options.some(arg => /^-[nplawWXtTU]*i/.test(arg)))
+  const recursivePermissions = ['chmod', 'chown', 'chgrp'].includes(name)
+    && options.some(arg => /^-[A-Za-z]*R[A-Za-z]*$/.test(arg) || arg === '--recursive')
+  const targetMode = name === 'rm' || name === 'rmdir' ? 'delete' : recursivePermissions ? 'tree' : 'file'
+  for (const cwd of command.cwds) {
+    if (inline && words.some(word => mentionsOwnerPath(word.text, cwd, hits))) {
+      return `${OWNER_INSTRUCTIONS} ${unparsedHint(`${name}: код интерпретатора`, 'путь к AGENTS.md')}`
+    }
+    if (['cp', 'mv', 'ln', 'install'].includes(name) && ownerTransfer(name, words, cwd, view, hits)) return OWNER_INSTRUCTIONS
+    if ((inPlace || OWNER_OPERANDS.has(name))
+      && operands(words, OWNER_VALUE_OPTIONS[name]).some(word => hits(word, cwd, targetMode))) return OWNER_INSTRUCTIONS
+    if (name === 'dd' && words.some(word => word.text.startsWith('of=') && hits({ ...word, text: word.text.slice(3) }, cwd))) return OWNER_INSTRUCTIONS
+    if (name === 'apply_patch' && (words.some(word => patchHitsOwner(word.text, cwd, hits))
+      || (command.stdinRedirect && patchHitsOwner(line, cwd, hits)))) return OWNER_INSTRUCTIONS
+  }
+  return
 }
 
 function findReason(words: Word[], cwd: string, view: SafetyView, plans: Plan[]): string | undefined {
@@ -600,11 +720,23 @@ export function dangerReason(line: string, view: SafetyView): string | undefined
   return assess(line, view).deny
 }
 
+const patchTargets = (patch: string) => patch.matchAll(/^\*\*\* (Delete File|Update File|Add File|Move to): (.+)$/gm)
+
+function patchHitsOwner(patch: string, cwd: string, hits: OwnerTarget): boolean {
+  for (const match of patchTargets(patch)) {
+    if (hits(literalWord(match[2]?.trim() ?? ''), cwd, 'literal')) return true
+  }
+  return false
+}
+
 // The files a patch (apply_patch format) deletes or overwrites, as snapshot plans.
 export function assessPatch(patch: string, view: SafetyView): Assessment {
   const plans: Plan[] = []
-  for (const match of patch.matchAll(/^\*\*\* (Delete File|Update File|Add File|Move to): (.+)$/gm)) {
-    const path = real(view, normalizePath(resolveDir((match[2] ?? '').trim(), view.cwd, view.home ?? '')), match[1] === 'Delete File')
+  const hits = ownerTargets(view)
+  if (patchHitsOwner(patch, view.cwd, hits)) return { deny: PREFIX + OWNER_INSTRUCTIONS, plans }
+  for (const match of patchTargets(patch)) {
+    const target = resolveDir((match[2] ?? '').trim(), view.cwd, view.home ?? '')
+    const path = view.realpath ? real(view, target, match[1] === 'Delete File') : normalizePath(target)
     if (inTrash(path, view)) return { deny: PREFIX + TRASH, plans: [] }
     if (scratch(path, view) || (match[1] !== 'Delete File' && view.exists && !view.exists(path))) continue
     plans.push({ kind: match[1] === 'Delete File' ? 'link' : 'copy', path })
@@ -639,9 +771,17 @@ export function assess(line: string, view: SafetyView): Assessment {
   let fetched = false
   let sourcedSecret = false
   let gitEnvChanged = false
-  const reading = readCommand(line, view.cwd, view.home ?? '')
+  const reading = readCommand(line, view.cwd, view.home ?? '', codexHomeOf(view))
+  const hits = ownerTargets(view)
+  for (const command of reading.commands) {
+    const reason = ownerCommandReason(command, line, view, hits)
+    if (reason) return denied(PREFIX + reason)
+  }
   if (reading.unparsed) {
     // Not plain commands: nothing about it can be proven, so only the mention rule decides.
+    if (mentionsOwnerPath(reading.stdinShell ? line : stripHeredocs(line), view.cwd, hits)) {
+      return denied(PREFIX + OWNER_INSTRUCTIONS + ' ' + unparsedHint(reading.unparsed, 'путь к AGENTS.md'))
+    }
     const piped = reading.stdinShell ? pipedScriptReason(reading.commands) : undefined
     if (piped) return denied(PREFIX + piped)
     const mention = guardedMention(line, reading.stdinShell)

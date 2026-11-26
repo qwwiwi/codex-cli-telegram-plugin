@@ -9,6 +9,8 @@ export interface Word {
   variable: boolean
   // True when an unquoted leading ~ will expand to the home directory.
   tilde: boolean
+  // Whether an unquoted wildcard or opening brace occurred in the word.
+  glob?: boolean
 }
 
 export interface SimpleCommand {
@@ -30,7 +32,7 @@ export interface SimpleCommand {
   pipedFrom: string | undefined
   // The argv of the previous command when this one reads it through a pipe.
   pipedFromArgv: string[] | undefined
-  // Files the command writes through `>` (append false) or `>>` (append true).
+  // Files the command writes through redirects. Append also marks non-truncating `<>`.
   writes: Array<{ word: Word; append: boolean }>
   // Files the command reads through `<` (and heredoc delimiters, here-strings).
   reads: Word[]
@@ -53,12 +55,13 @@ function lex(line: string): Array<Token | Operator | { kind: 'redirect'; op: str
     if (ch === '#' ) { while (i < line.length && line[i] !== '\n') i++; continue }
     const op = OPERATORS.find(candidate => line.startsWith(candidate, i))
     if (op && !(op === '&' && line[i + 1] === '>')) { out.push({ kind: 'op', op }); i += op.length; continue }
-    const redirect = /^(?:\d*>>?|&>>?|\d*<<<|\d*<<-?|\d*<(?!\()|\d*>&\d*-?)/.exec(line.slice(i))
+    const redirect = /^(?:\d*>&\d+-?|\d*>\||\d*<>|\d*>>?|&>>?|\d*<<<|\d*<<-?|\d*<(?!\())/.exec(line.slice(i))
     if (redirect && !line.startsWith('<(', i)) {
       out.push({ kind: 'redirect', op: redirect[0] }); i += redirect[0].length; continue
     }
     let text = ''
     let variable = false
+    let glob = false
     const start = i
     const tilde = ch === '~'
     while (i < line.length) {
@@ -90,9 +93,10 @@ function lex(line: string): Array<Token | Operator | { kind: 'redirect'; op: str
         text += line.slice(i, end + 1); i = end + 1; continue
       }
       if (c === '$') variable = true
+      if ('*?[{'.includes(c)) glob = true
       text += c; i++
     }
-    out.push({ kind: 'word', word: { text, variable, tilde }, raw: line.slice(start, i) })
+    out.push({ kind: 'word', word: { text, variable, tilde, glob }, raw: line.slice(start, i) })
   }
   return out
 }
@@ -131,8 +135,9 @@ function nestedScripts(line: string): string[] {
 }
 
 // A directory argument with ~ and $HOME expanded, made absolute against `base`.
-export function resolveDir(target: string, base: string, home: string): string {
+export function resolveDir(target: string, base: string, home: string, codexHome = ''): string {
   let dir = target
+  if (codexHome) dir = dir.replace(/^\$(?:CODEX_HOME|\{CODEX_HOME\})(?=\/|$)/, codexHome)
   if (home) dir = dir.replace(/^~(?=\/|$)/, home).replace(/^\$\{?HOME\}?(?=\/|$)/, home)
   return dir.startsWith('/') ? dir : `${base.replace(/\/$/, '')}/${dir}`
 }
@@ -173,7 +178,7 @@ export function program(argv: readonly string[]): string[] {
 }
 
 // The directory a wrapper prefix (`env -C DIR`, `env --chdir=DIR`) makes the program run in.
-export function wrapperDir(argv: readonly string[], dir: string, home: string): string {
+export function wrapperDir(argv: readonly string[], dir: string, home: string, codexHome = ''): string {
   const prefix = argv.slice(0, argv.length - program(argv).length)
   let current = dir
   let inEnv = false
@@ -181,9 +186,9 @@ export function wrapperDir(argv: readonly string[], dir: string, home: string): 
     const word = prefix[i] ?? ''
     if (!word.startsWith('-')) { inEnv = basename(word) === 'env'; continue }
     if (!inEnv) continue
-    if (word === '-C' || word === '--chdir') { current = resolveDir(prefix[i + 1] ?? '.', current, home); i++ }
-    else if (word.startsWith('--chdir=')) current = resolveDir(word.slice(8), current, home)
-    else if (/^-C./.test(word)) current = resolveDir(word.slice(2), current, home)
+    if (word === '-C' || word === '--chdir') { current = resolveDir(prefix[i + 1] ?? '.', current, home, codexHome); i++ }
+    else if (word.startsWith('--chdir=')) current = resolveDir(word.slice(8), current, home, codexHome)
+    else if (/^-C./.test(word)) current = resolveDir(word.slice(2), current, home, codexHome)
   }
   return current
 }
@@ -250,7 +255,7 @@ export interface Reading {
 
 // The strict reader. Only plain commands parse; subshells, groups, keywords, substitutions,
 // heredocs into a shell, `&`, `bash -c`, eval and a variable in program position are unparsed.
-export function readCommand(input: string, cwd: string, home = ''): Reading {
+export function readCommand(input: string, cwd: string, home = '', codexHome = ''): Reading {
   const line = stripHeredocs(input)
   const commands: SimpleCommand[] = []
   let unparsed: string | undefined
@@ -276,7 +281,7 @@ export function readCommand(input: string, cwd: string, home = ''): Reading {
     if (words.length || writes.length || reads.length) {
       const argv = words.map(word => word.text)
       const piped = joinedBy === '|' || joinedBy === '|&'
-      const cwds = [...new Set(dirs.map(candidate => wrapperDir(argv, candidate, home)))]
+      const cwds = [...new Set(dirs.map(candidate => wrapperDir(argv, candidate, home, codexHome)))]
       const command: SimpleCommand = {
         words, argv, joinedBy, cwd: cwds[0] ?? cwd, cwds, shellCwds: [...new Set(dirs)], stdoutToFile, raw: raws.join(' '), writes, reads, stdinRedirect,
         pipedFrom: piped && previousArgv?.[0] ? basename(previousArgv[0]) : undefined,
@@ -295,9 +300,9 @@ export function readCommand(input: string, cwd: string, home = ''): Reading {
         stdinShell = true
         give('script on stdin of a shell')
       }
-      const target = args[0] === 'cd' ? args[1] ?? (home || undefined) : undefined
+      const target = args[0] === 'cd' ? args[args[1] === '--' ? 2 : 1] ?? (home || undefined) : undefined
       if (target) {
-        const moved = dirs.map(candidate => resolveDir(target, candidate, home))
+        const moved = dirs.map(candidate => resolveDir(target, candidate, home, codexHome))
         // Only && proves the cd succeeded; after ; || | or a newline the old directory stays possible.
         dirs = [...new Set(next === '&&' ? moved : [...moved, ...dirs])]
       }
@@ -315,10 +320,12 @@ export function readCommand(input: string, cwd: string, home = ''): Reading {
     if (/['"]/.test(unquoted(token.raw))) give('unclosed quote')
     if (pendingRedirect) {
       const target = token.word.text
-      const toStdout = /^(?:1?>>?|&>>?)$/.test(pendingRedirect)
+      const toStdout = /^(?:1?(?:>>?|>\|)|&>>?)$/.test(pendingRedirect)
       if (toStdout && !['/dev/stdout', '/dev/stderr', '/dev/tty'].includes(target)) stdoutToFile = true
       if (pendingRedirect.includes('<')) { reads.push(token.word); if (/^0?</.test(pendingRedirect)) stdinRedirect = true }
-      else writes.push({ word: token.word, append: pendingRedirect.endsWith('>>') })
+      if (!pendingRedirect.includes('<') || pendingRedirect.endsWith('<>')) {
+        writes.push({ word: token.word, append: pendingRedirect.endsWith('>>') || pendingRedirect.endsWith('<>') })
+      }
       pendingRedirect = ''
       continue
     }

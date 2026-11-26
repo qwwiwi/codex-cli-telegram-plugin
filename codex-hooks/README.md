@@ -52,7 +52,7 @@ closed: if they crash, the tool call is denied.
 | 2 | `recall` | UserPromptSubmit | gbrain recall on the owner message, top 5 lines |
 | 3 | `correction` | UserPromptSubmit | «не надо», «так не работает», «неправильно», «я же просил»: create `learning/` in the session cwd and ask to record the lesson there |
 | 12 | `subagent-nudge` | UserPromptSubmit | research or multi-part ask («параллельно», «изучи», «сравни», 3+ list items or questions): split into subagents |
-| 4 | `safety` | PreToolUse | denies `rm -r` on `/`, `~`, a top-level directory or a variable path; force push, remote branch delete, `filter-branch`/`filter-repo`, `reset --hard`/`rebase` on main; DROP/TRUNCATE against a non-local database; `sudo`; `curl \| sh`; printing `.env`, `*.key`, `*.pem`, `~/.secrets/*`, `gbrain.env`, bare `printenv` |
+| 4 | `safety` | PreToolUse | denies writes to the owner's `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md` (`$CODEX_HOME` defaults to `~/.codex`), including patch changes, redirects and permission changes; denies `rm -r` on `/`, `~`, a top-level directory or a variable path; force push, remote branch delete, `filter-branch`/`filter-repo`, `reset --hard`/`rebase` on main; DROP/TRUNCATE against a non-local database; `sudo`; `curl \| sh`; printing `.env`, `*.key`, `*.pem`, `~/.secrets/*`, `gbrain.env`, bare `printenv` |
 | 5 | `git-gate` | PreToolUse | allows only `git push [-u] <remote> <branch>` to a non-main branch; merges are gated by the GitHub ruleset and the `codex-hooks/check` status, not by receipts |
 | 14a | `main-branch-edit` | PreToolUse | editing a repo that is on main: reminds to branch, once per repo per turn |
 | 6 | `secret-warning` | PostToolUse | a token-shaped secret in tool output (the bridge redactor's shapes, `findSecretKinds`): tells the model not to repeat it |
@@ -69,8 +69,10 @@ loop the agent.
 `|` and literal redirects. Keywords (`if`, `for`, …), subshells and groups, `$(...)`/backticks,
 heredocs into a shell, `&`, `bash -c`, `eval` and a variable in program position are unparsed.
 An unparsed line that mentions a guarded token (`rm`, `git push/reset/clean/…`, `gh`, a DB client,
-`sudo`, a secret path, `curl … sh`) is denied with «write it as plain commands, one per line»;
-any other unparsed line runs.
+`sudo`, a secret path, `curl … sh`) is denied with «write it as plain commands, one per line».
+The same hint applies to opaque shell syntax or inline interpreter code that references the
+owner's instruction files. Plain reads of these files and edits to repository `AGENTS.md` files
+are allowed by this rule.
 
 **Push and checks.** The only push form is `git push [-u] <remote> <branch>` to a literal branch
 that is not main/master (`git -C <dir>` is the only global option). Checks are GitHub's job:
