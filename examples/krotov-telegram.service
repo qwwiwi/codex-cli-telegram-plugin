@@ -9,6 +9,8 @@ OnFailure=krotov-telegram-failed.service
 Type=simple
 WorkingDirectory=%h/Krotov-plugin/plugin
 Environment="PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+# Rolls back a chat /update whose trial boot never became healthy; "-" never blocks the start.
+ExecStartPre=-/bin/bash %h/Krotov-plugin/plugin/scripts/boot-guard.sh
 ExecStart=%h/.bun/bin/bun run start
 Restart=on-failure
 RestartSec=10s

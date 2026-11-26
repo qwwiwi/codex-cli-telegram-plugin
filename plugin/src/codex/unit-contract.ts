@@ -15,6 +15,13 @@ export const UNIT_RESTART_LINES: readonly string[] = [
 
 /** The contract lines missing from a unit file's text, in contract order. */
 export function unitDrift(text: string): string[] {
-  const lines = new Set(text.split('\n').map(line => line.trim()))
-  return UNIT_RESTART_LINES.filter(line => !lines.has(line))
+  const all = text.split('\n').map(line => line.trim())
+  const lines = new Set(all)
+  const missing = UNIT_RESTART_LINES.filter(line => !lines.has(line))
+  return all.some(line => bootGuard.test(line)) ? missing : [...missing, BOOT_GUARD_LINE]
 }
+
+// S9: the bash boot guard runs before every start; the "-" keeps a guard error from blocking the start.
+// Its path depends on the checkout, so drift is reported with this placeholder line.
+export const BOOT_GUARD_LINE = 'ExecStartPre=-/bin/bash "<plugin>/scripts/boot-guard.sh"'
+const bootGuard = /^ExecStartPre=-\S*bash\s+"?[^"]*\/scripts\/boot-guard\.sh"?$/

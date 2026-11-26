@@ -239,6 +239,8 @@ tmp_unit=$(mktemp "$unit_dir/.krotov-telegram.XXXXXXXX")
     'StartLimitIntervalSec=300' 'StartLimitBurst=6' "OnFailure=$failed_unit_name" '[Service]' 'Type=simple'
   printf 'WorkingDirectory=%s\n' "${plugin_dir//%/%%}"
   printf 'Environment="PATH=%s"\n' "$(unit_escape "$(dirname -- "$setup_bun"):$(dirname -- "$(command -v codex)"):/usr/local/bin:/usr/bin:/bin")"
+  # Rolls back a /update whose trial boot never became healthy (plugin/scripts/boot-guard.sh).
+  printf 'ExecStartPre=-/bin/bash "%s"\n' "$(unit_escape "$plugin_dir/scripts/boot-guard.sh")"
   printf 'ExecStart="%s" run start\n' "$(unit_escape "$setup_bun")"
   printf '%s\n' 'Restart=on-failure' 'RestartSec=10s' 'RestartForceExitStatus=75' 'SuccessExitStatus=75' \
     'RestartPreventExitStatus=78' 'TimeoutStopSec=90' 'UMask=0077' '[Install]' 'WantedBy=default.target'

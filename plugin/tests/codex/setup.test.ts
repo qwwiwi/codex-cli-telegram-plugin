@@ -265,4 +265,6 @@ test('[S2] install writes a unit that ends restart loops and a one-message failu
   expect(failed.split('\n')).toContain('Type=oneshot')
   expect(failed).toContain(join(repo, 'plugin/scripts/notify-failed.sh'))
   expect(failed).not.toContain('bun')
+  // S9: the bash boot guard runs before every start and never blocks it.
+  expect(unit.split('\n')).toContain('ExecStartPre=-/bin/bash "' + join(repo, 'plugin/scripts/boot-guard.sh') + '"')
 })

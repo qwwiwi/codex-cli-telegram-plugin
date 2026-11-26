@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-import { unitDrift } from '../../src/codex/unit-contract.js'
+import { BOOT_GUARD_LINE, unitDrift } from '../../src/codex/unit-contract.js'
 import { runDoctor } from '../../scripts/doctor.js'
 
 const temporary: string[] = []
@@ -53,6 +53,16 @@ test('[S2] unit drift lists each missing restart-loop line of an older unit', ()
   expect(unitDrift(old)).toContain('RestartPreventExitStatus=78')
   expect(unitDrift(old)).toContain('StartLimitBurst=6')
   expect(unitDrift(old)).not.toContain('Restart=on-failure')
+})
+
+test('[S9] unit drift reports a unit that does not run the boot guard before each start', () => {
+  const unit = readFileSync(example, 'utf8')
+  expect(unitDrift(unit)).toEqual([])
+  const without = unit.split('\n').filter(line => !line.startsWith('ExecStartPre=')).join('\n')
+  expect(unitDrift(without)).toEqual([BOOT_GUARD_LINE])
+  // A guard whose failure would block the start does not count: it must carry the "-" prefix.
+  expect(unitDrift(without + '\nExecStartPre=/bin/bash /x/plugin/scripts/boot-guard.sh\n')).toEqual([BOOT_GUARD_LINE])
+  expect(unitDrift(without + '\nExecStartPre=-/bin/bash "/my dir/plugin/scripts/boot-guard.sh"\n')).toEqual([])
 })
 
 test('[S2] doctor warns about drift in an existing unit and stays quiet without one', async () => {
