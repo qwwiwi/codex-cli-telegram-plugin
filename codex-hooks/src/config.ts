@@ -8,7 +8,7 @@ import { record, type Json } from './types.js'
 export const HOOK_IDS = [
   'gbrain-inbox', // 1  SessionStart: inbox + own tasks + heartbeat online
   'recall', // 2  UserPromptSubmit: gbrain recall on the owner message
-  'correction', // 3  UserPromptSubmit: correction phrase -> record the lesson in learning/
+  'correction', // 3  UserPromptSubmit: correction phrase -> Brain or the legacy learning/ lesson
   'safety', // 4  PreToolUse: destructive commands and secret files (fails closed)
   'git-gate', // 5  PreToolUse: canonical push form only, never main (fails closed)
   'secret-warning', // 6  PostToolUse: token-shaped secret in tool output

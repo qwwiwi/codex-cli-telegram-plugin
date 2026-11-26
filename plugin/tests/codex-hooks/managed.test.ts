@@ -30,10 +30,10 @@ test('[R17] the managed TOML runs the launcher with a timeout for every handler'
     'command = "\'/etc/codex/hooks/run\' PreToolUse"',
     'timeout = 30',
   ].join('\n'))
-  for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop']) expect(toml).toContain(`[[hooks.${event}.hooks]]`)
+  for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'PreCompact']) expect(toml).toContain(`[[hooks.${event}.hooks]]`)
   // Codex 0.172 has no onFailure: the launcher itself blocks a failed PreToolUse (fail-closed.test.ts).
   expect(toml).not.toContain('onFailure')
-  expect(toml.match(/timeout = \d+/g)).toHaveLength(5)
+  expect(toml.match(/timeout = \d+/g)).toHaveLength(6)
 })
 
 test('[R17] staging writes the managed files and returns one sudo install line without running sudo', async () => {

@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   collectDoctorReport, dependencyDrift, DoctorCommand, doctorFixTurn, formatDoctorReport, runDoctorScript, type DoctorReport,
 } from '../../src/codex/doctor-command.js'
-import { checkHooksPack, installHooks, PACK_EVENTS } from '../../../codex-hooks/src/install.js'
+import { BRAIN_EVENTS, checkHooksPack, installHooks, PACK_EVENTS } from '../../../codex-hooks/src/install.js'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
@@ -143,16 +143,27 @@ test('[R21] doctor reports a clean installation that matches GitHub as all right
   expect(text).toContain('0.130.0')
 })
 
-test('[R21] /doctor shows the Codex hooks pack as installed and trusted, and an untrusted pack as a problem', async () => {
-  const { root, repo } = fixture()
+function hookPackDoctor(root: string, withPreCompact = false) {
   const paths = {
     codexHome: join(root, '.codex'), configFile: join(root, 'codex-hooks.json'), bun: '/usr/local/bin/bun',
     main: join(import.meta.dir, '..', '..', '..', 'codex-hooks', 'src', 'main.ts'),
   }
-  installHooks(paths)
-  const listed = (trustStatus: string) => async () =>
-    PACK_EVENTS.map(eventName => ({ eventName, sourcePath: join(paths.codexHome, 'hooks.json'), trustStatus }))
-  const doctorWith = (trustStatus: string) => async () => [...await healthy(), ...await checkHooksPack(paths, listed(trustStatus))]
+  const { hooksFile } = installHooks(paths)
+  if (!withPreCompact) {
+    const config = JSON.parse(readFileSync(hooksFile, 'utf8'))
+    delete config.hooks.PreCompact
+    writeFileSync(hooksFile, JSON.stringify(config))
+  }
+  const events = withPreCompact ? [...PACK_EVENTS, ...BRAIN_EVENTS] : PACK_EVENTS
+  return (trustStatus: string) => async () => [
+    ...await healthy(),
+    ...await checkHooksPack(paths, async () => events.map(eventName => ({ eventName, sourcePath: hooksFile, trustStatus }))),
+  ]
+}
+
+test('[R21] /doctor shows the Codex hooks pack as installed and trusted, and an untrusted pack as a problem', async () => {
+  const { root, repo } = fixture()
+  const doctorWith = hookPackDoctor(root)
 
   const trusted = formatDoctorReport(await collectDoctorReport({ repo, env: {}, doctor: doctorWith('trusted'), codexVersion }))
   expect(trusted).toContain('всё в порядке')
@@ -164,6 +175,25 @@ test('[R21] /doctor shows the Codex hooks pack as installed and trusted, and an 
   expect(untrusted.problems[0]?.text).toStartWith('Хуки Codex')
   expect(untrusted.problems[0]?.text).toContain('/doctor')
   expect(formatDoctorReport(untrusted)).toContain('Хуки Codex зарегистрированы')
+})
+
+test('[R21] /doctor shows a healthy Brain line when PreCompact is installed and trusted', async () => {
+  const { root, repo } = fixture()
+  const report = await collectDoctorReport({ repo, env: {}, doctor: hookPackDoctor(root, true)('trusted'), codexVersion })
+  const text = formatDoctorReport(report)
+  expect(text).toContain('всё в порядке')
+  expect(text.split('\n')).toContain('Хуки Codex: Brain PreCompact установлен и включён.')
+})
+
+test('[R21] /doctor shows a degraded Brain line while staying healthy without PreCompact', async () => {
+  const { root, repo } = fixture()
+  const report = await collectDoctorReport({ repo, env: {}, doctor: hookPackDoctor(root)('trusted'), codexVersion })
+  expect(report.problems).toEqual([])
+  const text = formatDoctorReport(report)
+  expect(text).toContain('всё в порядке')
+  const brainLine = text.split('\n').find(line => line.startsWith('Хуки Codex: Brain PreCompact'))
+  expect(brainLine).toContain('передача рабочего контекста после сжатия отключена')
+  expect(brainLine).toContain('./install.sh --hooks')
 })
 
 test('[R21] doctor counts the commits the installed bridge is behind GitHub', async () => {

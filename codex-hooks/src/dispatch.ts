@@ -3,6 +3,7 @@
 // PreToolUse deny = hookSpecificOutput.permissionDecision "deny" + permissionDecisionReason;
 // context = hookSpecificOutput.additionalContext; Stop continuation = decision "block" + reason.
 import { GBRAIN_HOOKS, type HookId } from './config.js'
+import type { BrainHookResult } from './brain.js'
 import { briefsAtFirstPrompt, briefsAtStart } from './briefs.js'
 import { activityLogHook, appendActivity, recordTurn, secretWarningHook } from './post.js'
 import { gitGateHook, mainBranchEditHook, repoBaselineHook, safetyHook } from './pre.js'
@@ -13,7 +14,7 @@ import { readTurn, updateTurn } from './state.js'
 import { dirtyRepoHook, doneEvidenceHook, hangingPrsHook, turnSummaryHook } from './stop.js'
 import type { HookContext, HookEvent, HookResult, Json } from './types.js'
 
-type Hook = (ctx: HookContext) => HookResult | Promise<HookResult>
+type Hook = (ctx: HookContext, brainCorrection?: boolean) => HookResult | Promise<HookResult>
 // `id` undefined: internal bookkeeping that always runs. `closed`: an exception denies the call.
 interface Step { id: HookId | undefined; hook: Hook; closed?: boolean }
 
@@ -45,6 +46,7 @@ const PLAN: Record<HookEvent, Step[]> = {
     { id: 'done-evidence', hook: doneEvidenceHook },
     { id: 'dirty-repo', hook: dirtyRepoHook },
   ],
+  PreCompact: [],
 }
 
 // Another user of the host-wide managed pack: the destructive-command and snapshot guard only. The
@@ -54,7 +56,7 @@ const SAFETY_ONLY: Step[] = [{ id: 'safety', hook: safetyHook, closed: true }]
 // Contexts that already logged the gbrain skip: one line per hook process, not one per hook.
 const gbrainSkipLogged = new WeakSet<HookContext>()
 
-async function runSteps(ctx: HookContext, steps: Step[]): Promise<HookResult[]> {
+async function runSteps(ctx: HookContext, steps: Step[], brainCorrection?: boolean): Promise<HookResult[]> {
   const results: HookResult[] = []
   for (const step of steps) {
     if (step.id && !ctx.config.enabled[step.id]) continue
@@ -64,7 +66,7 @@ async function runSteps(ctx: HookContext, steps: Step[]): Promise<HookResult[]> 
       continue
     }
     try {
-      results.push(await step.hook(ctx))
+      results.push(await step.hook(ctx, brainCorrection))
     } catch (error) {
       const message = scrub(ctx, error instanceof Error ? error.message : String(error))
       ctx.log(`${step.id ?? 'record'}: ${message}`)
@@ -74,6 +76,18 @@ async function runSteps(ctx: HookContext, steps: Step[]): Promise<HookResult[]> 
     }
   }
   return results
+}
+
+async function runBrain(ctx: HookContext, phase?: 'before' | 'final'): Promise<BrainHookResult | undefined> {
+  try {
+    // Load the memory stack only from the non-guard events that use it.
+    const { runBrainStep } = await import('./brain.js')
+    return await runBrainStep(ctx, phase)
+  } catch (error) {
+    const message = scrub(ctx, error instanceof Error ? error.message : String(error)).replace(/[\r\n\u2028\u2029]+/g, ' ')
+    ctx.log(`Brain ${ctx.event}: ${message}`)
+    return undefined
+  }
 }
 
 function join(results: HookResult[], key: keyof HookResult): string | undefined {
@@ -91,15 +105,23 @@ export async function dispatch(ctx: HookContext): Promise<Json> {
   if (event === 'Stop') {
     const turn = readTurn(ctx)
     const quiet = ctx.input.stop_hook_active === true || turn.stopReturned
-    const reason = quiet ? undefined : join(await runSteps(ctx, PLAN.Stop), 'block')
-    if (reason) {
-      updateTurn(ctx, current => { current.stopReturned = true })
-      return { decision: 'block', reason }
+    if (!quiet) {
+      const brain = await runBrain(ctx)
+      if (!brain) return {}
+      const blocks = brain.block || !readTurn(ctx).stopReturned ? await runSteps(ctx, PLAN.Stop) : []
+      const reason = join([brain, ...blocks], 'block')
+      if (reason) {
+        if (!brain.block) updateTurn(ctx, current => { current.stopReturned = true })
+        return { decision: 'block', reason }
+      }
     }
+    if (!await runBrain(ctx, 'final')) return {}
     await runSteps(ctx, [{ id: 'turn-summary', hook: turnSummaryHook }])
     return {}
   }
-  const results = await runSteps(ctx, PLAN[event])
+  const brain = event === 'SessionStart' || event === 'PreCompact' || event === 'UserPromptSubmit' ? await runBrain(ctx) : {}
+  if (!brain) return {}
+  const results = [brain, ...await runSteps(ctx, PLAN[event], brain.brainCorrection)]
   const deny = event === 'PreToolUse' ? join(results, 'deny') : undefined
   if (deny && ctx.config.enabled['activity-log']) {
     try { appendActivity(ctx, 'denied') } catch (error) { ctx.log(`activity-log: ${error instanceof Error ? error.message : String(error)}`) }

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { invokingHome } from '../../../codex-hooks/src/home.js'
-import { checkHooksPack, defaultPaths, installHooks, PACK_EVENTS, uninstallHooks } from '../../../codex-hooks/src/install.js'
+import { BRAIN_EVENTS, checkHooksPack, defaultPaths, installHooks, PACK_EVENTS, uninstallHooks } from '../../../codex-hooks/src/install.js'
 
 let root = ''
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-install-')) })
@@ -23,7 +23,7 @@ test('[R17] the installer registers every event and keeps foreign hooks', () => 
   installHooks(paths())
   installHooks(paths())
   const file = JSON.parse(readFileSync(join(root, '.codex', 'hooks.json'), 'utf8'))
-  for (const event of PACK_EVENTS) {
+  for (const event of [...PACK_EVENTS, ...BRAIN_EVENTS]) {
     const commands = file.hooks[event].flatMap((group: { hooks: Array<{ command: string; type: string }> }) => group.hooks)
     expect(commands.filter((hook: { command: string }) => hook.command.includes('main.ts'))).toHaveLength(1)
     expect(commands.find((hook: { command: string }) => hook.command.includes('main.ts'))?.command).toEndWith(` ${event}`)
@@ -81,7 +81,7 @@ test('[R17] doctor accepts all five managed hooks after removing the user hooks'
     eventName, sourcePath: '/etc/codex/requirements.toml', command: `'/etc/codex/hooks/run' ${eventName}`,
     handlerType: 'command', isManaged: true, source: 'system', enabled: true, trustStatus: 'managed',
   }))
-  expect((await checkHooksPack(paths(), async () => listed)).map(check => check.status)).toEqual(['ok'])
+  expect((await checkHooksPack(paths(), async () => listed)).map(check => check.status)).toEqual(['ok', 'info'])
   expect((await checkHooksPack(paths(), async () => listed.slice(1)))[0]?.status).toBe('error')
 })
 
@@ -89,7 +89,7 @@ test('[R17] doctor passes only when every pack hook is trusted', async () => {
   installHooks(paths())
   const hooksFile = join(root, '.codex', 'hooks.json')
   const entries = (status: string) => PACK_EVENTS.map(eventName => ({ eventName, sourcePath: hooksFile, trustStatus: status }))
-  expect((await checkHooksPack(paths(), async () => entries('trusted'))).map(check => check.status)).toEqual(['ok', 'ok'])
+  expect((await checkHooksPack(paths(), async () => entries('trusted'))).map(check => check.status)).toEqual(['ok', 'ok', 'info'])
   const untrusted = await checkHooksPack(paths(), async () => entries('untrusted'))
   expect(untrusted[1]?.status).toBe('warning')
   expect(untrusted[1]?.message).toMatch(/довер/)

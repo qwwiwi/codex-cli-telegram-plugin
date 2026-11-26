@@ -4,7 +4,7 @@ import type { Limits } from './snapshot.js'
 export type Json = Record<string, unknown>
 
 // The Codex hook events this pack handles (names as in the hook input `hook_event_name`).
-export type HookEvent = 'SessionStart' | 'UserPromptSubmit' | 'PreToolUse' | 'PostToolUse' | 'Stop'
+export type HookEvent = 'SessionStart' | 'UserPromptSubmit' | 'PreToolUse' | 'PostToolUse' | 'Stop' | 'PreCompact'
 
 export interface RunResult { code: number | null; stdout: string }
 
