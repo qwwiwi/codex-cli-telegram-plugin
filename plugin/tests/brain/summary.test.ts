@@ -156,7 +156,8 @@ test('a failing model keeps the batch queued, loses nothing, and the next run re
   expect(await runRollingSummary(deps(failing), signal(), false)).toEqual({ summarized: 0, proposals: 0, queued: 10 })
   expect(await runRollingSummary(deps(failing), signal(), false)).toEqual({ summarized: 0, proposals: 0, queued: 10 })
   expect(existsSync(paths.recentSummary)).toBe(false)
-  expect(readFileSync(paths.evicted, 'utf8')).toBe(before)
+  // Only the durable attempt records were added; every ref is still queued.
+  expect(readFileSync(paths.evicted, 'utf8').startsWith(before)).toBe(true)
   expect(readEvictedQueue(paths.evicted)).toEqual(refs)
 
   const ok = stubSummarizer([JSON.stringify({ lines: refs.map(ref => ({ kind: 'fact', text: `Спросили про погоду (${ref.slice(-2)})`, ref })) })])
@@ -459,4 +460,36 @@ test('a forwarded message paraphrased as an owner preference stays reference-onl
   expect(referenceBlock).toContain(`- not from the owner · Владелец предпочитает удалять старые файлы · ${fwd}`)
   expect(referenceBlock).toContain(`- agent reply · Отчёт называется «Итоги недели» · ${reply}`)
   expect(hot).not.toContain('preference · Владелец предпочитает')
+})
+
+// ---------------------------------------------------------------- review fixes: bounded runs
+
+test('a run is bounded by its starting backlog: evictions that arrive during the run wait for the next one', async () => {
+  for (let i = 1; i <= 10; i++) evict(await exchange(`c:${i}`, `Сообщение номер ${i}`))
+  let more = 10
+  const calls: string[] = []
+  const model: Summarizer = async prompt => {
+    calls.push(prompt)
+    for (let k = 0; k < 10; k++) evict(await exchange(`c:${++more}`, `Новое сообщение ${more}`))
+    return JSON.stringify({ lines: promptExchanges(prompt).map(e => ({ kind: 'fact', text: 'Обсуждали дела', ref: e.ref })) })
+  }
+  const result = await runRollingSummary({ paths, journal, receipts, proposals, summarizer: model, clock }, new AbortController().signal, false)
+  expect(calls.length).toBe(1)
+  expect(result.summarized).toBe(10)
+  expect(result.queued).toBe(10)
+})
+
+test('an exchange the model keeps rejecting is skipped durably after three attempts; an oversized one without a call', async () => {
+  const bad = await exchange('c:1', 'Обычное сообщение')
+  const huge = await exchange('c:2', 'слово '.repeat(40_000))
+  evict(huge)
+  evict(bad)
+  const model = stubSummarizer(['not json', 'not json', 'not json', 'not json'])
+  const run = () => runRollingSummary({ paths, journal, receipts, proposals, summarizer: model, clock }, new AbortController().signal, true)
+  for (let i = 0; i < 4; i++) await run()
+  expect(model.calls.length).toBe(3)
+  expect(model.calls.every(call => !call.prompt.includes('слово слово'))).toBe(true)
+  expect(readEvictedQueue(paths.evicted)).toEqual([])
+  const statuses = readFileSync(paths.evicted, 'utf8').split('\n').filter(Boolean).map(line => EvictedLineSchema.parse(JSON.parse(line)))
+  expect(statuses.filter(line => line.status === 'skipped').map(line => line.ref).sort()).toEqual([bad, huge].sort())
 })

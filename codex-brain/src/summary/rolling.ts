@@ -5,26 +5,38 @@
 // Nothing is lost: a batch stays `pending` until its lines are published; a model failure leaves
 // it queued and the next run retries the same refs. The model call runs outside the store lock
 // (lock.ts: never a model call under the lock); only the publish step takes it.
+//
+// Bounded work: a run handles only the refs queued when it started, at most `ROLLING_MAX_CALLS`
+// model calls. A failed attempt is recorded (`failed`); a ref whose batch failed
+// `ROLLING_MAX_ATTEMPTS` times is retried alone, and a failure alone at that count skips it for good. An exchange too large
+// for one prompt is skipped without a call. Skipped exchanges stay readable in the journal.
 
 import { existsSync, readFileSync } from 'node:fs'
 
 import { z } from 'zod'
 
 import {
-  type Clock, EvictedLineSchema, type Exchange, formatSummaryLine, type JournalReader, type JournalRef,
+  type Clock, estimateTokens, EvictedLineSchema, type Exchange, formatSummaryLine, type JournalReader, type JournalRef,
   isReferenceKind, type ProposalStore, type ReceiptStore, SUMMARY_BATCH, type Summarizer, type SummaryLine, SummaryKindSchema,
   type SummaryRunResult,
 } from '../contract.js'
 import { appendLine, writeFileAtomic } from '../store/atomic.js'
 import { withLock } from '../store/lock.js'
 import type { ScopePaths } from '../store/paths.js'
-import { summaryPrompt, SUMMARY_OUTPUT_SCHEMA } from './prompt.js'
+import { promptExchange, summaryPrompt, SUMMARY_OUTPUT_SCHEMA } from './prompt.js'
 import { addProposals, isProposalKind, type ProposalCandidate } from './proposals.js'
 import { readSummaryLines } from './reader.js'
 import { citedRef, cleanLineText, isVerbatimFragment, parseModelJson } from './validate.js'
 
 /** Lock wait of the background jobs: longer than a hook's, they are off the turn path. */
 export const JOB_LOCK_TIMEOUT_MS = 10_000
+
+/** Model calls one rolling-summary run may make. */
+export const ROLLING_MAX_CALLS = 10
+/** Lone failed attempts after which an evicted exchange is skipped. */
+export const ROLLING_MAX_ATTEMPTS = 3
+/** Prompt budget of one batch; a single exchange above it is skipped as oversized. */
+export const ROLLING_MAX_PROMPT_TOKENS = 16_000
 
 export interface RollingSummaryDeps {
   paths: ScopePaths
@@ -41,8 +53,19 @@ export interface RollingSummaryDeps {
  * it was summarized joins the end of the queue. Torn or invalid lines are skipped.
  */
 export function readEvictedQueue(path: string): JournalRef[] {
-  if (!existsSync(path)) return []
-  const status = new Map<JournalRef, 'pending' | 'summarized'>()
+  return [...readEvictedState(path)].filter(([, s]) => s.status === 'pending').map(([ref]) => ref)
+}
+
+interface QueueState {
+  status: 'pending' | 'summarized' | 'skipped'
+  /** Failed attempts since the ref was (re)queued. */
+  failures: number
+}
+
+/** Last state of every ref in `evicted.jsonl`, in queue order (a re-queued ref moves to the end). */
+export function readEvictedState(path: string): Map<JournalRef, QueueState> {
+  const state = new Map<JournalRef, QueueState>()
+  if (!existsSync(path)) return state
   for (const raw of readFileSync(path, 'utf8').split('\n')) {
     if (raw.trim() === '') continue
     let value: unknown
@@ -53,13 +76,18 @@ export function readEvictedQueue(path: string): JournalRef[] {
     }
     const line = EvictedLineSchema.safeParse(value)
     if (!line.success) continue
-    const current = status.get(line.data.ref)
-    if (line.data.status === 'pending' && current !== 'pending') {
-      status.delete(line.data.ref)
-      status.set(line.data.ref, 'pending')
-    } else if (line.data.status === 'summarized') status.set(line.data.ref, 'summarized')
+    const ref = line.data.ref
+    const current = state.get(ref)
+    if (line.data.status === 'pending') {
+      if (current?.status === 'pending') continue
+      state.delete(ref)
+      state.set(ref, { status: 'pending', failures: 0 })
+    } else if (line.data.status === 'failed') {
+      if (current?.status === 'pending') current.failures += 1
+    } else if (current !== undefined) current.status = line.data.status
+    else state.set(ref, { status: line.data.status, failures: 0 })
   }
-  return [...status].filter(([, s]) => s === 'pending').map(([ref]) => ref)
+  return state
 }
 
 const ModelAnswerSchema = z.object({ lines: z.array(z.unknown()) }).passthrough()
@@ -91,14 +119,7 @@ interface BatchOutcome {
   proposals: number
 }
 
-async function summarizeBatch(deps: RollingSummaryDeps, batch: readonly JournalRef[], signal: AbortSignal): Promise<BatchOutcome | null> {
-  const exchanges: Exchange[] = []
-  for (const ref of batch) {
-    const exchange = await deps.journal.get(ref)
-    // A ref the journal does not hold has nothing to summarize; it leaves the queue below.
-    if (exchange !== null) exchanges.push(exchange)
-  }
-
+async function summarizeBatch(deps: RollingSummaryDeps, batch: readonly JournalRef[], exchanges: readonly Exchange[], signal: AbortSignal): Promise<BatchOutcome | null> {
   let lines: SummaryLine[] = []
   if (exchanges.length > 0) {
     let raw: string
@@ -135,24 +156,81 @@ async function summarizeBatch(deps: RollingSummaryDeps, batch: readonly JournalR
   return { proposals }
 }
 
+async function mark(deps: RollingSummaryDeps, refs: readonly JournalRef[], status: 'failed' | 'skipped', reason: string): Promise<void> {
+  if (refs.length === 0) return
+  await withLock(deps.paths.lockDir, async () => {
+    const at = deps.clock.now().toISOString()
+    for (const ref of refs) appendLine(deps.paths.evicted, JSON.stringify(EvictedLineSchema.parse({ ref, status, at, reason })))
+  }, { timeoutMs: deps.lockTimeoutMs ?? JOB_LOCK_TIMEOUT_MS })
+}
+
+const exchangeTokens = (exchange: Exchange): number => estimateTokens(JSON.stringify(promptExchange(exchange)))
+
 /**
- * Summarizes full batches of queued evictions; with `force` (a session boundary) also the last
- * partial batch. Stops at the first failed batch, which stays queued for the next run.
+ * Summarizes full batches of the evictions queued at the start; with `force` (a session boundary)
+ * also the last partial batch. Stops at the first failed batch, which stays queued for the next run.
  */
 export async function runRollingSummary(deps: RollingSummaryDeps, signal: AbortSignal, force: boolean): Promise<SummaryRunResult> {
-  let queue = readEvictedQueue(deps.paths.evicted)
-  const result: SummaryRunResult = { summarized: 0, proposals: 0, queued: queue.length }
-  while (!signal.aborted && (queue.length >= SUMMARY_BATCH || (force && queue.length > 0))) {
-    const batch = queue.slice(0, SUMMARY_BATCH)
-    const outcome = await summarizeBatch(deps, batch, signal)
-    if (outcome === null) break
+  const backlog = new Set(readEvictedQueue(deps.paths.evicted))
+  const result: SummaryRunResult = { summarized: 0, proposals: 0, queued: backlog.size }
+  let calls = 0
+  while (!signal.aborted && calls < ROLLING_MAX_CALLS) {
+    const state = readEvictedState(deps.paths.evicted)
+    const queue = [...state].filter(([ref, s]) => s.status === 'pending' && backlog.has(ref))
+    if (!(queue.length >= SUMMARY_BATCH || (force && queue.length > 0))) break
+    const [head] = queue
+    // A ref whose batch failed `ROLLING_MAX_ATTEMPTS` times goes alone, so one bad exchange
+    // cannot hold a whole batch hostage; a transient outage still retries the whole batch.
+    const candidates = head !== undefined && head[1].failures >= ROLLING_MAX_ATTEMPTS ? [head] : queue.slice(0, SUMMARY_BATCH)
+
+    const batch: JournalRef[] = []
+    const exchanges: Exchange[] = []
+    const oversized: JournalRef[] = []
+    let tokens = 0
+    let failed = false
+    for (const [ref] of candidates) {
+      let exchange: Exchange | null
+      try {
+        exchange = await deps.journal.get(ref)
+      } catch {
+        failed = true // An unreadable archive: retried later, never marked done unread.
+        break
+      }
+      // A ref the journal does not hold has nothing to summarize; it leaves the queue on publish.
+      if (exchange === null) {
+        batch.push(ref)
+        continue
+      }
+      const size = exchangeTokens(exchange)
+      if (size > ROLLING_MAX_PROMPT_TOKENS) {
+        oversized.push(ref)
+        continue
+      }
+      if (tokens + size > ROLLING_MAX_PROMPT_TOKENS) break
+      tokens += size
+      batch.push(ref)
+      exchanges.push(exchange)
+    }
+    await mark(deps, oversized, 'skipped', 'oversized')
+    if (oversized.length > 0) result.skipped = (result.skipped ?? 0) + oversized.length
+    if (failed) break
+    if (batch.length === 0) continue
+
+    if (exchanges.length > 0) calls += 1
+    const outcome = await summarizeBatch(deps, batch, exchanges, signal)
+    if (outcome === null) {
+      if (signal.aborted) break
+      await mark(deps, batch, 'failed', 'model call failed or its answer was rejected')
+      const alone = batch.length === 1 && batch[0] !== undefined ? batch[0] : null
+      if (alone !== null && (head?.[1].failures ?? 0) + 1 >= ROLLING_MAX_ATTEMPTS && head?.[0] === alone) {
+        await mark(deps, [alone], 'skipped', `rejected ${ROLLING_MAX_ATTEMPTS} times`)
+        result.skipped = (result.skipped ?? 0) + 1
+      }
+      break
+    }
     result.summarized += batch.length
     result.proposals += outcome.proposals
-    const next = readEvictedQueue(deps.paths.evicted)
-    result.queued = next.length
-    // Guard against a loop if the batch is still queued after its publish.
-    if (batch.some(ref => next.includes(ref))) break
-    queue = next
   }
+  result.queued = readEvictedQueue(deps.paths.evicted).length
   return result
 }

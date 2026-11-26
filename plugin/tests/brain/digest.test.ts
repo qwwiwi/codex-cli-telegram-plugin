@@ -244,3 +244,28 @@ test('a digest line and a proposal about a forwarded exchange are reference-only
   ])
   expect((await proposals.list()).map(p => p.source)).toEqual([own])
 })
+
+// ---------------------------------------------------------------- review fixes: bounded runs
+
+test('a day the model keeps rejecting is skipped after SEAL_MAX_ATTEMPTS attempts with the same input: no endless model calls', async () => {
+  const { SEAL_MAX_ATTEMPTS } = await import('../../../codex-brain/src/digest/seal.js')
+  writeDay(YESTERDAY, [{ input: 'Ship the report on Friday' }])
+  const model = stubSummarizer(Array.from({ length: SEAL_MAX_ATTEMPTS + 2 }, () => 'nope'))
+  for (let i = 0; i <= SEAL_MAX_ATTEMPTS; i++) await sealDays({ paths, receipts, proposals, summarizer: model, clock }, new AbortController().signal)
+  expect(model.calls.length).toBe(SEAL_MAX_ATTEMPTS)
+  // New input for the day (a late delivery) earns a fresh try.
+  writeDay(YESTERDAY, [{ input: 'And call the accountant' }])
+  await sealDays({ paths, receipts, proposals, summarizer: model, clock }, new AbortController().signal)
+  expect(model.calls.length).toBe(SEAL_MAX_ATTEMPTS + 1)
+})
+
+test('one seal run spends at most its call budget; the remaining days wait for the next run', async () => {
+  for (const day of ['2026-11-22', '2026-11-23', '2026-11-24']) writeDay(day, [{ input: `Work of ${day}` }])
+  const answer = (day: string) => JSON.stringify({ lines: [{ text: 'Обсуждали работу', ref: formatJournalRef(day, 1) }], proposals: [] })
+  const model = stubSummarizer([answer('2026-11-22'), answer('2026-11-23'), answer('2026-11-24')])
+  const first = await sealDays({ paths, receipts, proposals, summarizer: model, clock, maxCalls: 2 }, new AbortController().signal)
+  expect(first.sealed).toEqual(['2026-11-22', '2026-11-23'])
+  expect(first.errors).toEqual([])
+  const second = await sealDays({ paths, receipts, proposals, summarizer: model, clock, maxCalls: 2 }, new AbortController().signal)
+  expect(second.sealed).toEqual(['2026-11-24'])
+})

@@ -261,8 +261,13 @@ export function renderRecentTail(exchanges: readonly Exchange[], maxTokens: numb
 /** `state/evicted.jsonl`: exchanges evicted from `recent.md` and waiting for a summary (A2). */
 export const EvictedLineSchema = z.object({
   ref: JournalRefSchema,
-  status: z.enum(['pending', 'summarized']),
+  /**
+   * `failed`: one rejected or failed model attempt (the ref stays queued); `skipped`: given up for
+   * good (oversized, or rejected too often), so it costs no more model calls. The journal keeps it.
+   */
+  status: z.enum(['pending', 'summarized', 'failed', 'skipped']),
   at: TimestampSchema,
+  reason: z.string().min(1).max(200).optional(),
 }).strict()
 export type EvictedLine = z.infer<typeof EvictedLineSchema>
 
@@ -817,6 +822,8 @@ export interface SummaryRunResult {
   proposals: number
   /** Evicted exchanges still waiting (failure or batch not full). */
   queued: number
+  /** Evicted exchanges given up in this run (oversized or rejected too often). */
+  skipped?: number
 }
 
 export interface SealRunResult {

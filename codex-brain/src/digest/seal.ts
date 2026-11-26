@@ -3,6 +3,14 @@
 // of that day, plus reviewer proposals. Job key = day + input hash: a day whose input is unchanged
 // is skipped without a model call. Any failure keeps the previous digest. Days past
 // `ARCHIVE_RETENTION_DAYS` whose digest matches their input are then archived (archive.ts).
+//
+// Bounded work: one run makes at most `maxCalls` model calls (a day is digested whole or not at
+// all, so a day that does not fit the rest of the budget waits for the next run; a day larger
+// than the whole budget is skipped). A day whose digest failed `SEAL_MAX_ATTEMPTS` times with
+// the same input is skipped until its input changes (`state/digest-attempts.json`).
+
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { z } from 'zod'
 
@@ -24,6 +32,14 @@ import { type DayRead, journalDays, readDay } from './day.js'
 
 /** Journal tokens per digest call; a larger day is digested in chunks of whole exchanges. */
 export const DIGEST_CHUNK_TOKENS = 16_000
+/** Model calls one seal run may make. */
+export const SEAL_MAX_CALLS = 24
+/** Failed digests of one day with the same input after which the day is skipped. */
+export const SEAL_MAX_ATTEMPTS = 4
+
+const ATTEMPTS_FILE = 'digest-attempts.json'
+const AttemptsSchema = z.record(z.string(), z.object({ input_hash: z.string(), failures: z.number().int().min(1) }).strict())
+type Attempts = z.infer<typeof AttemptsSchema>
 
 export interface SealDeps {
   paths: ScopePaths
@@ -33,6 +49,8 @@ export interface SealDeps {
   clock: Clock
   archiveHooks?: ArchiveHooks
   lockTimeoutMs?: number
+  /** Model-call budget of one run; defaults to `SEAL_MAX_CALLS`. */
+  maxCalls?: number
 }
 
 export interface SealReport extends SealRunResult {
@@ -110,8 +128,32 @@ function renderDigest(digest: Digest): string {
   return `${head}${digest.lines.map(line => `${formatDigestLine(line)}\n`).join('')}`
 }
 
-async function digestDay(deps: SealDeps, read: DayRead, previous: Digest | null, signal: AbortSignal): Promise<void> {
-  const chunks = chunkExchanges(read.exchanges)
+function readAttempts(paths: ScopePaths): Attempts {
+  const path = join(paths.stateDir, ATTEMPTS_FILE)
+  if (!existsSync(path)) return {}
+  try {
+    const parsed = AttemptsSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
+    return parsed.success ? parsed.data : {}
+  } catch {
+    return {}
+  }
+}
+
+async function updateAttempts(deps: SealDeps, day: Day, inputHash: string | null): Promise<void> {
+  await withLock(deps.paths.lockDir, async () => {
+    const attempts = readAttempts(deps.paths)
+    const previous = attempts[day]
+    if (inputHash === null) {
+      if (previous === undefined) return
+      delete attempts[day]
+    } else {
+      attempts[day] = { input_hash: inputHash, failures: previous?.input_hash === inputHash ? previous.failures + 1 : 1 }
+    }
+    writeFileAtomic(join(deps.paths.stateDir, ATTEMPTS_FILE), `${JSON.stringify(attempts)}\n`)
+  }, { timeoutMs: deps.lockTimeoutMs ?? JOB_LOCK_TIMEOUT_MS })
+}
+
+async function digestDay(deps: SealDeps, read: DayRead, chunks: readonly Exchange[][], previous: Digest | null, signal: AbortSignal): Promise<void> {
   const quota = chunks.length === 1 ? DIGEST_MAX_LINES : Math.max(1, Math.floor(DIGEST_MAX_LINES / chunks.length))
   const lines: DigestLine[] = []
   const candidates: ProposalCandidate[] = []
@@ -158,18 +200,37 @@ export async function sealDays(deps: SealDeps, signal: AbortSignal): Promise<Sea
   const today = utcDay(now)
   const report: SealReport = { sealed: [], archived: [], errors: [] }
   const verified: Day[] = []
+  const budget = deps.maxCalls ?? SEAL_MAX_CALLS
+  let calls = 0
   for (const day of journalDays(deps.paths)) {
     if (day >= today || signal.aborted) continue
+    let started: DayRead | null = null
     try {
       const read = readDay(deps.paths, day)
       if (read.exchanges.length === 0) continue
       const previous = readDigestMeta(deps.paths, day)
       if (previous?.input_hash !== read.inputHash) {
-        await digestDay(deps, read, previous, signal)
+        const failures = readAttempts(deps.paths)[day]
+        if (failures !== undefined && failures.input_hash === read.inputHash && failures.failures >= SEAL_MAX_ATTEMPTS) {
+          report.errors.push(`digest ${day}: skipped after ${SEAL_MAX_ATTEMPTS} failed attempts; new journal lines for the day retry it`)
+          continue
+        }
+        const chunks = chunkExchanges(read.exchanges)
+        if (chunks.length > budget) {
+          report.errors.push(`digest ${day}: skipped, needs ${chunks.length} model calls, over the run budget of ${budget}`)
+          continue
+        }
+        // Not enough budget left this run: the day waits for the next one (not an error).
+        if (calls + chunks.length > budget) continue
+        calls += chunks.length
+        started = read
+        await digestDay(deps, read, chunks, previous, signal)
+        await updateAttempts(deps, day, null)
         report.sealed.push(day)
       }
       verified.push(day)
     } catch (error) {
+      if (started !== null && !signal.aborted) await updateAttempts(deps, day, started.inputHash).catch(() => undefined)
       report.errors.push(`digest ${day}: ${message(error)}`)
     }
   }
