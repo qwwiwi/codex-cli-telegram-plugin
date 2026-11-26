@@ -130,9 +130,10 @@ function groupProse(lines: readonly string[]): string {
 }
 
 /**
- * Splits a final answer that is one long block without blank lines into paragraphs at sentence
- * ends. Any other text is returned unchanged. Deterministic, so a retried delivery sends the same
- * parts.
+ * Splits a final answer that is one long block without blank lines into paragraphs: long prose
+ * lines at sentence ends, runs of short prose lines into groups of 1-3 sentences, with a blank line
+ * around a list and after a bold first line. Any other text is returned unchanged. Deterministic, so
+ * a retried delivery sends the same parts.
  */
 export function splitLongBlock(text: string): string {
   if (text.length <= SPLIT_ABOVE) return text
