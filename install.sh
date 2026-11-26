@@ -19,7 +19,7 @@ usage() {
   cat <<'HELP'
 Использование
   ./install.sh [--start] [--agent-name NAME] [--workspace PATH] [--state-dir PATH]
-               [--approval-mode never|standard|risky]
+               [--approval-mode never|standard|risky] [--hooks | --no-hooks]
   ./install.sh --non-interactive --token-file PATH [--owner-id ID | --pair-code CODE] [--start]
   ./install.sh --dry-run
 
@@ -30,6 +30,8 @@ usage() {
 --approval-mode never (по умолчанию для новой установки): агент работает автономно, без карточек подтверждения.
 --approval-mode standard включает карточки Codex для действий за пределами песочницы.
 --approval-mode risky пропускает обычную диагностику и оставляет карточки для действий с риском.
+--hooks ставит пакет хуков Codex: защита от опасных команд, git-гейт, память gbrain, контроль хода.
+  Для новой автономной установки (never) включено по умолчанию; --no-hooks отключает.
 --start включает пользовательскую службу и автозапуск. Нужен вход в Codex через ChatGPT.
 HELP
 }
@@ -40,6 +42,8 @@ non_interactive=0
 token_file=''
 pair_code=''
 approval_mode=''
+hooks=''
+fresh=0
 while (( $# )); do
   case $1 in
     --owner-id|--token-file|--workspace|--state-dir|--agent-name|--pair-code|--approval-mode)
@@ -59,6 +63,8 @@ while (( $# )); do
       esac
       shift 2 ;;
     --start) start=1; shift ;;
+    --hooks) hooks=1; shift ;;
+    --no-hooks) hooks=0; shift ;;
     --dry-run) dry_run=1; shift ;;
     --non-interactive) non_interactive=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -70,6 +76,8 @@ if (( dry_run )); then
   printf '%s\n' 'План: проверить зависимости и вход Codex, связать личку, установить зависимости проекта, запустить doctor и подготовить службу.'
   if [[ -n $approval_mode ]]; then printf 'Режим подтверждений: %s\n' "$approval_mode"
   else printf '%s\n' 'Режим подтверждений новой установки: never.'; fi
+  if [[ $hooks == 1 ]]; then printf '%s\n' 'Хуки Codex будут установлены.'
+  elif [[ -z $hooks ]]; then printf '%s\n' 'Хуки Codex ставятся по умолчанию для новой установки в режиме never.'; fi
   if (( start )); then printf '%s\n' 'После успешного doctor служба будет включена.'; fi
   exit 0
 fi
@@ -117,6 +125,7 @@ if [[ -e $env_file || -L $env_file ]]; then
     printf 'Режим подтверждений: %s\n' "$approval_mode"
   fi
 else
+  fresh=1
   workspace=$(private_dir "$workspace")
   state=$(private_dir "$state")
   [[ $workspace != / && $state != / && $state != "$workspace" && $state != "$workspace/"* ]] ||
@@ -206,6 +215,24 @@ fi
 
 cd "$plugin_dir"
 setup_install_deps
+
+# Codex hooks pack: on by default for a fresh autonomous (never) install, otherwise only with --hooks.
+if [[ -z $hooks ]]; then
+  hooks=0
+  if (( fresh )) && [[ ${approval_mode:-never} == never ]]; then hooks=1; fi
+fi
+if [[ $hooks == 1 ]]; then
+  printf '%s\n' 'Устанавливаю хуки Codex.'
+  "$setup_bun" --no-env-file run "$setup_repo/codex-hooks/src/install.ts" ||
+    setup_fail 'Не удалось записать хуки Codex. Проверь права на ~/.codex.'
+  if ! grep -qx 'KROT_CODEX_HOOKS=1' "$env_file"; then
+    tmp_env=$(mktemp "$plugin_dir/.env.XXXXXXXX")
+    awk '!/^[[:space:]]*(export[[:space:]]+)?KROT_CODEX_HOOKS[[:space:]]*=/' "$env_file" > "$tmp_env"
+    printf 'KROT_CODEX_HOOKS=1\n' >> "$tmp_env"
+    mv -fT -- "$tmp_env" "$env_file"
+    tmp_env=''
+  fi
+fi
 "$setup_bun" --no-env-file build src/codex/server.ts --target=bun >/dev/null ||
   setup_fail 'Не удалось собрать мост. Проверь полноту клона и зависимости.'
 "$setup_bun" run doctor || setup_fail 'Исправь замечания doctor и повтори установку. Настройки уже сохранены.'

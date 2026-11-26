@@ -1,0 +1,298 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { findSecretKinds } from '../../src/safety/redact.js'
+import { DEFAULT_CONFIG, loadConfig, type HooksConfig } from '../../../codex-hooks/src/config.js'
+import { dispatch } from '../../../codex-hooks/src/dispatch.js'
+import type { Gbrain, HookContext, Json, Runner } from '../../../codex-hooks/src/types.js'
+
+const SHA = 'c'.repeat(40)
+const GITHUB_TOKEN = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+
+let root = ''
+beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-')) })
+afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+
+interface Fake { ctx: HookContext; logs: string[]; calls: Array<[string, Json]>; argvs: string[] }
+
+function fake(event: string, input: Json, options: {
+  run?: Record<string, { code: number; stdout: string }>
+  gbrain?: (tool: string, args: Json) => Promise<string>
+  config?: Partial<HooksConfig>
+  now?: number
+} = {}): Fake {
+  const logs: string[] = []
+  const calls: Array<[string, Json]> = []
+  const argvs: string[] = []
+  const run: Runner = (argv) => {
+    const key = argv.join(' ')
+    argvs.push(key)
+    const hit = Object.entries(options.run ?? {}).find(([prefix]) => key.startsWith(prefix))
+    return hit ? hit[1] : { code: 1, stdout: '' }
+  }
+  const gbrain: Gbrain = {
+    call: async (tool, args) => {
+      calls.push([tool, args])
+      if (!options.gbrain) throw new Error('gbrain offline')
+      return options.gbrain(tool, args)
+    },
+    ping: async () => { if (!options.gbrain) throw new Error('gbrain offline') },
+  }
+  const stateDir = join(root, 'state')
+  mkdirSync(stateDir, { recursive: true })
+  const ctx: HookContext = {
+    event: event as HookContext['event'],
+    input: { hook_event_name: event, session_id: 's1', turn_id: 't1', cwd: join(root, 'repo'), ...input },
+    config: { ...DEFAULT_CONFIG, ...options.config },
+    home: root,
+    codexHome: join(root, '.codex'),
+    stateDir,
+    now: () => options.now ?? Date.parse('2026-11-26T12:00:00Z'),
+    run,
+    gbrain,
+    log: message => logs.push(message),
+  }
+  return { ctx, logs, calls, argvs }
+}
+
+function repoRun(branch: string, extra: Record<string, { code: number; stdout: string }> = {}) {
+  return {
+    ...extra,
+    [`git -C ${join(root, 'repo')} rev-parse --abbrev-ref HEAD`]: { code: 0, stdout: `${branch}\n` },
+    [`git -C ${join(root, 'repo')} rev-parse --show-toplevel`]: { code: 0, stdout: `${join(root, 'repo')}\n` },
+    [`git -C ${join(root, 'repo')} rev-parse HEAD`]: { code: 0, stdout: `${SHA}\n` },
+  }
+}
+
+describe('secret shapes shared with the bridge redactor', () => {
+  test('[R17] finds token-shaped secrets and ignores commit hashes', () => {
+    expect(findSecretKinds(`token=${GITHUB_TOKEN}`)).toContain('github')
+    expect(findSecretKinds('Authorization: Bearer abcdefghijklmnop')).toContain('bearer')
+    expect(findSecretKinds(`commit ${SHA}\n10.1.2.3`)).toEqual([])
+  })
+})
+
+describe('PreToolUse', () => {
+  test('[R17] safety deny comes back as permissionDecision deny with a Russian reason', async () => {
+    const { ctx } = fake('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'cat .env' } })
+    const out = await dispatch(ctx)
+    expect(out).toEqual({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+      permissionDecisionReason: expect.stringMatching(/секрет/) } })
+  })
+
+  test('[R17] an allowed command yields an empty object', async () => {
+    const { ctx } = fake('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'rm -rf ./build' } }, { run: repoRun('feature/x') })
+    expect(await dispatch(ctx)).toEqual({})
+  })
+
+  test('[R17] the git gate reads a green check receipt recorded by PostToolUse', async () => {
+    const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
+    const push = { tool_name: 'exec_command', tool_input: { cmd: 'git push origin feature/x' } }
+    const before = await dispatch(fake('PreToolUse', push, { run }).ctx)
+    expect(JSON.stringify(before)).toContain('check.sh')
+    await dispatch(fake('PostToolUse', { tool_name: 'exec_command', tool_input: { cmd: 'scripts/check.sh' },
+      tool_response: 'Process exited with code 0\nall green' }, { run }).ctx)
+    expect(await dispatch(fake('PreToolUse', push, { run }).ctx)).toEqual({})
+  })
+
+  test('[R17] a failing check does not count as a receipt', async () => {
+    const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
+    await dispatch(fake('PostToolUse', { tool_name: 'Bash', tool_input: { command: './scripts/check.sh' },
+      tool_response: { exit_code: 1, output: 'FAIL' } }, { run }).ctx)
+    const out = await dispatch(fake('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'git push origin feature/x' } }, { run }).ctx)
+    expect(JSON.stringify(out)).toContain('deny')
+  })
+
+  test('[R17] a crashing safety guard fails closed', async () => {
+    const { ctx } = fake('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'git reset --hard' } })
+    ctx.run = () => { throw new Error('boom') }
+    const out = await dispatch(ctx)
+    expect(JSON.stringify(out)).toContain('"permissionDecision":"deny"')
+  })
+
+  test('[R17] a disabled hook is skipped', async () => {
+    const config = { enabled: { ...DEFAULT_CONFIG.enabled, safety: false } }
+    const { ctx } = fake('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'cat .env' } }, { config })
+    expect(await dispatch(ctx)).toEqual({})
+  })
+
+  test('[R17] editing on main reminds to branch once per turn', async () => {
+    const input = { tool_name: 'apply_patch', tool_input: { command: '*** Begin Patch\n*** Update File: a.ts\n' } }
+    const first = await dispatch(fake('PreToolUse', input, { run: repoRun('main') }).ctx)
+    expect(first).toEqual({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: expect.stringMatching(/ветк/) } })
+    expect(await dispatch(fake('PreToolUse', input, { run: repoRun('main') }).ctx)).toEqual({})
+    expect(await dispatch(fake('PreToolUse', input, { run: repoRun('feature/y') }).ctx)).toEqual({})
+  })
+})
+
+describe('PostToolUse', () => {
+  test('[R17] a secret in tool output is flagged to the model', async () => {
+    const { ctx } = fake('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'env | grep GH' }, tool_response: `GH=${GITHUB_TOKEN}` })
+    const out = await dispatch(ctx)
+    expect(out).toEqual({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: expect.stringMatching(/не повторяй/i) } })
+    expect(JSON.stringify(out)).not.toContain(GITHUB_TOKEN)
+  })
+
+  test('[R17] the activity log keeps one JSON line per call without output and rotates', async () => {
+    const config = { activityMaxBytes: 300 }
+    for (let i = 0; i < 4; i++) {
+      await dispatch(fake('PostToolUse', { tool_name: 'Bash', tool_input: { command: `echo ${GITHUB_TOKEN} ${i}` },
+        tool_response: 'SECRET-OUTPUT' }, { config }).ctx)
+    }
+    const log = join(root, 'state', 'activity.jsonl')
+    const lines = readFileSync(log, 'utf8').trim().split('\n')
+    const entry = JSON.parse(lines.at(-1) ?? '{}') as Json
+    expect(entry.tool).toBe('Bash')
+    expect(JSON.stringify(entry)).not.toContain('SECRET-OUTPUT')
+    expect(JSON.stringify(entry)).not.toContain(GITHUB_TOKEN)
+    expect(existsSync(`${log}.1`)).toBe(true)
+    expect(statSync(log).size).toBeLessThanOrEqual(300)
+  })
+})
+
+describe('UserPromptSubmit', () => {
+  test('[R17] recall injects gbrain facts for the owner message', async () => {
+    const { ctx, calls } = fake('UserPromptSubmit', { prompt: 'Как мы настраивали оплату в EdgeLab?' },
+      { gbrain: async () => 'факт 1\nфакт 2\nфакт 3\nфакт 4\nфакт 5\nфакт 6' })
+    const out = await dispatch(ctx) as { hookSpecificOutput: { additionalContext: string } }
+    expect(calls[0]?.[1]).toMatchObject({ query: 'Как мы настраивали оплату в EdgeLab?' })
+    expect(out.hookSpecificOutput.additionalContext).toContain('факт 5')
+    expect(out.hookSpecificOutput.additionalContext).not.toContain('факт 6')
+  })
+
+  test('[R17] an unreachable gbrain fails open with a log line', async () => {
+    const { ctx, logs } = fake('UserPromptSubmit', { prompt: 'Как мы настраивали оплату в EdgeLab?' })
+    expect(await dispatch(ctx)).toEqual({})
+    expect(logs.join('\n')).toMatch(/recall/)
+  })
+
+  test('[R17] a correction asks to record the lesson in learning/', async () => {
+    const { ctx } = fake('UserPromptSubmit', { prompt: 'Нет, так не работает, я же просил отдельную ветку' })
+    const out = JSON.stringify(await dispatch(ctx))
+    expect(out).toContain('learning/')
+    expect(existsSync(join(root, 'repo', 'learning'))).toBe(true)
+  })
+
+  test('[R17] a multi-part research ask nudges toward subagents', async () => {
+    const { ctx } = fake('UserPromptSubmit', { prompt: 'Изучи три провайдера и сравни цены параллельно' })
+    expect(JSON.stringify(await dispatch(ctx))).toContain('субагент')
+    const plain = fake('UserPromptSubmit', { prompt: 'Привет' })
+    expect(await dispatch(plain.ctx)).toEqual({})
+  })
+
+  test('[R17] active briefs are injected on the first prompt of a session only', async () => {
+    const repo = join(root, 'workspace', 'shop')
+    mkdirSync(join(repo, 'brief'), { recursive: true })
+    writeFileSync(join(repo, 'brief', 'BRIEF.md'), '# Brief\n')
+    writeFileSync(join(repo, 'brief', 'CHECKLIST.md'), [
+      '| ID | Brief quote | Contract | Rationale |', '|---|---|---|---|',
+      '| R01 | «login» | done | x |', '| R02 | «logout» | live | x |', '| R03 | «report» | deferred | x |',
+    ].join('\n'))
+    const first = JSON.stringify(await dispatch(fake('UserPromptSubmit', { prompt: 'Привет' }).ctx))
+    expect(first).toContain('shop')
+    expect(first).toContain('3')
+    expect(first).toContain('R02')
+    expect(await dispatch(fake('UserPromptSubmit', { prompt: 'Привет' }).ctx)).toEqual({})
+  })
+})
+
+describe('SessionStart', () => {
+  test('[R17] inbox, own tasks and heartbeat go through gbrain', async () => {
+    const { ctx, calls } = fake('SessionStart', { source: 'startup' }, {
+      gbrain: async tool => tool === 'swarm' ? 'письмо от координатора' : tool === 'task_list' ? 'задача 7' : 'ok',
+      config: { enabled: { ...DEFAULT_CONFIG.enabled, 'session-sanity': false, 'active-briefs': false } },
+    })
+    const out = JSON.stringify(await dispatch(ctx))
+    expect(out).toContain('письмо от координатора')
+    expect(out).toContain('задача 7')
+    expect(calls.map(([tool]) => tool)).toEqual(['swarm', 'task_list', 'heartbeat'])
+  })
+
+  test('[R17] session sanity reports config problems and points to /doctor', async () => {
+    mkdirSync(join(root, '.codex'), { recursive: true })
+    writeFileSync(join(root, '.codex', 'config.toml'), 'approval_policy = "on-request"\n')
+    const { ctx } = fake('SessionStart', { source: 'startup' }, {
+      config: { enabled: { ...DEFAULT_CONFIG.enabled, 'gbrain-inbox': false, 'active-briefs': false } },
+    })
+    const out = JSON.stringify(await dispatch(ctx))
+    for (const fragment of ['model', 'approval', 'multi_agent', 'gbrain', 'AGENTS.md', '/doctor']) expect(out).toContain(fragment)
+  })
+
+  test('[R17] a sane session adds nothing', async () => {
+    mkdirSync(join(root, '.codex'), { recursive: true })
+    writeFileSync(join(root, '.codex', 'config.toml'), 'model = "gpt-5"\napproval_policy = "never"\n[features]\nmulti_agent_v2 = true\n')
+    writeFileSync(join(root, '.codex', 'AGENTS.md'), '# profile\n')
+    const { ctx } = fake('SessionStart', { source: 'startup' }, {
+      gbrain: async () => '', config: { enabled: { ...DEFAULT_CONFIG.enabled, 'gbrain-inbox': false, 'active-briefs': false } },
+    })
+    expect(await dispatch(ctx)).toEqual({})
+  })
+})
+
+describe('Stop', () => {
+  async function turnWith(command: string, run = repoRun('feature/x')) {
+    await dispatch(fake('PostToolUse', { tool_name: 'Bash', tool_input: { command }, tool_response: 'ok' }, { run }).ctx)
+  }
+
+  test('[R17] a done claim without a test or check this turn is returned once', async () => {
+    await turnWith('ls')
+    const stop = { last_assistant_message: 'Готово, всё сделано.', stop_hook_active: false }
+    const out = await dispatch(fake('Stop', stop).ctx) as Json
+    expect(out.decision).toBe('block')
+    expect(String(out.reason)).toMatch(/провер|тест/)
+    expect(await dispatch(fake('Stop', stop).ctx)).toEqual({})
+  })
+
+  test('[R17] a done claim after bun test passes', async () => {
+    await turnWith('bun test')
+    expect(await dispatch(fake('Stop', { last_assistant_message: 'Готово.', stop_hook_active: false }).ctx)).toEqual({})
+  })
+
+  test('[R17] stop_hook_active never blocks again', async () => {
+    await turnWith('ls')
+    expect(await dispatch(fake('Stop', { last_assistant_message: 'Готово.', stop_hook_active: true }).ctx)).toEqual({})
+  })
+
+  test('[R17] uncommitted changes in a touched repo are returned with commit, push, PR', async () => {
+    const run = repoRun('feature/x', { [`git -C ${join(root, 'repo')} status --porcelain`]: { code: 0, stdout: ' M a.ts\n' } })
+    await turnWith('touch a.ts', run)
+    const out = await dispatch(fake('Stop', { last_assistant_message: 'Посмотрела файл.', stop_hook_active: false }, { run }).ctx) as Json
+    expect(out.decision).toBe('block')
+    expect(String(out.reason)).toMatch(/закоммить/i)
+  })
+
+  test('[R17] open PRs older than two hours are reminded, then cooled down', async () => {
+    const prs = JSON.stringify([
+      { number: 5, title: 'old', url: 'https://github.com/o/r/pull/5', createdAt: '2026-11-26T08:00:00Z' },
+      { number: 6, title: 'new', url: 'https://github.com/o/r/pull/6', createdAt: '2026-11-26T11:30:00Z' },
+    ])
+    const run = { 'gh search prs': { code: 0, stdout: prs } }
+    const out = await dispatch(fake('Stop', { last_assistant_message: 'ok', stop_hook_active: false, turn_id: 'p1' }, { run }).ctx) as Json
+    expect(String(out.reason)).toContain('pull/5')
+    expect(String(out.reason)).not.toContain('pull/6')
+    expect(await dispatch(fake('Stop', { last_assistant_message: 'ok', stop_hook_active: false, turn_id: 'p2' }, { run }).ctx)).toEqual({})
+  })
+
+  test('[R17] the turn summary and heartbeat go to gbrain without secrets', async () => {
+    const { ctx, calls } = fake('Stop', { last_assistant_message: `Итог: ключ ${GITHUB_TOKEN}`, stop_hook_active: false },
+      { gbrain: async () => 'ok' })
+    expect(await dispatch(ctx)).toEqual({})
+    expect(calls.length).toBeGreaterThan(0)
+    expect(JSON.stringify(calls)).not.toContain(GITHUB_TOKEN)
+  })
+})
+
+describe('config', () => {
+  test('[R17] every hook is on by default and a file can switch one off', () => {
+    expect(Object.values(DEFAULT_CONFIG.enabled).every(Boolean)).toBe(true)
+    expect(Object.keys(DEFAULT_CONFIG.enabled)).toHaveLength(15)
+    const file = join(root, 'hooks.json')
+    writeFileSync(file, JSON.stringify({ enabled: { recall: false } }))
+    const config = loadConfig(file)
+    expect(config.enabled.recall).toBe(false)
+    expect(config.enabled.safety).toBe(true)
+    writeFileSync(file, '{broken')
+    expect(loadConfig(file).enabled.recall).toBe(true)
+  })
+})

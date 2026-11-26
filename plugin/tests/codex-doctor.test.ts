@@ -115,3 +115,12 @@ test('[R01] doctor fails a proxy setup whose approval mode is never, as startup 
   expect((await checkCodex(proxyEnv, import.meta.dir, probe)).status).toBe('ok')
   expect(probed).toEqual([import.meta.dir])
 })
+
+test('[R17] doctor checks the Codex hooks pack only when KROT_CODEX_HOOKS=1', async () => {
+  const hooksCheck = (checks: Array<{ status: string; message: string }>) => checks.find(check => check.message.includes('Хуки Codex'))
+  expect(hooksCheck((await checkInstallation()).checks)).toBeUndefined()
+  const codexHome = join(tmpdir(), `krotov-doctor-no-codex-${process.pid}`)
+  const { checks } = await checkInstallation({ env: { KROT_CODEX_HOOKS: '1', CODEX_HOME: codexHome } })
+  expect(hooksCheck(checks)?.status).toBe('error')
+  expect(hooksCheck(checks)?.message).toContain('--hooks')
+})
