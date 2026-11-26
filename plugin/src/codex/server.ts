@@ -40,6 +40,7 @@ import { extractAttachments, sendAttachment } from './attachments.js'
 import { formatReminderEnabled, ownerTurn, questionFollowUpTurn, sideOwnerTurn } from './format-reminder.js'
 import { codexAgentName, codexCommandSet, isBuiltInCommand, isStatusQuestion, parseCodexCommand } from './commands.js'
 import { chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
+import { collectUsage, usageCommand } from './usage-command.js'
 import {
   directOwnerTask, followUpInstructions, hideContinuationMarker, normalizeChatReply, ownerExecutionTask,
   ownerTaskBlocked, ownerTaskWithdrawn, publicProgress,
@@ -1482,6 +1483,7 @@ async function main(): Promise<void> {
     }
 
     const bridgeRepo = join(import.meta.dir, '..', '..', '..')
+    const usage = usageCommand(days => collectUsage(bridgeRepo, paths.root, days), send)
     const doctor = new DoctorCommand({
       collect: () => collectDoctorReport({
         repo: bridgeRepo, env: process.env,
@@ -1577,6 +1579,10 @@ async function main(): Promise<void> {
             warnError(error, 'Could not finish /' + name)
             return send('Команда /' + name + ' не выполнилась. Подробности в /doctor.')
           }).catch(() => undefined)
+        return
+      }
+      if (name === 'usage') {
+        void usage(args).catch((error: unknown) => warnError(error, 'Could not deliver /usage'))
         return
       }
       if (name === 'doctor') {
