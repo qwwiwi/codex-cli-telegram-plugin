@@ -112,3 +112,37 @@ test('a prose reply goes out as HTML whose paragraphs and list keep an empty lin
   expect(sendsAsRich(table, String(OWNER), { enabled: true, perChatOptOut: [String(OWNER)] })).toBe(false)
   expect(sendsAsRich(table, String(OWNER), rich, true)).toBe(false)
 })
+
+// The chunker before parsed-length chunking cut the rendered HTML by its RAW length: the last paragraph break, else
+// the last line break, within 4,000 raw characters. `&amp;` counted five there, one now.
+function baselineFirstChunk(html: string): string {
+  const slice = html.slice(0, 4000)
+  const paragraph = slice.lastIndexOf('\n\n')
+  return html.slice(0, paragraph >= 0 ? paragraph + 2 : slice.lastIndexOf('\n') + 1)
+}
+
+test('a receipt saved without a plan resumes after the old raw-length cut and loses no character', async () => {
+  const ampRows = Array.from({ length: 50 }, (_, index) =>
+    `- Строка ${String(index).padStart(2, '0')}: a & b проверен, журнал доставки чистый, повторов нет, место на диске есть.`)
+  const reply = ['a & b **Отчёт по серверам**', ...ampRows].join('\n')
+  const html = markdownToTelegramHtml(reply)
+  const old = baselineFirstChunk(html)
+  // The old first part ends before the new first part: resuming with the new cuts skips what lies between.
+  expect(old.length).toBeLessThan((splitMessage(html)[0] ?? '').length)
+  for (const receipt of ['sent', 'sending'] as const) {
+    const plans = new Map<number, readonly string[]>()
+    const states = new Map<string, PartStatus>([['text:0', receipt]])
+    const receipts: ReplyReceipts = {
+      replyPart: (_id, key) => states.get(key), replyPlan: id => plans.get(id),
+      setReplyPlan: (id, parts) => { plans.set(id, parts) },
+    }
+    const sent: string[] = []
+    for (const [index, part] of plannedTextParts(receipts, 7, reply).entries()) {
+      const key = 'text:' + index
+      await deliverReplyPart(states.get(key), state => { if (state) states.set(key, state); else states.delete(key) },
+        async () => { sent.push(part); return { message_id: 100 + index } })
+    }
+    const visible = (text: string): string => text.replace(/<[^>]*>/gu, '').replace(/&amp;/gu, '&')
+    expect(visible(old + sent.join(''))).toBe(visible(html))
+  }
+})
