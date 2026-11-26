@@ -3,6 +3,11 @@
 //
 // A line that does not parse (a torn append after a crash, a hand edit) is skipped: the store's
 // `appendLine` puts it on a line of its own, so the lines around it stay intact.
+//
+// A day past retention lives in `archive/<month>.tar.gz` (digest/archive.ts), possibly followed by
+// a new plain file for a late append. `readDayLines` reads both, so lookup, folding and `n`
+// allocation keep one identity per exchange after archiving. Archiving removes the plain file
+// under the scope lock the writer appends under, so a reader under that lock never sees a gap.
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 
@@ -10,6 +15,7 @@ import {
   type Day, DaySchema, type Exchange, ExchangeSchema, formatJournalRef, type JournalLine, JournalLineSchema,
   type JournalReader, type JournalRef, parseJournalRef,
 } from '../contract.js'
+import { dayEntries, monthOf, readArchive } from '../digest/archive.js'
 import type { ScopePaths } from '../store/paths.js'
 
 /** The valid journal lines of `text`, in file order; unparsable lines are skipped. */
@@ -50,18 +56,27 @@ export function compareRefs(a: JournalRef, b: JournalRef): number {
   return left.n - right.n
 }
 
-/** Raw lines of one day; [] when the day has no file. */
+/**
+ * Raw lines of one day: every archived revision of the day, then the plain file; [] when the day
+ * has neither. Throws `ArchiveError` when the day's month archive cannot be read: the identity of
+ * that day's exchanges is unknown, so nothing may be bound or appended against a partial view.
+ */
 export function readDayLines(paths: ScopePaths, day: Day): JournalLine[] {
+  const lines: JournalLine[] = []
+  if (existsSync(paths.archive(monthOf(day)))) {
+    const decoder = new TextDecoder()
+    for (const entry of dayEntries(readArchive(paths, monthOf(day)), day)) lines.push(...parseJournalText(decoder.decode(entry.data)))
+  }
   const file = paths.journal(day)
-  if (!existsSync(file)) return []
-  return parseJournalText(readFileSync(file, 'utf8'))
+  if (existsSync(file)) lines.push(...parseJournalText(readFileSync(file, 'utf8')))
+  return lines
 }
 
 export function foldDay(paths: ScopePaths, day: Day): Exchange[] {
   return foldLines(day, readDayLines(paths, day))
 }
 
-/** Days that have a journal file, ascending. */
+/** Days that have a plain journal file, ascending (archived days are reached through `readDayLines`). */
 export function journalDays(paths: ScopePaths): Day[] {
   if (!existsSync(paths.journalDir)) return []
   const days: Day[] = []

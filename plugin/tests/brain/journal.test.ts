@@ -245,3 +245,26 @@ test('`brain journal show` view: full text marked as data, for every origin', ()
   const { input: _input, reply: _reply, ...bare } = exchange
   expect(renderExchange({ ...bare, error: 'voice recognition failed' })).toContain('(no text: voice recognition failed)')
 })
+
+// ---------------------------------------------------------------- review fixes: archived days
+
+test('an archived day keeps its journal identity: lookup, retried bind, late transition and backdated bind', async () => {
+  const { archiveMonth } = await import('../../../codex-brain/src/digest/archive.js')
+  const old = '2026-10-01'
+  const clock = fixedClock('2026-11-26T10:00:00Z')
+  const { writer, reader } = openJournal(home, 'local', clock)
+  const a = await writer.bind({ key: 'chat:a', origin: 'owner-direct', input_kind: 'text', input: 'first', ts_in: `${old}T09:00:00Z` })
+  const b = await writer.bind({ key: 'chat:b', origin: 'owner-direct', input_kind: 'text', input: 'second', ts_in: `${old}T09:05:00Z` })
+  await writer.answered(b, 'reply to second')
+  await archiveMonth(paths(), '2026-10', [old], { lockTimeoutMs: 1000 })
+  expect(existsSync(paths().journal(old))).toBe(false)
+
+  expect((await reader.get(a))?.input).toBe('first')
+  expect(await writer.bind({ key: 'chat:b', origin: 'owner-direct', input_kind: 'text', ts_in: `${old}T09:05:00Z` })).toBe(b)
+  await writer.delivered(b)
+  expect((await reader.get(b))?.status).toBe('delivered')
+  expect((await reader.get(b))?.reply).toBe('reply to second')
+  const c = await writer.bind({ key: 'chat:c', origin: 'owner-direct', input_kind: 'text', ts_in: `${old}T23:00:00Z` })
+  expect(c).toBe(`j:${old}#3`)
+  expect((await reader.fold(old)).map(e => e.key)).toEqual(['chat:a', 'chat:b', 'chat:c'])
+})

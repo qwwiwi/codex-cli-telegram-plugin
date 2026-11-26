@@ -2,11 +2,12 @@
 // (spec §5.3 lines), folded by key. Reading the archived revisions too means a late delivery to an
 // archived day is digested together with the rest of that day, never on its own.
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 
-import { type Day, DaySchema, type Exchange, ExchangeSchema, formatJournalRef, type JournalLine, JournalLineSchema } from '../contract.js'
+import { type Day, DaySchema, type Exchange, ExchangeSchema, formatJournalRef, type JournalLine } from '../contract.js'
 import type { ScopePaths } from '../store/paths.js'
-import { dayEntries, monthOf, readArchive, sha256 } from './archive.js'
+import { readDayLines } from '../journal/fold.js'
+import { sha256 } from './archive.js'
 
 export interface DayRead {
   day: Day
@@ -26,21 +27,6 @@ export function journalDays(paths: ScopePaths): Day[] {
     .sort()
 }
 
-function parseLines(text: string): JournalLine[] {
-  const lines: JournalLine[] = []
-  for (const raw of text.split('\n')) {
-    if (raw.trim() === '') continue
-    let value: unknown
-    try {
-      value = JSON.parse(raw)
-    } catch {
-      continue
-    }
-    const line = JournalLineSchema.safeParse(value)
-    if (line.success) lines.push(line.data)
-  }
-  return lines
-}
 
 /** Folds by key, the last value of each field winning, as the journal reader does (spec §5.3). */
 export function foldLines(day: Day, lines: readonly JournalLine[]): Exchange[] {
@@ -61,11 +47,7 @@ function canonical(exchange: Exchange): unknown[] {
 
 /** Reads and folds one day. Throws `ArchiveError` when the day's month archive cannot be read. */
 export function readDay(paths: ScopePaths, day: Day): DayRead {
-  const decoder = new TextDecoder()
-  const lines: JournalLine[] = []
-  for (const entry of dayEntries(readArchive(paths, monthOf(day)), day)) lines.push(...parseLines(decoder.decode(entry.data)))
-  const plain = paths.journal(day)
-  if (existsSync(plain)) lines.push(...parseLines(readFileSync(plain, 'utf8')))
-  const exchanges = foldLines(day, lines)
+  // The journal's own archive-aware reader: one path for the writer, the reader and the digest.
+  const exchanges = foldLines(day, readDayLines(paths, day))
   return { day, exchanges, inputHash: sha256(JSON.stringify(exchanges.map(canonical))) }
 }

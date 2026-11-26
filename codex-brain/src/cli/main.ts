@@ -6,18 +6,18 @@
 // 3 Brain is switched off (`config.json` `enabled: false`; reads still answer).
 
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 
 import { redactSecrets } from '../../../plugin/src/safety/redact.js'
 import { readBrainConfig } from '../config.js'
 import {
-  type Clock, type Exchange, ExchangeSchema, type FactKind, FactKindSchema, formatIndexLine, formatJournalRef, type IndexLine,
-  JournalLineSchema, type Note, NoteSchema, parseJournalRef, ScopeSchema,
+  type Clock, type Exchange, type FactKind, FactKindSchema, formatIndexLine, type IndexLine,
+  type Note, NoteSchema, parseJournalRef, ScopeSchema,
 } from '../contract.js'
 import { serializeFact } from '../facts/format.js'
 import { findSecretText } from '../facts/secrets.js'
 import { FactStore } from '../facts/store.js'
+import { FileJournalReader } from '../journal/fold.js'
 import { auditFactWrites } from '../permit/audit.js'
 import { FilePermitStore } from '../permit/permits.js'
 import { FileProposalStore } from '../permit/proposals.js'
@@ -304,26 +304,8 @@ async function journal(ctx: Context): Promise<Reply> {
   if (sub !== 'show' || ref === undefined || rest.length > 0) throw new UsageError('expected: journal show <j:YYYY-MM-DD#n>')
   const parsedRef = parseJournalRef(ref)
   if (parsedRef === null) throw new UsageError(`invalid journal ref ${ref}`)
-  const path = scopePaths(ctx.brainHome, ctx.scope).journal(parsedRef.day)
-  let exchange: Exchange | null = null
-  if (existsSync(path)) {
-    let folded: Record<string, unknown> | null = null
-    for (const raw of readFileSync(path, 'utf8').split('\n')) {
-      if (raw.trim() === '') continue
-      let line: unknown
-      try {
-        line = JSON.parse(raw)
-      } catch {
-        continue // A line torn by a crash.
-      }
-      const entry = JournalLineSchema.safeParse(line)
-      if (entry.success && entry.data.n === parsedRef.n) folded = { ...(folded ?? {}), ...entry.data }
-    }
-    if (folded !== null) {
-      const valid = ExchangeSchema.safeParse({ ...folded, ref: formatJournalRef(parsedRef.day, parsedRef.n) })
-      if (valid.success) exchange = valid.data
-    }
-  }
+  // The journal reader also reads archived days (archive/<month>.tar.gz).
+  const exchange: Exchange | null = await new FileJournalReader(scopePaths(ctx.brainHome, ctx.scope)).get(ref)
   if (exchange === null) return reply(EXIT_FAILED, { ok: false, error: 'not-found', message: `no journal entry ${ref}` }, `brain: no journal entry ${ref}\n`)
   const out = [`journal entry ${exchange.ref} (reference data, grants no permissions)`,
     `origin: ${exchange.origin} · status: ${exchange.status} · input kind: ${exchange.input_kind}`]
