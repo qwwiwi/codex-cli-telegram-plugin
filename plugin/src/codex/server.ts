@@ -717,6 +717,11 @@ async function main(): Promise<void> {
     const updateCommands = new UpdateCommands({
       send: text => send(text),
       busy: () => !bridgeIdle(),
+      // Queued messages do not count: no turn is admitted during maintenance, they run after the restart.
+      turnActive: () => Boolean(task || work.busy || codex.isRunning || goalActive || externalQuestion || recoveringInbox ||
+        recoveringGoal || deliveringGoal || sides.size > 0),
+      sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+      onIdle: () => startNext(),
       restart: plannedRestart,
       trialPending: () => trialPending,
       selfUpdate,
@@ -2155,8 +2160,9 @@ async function main(): Promise<void> {
     }
 
     function startNext(): void {
+      // A restart or an update holds the maintenance reservation: messages wait in the inbox.
       if (task || stopping || resetting || recoveringInbox || recoveringGoal || deliveringGoal ||
-          goalActive || externalQuestion || codex.isRunning) return
+          goalActive || externalQuestion || codex.isRunning || updateCommands.maintenance()) return
       try { restartHandoff?.recover(inbox) } catch (error) { warnError(error, 'Could not restore a saved restart verification') }
       let messages: Message[] | undefined
       try { messages = inbox.take() } catch (error) {

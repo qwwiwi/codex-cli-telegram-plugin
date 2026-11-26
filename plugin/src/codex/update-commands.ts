@@ -24,6 +24,11 @@ export interface UpdateCommandDeps {
   } | undefined
   /** True while the boot after /update has not reached the health mark: a restart now would roll it back. */
   trialPending?: () => boolean
+  /** True while an owner turn, goal or side thread runs (queued messages do not count): a restart waits for it. */
+  turnActive: () => boolean
+  sleep: (ms: number) => Promise<void>
+  /** The reservation ended without a restart: the bridge may start the turns that queued meanwhile. */
+  onIdle?: () => void
 }
 
 const short = (sha: string) => sha.slice(0, 12)
@@ -42,16 +47,32 @@ export function isCodexUpdateRequest(text: string | undefined): boolean {
 }
 
 export class UpdateCommands {
-  // An update, rollback or Codex install is running: a restart now would leave it half done.
-  private running = false
+  // One maintenance reservation for /restart, /update, /update rollback and /update codex. While it is
+  // held no other of them starts and the bridge admits no new owner turn (maintenance()); it is taken
+  // synchronously, before the first await, so two commands can never both pass the check.
+  private reserved: 'restart' | 'update' | undefined
 
   constructor(readonly deps: UpdateCommandDeps) {}
 
+  /** True while a restart or an update holds the reservation: the bridge must not start an owner turn. */
+  maintenance(): boolean {
+    return this.reserved !== undefined
+  }
+
   /** Handles /restart and /update; false for any other command. */
   async handle(name: string, args: string, messageId: number | undefined): Promise<boolean> {
+    if (name !== 'restart' && name !== 'update') return false
     const words = args.trim().toLowerCase().split(/\s+/).filter(Boolean)
-    if (name === 'restart' && this.running) {
-      await this.deps.send('Сейчас идёт обновление. Не перезапускаюсь: перезапущусь сам, когда оно закончится.')
+    if (name === 'update' && words.length > 0 && !['codex', 'кодекс', 'rollback', 'check'].includes(words[0]!)) {
+      // Unknown subcommand: help only; the reservation of a running command stays untouched.
+      await this.deps.send('/update — обновить мост\n/update check — только показать обновления\n' +
+        '/update rollback — вернуть версию до последнего /update\n/update codex — обновить Codex')
+      return true
+    }
+    if (this.reserved) {
+      await this.deps.send(this.reserved === 'restart' ? 'Уже перезапускаюсь.'
+        : name === 'restart' ? 'Сейчас идёт обновление. Не перезапускаюсь: перезапущусь сам, когда оно закончится.'
+          : 'Обновление уже идёт.')
       return true
     }
     if (name === 'restart' && this.deps.trialPending?.()) {
@@ -59,55 +80,63 @@ export class UpdateCommands {
         'Повтори /restart чуть позже или верни прежнюю версию командой /update rollback.')
       return true
     }
-    if (name === 'restart') {
-      await this.deps.send('Перезапускаюсь. Вернусь через 10–20 секунд.')
-      await this.restart('restart', messageId)
-      return true
-    }
-    if (name !== 'update') return false
-    const known = words.length === 0 || ['codex', 'кодекс', 'rollback', 'check'].includes(words[0]!)
-    if (known && this.running) {
-      await this.deps.send('Обновление уже идёт.')
-      return true
-    }
-    this.running = known
+    this.reserved = name
+    let restarting = false
     try {
-      if (words[0] === 'codex' || words[0] === 'кодекс') await this.codex(words[1] === 'check', messageId)
-      else if (words[0] === 'rollback') await this.rollback(messageId)
-      else if (words.length === 0 || words[0] === 'check') await this.update(words[0] === 'check', messageId)
+      if (name === 'restart') {
+        // The owner asked for it: no wait for idle (a /restart often ends a stuck turn).
+        await this.notify('Перезапускаюсь. Вернусь через 10–20 секунд.')
+        restarting = await this.restart('restart', messageId, undefined, false)
+      } else if (words[0] === 'codex' || words[0] === 'кодекс') restarting = await this.codex(words[1] === 'check', messageId)
+      else if (words[0] === 'rollback') restarting = await this.rollback(messageId)
+      else restarting = await this.update(words[0] === 'check', messageId)
     } finally {
-      this.running = false
+      // An admitted restart keeps the reservation until the process exits: no turn starts in between.
+      if (!restarting) {
+        this.reserved = undefined
+        this.deps.onIdle?.()
+      }
     }
-    if (!known) await this.deps.send('/update — обновить мост\n/update check — только показать обновления\n' +
-      '/update rollback — вернуть версию до последнего /update\n/update codex — обновить Codex')
     return true
   }
 
-  private async restart(kind: RestartIntent['kind'], messageId: number | undefined, toCommit?: string): Promise<void> {
-    const admitted = this.deps.restart(kind, messageId, toCommit)
-    if (!admitted.ok) await this.deps.send(refusedRestartText(admitted.reason))
+  /** A notice before a committed step: a failed Telegram send must never stop the restart. */
+  private async notify(text: string): Promise<void> {
+    await this.deps.send(text).catch(() => undefined)
   }
 
-  private async update(checkOnly: boolean, messageId: number | undefined): Promise<void> {
+  /** Restarts once no turn runs (a turn admitted before the reservation finishes first); true when admitted. */
+  private async restart(kind: RestartIntent['kind'], messageId: number | undefined, toCommit?: string, waitIdle = true): Promise<boolean> {
+    if (waitIdle && this.deps.turnActive()) {
+      await this.notify('Жду, пока закончится текущая задача, потом перезапущусь.')
+      while (this.deps.turnActive()) await this.deps.sleep(1000)
+    }
+    const admitted = this.deps.restart(kind, messageId, toCommit)
+    if (!admitted.ok) await this.notify(refusedRestartText(admitted.reason))
+    return admitted.ok
+  }
+
+  /** True when the restart was admitted (the process is ending). */
+  private async update(checkOnly: boolean, messageId: number | undefined): Promise<boolean> {
     if (!checkOnly && this.deps.busy()) {
       await this.deps.send(busyText)
-      return
+      return false
     }
     const plan = await this.deps.selfUpdate.check()
     if (plan.kind === 'refused') {
       await this.deps.send(plan.text)
-      return
+      return false
     }
     if (plan.kind === 'current') {
       await this.deps.send('Мост уже последней версии (' + short(plan.head) + ').')
-      return
+      return false
     }
     const list = plan.commits.map(line => '• ' + line).join('\n') +
       (plan.total > plan.commits.length ? `\n… и ещё ${plan.total - plan.commits.length}` : '')
     const head = `Новых коммитов: ${plan.total} (${short(plan.from)} → ${short(plan.to)}).\n\n${list}`
     if (checkOnly) {
       await this.deps.send(head + '\n\nЧтобы установить, отправь /update.')
-      return
+      return false
     }
     await this.deps.send(head + '\n\nОбновляю. После перезапуска проверю, что новая версия работает; если нет, сам верну прежнюю и напишу.')
     const result = await this.deps.selfUpdate.apply(plan)
@@ -115,60 +144,62 @@ export class UpdateCommands {
       await this.deps.send('Не обновился: ' + (stageText[result.stage] ?? result.stage) + '.\n\n' + result.detail + '\n\n' +
         (result.restored ? 'Копия осталась на прежней версии, бот работает как раньше.'
           : '⚠️ Вернуть прежнюю версию автоматически не получилось. Проверь на сервере git status и bun install.'))
-      return
+      return false
     }
-    await this.deps.send('Обновление установлено, перезапускаюсь.')
-    await this.restart('update', messageId, result.to)
+    // Committed: the checkout is on the new commit, so the restart happens whatever Telegram does.
+    await this.notify('Обновление установлено, перезапускаюсь.')
+    return this.restart('update', messageId, result.to)
   }
 
-  private async rollback(messageId: number | undefined): Promise<void> {
+  private async rollback(messageId: number | undefined): Promise<boolean> {
     if (this.deps.busy()) {
       await this.deps.send(busyText)
-      return
+      return false
     }
     const result = await this.deps.selfUpdate.rollback()
     if (!result.ok) {
       await this.deps.send(result.text)
-      return
+      return false
     }
-    await this.deps.send('Вернул версию ' + short(result.to) + ' (была ' + short(result.from) + '). Перезапускаюсь.')
-    await this.restart('rollback', messageId, result.to)
+    await this.notify('Вернул версию ' + short(result.to) + ' (была ' + short(result.from) + '). Перезапускаюсь.')
+    return this.restart('rollback', messageId, result.to)
   }
 
-  private async codex(checkOnly: boolean, messageId: number | undefined): Promise<void> {
+  private async codex(checkOnly: boolean, messageId: number | undefined): Promise<boolean> {
     const codex = this.deps.codexUpdate
     if (!codex) {
       await this.deps.send('Обновление Codex из чата недоступно: этот мост работает с Codex сервера через root relay. Обнови Codex на сервере.')
-      return
+      return false
     }
     if (!checkOnly && this.deps.busy()) {
       await this.deps.send(busyText)
-      return
+      return false
     }
     const check = await codex.check()
     if (check.kind === 'refused') {
       await this.deps.send(check.text)
-      return
+      return false
     }
     if (check.kind === 'current') {
       await this.deps.send('Codex уже последней версии: ' + check.installed + '.')
-      return
+      return false
     }
     const head = `Codex: установлен ${check.installed}, доступен ${check.latest}.\n\nЧто нового:\n${check.changelog}`
     if (checkOnly) {
       await this.deps.send(head + '\n\nЧтобы установить, отправь /update codex.')
-      return
+      return false
     }
     await this.deps.send(head + '\n\nОбновляю Codex.')
     const result = await codex.apply(check)
     if (!result.ok) {
       await this.deps.send('Не обновил Codex: ' + (stageText[result.stage] ?? result.stage) + '. ' + result.detail + '\n\n' +
         (result.restored ? 'Вернул прежнюю версию ' + check.installed + ', всё работает как раньше.'
-          : '⚠️ Прежнюю версию ' + check.installed + ' вернуть не удалось. На сервере: npm install -g @openai/codex@' + check.installed))
-      return
+          : '⚠️ Прежнюю версию ' + check.installed + ' вернуть не удалось. /doctor покажет сохранённую копию; ' +
+            'на сервере: npm install -g @openai/codex@' + check.installed))
+      return false
     }
-    await this.deps.send(`Codex обновлён: ${result.from} → ${result.to}.\nМодели: ${result.models.join(', ') || 'список пуст'}\n\n` +
+    await this.notify(`Codex обновлён: ${result.from} → ${result.to}.\nМодели: ${result.models.join(', ') || 'список пуст'}\n\n` +
       'Перезапускаюсь, чтобы работать на новом Codex. Новые модели будут в /cc → Модель сразу после перезапуска.')
-    await this.restart('codex', messageId)
+    return this.restart('codex', messageId)
   }
 }

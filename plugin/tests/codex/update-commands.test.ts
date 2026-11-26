@@ -11,6 +11,8 @@ function harness(overrides: Partial<UpdateCommandDeps> = {}) {
   const deps: UpdateCommandDeps = {
     send: async text => { sent.push(text); events.push('send') },
     busy: () => false,
+    turnActive: () => false,
+    sleep: async () => { events.push('sleep') },
     restart: (kind, ownerMessageId) => { events.push(`restart:${kind}:${ownerMessageId ?? '-'}`); return { ok: true } },
     selfUpdate: {
       check: async () => plan,
@@ -125,4 +127,66 @@ test('[S9] /restart is refused while an update runs or while the new version is 
   await trial.commands.handle('restart', '', 9)
   expect(trial.events).toEqual(['send'])
   expect(trial.sent[0]).toContain('проверяется')
+})
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 0))
+
+test('[S9] /update holds one maintenance reservation from its check on: no owner turn, /restart or second update gets in', async () => {
+  let release: () => void = () => undefined
+  const h = harness({ selfUpdate: { ...harness().commands.deps.selfUpdate,
+    check: () => new Promise(resolve => { release = () => resolve(plan) }) } })
+  expect(h.commands.maintenance()).toBe(false)
+  const running = h.commands.handle('update', '', 7)
+  // Taken before the first await: the bridge already refuses to start a turn.
+  expect(h.commands.maintenance()).toBe(true)
+  await tick()
+  await h.commands.handle('update', 'whatever', 8)
+  expect(h.commands.maintenance()).toBe(true)
+  await h.commands.handle('update', '', 9)
+  expect(h.sent.at(-1)).toBe('Обновление уже идёт.')
+  release()
+  await running
+  expect(h.events.filter(event => event.startsWith('restart') || event === 'apply')).toEqual(['apply', 'restart:update:7'])
+  // An admitted restart keeps the reservation until the process is gone.
+  expect(h.commands.maintenance()).toBe(true)
+})
+
+test('[S9] an /update waiting for the /restart acknowledgement cannot start; the /restart goes ahead alone', async () => {
+  let release: () => void = () => undefined
+  const h = harness({ send: text => new Promise(resolve => {
+    if (text.startsWith('Перезапускаюсь')) release = () => resolve(undefined)
+    else resolve(undefined)
+  }) })
+  const restarting = h.commands.handle('restart', '', 10)
+  await tick()
+  await h.commands.handle('update', '', 11)
+  release()
+  await restarting
+  expect(h.events).toEqual(['restart:restart:10'])
+})
+
+test('[S9] the restart after an update waits for a turn that is still running, then restarts', async () => {
+  // Busy on the first check and on two polls, idle on the third poll.
+  let active = 3
+  const h = harness({ turnActive: () => active-- > 0 })
+  await h.commands.handle('update', '', 7)
+  expect(h.events.slice(-3)).toEqual(['sleep', 'sleep', 'restart:update:7'])
+  expect(h.sent.some(text => text.includes('Жду'))).toBe(true)
+})
+
+test('[S9] a failed Telegram send after the update is committed does not stop the restart', async () => {
+  const h = harness({ send: async text => {
+    if (text.startsWith('Обновление установлено')) throw new Error('Telegram is down')
+  } })
+  await h.commands.handle('update', '', 7)
+  expect(h.events).toEqual(['apply', 'restart:update:7'])
+})
+
+test('[S9] a failed update releases the reservation and lets the queued turns start', async () => {
+  let idle = 0
+  const h = harness({ onIdle: () => { idle++ }, selfUpdate: { ...harness().commands.deps.selfUpdate,
+    apply: async () => ({ ok: false, stage: 'tsc', detail: 'TS2322', restored: true }) } })
+  await h.commands.handle('update', '', 7)
+  expect(h.commands.maintenance()).toBe(false)
+  expect(idle).toBe(1)
 })
