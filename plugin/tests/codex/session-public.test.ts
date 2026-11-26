@@ -289,3 +289,34 @@ test('S4: thread roles: main is owner, public is public, an unseen thread is unk
   await run
   expect(session.threadRole(pub)).toBe('public')
 })
+
+test('S4 R4: the hook proof turn runs once on a fresh ephemeral read-only thread with only the shell tool on', async () => {
+  const rpc = new FakeRpc()
+  const { session, complete, publicDir } = fixture(rpc)
+  let opened: string | undefined
+  const run = session.runHookProof(publicDir, 'run true', id => { opened = id })
+  await until(() => rpc.of('turn/start').length === 1)
+  const start = rpc.of('thread/start')[0]!
+  expect(start).toMatchObject({ cwd: publicDir, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true })
+  const config = start.config as Record<string, unknown>
+  expect(config['features.shell_tool']).toBe(true)
+  // Everything else of the public profile stays off.
+  for (const [key, value] of Object.entries(PUBLIC_THREAD_CONFIG)) {
+    if (key !== 'features.shell_tool') expect(config[key]).toBe(value)
+  }
+  expect(config.web_search).toBe('disabled')
+  const turn = rpc.of('turn/start')[0]!
+  expect(turn).toMatchObject({ approvalPolicy: 'never', cwd: publicDir, sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+  const threadId = String(turn.threadId)
+  expect(opened).toBe(threadId)
+  complete(threadId, 'turn-1', 'ok')
+  expect(await run).toMatchObject({ status: 'completed', threadId })
+  // The proof thread is never offered again as a public chat thread.
+  const next = session.runPublic('hi', { cwd: publicDir, instructions: 'x', threadId })
+  await until(() => rpc.of('turn/start').length === 2)
+  expect(rpc.of('thread/resume')).toEqual([])
+  expect(rpc.of('thread/start').length).toBe(2)
+  expect(String(rpc.of('turn/start')[1]!.threadId)).not.toBe(threadId)
+  complete(String(rpc.of('turn/start')[1]!.threadId), 'turn-2')
+  await next
+})

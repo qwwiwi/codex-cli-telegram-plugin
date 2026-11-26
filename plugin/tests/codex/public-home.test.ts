@@ -150,8 +150,8 @@ test('S4 allowlist: the public Codex env keeps owner credentials out and points 
 
 test('S4 allowlist: /doctor lists what each role may use', () => {
   const lines = publicRolesSummary([
-    { role: 'member', home: '/h/m', skills: ['faq'], mcp: ['docs'], webSearch: true },
-    { role: 'guest', home: '/h/g', skills: [], mcp: [], webSearch: false },
+    { role: 'member', home: '/h/m', skills: ['faq'], mcp: ['docs'], webSearch: true, configHash: 'm' },
+    { role: 'guest', home: '/h/g', skills: [], mcp: [], webSearch: false, configHash: 'g' },
   ])
   expect(lines[0]).toContain('Участник')
   expect(lines[0]).toContain('faq')
@@ -286,4 +286,22 @@ test('S4 allowlist: without the owner permission hook (or without --thread-role)
   expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('permission hook')
   writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG + OWNER_HOOK.replace(' --thread-role', ''))
   expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('permission hook')
+})
+
+test('S4 R4: the home hash is stable across rebuilds and changes with the hook command or the hook script', () => {
+  const { policy, owner, home, base } = setup()
+  const script = join(base, 'codex-permission-hook.js')
+  writeFileSync(script, 'build 1')
+  const command = '/opt/krot/bun ' + script + ' /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role'
+  const withHook = (cmd: string) => writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG +
+    '[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ' + JSON.stringify(cmd) + '\n')
+  withHook(command)
+  const build = () => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner }).configHash
+  const first = build()
+  expect(build()).toBe(first)
+  writeFileSync(script, 'build 2')
+  const rebuilt = build()
+  expect(rebuilt).not.toBe(first)
+  withHook(command.replace('8092', '8093'))
+  expect(build()).not.toBe(rebuilt)
 })

@@ -28,6 +28,7 @@
 import {
   chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 
@@ -60,6 +61,8 @@ export interface PreparedHome {
   webSearch: boolean
   /** Environment variable names the copied public_safe MCP servers read. */
   envVars?: string[]
+  /** sha256 of the written config.toml and the hook script it runs; the cached hook proof is valid for this hash only. */
+  configHash: string
 }
 
 const NAME = /^[A-Za-z0-9_-]{1,64}$/u
@@ -370,9 +373,16 @@ export function preparePublicHome(input: {
   chmodSync(join(home, 'config.toml'), 0o600)
   copyFileSync(auth, join(home, 'auth.json'))
   chmodSync(join(home, 'auth.json'), 0o600)
+  // The hook script itself is part of what the proof proved: a replaced build needs a new proof.
+  const hash = createHash('sha256').update(config).update('\0')
+  try {
+    hash.update(readFileSync(hookCommand.split(' ')[1]!))
+  } catch {
+    hash.update('missing hook script')
+  }
   return {
     role, home, skills, mcp: rolePolicy.mcp.map(allow => allow.name),
-    webSearch: rolePolicy.webSearch && role === 'member', envVars: [...new Set(envVars)],
+    webSearch: rolePolicy.webSearch && role === 'member', envVars: [...new Set(envVars)], configHash: hash.digest('hex'),
   }
 }
 

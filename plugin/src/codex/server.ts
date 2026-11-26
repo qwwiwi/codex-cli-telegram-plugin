@@ -124,12 +124,13 @@ import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from '
 import { QueueNotices } from './queue-notice.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
-import { multiuserProblems } from './multiuser-readiness.js'
+import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
+import { startupErrorMessage } from './startup-error.js'
 import {
   loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PUBLIC_ROLES, type PublicPolicy,
 } from './public-home.js'
 import { PublicLane, PublicRouter } from './public-lane.js'
-import { doctorPublicRoles, startPublicBackends, type StartedPublicRole } from './public-backends.js'
+import { doctorPublicRoles, provePublicHooks, startPublicBackends, type StartedPublicRole } from './public-backends.js'
 import { CodexSession, readSavedMainThread } from './session.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
@@ -948,6 +949,8 @@ async function main(): Promise<void> {
     // allowlist (public-home.ts), never the owner's. Live half of the startup check: a fresh
     // thread of each must report the public profile and reach exactly the allowlist (fail closed).
     let publicRoles: StartedPublicRole<CodexSession>[] = []
+    // Thread-role denials the loopback endpoint answered; the hook proof of each role reads them.
+    const hookDenials = new HookDenials()
     let publicRouter: PublicRouter | undefined
     if (publicRoot && publicPolicy) {
       const ownerCodexHome = process.env.CODEX_HOME || join(process.env.HOME ?? '', '.codex')
@@ -957,6 +960,8 @@ async function main(): Promise<void> {
         prepare: role => preparePublicHome({ role, policy, home: join(paths.root, 'codex-public', role), ownerCodexHome }),
         probeCwd: join(publicRoot, '_probe'),
         stopping: () => stopping,
+        // Outside the role's home: a rebuild clears the home, the proof stays valid while the home hash matches.
+        proofFile: role => join(paths.root, 'codex-public', role + '.hook-proof.json'),
         createSession: (role, prepared, onExit) => {
           const publicSession = new CodexSession({
             cwd: publicRoot,
@@ -3301,6 +3306,7 @@ async function main(): Promise<void> {
           // The permission hook's --thread-role check (KROT_MULTIUSER=1 needs it; see multiuser-readiness.ts).
           threadRole: threadId => session && !stopping ? session.threadRole(threadId) : 'unknown',
           multiuser: accessEnv.enabled,
+          onDenied: threadId => hookDenials.record(threadId),
           ...(approvals && config.permission_gate.enabled ? { legacy: {
             timeoutMs: config.permission_gate.timeout_ms,
             request: (request, signal) => stopping ? Promise.resolve('decline') : approvals.request(request, signal),
@@ -3376,6 +3382,16 @@ async function main(): Promise<void> {
         log.error('Agent webhook could not listen', { hostname, port, error: error instanceof Error ? error.message : String(error) })
       }
     }
+    // KROT_MULTIUSER=1: a role takes messages only once its permission hook denied a fixture tool call
+    // through the endpoint above (or the proof cached for the same home hash); until then and after a
+    // failure its messages get «временно недоступно». Runs in the background: one model turn per role.
+    if (publicRoot && publicRoles.length) {
+      void provePublicHooks(publicRoles, { denials: hookDenials, probeCwd: join(publicRoot, '_probe'), timeoutMs: 120_000 })
+        .then(problems => {
+          for (const problem of problems) log.error('Public role disabled until a restart: ' + problem)
+        })
+        .catch(() => log.error('The public hook proof failed; public roles stay disabled'))
+    }
     if (recoveringInbox) void resumeRecoveredInbox()
     startNext()
     await poller.start()
@@ -3396,9 +3412,8 @@ await main().then(() => {
   recordTrialOutcome(bridgeRepoRoot, trialOutcomeFor(code, startupWatchdogFired))
   activeLedger?.recordExit(code)
 }, async (error: unknown) => {
-  // Avoid printing validation payloads or dependency errors containing secrets.
-  const safe = error instanceof Error && /^(Run the Codex pilot|The pilot requires|Set absolute|The Codex workspace|Telegram state must|A bot already|This private pilot|A Codex proxy requires|Configured Telegram token|Multi-user mode cannot start)/.test(error.message)
-  console.error(safe ? error.message : 'Krot Codex pilot could not start')
+  // Avoid printing validation payloads or dependency errors containing secrets (startup-error.ts).
+  console.error(startupErrorMessage(error))
   // A fatal configuration error on the trial boot of an /update is the update's fault: exit 1, so
   // systemd starts again and the boot guard rolls back at once (outcome=crash), instead of exit 78,
   // which systemd never restarts (startup-failure.ts, tested there).

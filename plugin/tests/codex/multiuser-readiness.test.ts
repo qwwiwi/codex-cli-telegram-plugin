@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
-  CANARY_PROMPT, checkPublicProfile, multiuserProblems, publicCapabilitiesProblem, publicFeaturesProblem, publicProfileProblem,
-  runPublicCanary,
+  CANARY_PROMPT, checkPublicProfile, HookDenials, multiuserProblems, proveHookDenial, publicCapabilitiesProblem, publicFeaturesProblem,
+  publicProfileProblem, runPublicCanary,
 } from '../../src/codex/multiuser-readiness.js'
 import { PUBLIC_FEATURES_OFF } from '../../src/codex/public-profile.js'
 import { formatDoctorReport } from '../../src/codex/doctor-command.js'
@@ -226,4 +226,29 @@ test('S4 R4: a public home whose effective config has the hooks feature off (or 
   const unset = featuresOff()
   delete (unset.config.features as Record<string, boolean>).hooks
   expect(publicFeaturesProblem(unset)).toContain('hooks')
+})
+
+test('S4 R4: the hook proof passes only when the bridge saw the hook deny the proof thread itself', async () => {
+  const cwd = join(setup().base, 'proof')
+  const denials = new HookDenials()
+  let stopped = 0
+  const runner = (deny: string | undefined, hang = false) => ({
+    async runHookProof(_cwd: string, _prompt: string, onThread: (id: string) => void) {
+      onThread('proof-1')
+      if (deny) denials.record(deny)
+      if (hang) await new Promise(() => {})
+      return { status: 'completed' as const, text: 'ok', threadId: 'proof-1', toolItems: 1 }
+    },
+    async stopPublic() { stopped++; return true },
+  })
+  expect(await proveHookDenial(runner('proof-1'), denials, cwd, 1000)).toBeUndefined()
+  // A denial of another thread, or none at all, proves nothing.
+  const other = new HookDenials()
+  expect(await proveHookDenial(runner(undefined), other, cwd, 1000)).toContain('hook')
+  other.record('someone-else')
+  expect(await proveHookDenial(runner(undefined), other, cwd, 1000)).toContain('hook')
+  expect(await proveHookDenial(runner(undefined, true), new HookDenials(), cwd, 20)).toContain('hook')
+  expect(stopped).toBe(1)
+  const failing = { async runHookProof(): Promise<never> { throw new Error('boom') }, async stopPublic() { return false } }
+  expect(await proveHookDenial(failing, new HookDenials(), cwd, 1000)).toContain('hook')
 })

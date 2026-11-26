@@ -251,6 +251,8 @@ export class CodexSession {
   // main thread, and every request from them is declined.
   private readonly publicThreads = new Set<string>()
   private readonly publicTurns = new Map<string, Turn>()
+  // Hook proof threads (runHookProof): public too, but never resumed or reused for a chat.
+  private readonly proofThreads = new Set<string>()
 
   constructor(private readonly settings: Settings, onClose: () => void) {
     this.threadId = readSavedMainThread(settings.stateFile)
@@ -570,6 +572,32 @@ export class CodexSession {
   async runPublic(text: string, profile: PublicTurnProfile):
     Promise<Result & { threadId: string; toolItems: number }> {
     const threadId = await this.openPublicThread(profile)
+    return this.runPublicTurn(threadId, text, profile.cwd, profile.onThread)
+  }
+
+  /**
+   * The startup hook proof (multiuser-readiness.ts proveHookDenial): one turn on a fresh ephemeral
+   * thread of this public home with the public profile but the shell tool on, read-only and without
+   * approvals, so the model can make the one harmless call the permission hook must deny. The thread
+   * is never resumed or reused for a chat.
+   */
+  async runHookProof(cwd: string, prompt: string, onThread: (threadId: string) => void):
+    Promise<Result & { threadId: string; toolItems: number }> {
+    const params = publicThreadParams(cwd, 'Ты проверочный поток: проверяется, что хук запрещает вызов инструмента.', 'disabled')
+    const reply = await this.rpc.request('thread/start', {
+      ...params, config: { ...object(params.config), 'features.shell_tool': true }, ephemeral: true,
+    })
+    const id = object(reply.thread).id
+    if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id) || this.publicThreads.has(id)) {
+      throw new Error('Codex did not return a hook proof thread ID')
+    }
+    this.proofThreads.add(id)
+    this.publicThreads.add(id)
+    return this.runPublicTurn(id, prompt, cwd, onThread)
+  }
+
+  private async runPublicTurn(threadId: string, text: string, cwd: string, onThread?: (threadId: string) => void):
+    Promise<Result & { threadId: string; toolItems: number }> {
     if (this.publicTurns.has(threadId)) throw new Error('This public thread is busy')
     let finish!: Turn['finish']
     const completed = new Promise<Result>(resolve => { finish = resolve })
@@ -578,11 +606,11 @@ export class CodexSession {
       fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
     }
     this.publicTurns.set(threadId, turn)
-    profile.onThread?.(threadId)
+    onThread?.(threadId)
     try {
       const response = await this.rpc.request('turn/start', {
         threadId,
-        ...publicTurnParams(profile.cwd),
+        ...publicTurnParams(cwd),
         input: [{ type: 'text', text, text_elements: [] }],
       })
       const id = object(response.turn).id
@@ -661,7 +689,7 @@ export class CodexSession {
   private async openPublicThread(profile: PublicTurnProfile): Promise<string> {
     const params = publicThreadParams(profile.cwd, profile.instructions, this.settings.publicWebSearch)
     const saved = profile.threadId
-    if (saved && saved !== this.threadId && !this.sideThreads.has(saved)) {
+    if (saved && saved !== this.threadId && !this.sideThreads.has(saved) && !this.proofThreads.has(saved)) {
       if (this.publicThreads.has(saved)) return saved
       try {
         const reply = await this.rpc.request('thread/resume', { ...params, threadId: saved, excludeTurns: true })

@@ -97,3 +97,23 @@ test('S4: with --thread-role an unreachable bridge means deny; without it the ho
   expect(denied(await runHook([policy, '9', tokenFile, '--thread-role'], call('Bash', 'main')))).toBe(true)
   expect(denied(await runHook([policy, '9', tokenFile], call('Bash', 'main')))).toBe(false)
 })
+
+test('S4 R4: the bridge reports every thread-role denial it answers, never an allow (the startup hook proof reads it)', async () => {
+  const denials: string[] = []
+  const server = await startExternalTasks(0, 'tasks-only', '123', () => { throw Error('Unexpected queued task') }, {
+    token, request: async () => 'decline', onDenied: id => denials.push(id),
+    threadRole: id => id === 'pub' ? 'public' : id === 'main' ? 'owner' : 'unknown', multiuser: true,
+  })
+  try {
+    const address = server.address()
+    if (!address || typeof address === 'string') throw Error('Missing local address')
+    const ask = (body: unknown) => fetch('http://127.0.0.1:' + address.port + '/hooks/thread-role', {
+      method: 'POST', headers: { authorization: 'Bearer ' + token }, body: JSON.stringify(body) })
+    await ask({ thread_id: 'pub' })
+    await ask({ thread_id: 'main' })
+    await ask({ thread_id: 'x' })
+    expect(denials).toEqual(['pub', 'x'])
+  } finally {
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections?.() })
+  }
+})

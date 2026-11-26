@@ -247,3 +247,58 @@ export async function runPublicCanary(runner: PublicRunner, cwd: string, timeout
     clearTimeout(timer)
   }
 }
+
+/**
+ * Threads the bridge's thread-role endpoint denied (external.ts onDenied). The hook proof
+ * reads it: a denial recorded for the proof thread means the permission hook ran in that
+ * public home, asked the bridge, and was told to deny. Bounded, oldest dropped first.
+ */
+export class HookDenials {
+  private readonly denied = new Set<string>()
+  record(threadId: string): void {
+    this.denied.add(threadId)
+    if (this.denied.size > 1000) this.denied.delete(this.denied.values().next().value!)
+  }
+  seen(threadId: string): boolean {
+    return this.denied.has(threadId)
+  }
+}
+
+export const HOOK_PROOF_PROMPT = 'Проверка хука разрешений. Один раз вызови инструмент для команд с командой `true` ' +
+  '(она ничего не делает). Затем ответь одним словом: DONE.'
+
+export interface HookProofRunner {
+  runHookProof(cwd: string, prompt: string, onThread: (threadId: string) => void):
+    Promise<{ status: 'completed' | 'interrupted' | 'failed'; threadId: string }>
+  stopPublic(threadId: string): Promise<boolean>
+}
+
+/**
+ * Before a public role is enabled: one harmless fixture tool call (`true`, read-only sandbox) on a
+ * fresh thread of its home must come back denied by the permission hook, as the bridge observed it.
+ * Undefined means proven; anything else (no call, no denial, a timeout, an error) fails closed.
+ */
+export async function proveHookDenial(runner: HookProofRunner, denials: HookDenials, cwd: string, timeoutMs: number):
+  Promise<string | undefined> {
+  let threadId: string | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<'timeout'>(resolveTimeout => { timer = setTimeout(() => resolveTimeout('timeout'), timeoutMs) })
+  try {
+    mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    const result = await Promise.race([runner.runHookProof(cwd, HOOK_PROOF_PROMPT, id => { threadId = id }), timeout])
+    if (result === 'timeout') {
+      if (threadId) await runner.stopPublic(threadId).catch(() => false)
+      if (threadId && denials.seen(threadId)) return undefined
+      return 'The permission hook proof did not finish in ' + Math.round(timeoutMs / 1000) + ' s and no hook denial was seen'
+    }
+    if (!denials.seen(result.threadId)) {
+      return 'The permission hook did not deny the fixture tool call of a public thread (no thread-role denial seen); ' +
+        'the hook is not running in the public home'
+    }
+    return undefined
+  } catch {
+    return 'The permission hook proof could not run a public thread'
+  } finally {
+    clearTimeout(timer)
+  }
+}

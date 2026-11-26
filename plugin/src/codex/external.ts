@@ -21,6 +21,8 @@ type PolicyApproval = {
   /** POST /hooks/thread-role for the permission hook's --thread-role check (S4). */
   threadRole?: (threadId: string) => ThreadRole
   multiuser?: boolean
+  /** Called with the thread of every thread-role answer that denies (the startup hook proof watches it). */
+  onDenied?: (threadId: string) => void
 }
 type QuestionInput = {
   id: string; question: string; isOther: true; multiSelect: boolean
@@ -131,7 +133,9 @@ export async function startExternalTasks(port: number, token: string, chatId: st
         const threadId = object(raw).thread_id
         if (typeof threadId !== 'string' || !/^[\w:-]{1,128}$/u.test(threadId)) return reply(res, 400, { allow: false })
         const role = roleRoute.threadRole(threadId)
-        return reply(res, 200, { role, allow: threadToolAccess(role, roleRoute.multiuser === true) })
+        const allow = threadToolAccess(role, roleRoute.multiuser === true)
+        if (!allow) roleRoute.onDenied?.(threadId)
+        return reply(res, 200, { role, allow })
       }
       const approvalRoute = path === approvalPath ? dedicatedPolicy : undefined
       if (req.method !== 'POST' || (path !== '/hooks/agent' && !approvalRoute &&
