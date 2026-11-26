@@ -212,24 +212,34 @@ const HOOK_TIMEOUT_S = 30
 // LOOKUP_TIMEOUT_S, killed LOOKUP_KILL_S later; a lookup that does not finish is not 'other'.
 const LOOKUP_TIMEOUT_S = 2
 const LOOKUP_KILL_S = 1
+// Before anything else of a PreToolUse run of the bridge user, the launcher itself drains Codex's
+// stdin into an owner-only temporary file: at most CALL_CAP bytes are kept (a longer envelope is
+// read to its end and blocked), within DRAIN_TIMEOUT_S (killed DRAIN_KILL_S later; not done =
+// block). Then it closes its stdin, so no process started later (bun, a bun that outlives its
+// timeout) ever holds Codex's pipe: Codex waits for its write of the envelope as well as for the
+// hook result, and a write still pending at its timeout lets the tool run.
+const CALL_CAP = 4 * 1024 * 1024
+const DRAIN_TIMEOUT_S = 2
+const DRAIN_KILL_S = 1
 // The launcher stops bun after this many seconds (and kills it LAUNCHER_KILL_S later). The entry's
-// own PreToolUse deadline (entry.ts HOOK_DEADLINE_MS, 20 s) ends first.
-const LAUNCHER_TIMEOUT_S = 22
-const LAUNCHER_KILL_S = 2
+// own PreToolUse deadline (entry.ts HOOK_DEADLINE_MS, 18 s) ends first.
+const LAUNCHER_TIMEOUT_S = 20
+const LAUNCHER_KILL_S = 1
 // A PreToolUse run is judged by the launcher run again under one watchdog (the judge): bun, the
 // read of its answer and the verdict all happen inside JUDGE_TIMEOUT_S, which is longer than
 // bun's own LAUNCHER_TIMEOUT_S + LAUNCHER_KILL_S.
 const JUDGE_ARG = 'judge'
-const JUDGE_TIMEOUT_S = 25
+const JUDGE_TIMEOUT_S = 22
 const JUDGE_KILL_S = 1
 // The judge's exit code after it printed the block line itself.
 const JUDGE_BLOCKED = 10
 // The most the judge reads of the bundle's stdout: an allow answer, a deny reason (bytes).
 const ANSWER_CAP = 65_536
 const REASON_CAP = 8192
-// The longest a launcher run can take: below HOOK_TIMEOUT_S, so an overrun ends as a block from
-// the launcher, not as a Codex timeout (Codex 0.172 lets the tool run when a hook times out).
-export const LAUNCHER_BUDGET_S = LOOKUP_TIMEOUT_S + LOOKUP_KILL_S + JUDGE_TIMEOUT_S + JUDGE_KILL_S
+// The longest a launcher run can take: lookup 2 + 1, drain 2 + 1, judge 22 + 1 = 29 s, below
+// HOOK_TIMEOUT_S, so an overrun ends as a block from the launcher, not as a Codex timeout
+// (Codex 0.172 lets the tool run when a hook times out).
+export const LAUNCHER_BUDGET_S = LOOKUP_TIMEOUT_S + LOOKUP_KILL_S + DRAIN_TIMEOUT_S + DRAIN_KILL_S + JUDGE_TIMEOUT_S + JUDGE_KILL_S
 
 const tomlString = (value: string) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 
@@ -279,18 +289,21 @@ const otherScript = (trustedOwnerUid: number) => [
 // drop the rest of the caller environment before starting bun. A user a trusted bridge-uid proves
 // is not the bridge gets exit 0 and no output without starting bun at all; that lookup has its own
 // timeout. Other events keep bun's exit code and streams (they fail open).
-// For everyone else the launcher owns the verdict of a PreToolUse run. It runs itself again as the
+// For everyone else the launcher owns the verdict of a PreToolUse run. It first drains its stdin
+// into a temporary file (CALL_CAP, DRAIN_TIMEOUT_S; a longer or unfinished envelope blocks) and
+// closes it; bun reads the envelope from that file. Then it runs itself again as the
 // judge under one timeout; the judge starts bun in verdict mode with stdout in a temporary file
 // (stderr is dropped), and reads at most ANSWER_CAP bytes of it:
 // - bun exit DENY_EXIT: block, the reason is the first REASON_CAP bytes of the file as one line
 //   without control characters, or NO_REASON when it has no ASCII-visible or Cyrillic character;
-// - bun exit 0 with an empty file, exactly `{}`, or exactly the context line (scope.ts): exit 0
-//   with that output;
+// - bun exit 0 with an empty file, exactly `{}`, or exactly the context line (scope.ts; its text
+//   has no quote and no raw control character, and a backslash only as `\uXXXX` with four
+//   lowercase hex digits): exit 0 with that output;
 // - everything else (another exit code, a signal, a timeout, a missing bun, any other output,
 //   a judge that does not end in time): block with the cause.
 // A block is always exit 2, nothing on stdout, and one stderr line that starts with BLOCK_PREFIX.
 // No JSON of the bundle that could be a deny is ever forwarded.
-// Needs GNU coreutils (timeout, mktemp, head, tr, wc, cat, id), sed and findutils (find -perm /022).
+// Needs GNU coreutils (timeout, mktemp, head, tr, wc, cat, id, printf), sed and findutils (find -perm /022).
 export function launcherScript(managedDir: string,
   { trustedOwnerUid = 0, timeoutS = LAUNCHER_TIMEOUT_S, judgeTimeoutS = JUDGE_TIMEOUT_S }: LauncherOptions = {}): string {
   const uidFile = `${managedDir}/${BRIDGE_UID_FILE}`
@@ -321,7 +334,22 @@ export function launcherScript(managedDir: string,
     '  }',
     '  other && exit 0',
     '  if [ "$event" = PreToolUse ]; then',
-    `    "$T" -k ${JUDGE_KILL_S} ${judgeTimeoutS} ${quote(`${managedDir}/${LAUNCHER}`)} PreToolUse ${JUDGE_ARG}`,
+    '    call=$(mktemp /tmp/codex-hooks-call.XXXXXXXXXX) || fail "нет временного файла" 1',
+    '    trap \'rm -f "$call"\' EXIT',
+    // One byte above the cap shows an envelope that is too long; the rest is read and dropped,
+    // so the writer is never left with a full pipe.
+    `    "$T" -k ${DRAIN_KILL_S} ${DRAIN_TIMEOUT_S} /bin/sh -c 'head -c ${CALL_CAP + 1} && cat >/dev/null' >"$call" 2>/dev/null`,
+    '    status=$?',
+    '    exec 0</dev/null',
+    '    case $status in',
+    '      0) ;;',
+    `      124|137) fail "вызов инструмента не прочитан за ${DRAIN_TIMEOUT_S} с" 1;;`,
+    '      *) fail "вызов инструмента не прочитан, код $status" 1;;',
+    '    esac',
+    '    size=$(wc -c <"$call") || fail "вызов инструмента не прочитан" 1',
+    '    case $size in ""|*[!0-9]*) fail "вызов инструмента не прочитан" 1;; esac',
+    `    [ "$size" -le ${CALL_CAP} ] || fail "вызов инструмента длиннее ${CALL_CAP} байт" 1`,
+    `    "$T" -k ${JUDGE_KILL_S} ${judgeTimeoutS} ${quote(`${managedDir}/${LAUNCHER}`)} PreToolUse ${JUDGE_ARG} <"$call"`,
     '    status=$?',
     '    case $status in',
     '      0) exit 0;;',
@@ -378,8 +406,11 @@ export function launcherScript(managedDir: string,
     '  "$pre"*"$post")',
     '    text=${answer#"$pre"}',
     '    text=${text%"$post"}',
-    // The text cannot end its JSON string early: no quote, and a backslash only as \uXXXX.
-    `    case $text in *'"'*|*'\\'[!u]*|*'\\') ${malformed};; esac`,
+    // The text cannot end its JSON string early and is valid JSON string text: no quote, no raw
+    // control character, and no backslash left once every \uXXXX is taken out.
+    `    case $text in *'"'*|*[[:cntrl:]]*) ${malformed};; esac`,
+    `    rest=$(printf '%s' "$text" | sed 's/\\\\u[0-9a-f]\\{4\\}//g') || ${malformed}`,
+    `    case $rest in *'\\'*) ${malformed};; esac`,
     "    printf '%s\\n' \"$answer\"",
     '    exit 0;;',
     'esac',

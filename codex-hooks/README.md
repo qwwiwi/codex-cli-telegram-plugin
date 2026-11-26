@@ -78,7 +78,8 @@ So the managed launcher owns the verdict of the bridge user's PreToolUse. The bu
 it, and the launcher answers Codex itself; no JSON of the bundle that could be a deny is forwarded.
 
 The contract between the bundle and the launcher (`run` starts `codex-hooks.js PreToolUse
-launcher-verdict`, with the bundle's stdout in a temporary file and its stderr dropped):
+launcher-verdict`, with the envelope it drained from Codex as the bundle's stdin, the bundle's
+stdout in a temporary file and its stderr dropped):
 
 | Bundle | Launcher answers Codex |
 |---|---|
@@ -86,10 +87,11 @@ launcher-verdict`, with the bundle's stdout in a temporary file and its stderr d
 | exit 3 with a reason that has no visible character (empty, line breaks, NBSP and other Unicode spaces, control characters) | exit 2, stderr `Заблокировано защитой Тиранды: причина не указана` |
 | exit 0, stdout empty | exit 0, stdout empty |
 | exit 0, stdout exactly `{}` (one line break after it at most) | exit 0, `{}` |
-| exit 0, stdout exactly one line `{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"<text>"}}` whose text has no `"`, and a backslash only as `\uXXXX` | exit 0, that line |
+| exit 0, stdout exactly one line `{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"<text>"}}` whose text has no `"`, no raw control character (a tab included), and a backslash only as `\uXXXX` with four lowercase hex digits | exit 0, that line |
 | exit 0 with anything else: deny JSON in any form, truncated JSON, trailing objects, several lines, more than 65536 bytes | exit 2, stderr `Заблокировано защитой Тиранды: хук защиты Codex не сработал (<cause>), …` |
 | any other exit code (1, 2, 124, 137, …), a signal, a missing bun, no temporary file | the same exit 2 with the cause |
-| the judge (bun, the read of its answer and the verdict together) not done in 25 seconds | the same exit 2 with the cause |
+| the judge (bun, the read of its answer and the verdict together) not done in 22 seconds | the same exit 2 with the cause |
+| the envelope on stdin longer than 4194304 bytes (4 MiB), or not read to its end in 2 seconds | the same exit 2 with the cause; bun is not started |
 
 Every block is exit 2 with nothing on stdout and one stderr line that starts with the fixed
 prefix `Заблокировано защитой Тиранды: `, so the reason Codex reads is never blank. The reason is
@@ -99,10 +101,12 @@ Cyrillic letter; otherwise the fallback text is used.
 
 The context line is the only JSON the launcher passes. Its shape can be checked in `sh`: the
 bundle writes every `"`, backslash and control character of the text as `\uXXXX`, so a text
-without a `"` cannot end the JSON string early and the object cannot carry another key.
+without a `"` cannot end the JSON string early and the object cannot carry another key. The
+launcher also rejects a malformed escape (`\uZZZZ`, a short or uppercase one, any other backslash)
+and a raw control character, so the line it passes is always valid JSON.
 
 How the pieces fit:
-- the hook gives up after 20 seconds and denies; the deadline starts before stdin is read and
+- the hook gives up after 18 seconds and denies; the deadline starts before stdin is read and
   the scope is resolved; a crash inside the hook does the same. Only PreToolUse has this deadline:
   SessionStart, UserPromptSubmit, PostToolUse and Stop run to the end within the 30-second Codex
   timeout and fail open;
@@ -110,13 +114,21 @@ How the pieces fit:
   object, apply_patch without a readable nonblank patch, a shell tool without a command) is denied;
 - in verdict mode the bundle turns its own answer into the contract above: a deny, a failed run
   and every answer it does not know as an allow leave with exit 3;
-- the launcher runs itself again as the judge (`run PreToolUse judge`) under one `timeout` of 25
-  seconds (killed 1 second later). Inside it bun is stopped after 22 seconds (killed 2 seconds
+- for a PreToolUse call of the bridge user the launcher first drains Codex's stdin itself into
+  an owner-only temporary file (`/tmp/codex-hooks-call.*`, removed when the launcher ends): at
+  most 4 MiB is kept and the rest is read and dropped, under a `timeout` of 2 seconds (killed 1
+  second later). An envelope above the cap or one that does not end in time blocks. Then the
+  launcher closes its stdin (`exec 0</dev/null`) and bun reads the envelope from the file. Codex
+  waits for its write of the envelope as well as for the hook result (command_runner.rs 296), so
+  nothing that runs later, including a bun that outlives its timeout, may hold that pipe;
+- the launcher runs itself again as the judge (`run PreToolUse judge`) under one `timeout` of 22
+  seconds (killed 1 second later). Inside it bun is stopped after 20 seconds (killed 1 second
   later), and the answer is read from the file with a size cap (`head -c`), so no read happens
   outside the watchdog;
 - the `bridge-uid` lookup (`find`, `cat`, `wc`, `id`) runs under its own timeout (2 seconds,
   killed 1 second later); a lookup that does not finish counts as "cannot tell" (safety guard).
-  The whole launcher stays within 29 seconds, below the 30-second Codex timeout.
+  The whole launcher stays within 29 seconds (lookup 2 + 1, drain 2 + 1, judge 22 + 1), below
+  the 30-second Codex timeout.
 
 A user-level install (`bun main.ts PreToolUse` from `hooks.json`, no launcher) keeps the JSON
 form: deny JSON at exit 0, and deny JSON plus the reason on stderr at exit 2 after a crash or the
@@ -124,7 +136,7 @@ deadline.
 
 What the pack cannot cover: the launcher shell itself killed (out of memory, a signal from
 outside, Codex killing it) ends as a signal, which Codex 0.172 treats as "the tool runs"; and
-synchronous work inside bun cannot be interrupted by the 20-second deadline (the launcher's
+synchronous work inside bun cannot be interrupted by the 18-second deadline (the launcher's
 timeout then ends it). A killed judge may leave its `/tmp/codex-hooks-answer.*` file behind, and
 a bun that ignores the stop signal can outlive the answer by a few seconds. In the managed
 install the bundle's stderr (a crash trace) is not shown; `hooks.log` in the state directory

@@ -174,10 +174,10 @@ export function hookFailure(eventName: string | undefined, problem: string, erro
 export const silentFor = (eventName: string | undefined, scope: Scope) =>
   scope === 'other' || (scope === 'safety' && eventName !== 'PreToolUse')
 
-// How long a PreToolUse run may work before it gives up: below the launcher deadline (22 s) and
+// How long a PreToolUse run may work before it gives up: below the launcher deadline (20 s) and
 // the Codex handler timeout (30 s), so an overrun ends as the hook's own deny, not as a Codex
 // timeout (Codex 0.172 lets the tool run when a PreToolUse hook times out).
-export const HOOK_DEADLINE_MS = 20_000
+export const HOOK_DEADLINE_MS = 18_000
 
 // Rejects when `work` has not settled within `ms`; the timer never keeps the process alive.
 function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {

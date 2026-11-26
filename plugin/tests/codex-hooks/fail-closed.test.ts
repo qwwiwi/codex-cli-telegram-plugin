@@ -3,10 +3,10 @@
 // failure of the bridge user's PreToolUse into the blocking form (exit 2, reason on stderr), and
 // stay a pure no-op (exit 0, no output) for a user a trusted bridge-uid proves is not the bridge.
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { launcherVerdict, runHook, runMain } from '../../../codex-hooks/src/entry.js'
+import { HOOK_DEADLINE_MS, launcherVerdict, runHook, runMain } from '../../../codex-hooks/src/entry.js'
 import { BLOCK_PREFIX, fullAccessGuards, guardsActive, LAUNCHER_BUDGET_S, launcherScript, managedCheck, managedToml, stageManaged } from '../../../codex-hooks/src/install.js'
 import { BRIDGE_UID_FILE, hookScope, readBridgeUid } from '../../../codex-hooks/src/scope.js'
 import type { Runner } from '../../../codex-hooks/src/types.js'
@@ -248,8 +248,8 @@ test('[fail-closed] an oversized answer or reason is never read whole: the launc
 test('[fail-closed] everything after the uid lookup runs under one watchdog inside the Codex timeout', () => {
   const script = launcherScript(managedDir)
   // The judge (bun, the capped read of its answer, the verdict) is this launcher run again under timeout.
-  expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' PreToolUse judge`)
-  expect(script.indexOf(`'${managedDir}/run' PreToolUse judge`)).toBeLessThan(script.indexOf('mktemp'))
+  expect(script).toContain(`"$T" -k 1 22 '${managedDir}/run' PreToolUse judge`)
+  expect(script.indexOf(`'${managedDir}/run' PreToolUse judge`)).toBeLessThan(script.indexOf('mktemp /tmp/codex-hooks-answer.'))
   // The bundle's output is never read through an unbounded command substitution.
   expect(script).not.toMatch(/\$\(hook\b|\$\(cat "\$(?:out|errors)"/)
   expect(LAUNCHER_BUDGET_S).toBe(29)
@@ -327,7 +327,7 @@ test('[fail-closed] the launcher bounds its uid lookup and stays inside the Code
   const script = launcherScript(managedDir)
   expect(script).toMatch(/"\$T" -k 1 2 \/bin\/sh -c '[^']*find[^']*cat[^']*id -ru/)
   expect(script).toContain('[ -x /usr/bin/timeout ] && T=/usr/bin/timeout')
-  // lookup (2 s + 1 s kill) plus the judge (25 s + 1 s kill, bun's 22 s + 2 s inside it) stays below the 30 s Codex timeout.
+  // lookup (2 s + 1 s kill), the stdin drain (2 s + 1 s kill) and the judge (22 s + 1 s kill, bun's 20 s + 1 s inside it) stay below the 30 s Codex timeout.
   expect(LAUNCHER_BUDGET_S).toBeLessThan(30)
 })
 
@@ -399,4 +399,111 @@ test('[fail-closed] an old launcher keeps the guards inactive at install and at 
   // A handler without our 30 s timeout runs with another one: not the guard the launcher was sized for.
   writeFileSync(join(etc, 'requirements.toml'), managedToml(managedDir).replace(/timeout = 30\n$/, 'timeout = 600\n'))
   expect(guardsActive(etc, owned, probe, me).active).toBe(false)
+})
+
+// Runs the launcher with a stdin pipe the test writes itself; `closeStdin: false` keeps the pipe
+// open like a writer that stalls.
+async function launchPiped(launcher: string, stdin: Uint8Array, closeStdin = true) {
+  const started = Date.now()
+  const child = Bun.spawn([launcher, 'PreToolUse'], { cwd: root, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { PATH: '/usr/bin:/bin', HOME: root } })
+  child.stdin.write(stdin)
+  await child.stdin.flush()
+  if (closeStdin) await child.stdin.end()
+  const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+  const exitedMs = Date.now() - started
+  if (!closeStdin) { try { await child.stdin.end() } catch { /* already closed */ } }
+  return { result: { code, signal: child.signalCode ?? null, stdout, stderr }, exitedMs }
+}
+
+// Runs `head -c bytes /dev/zero | launcher PreToolUse`: a writer that blocks in write(2) like Codex
+// does. `writtenMs` is when that writer was done (all written, or the pipe closed on it), `totalMs`
+// when the pipeline ended; the shell waits for both, as Codex waits for the write and the result.
+function pipeInto(launcher: string, bytes: number) {
+  const marker = join(root, 'written')
+  const started = Date.now()
+  const child = Bun.spawnSync(['/bin/sh', '-c', '{ head -c "$1" /dev/zero 2>/dev/null; date +%s%N >"$2"; } | "$3" PreToolUse', 'sh', String(bytes), marker, launcher],
+    { cwd: root, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 25_000, env: { PATH: '/usr/bin:/bin', HOME: root } })
+  const totalMs = Date.now() - started
+  const writtenMs = Number(BigInt(readFileSync(marker, 'utf8').trim()) / 1_000_000n) - started
+  return { result: { code: child.exitCode, signal: child.signalCode ?? null, stdout: child.stdout.toString(), stderr: child.stderr.toString() }, writtenMs, totalMs }
+}
+
+const bigEnvelope = (bytes: number) => Buffer.from(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'shell', tool_input: { command: 'x'.repeat(bytes) } }))
+
+test('[fail-closed] the launcher drains a large envelope itself: a bun that stalls before reading never holds the writer', () => {
+  // bun ignores TERM and never reads stdin; its own timeout is longer than the judge's, so it outlives the launcher's answer.
+  const launcher = fixture('#!/bin/sh\ntrap "" TERM\nsleep 8\necho "{}"\n', myUid, { timeoutS: 30, judgeTimeoutS: 1 })
+  const { result, writtenMs, totalMs } = pipeInto(launcher, 1_000_000)
+  expectBlocked(result)
+  // The whole envelope (far above a pipe buffer) is taken at once, long before the block, and
+  // nothing holds the pipe after the launcher's answer.
+  expect(writtenMs).toBeLessThan(1_500)
+  expect(totalMs).toBeLessThan(6_000)
+}, 30_000)
+
+test('[fail-closed] bun reads the drained envelope byte for byte from its stdin', async () => {
+  const envelope = bigEnvelope(300_000)
+  const sum = new Bun.CryptoHasher('sha256').update(envelope).digest('hex')
+  // Deny with the checksum of what bun read as the reason.
+  const launcher = fixture('#!/bin/sh\nsha256sum | cut -c1-64\nexit 3\n', myUid)
+  const { result } = await launchPiped(launcher, envelope)
+  expect(result).toEqual({ code: 2, signal: null, stdout: '', stderr: `${BLOCK_PREFIX}${sum}\n` })
+}, 30_000)
+
+test('[fail-closed] an envelope above the cap blocks without starting bun and without holding the writer', () => {
+  const marker = join(root, 'bun-started')
+  // A bun that would allow, and that never reads its stdin.
+  const launcher = fixture(`#!/bin/sh\ntouch '${marker}'\nsleep 4\necho "{}"\n`, myUid)
+  const over = pipeInto(launcher, 4 * 1024 * 1024 + 1)
+  expectBlocked(over.result)
+  expect(over.result.stderr).toContain('4194304')
+  expect(over.writtenMs).toBeLessThan(3_000)
+  expect(over.totalMs).toBeLessThan(3_500)
+  expect(existsSync(marker)).toBe(false)
+  // At the cap itself the call is judged as usual.
+  expect(pipeInto(launcher, 4 * 1024 * 1024).result).toEqual({ code: 0, signal: null, stdout: '{}\n', stderr: '' })
+  expect(existsSync(marker)).toBe(true)
+}, 30_000)
+
+test('[fail-closed] a writer that never closes stdin is cut off by the drain timeout and blocks', async () => {
+  const marker = join(root, 'bun-started')
+  const launcher = fixture(`#!/bin/sh\ntouch '${marker}'\necho "{}"\n`, myUid)
+  const { result, exitedMs } = await launchPiped(launcher, Buffer.from('{}'), false)
+  expectBlocked(result)
+  expect(result.stderr).toContain('вызов инструмента не прочитан')
+  expect(exitedMs).toBeLessThan(5_000)
+  expect(existsSync(marker)).toBe(false)
+}, 30_000)
+
+test('[fail-closed] the drained envelope file is removed, stdin is closed before the judge and the budget stays under 30 s', () => {
+  const before = readdirSync('/tmp').filter(name => name.startsWith('codex-hooks-call.'))
+  expect(launch(fixture('#!/bin/sh\necho "{}"\n', myUid), 'PreToolUse').code).toBe(0)
+  expectBlocked(launch(fixture(CRASH, myUid), 'PreToolUse'))
+  expect(readdirSync('/tmp').filter(name => name.startsWith('codex-hooks-call.'))).toEqual(before)
+  const script = launcherScript(managedDir)
+  const drain = script.indexOf('head -c 4194305')
+  const closed = script.indexOf('exec 0</dev/null')
+  const judge = script.indexOf(`'${managedDir}/run' PreToolUse judge <"$call"`)
+  expect(drain).toBeGreaterThan(0)
+  expect(closed).toBeGreaterThan(drain)
+  expect(judge).toBeGreaterThan(closed)
+  // lookup 2+1, drain 2+1, judge 22+1 (bun 20+1 inside it, the entry deadline of 18 s inside that).
+  expect(script).toContain(`"$T" -k 1 22 '${managedDir}/run' PreToolUse judge`)
+  expect(script).toContain('"$T" -k 1 20 ./bun')
+  expect(HOOK_DEADLINE_MS).toBe(18_000)
+  expect(LAUNCHER_BUDGET_S).toBe(29)
+})
+
+test('[fail-closed] a context line with a malformed escape or a raw control character blocks', () => {
+  for (const out of [CONTEXT_JSON.replace('main', 'ma\\uZZZZin'), CONTEXT_JSON.replace('main', 'ma\\u00in'), CONTEXT_JSON.replace('main', 'ma\\u12'),
+    CONTEXT_JSON.replace('правок', 'правок\\u000'), CONTEXT_JSON.replace('main', 'ma\\u000Ain'), CONTEXT_JSON.replace('main', 'ma\\\\u0041u0041in'),
+    CONTEXT_JSON.replace('main', 'ma\tin'), CONTEXT_JSON.replace('main', 'ma\rin'), CONTEXT_JSON.replace('main', 'ma\u0001in'),
+    CONTEXT_JSON.replace('main', 'ma\u001fin'), CONTEXT_JSON.replace('main', 'ma\u007fin')]) {
+    const result = launch(answers(out), 'PreToolUse')
+    expect({ out, code: result.code, stdout: result.stdout }).toEqual({ out, code: 2, stdout: '' })
+    expectBlocked(result)
+  }
+  // Every escape the bundle writes still passes.
+  const good = CONTEXT_JSON.replace('main', 'ma\\u0022\\u005c\\u0009\\u007f\\u001fin')
+  expect(launch(answers(`${good}\n`), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${good}\n`, stderr: '' })
 })
