@@ -20,7 +20,11 @@ export interface PackPaths { codexHome: string; configFile: string; bun: string;
 export interface Check { status: 'ok' | 'warning' | 'error'; message: string }
 // One hook as Codex lists it (app-server hooks/list): only the fields the doctor reads. `command`
 // is used when the listing carries it; otherwise our handler is found by its position in the event.
-export interface ListedHook { eventName?: unknown; sourcePath?: unknown; trustStatus?: unknown; command?: unknown; enabled?: unknown }
+// The managed-hook gate (managedListing) also reads handlerType, isManaged and source.
+export interface ListedHook {
+  eventName?: unknown; sourcePath?: unknown; trustStatus?: unknown; command?: unknown; enabled?: unknown
+  handlerType?: unknown; isManaged?: unknown; source?: unknown
+}
 
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
 export const packCommand = (paths: PackPaths, event: HookEvent) => `${quote(paths.bun)} ${quote(paths.main)} ${event}`
@@ -330,23 +334,26 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
   return test.ok ? { active: true, why: 'ok' } : { active: false, why: test.why }
 }
 
+// HookMetadata.source values of Codex 0.172 that come from managed (admin) configuration.
+const MANAGED_SOURCES: ReadonlySet<string> = new Set(['system', 'mdm', 'cloudRequirements', 'cloudManagedConfig',
+  'legacyManagedConfigFile', 'legacyManagedConfigMdm'])
+
 // Whether Codex's own listing (app-server hooks/list) shows that it loaded the managed handler for
-// every pack event from `<etc>/requirements.toml` and runs it. Fails closed: an event without a
-// hook from that file, another command, two handlers with no command to tell them apart, or a hook
-// the listing marks as not enabled (`enabled: false`, a trust status other than trusted/managed).
+// every pack event from `<etc>/requirements.toml` and runs it. Our handler is the one hook of the
+// event from that file with handlerType "command" and exactly our launcher command; it counts only
+// with isManaged === true, enabled === true, trustStatus "managed" and a managed source. Any field
+// missing or different fails closed.
 export function managedListing(listed: ListedHook[], etc = ETC_CODEX): SelfTest {
   const toml = `${etc}/requirements.toml`
   for (const event of PACK_EVENTS) {
-    const forEvent = listed.filter(hook => eventKey(hook.eventName) === eventKey(event) && hook.sourcePath === toml)
     const command = managedCommand(`${etc}/hooks`, event)
-    const ours = forEvent.some(hook => typeof hook.command === 'string')
-      ? forEvent.filter(hook => hook.command === command)
-      : forEvent.length === 1 ? forEvent : []
+    const ours = listed.filter(hook => eventKey(hook.eventName) === eventKey(event) && hook.sourcePath === toml
+      && hook.handlerType === 'command' && hook.command === command)
     if (ours.length !== 1) return { ok: false, why: `Codex (hooks/list) не показывает управляемый хук ${event} из ${toml}` }
     const hook = ours[0]!
-    const trust = hook.trustStatus
-    if (hook.enabled === false || (trust !== undefined && trust !== 'trusted' && trust !== 'managed')) {
-      return { ok: false, why: `Codex (hooks/list) показывает управляемый хук ${event} выключенным` }
+    if (hook.isManaged !== true || hook.enabled !== true || hook.trustStatus !== 'managed'
+      || typeof hook.source !== 'string' || !MANAGED_SOURCES.has(hook.source)) {
+      return { ok: false, why: `Codex (hooks/list) показывает хук ${event} не как включённый управляемый` }
     }
   }
   return { ok: true, why: 'ok' }

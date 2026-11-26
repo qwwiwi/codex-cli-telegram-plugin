@@ -11,9 +11,18 @@ beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-full-access-')
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
 const etc = '/etc/codex'
-const managed = (extra: Partial<ListedHook> = {}): ListedHook[] => PACK_EVENTS.map(event => ({
-  eventName: event, sourcePath: `${etc}/requirements.toml`, command: `'${etc}/hooks/run' ${event}`, ...extra,
+// Shaped like Codex 0.172 HookMetadata (app-server hooks/list), with every required field.
+const managed = (extra: Record<string, unknown> = {}): ListedHook[] => PACK_EVENTS.map((event, index) => ({
+  key: `system:${etc}/requirements.toml:${event}:0:0`, eventName: event, handlerType: 'command', matcher: null,
+  command: `'${etc}/hooks/run' ${event}`, timeoutSec: 600, statusMessage: null, sourcePath: `${etc}/requirements.toml`,
+  source: 'system', pluginId: null, displayOrder: index, enabled: true, isManaged: true,
+  currentHash: `sha256:${index}`, trustStatus: 'managed', ...extra,
 }))
+const without = (field: string): ListedHook[] => managed().map(hook => {
+  const copy: Record<string, unknown> = { ...hook }
+  delete copy[field]
+  return copy
+})
 const active = () => ({ active: true, why: 'ok' })
 
 describe('v0.4 control: full access only with live guards', () => {
@@ -39,6 +48,20 @@ describe('v0.4 control: full access only with live guards', () => {
     expect(managedListing(managed({ trustStatus: 'untrusted' }), etc).ok).toBe(false)
   })
 
+  test('[R17] only a hook Codex lists as managed, enabled and with the exact launcher command counts', () => {
+    expect(managedListing(managed({ isManaged: false }), etc).ok).toBe(false)
+    expect(managedListing(managed({ trustStatus: 'trusted' }), etc).ok).toBe(false)
+    expect(managedListing(managed({ source: 'user' }), etc).ok).toBe(false)
+    expect(managedListing(managed({ source: 'project' }), etc).ok).toBe(false)
+    expect(managedListing(managed({ handlerType: 'prompt' }), etc).ok).toBe(false)
+    expect(managedListing(managed({ enabled: 'true' }), etc).ok).toBe(false)
+    for (const field of ['enabled', 'isManaged', 'trustStatus', 'source', 'handlerType', 'command']) {
+      expect(managedListing(without(field), etc).ok).toBe(false)
+    }
+    expect(managedListing(managed({ command: `'${etc}/hooks/run' PreToolUse --off` }), etc).ok).toBe(false)
+    expect(managedListing(managed({ command: null }), etc).ok).toBe(false)
+  })
+
   test('[R17] full access needs the live guards and the Codex listing; a Codex without hooks/list fails closed', async () => {
     expect((await fullAccessGuards(etc, async () => managed(), active)).active).toBe(true)
     expect((await fullAccessGuards(etc, async () => managed(), () => ({ active: false, why: 'нет файла' }))).active).toBe(false)
@@ -57,6 +80,30 @@ describe('v0.4 control: full access only with live guards', () => {
     expect(await startupSandbox('workspace-write', failing)).toEqual({ sandbox: 'workspace-write' })
     expect(await startupSandbox(undefined, failing)).toEqual({ sandbox: undefined })
     expect(checked).toBe(1)
+  })
+
+  test('[R17] the bridge starts Codex with the startup decision, never with the raw KROT_CODEX_SANDBOX', () => {
+    // server.ts main() needs Telegram and a Codex binary, so its wiring is checked in the source.
+    const source = readFileSync(join(import.meta.dir, '..', '..', 'src', 'codex', 'server.ts'), 'utf8')
+    expect(source).toMatch(/const sandbox = await startupSandbox\(env\.KROT_CODEX_SANDBOX,\s*\(\) => fullAccessGuards\(ETC_CODEX,/)
+    const start = source.indexOf('new CodexSession({')
+    expect(start).toBeGreaterThan(0)
+    const options = source.slice(start, source.indexOf('\n    }, () => {', start))
+    expect(options).toContain('...(sandbox.sandbox ? { sandbox: sandbox.sandbox } : {}),')
+    expect(options).not.toContain('KROT_CODEX_SANDBOX')
+    expect(source.match(/\bsandbox: /g)?.length).toBe(1)
+  })
+
+  test('[R17] install.ts --uninstall removes the full-access setting from the env file', () => {
+    const envFile = join(root, 'plugin.env')
+    writeFileSync(envFile, 'A=1\nKROT_CODEX_HOOKS=1\nKROT_CODEX_SANDBOX=danger-full-access\n')
+    const script = join(import.meta.dir, '..', '..', '..', 'codex-hooks', 'src', 'install.ts')
+    const result = Bun.spawnSync([process.execPath, script, '--uninstall', '--env-file', envFile], {
+      cwd: root, stdout: 'pipe', stderr: 'pipe',
+      env: { PATH: process.env.PATH ?? '', HOME: root, CODEX_HOME: join(root, '.codex'), CODEX_HOOKS_CONFIG: join(root, 'c.json') },
+    })
+    expect(result.exitCode).toBe(0)
+    expect(readFileSync(envFile, 'utf8')).toBe('A=1\n')
   })
 
   test('[R17] /doctor reports the startup fallback', async () => {

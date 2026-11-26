@@ -29,8 +29,9 @@ working directory, must deny `rm -rf /`, allow `ls` and load nothing from that d
 timeout, a missing executable, another exit code or malformed output fails). While the guards are
 not active, a `danger-full-access` line left by an earlier install is removed. The self-test does
 not prove that Codex loads `requirements.toml`, so full access also needs Codex's own App Server
-`hooks/list` to show the managed handler of every event from `/etc/codex/requirements.toml`, not
-disabled; a Codex that does not answer `hooks/list` gets no full access, and the user-level hooks
+`hooks/list` to show the managed handler of every event from `/etc/codex/requirements.toml`
+(`handlerType` `command` with exactly the launcher command, `isManaged: true`, `enabled: true`,
+`trustStatus` `managed`, a managed `source`; any field missing fails closed); a Codex that does not answer `hooks/list` gets no full access, and the user-level hooks
 stay. The bridge repeats the same check at startup: a `danger-full-access` setting without live
 guards falls back to `workspace-write`, with a log warning and an error line in `/doctor`. `safety` and
 `git-gate` cannot be switched off in the switchboard. Until then the user-level hooks need the

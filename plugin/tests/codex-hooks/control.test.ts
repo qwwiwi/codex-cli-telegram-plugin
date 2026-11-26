@@ -62,6 +62,16 @@ describe('v0.4 control: git clean listing is complete', () => {
       expect(readFileSync(saved(join(repo, 'untracked.txt')), 'utf8')).toBe('untracked work\n')
     })
   }
+  // git accepts any unambiguous prefix of a long option: --qui is --quiet, --forc is --force.
+  for (const command of ['git clean --qui -fd -- tools', 'git clean --q -fd -- tools', 'git clean --quie -fd -- tools',
+    'git clean --forc -d -- tools', 'git clean --f --qu -d -- tools']) {
+    test(`[R17] ${command} snapshots every file it removes`, () => {
+      mkdirSync(join(repo, 'tools'))
+      writeFileSync(join(repo, 'tools', 'run.sh'), 'my tool\n')
+      expect(hook(command).deny).toBeUndefined()
+      expect(readFileSync(saved(join(repo, 'tools', 'run.sh')), 'utf8')).toBe('my tool\n')
+    })
+  }
 })
 
 describe('v0.4 control: git reset --hard over untracked files', () => {

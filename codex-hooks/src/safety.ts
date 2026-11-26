@@ -241,11 +241,18 @@ function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[])
     }
     plans.push({ kind: 'stash', dir, target: revisions[0] ?? 'HEAD' })
   } else if (discards) plans.push({ kind: 'stash', dir })
-  if (sub === 'clean' && (flags(rest).has('f') || flags(rest).has('--force'))) {
+  const clean = sub === 'clean' ? cleanArgs(rest) : []
+  if (sub === 'clean' && (flags(clean).has('f') || flags(clean).has('--force'))) {
     // The dry run lists exactly what the real run removes. -f stays: -ff also removes nested
     // repositories, and the dry run lists them only with it. -i makes no sense with -n, and -q
     // silences the dry run's listing (an empty list would snapshot nothing).
-    const dry = rest.map(cleanDryArg).filter(arg => arg !== '-' && arg !== '--interactive' && arg !== '--quiet')
+    const end = clean.indexOf('--')
+    const options = end < 0 ? clean : clean.slice(0, end)
+    const dry = [
+      ...options.map((arg, index) => isCleanValue(options, index) ? arg : cleanDryArg(arg))
+        .filter((arg, index) => isCleanValue(options, index) || (arg !== '-' && arg !== '--interactive' && arg !== '--quiet')),
+      ...(end < 0 ? [] : clean.slice(end)),
+    ]
     plans.push({ kind: 'clean', dir, args: dry })
   }
   if (sub === 'branch') {
@@ -257,6 +264,39 @@ function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[])
     }
   }
   return
+}
+
+// git clean's long options. git accepts any unambiguous prefix of one (`--qui` is --quiet,
+// `--forc` is --force), so each is read in its full form before -f/-q/-i are looked at.
+const CLEAN_LONG = ['force', 'interactive', 'quiet', 'dry-run', 'exclude']
+
+// The arguments of git clean with every option before `--` in its full form (`--forc` -> --force,
+// `--e=x` -> --exclude=x). The value of -e/--exclude and the paths after `--` stay as written.
+function cleanArgs(rest: string[]): string[] {
+  const end = rest.indexOf('--')
+  const options = end < 0 ? rest : rest.slice(0, end)
+  return [
+    ...options.map((arg, index) => {
+      const match = /^--([^=]+)(=.*)?$/.exec(arg)
+      if (!match || isCleanValue(options, index)) return arg
+      const hits = CLEAN_LONG.filter(option => option.startsWith(match[1] ?? ''))
+      return hits.length === 1 ? `--${hits[0]}${match[2] ?? ''}` : arg
+    }),
+    ...(end < 0 ? [] : rest.slice(end)),
+  ]
+}
+
+// Whether options[index] is the separate value of the option before it (-e <pattern>, --exclude <pattern>).
+function isCleanValue(options: string[], index: number): boolean {
+  const previous = options[index - 1]
+  if (previous === undefined || isCleanValue(options, index - 1)) return false
+  if (/^--/.test(previous)) {
+    const name = /^--([^=]+)$/.exec(previous)?.[1]
+    return name !== undefined && name.length > 0 && 'exclude'.startsWith(name)
+      && CLEAN_LONG.filter(option => option.startsWith(name)).length === 1
+  }
+  // A cluster whose first `e` is its last letter: the pattern is the next word.
+  return /^-[a-df-zA-Z]*e$/.test(previous)
 }
 
 // A short-option cluster of git clean without -i and -q; after -e the rest is its pattern and stays.
