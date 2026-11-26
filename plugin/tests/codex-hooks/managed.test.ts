@@ -59,7 +59,7 @@ test('[R17] no staged managed file contains the installing user home', async () 
     if (previousHome === undefined) delete process.env.HOME
     else process.env.HOME = previousHome
   }
-  expect(readdirSync(staging).sort()).toEqual(['bun', 'bunfig.toml', 'codex-hooks.js', 'requirements.toml', 'run'])
+  expect(readdirSync(staging).sort()).toEqual(['bridge-uid', 'bun', 'bunfig.toml', 'codex-hooks.js', 'requirements.toml', 'run'])
   expect(readdirSync(staging).filter(name => readFileSync(join(staging, name)).includes(home))).toEqual([])
 })
 
@@ -114,7 +114,7 @@ test('[R17] two installs in the same second leave two backups', () => {
 function installStaged(staging: string, etc: string): void {
   mkdirSync(join(etc, 'hooks'), { recursive: true })
   copyFileSync(join(staging, 'requirements.toml'), join(etc, 'requirements.toml'))
-  for (const name of ['codex-hooks.js', 'bun', 'bunfig.toml', 'run']) copyFileSync(join(staging, name), join(etc, 'hooks', name))
+  for (const name of ['codex-hooks.js', 'bun', 'bunfig.toml', 'run', 'bridge-uid']) copyFileSync(join(staging, name), join(etc, 'hooks', name))
   chmodSync(join(etc, 'hooks', 'bun'), 0o755)
   chmodSync(join(etc, 'hooks', 'run'), 0o755)
 }

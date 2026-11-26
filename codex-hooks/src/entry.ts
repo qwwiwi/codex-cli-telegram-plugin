@@ -3,10 +3,11 @@
 import { appendFileSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AGENT_ENV, loadConfig, URL_ENV_PREFIX, type HooksConfig } from './config.js'
+import { AGENT_ENV, DEFAULT_CONFIG, loadConfig, URL_ENV_PREFIX, type HooksConfig } from './config.js'
 import { dispatch } from './dispatch.js'
 import { invokingHome } from './home.js'
 import { createGbrain, mcpUrlFromToml, tokenFromEnvFile } from './mcp.js'
+import { hookScope, type Scope } from './scope.js'
 import { knownSecrets, scrub } from './secrets.js'
 import { commandOf, SHELL_TOOLS } from './shell.js'
 import { record, type Gbrain, type HookContext, type HookEvent, type McpClient, type Runner } from './types.js'
@@ -51,8 +52,11 @@ function gbrainFrom(env: Record<string, string | undefined>, home: string, codex
   }
 }
 
+// scope 'safety' (another user of a host-wide managed pack): only the PreToolUse safety guard, with
+// the default switchboard, no gbrain and no workspace; every other event answers nothing.
 export async function runHook(eventName: string | undefined, stdin: string,
-  env: Record<string, string | undefined>, home: string, run: Runner): Promise<string> {
+  env: Record<string, string | undefined>, home: string, run: Runner, scope: Scope = 'full'): Promise<string> {
+  if (silentFor(eventName, scope)) return ''
   const stateDir = env.CODEX_HOOKS_STATE_DIR ?? join(env.XDG_STATE_HOME ?? join(home, '.local', 'state'), 'krotov-plugin', 'codex-hooks')
   const logFile = join(stateDir, 'hooks.log')
   const log = (message: string) => {
@@ -80,9 +84,17 @@ export async function runHook(eventName: string | undefined, stdin: string,
   // A PreToolUse must be an object naming its tool; a shell tool must carry a readable command.
   if (event === 'PreToolUse' && (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) || typeof input.tool_name !== 'string'
     || (SHELL_TOOLS.has(input.tool_name) && commandOf(input.tool_name, input.tool_input) === undefined))) return unreadable()
+  const codexHome = env.CODEX_HOME || join(home, '.codex')
+  if (scope === 'safety') {
+    const ctx: HookContext = {
+      event, input, config: DEFAULT_CONFIG, home, codexHome, stateDir, run, log, now: () => Date.now(),
+      secrets: knownSecrets(env, []), tmpDirs: [tmpdir(), ...(env.TMPDIR ? [env.TMPDIR] : [])],
+      gbrain: undefined, gbrainOff: 'safety scope', safetyOnly: true,
+    }
+    return JSON.stringify(await dispatch(ctx))
+  }
   const configFile = env.CODEX_HOOKS_CONFIG ?? join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'krotov-plugin', 'codex-hooks.json')
   const config = loadConfig(configFile, log, env)
-  const codexHome = env.CODEX_HOME || join(home, '.codex')
   const brain = gbrainFrom(env, home, codexHome, config, configFile)
   const gbrainKey = env.GBRAIN_BEARER ?? env.GBRAIN_API_KEY ?? tokenFromEnvFile(readText(expandHome(config.gbrain.envFile, home)) ?? '')
   const ctx: HookContext = {
@@ -108,13 +120,22 @@ export function hookFailure(eventName: string | undefined, problem: string, erro
   return { stdout, code: 2, stderr }
 }
 
+// Another user of a host-wide managed pack: every event except PreToolUse answers nothing at all.
+export const silentFor = (eventName: string | undefined, scope: Scope) => scope === 'safety' && eventName !== 'PreToolUse'
+
 // The whole hook process behind one try/catch: a crash denies a PreToolUse call (stdout deny JSON,
-// exit 2) and lets every other event through (empty object, exit 0).
+// exit 2) and lets every other event through (empty object, exit 0). Outside the bridge user's
+// scope the other events print nothing and touch nothing, before HOME is even resolved.
 export async function runMain(eventName: string | undefined, stdin: string, env: Record<string, string | undefined>,
-  run: Runner, hook: typeof runHook = runHook): Promise<MainResult> {
+  run: Runner, hook: typeof runHook = runHook,
+  scopeOf: (env: Record<string, string | undefined>) => Scope = hookScope): Promise<MainResult> {
+  let scope: Scope = 'safety'
   try {
-    return { stdout: await hook(eventName, stdin, env, invokingHome(env), run), code: 0 }
+    scope = scopeOf(env)
+    if (silentFor(eventName, scope)) return { stdout: '', code: 0 }
+    return { stdout: await hook(eventName, stdin, env, invokingHome(env), run, scope), code: 0 }
   } catch (error) {
+    if (silentFor(eventName, scope)) return { stdout: '', code: 0 }
     return hookFailure(eventName, 'сбой хука Codex', error, env)
   }
 }

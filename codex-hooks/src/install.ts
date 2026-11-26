@@ -4,11 +4,12 @@
 // Codex runs a new or changed hook only after its trust is persisted (config.toml
 // hooks.state."<key>".trusted_hash, written when the user trusts the hook in Codex). The installer
 // does not forge that hash: doctor reports untrusted hooks and how to trust them.
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DEFAULT_CONFIG } from './config.js'
 import { invokingHome } from './home.js'
+import { BRIDGE_UID_FILE, bridgeUidContent, MANAGED_DIR_ENV, rootOwned } from './scope.js'
 import { record, type HookEvent, type Json, type Runner } from './types.js'
 
 export const PACK_EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
@@ -230,7 +231,7 @@ export function launcherScript(managedDir: string): string {
     'case ${CODEX_HOME-} in ""|/*) ;; *) CODEX_HOME="$PWD/$CODEX_HOME";; esac',
     `cd ${quote(managedDir)} || exit 2`,
     'exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME-}" CODEX_HOME="${CODEX_HOME-}" TMPDIR=/tmp LANG=C.UTF-8 '
-      + `./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$1"`, ''].join('\n')
+      + `${MANAGED_DIR_ENV}=${quote(managedDir)} ./${MANAGED_BUN} --no-env-file --config=./${MANAGED_BUNFIG} ./${BUNDLE} "$1"`, ''].join('\n')
 }
 
 async function buildManagedBundle(paths: PackPaths): Promise<Buffer> {
@@ -256,6 +257,7 @@ export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_
   copyFileSync(paths.bun, join(staging, MANAGED_BUN))
   writeAtomic(join(staging, MANAGED_BUNFIG), '')
   writeAtomic(join(staging, LAUNCHER), launcherScript(managedDir))
+  writeAtomic(join(staging, BRIDGE_UID_FILE), bridgeUidContent())
   const put = (mode: string, name: string, target: string) => installManagedFile(mode, join(staging, name), target)
   const command = [
     put('0644', 'requirements.toml', `${etc}/requirements.toml`),
@@ -263,13 +265,11 @@ export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_
     put('0755', MANAGED_BUN, `${managedDir}/${MANAGED_BUN}`),
     put('0644', MANAGED_BUNFIG, `${managedDir}/${MANAGED_BUNFIG}`),
     put('0755', LAUNCHER, `${managedDir}/${LAUNCHER}`),
+    put('0644', BRIDGE_UID_FILE, `${managedDir}/${BRIDGE_UID_FILE}`),
   ].join(' && ')
   return { command, existing: existsSync(`${etc}/requirements.toml`) }
 }
 
-const rootOwned = (path: string) => {
-  try { const stat = statSync(path); return stat.uid === 0 && (stat.mode & 0o022) === 0 } catch { return false }
-}
 
 export interface SelfTest { ok: boolean; why: string }
 
@@ -456,6 +456,7 @@ export async function installHookPack(paths: PackPaths, listHooks: () => Promise
     const current = [
       { name: BUNDLE, mode: '0644', content: await buildManagedBundle(paths) },
       { name: LAUNCHER, mode: '0755', content: Buffer.from(launcherScript(managedDir)) },
+      { name: BRIDGE_UID_FILE, mode: '0644', content: Buffer.from(bridgeUidContent()) },
     ]
     const commands = current.flatMap(({ name, mode, content }) => {
       const target = join(managedDir, name)
@@ -487,7 +488,7 @@ if (import.meta.main) {
     const result = uninstallHooks(paths, envFile)
     console.log(`Хуки Codex удалены из ${result.hooksFile}; остальные хуки на месте.`)
     if (result.envChanged) console.log(`KROT_CODEX_HOOKS и полный доступ убраны из ${envFile}. Перезапустите мост: он перестанет проверять хуки и будет работать в песочнице workspace-write.`)
-    if (existsSync(`${ETC_CODEX}/requirements.toml`)) console.log(`Управляемые хуки в ${ETC_CODEX} удаляет владелец: sudo rm ${[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${ETC_CODEX}/hooks/${name}`).join(' ')} и наш блок в ${ETC_CODEX}/requirements.toml.`)
+    if (existsSync(`${ETC_CODEX}/requirements.toml`)) console.log(`Управляемые хуки в ${ETC_CODEX} удаляет владелец: sudo rm ${[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER, BRIDGE_UID_FILE].map(name => `${ETC_CODEX}/hooks/${name}`).join(' ')} и наш блок в ${ETC_CODEX}/requirements.toml.`)
   } else {
     // Codex's own listing proves it loaded the managed handlers; the bridge's app-server client
     // asks it (loaded lazily: plugin/scripts/doctor.ts imports this module too).

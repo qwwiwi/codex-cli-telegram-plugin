@@ -3,7 +3,8 @@
 // Reads the hook input JSON on stdin and prints the output JSON on stdout. Fails closed: any crash
 // of a PreToolUse run prints a deny and exits 2; every other event fails open (exit 0).
 // The process runner lives only here, so the tests (which drive entry.ts) never spawn programs.
-import { hookFailure, runMain } from './entry.js'
+import { hookFailure, runMain, silentFor } from './entry.js'
+import { hookScope } from './scope.js'
 import type { Runner } from './types.js'
 
 const run: Runner = (argv, options) => {
@@ -35,7 +36,9 @@ if (event === 'check') {
 }
 const result = await Bun.stdin.text()
   .then(stdin => runMain(event, stdin, process.env, run),
-    error => hookFailure(event, 'хук не смог прочитать вызов инструмента', error, process.env))
-console.log(result.stdout)
+    error => silentFor(event, hookScope(process.env)) ? { stdout: '', code: 0 }
+      : hookFailure(event, 'хук не смог прочитать вызов инструмента', error, process.env))
+// An empty answer (another user's non-PreToolUse event) prints nothing at all.
+if (result.stdout) console.log(result.stdout)
 if (result.stderr) console.error(result.stderr)
 process.exitCode = result.code

@@ -47,6 +47,10 @@ const PLAN: Record<HookEvent, Step[]> = {
   ],
 }
 
+// Another user of the host-wide managed pack: the destructive-command and snapshot guard only. The
+// bridge workflow guards (git gate, main-branch reminder, repo baseline) are not theirs.
+const SAFETY_ONLY: Step[] = [{ id: 'safety', hook: safetyHook, closed: true }]
+
 // Contexts that already logged the gbrain skip: one line per hook process, not one per hook.
 const gbrainSkipLogged = new WeakSet<HookContext>()
 
@@ -79,6 +83,11 @@ function join(results: HookResult[], key: keyof HookResult): string | undefined 
 
 export async function dispatch(ctx: HookContext): Promise<Json> {
   const event = ctx.event
+  if (ctx.safetyOnly) {
+    if (event !== 'PreToolUse') return {}
+    const deny = join(await runSteps(ctx, SAFETY_ONLY), 'deny')
+    return deny ? { hookSpecificOutput: { hookEventName: event, permissionDecision: 'deny', permissionDecisionReason: deny } } : {}
+  }
   if (event === 'Stop') {
     const turn = readTurn(ctx)
     const quiet = ctx.input.stop_hook_active === true || turn.stopReturned

@@ -45,6 +45,8 @@ export interface HookContext {
   workspace?: string
   // System temp directories that count as scratch for the deletion rule (default os.tmpdir()).
   tmpDirs?: string[]
+  // Another user of the host-wide managed pack: only the PreToolUse safety guard runs.
+  safetyOnly?: boolean
   // Snapshot caps (file count, bytes copied); default snapshot.ts DEFAULT_LIMITS.
   snapshotLimits?: Limits
 }

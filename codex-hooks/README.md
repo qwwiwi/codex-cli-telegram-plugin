@@ -16,9 +16,31 @@ launcher `run`, plus `/etc/codex/requirements.toml` with `[hooks] managed_dir` a
 event, `'/etc/codex/hooks/run' <Event>`. This configuration is host-wide. Every Codex user gets
 the same managed handlers. The hook uses the invoker's `HOME` or the passwd home of the real uid
 when `HOME` is empty or unset. `CODEX_HOME` defaults to `$HOME/.codex` so the instruction file
-guard protects each user's own `AGENTS.md` and `AGENTS.override.md`. Each user's default switchboard,
-state, and gbrain configuration are read using that user's paths. Without gbrain configuration
-the gbrain hooks skip.
+guard protects each user's own `AGENTS.md` and `AGENTS.override.md`.
+
+**Bridge user and other users on the host.** Only the bridge user gets the full pack. The installer
+records its own uid (one number, no path) in `/etc/codex/hooks/bridge-uid`, installed by root with
+the rest of the pack, and the launcher passes `CODEX_HOOKS_MANAGED_DIR=/etc/codex/hooks` in its
+clean environment. A hook run is the bridge user's only when `bridge-uid` and its directory are
+root-owned, not writable by group or others, and hold the real uid of the hook process. For the
+bridge user nothing changes: every hook below runs, with that user's switchboard, state and gbrain
+configuration (without gbrain configuration the gbrain hooks skip).
+
+Every other user (for example `codex exec "Reply with OK"` as another Linux user) gets only the
+safety guard:
+- SessionStart, UserPromptSubmit, PostToolUse and Stop print nothing and exit 0: no context, no
+  session check, no gbrain or Telegram call, no network, no files written.
+- PreToolUse runs only the safety rule (destructive commands, secret files, the snapshot to
+  `~/.trash` before a deletion), fail-closed as for the bridge user, with the default switchboard.
+  Its deny reasons are neutral. The bridge workflow guards (git gate, editing on main, the
+  repository baseline) and the activity log do not run.
+- A missing, unreadable, malformed or writable `bridge-uid` counts as "other user" for everyone,
+  the bridge user included: rerun `./install.sh --hooks` as the bridge user and run the `sudo
+  install` line it prints. Do not run the installer itself with sudo, or root becomes the bridge
+  user.
+
+A user-level install (the handlers in the installing user's own `hooks.json`, no
+`CODEX_HOOKS_MANAGED_DIR`) is always the full pack: only that user runs it.
 
 The launcher changes to `/etc/codex/hooks` and starts the root-owned bun with `--no-env-file` and
 the empty bunfig. It passes the invoker's home variables in a clean environment with fixed
@@ -29,7 +51,7 @@ operation when available, with recognized secrets redacted.
 
 Codex runs system-layer hooks without a trust step and the agent cannot edit them. The installer
 prints one `sudo install …` line for the owner. For an existing managed installation it stages any
-changed bundle or launcher and prints the replacement command. Run
+changed bundle, launcher or `bridge-uid` and prints the replacement command. Run
 `./install.sh --hooks` again after the sudo line: it then drops the user-level copy from
 `hooks.json` and, in mode `never`, writes `KROT_CODEX_SANDBOX=danger-full-access` to
 `plugin/.env`. Full access is written only when every managed file and its directory is
