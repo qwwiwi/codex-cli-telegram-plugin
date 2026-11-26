@@ -163,3 +163,24 @@ test('[R77] behind the root relay, which refuses an effort on turn/start, no eff
   expect(buttons(messages[0])).toEqual([])
   expect(messages[0]!.text).toBe('Модель для следующих запросов: gpt-main')
 })
+
+test('[R72] a model switch saves the model and its effort in one write, so a failed write never pairs them wrongly', async () => {
+  const { root, controls, create } = fixture()
+  controls.selectModel('gpt-main')
+  controls.selectEffort('xhigh')
+  // A second write would fail (disk full after the first one).
+  const writes: Array<[string | undefined, string | undefined]> = []
+  const selectEffort = controls.selectEffort.bind(controls)
+  controls.selectEffort = (effort: string | undefined) => {
+    writes.push([controls.model, effort])
+    throw new Error('disk full')
+  }
+  const menu = create()
+  // gpt-mini has no xhigh: the effort falls back to the model default together with the switch.
+  await menu.choose('gpt-mini').catch(() => undefined)
+  controls.selectEffort = selectEffort
+  const saved = new ControlState(root, false)
+  expect([saved.model, saved.effort]).toEqual(['gpt-mini', undefined])
+  expect([controls.model, controls.effort]).toEqual(['gpt-mini', undefined])
+  expect(writes).toEqual([])
+})

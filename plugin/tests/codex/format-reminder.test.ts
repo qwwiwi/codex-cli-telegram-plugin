@@ -190,3 +190,24 @@ test('[R91] a hard-wrapped sentence stays in one paragraph, a bold title mid-ans
   expect(split.endsWith('\n')).toBe(true)
   expect(split.replace(/\n\n/gu, '\n')).toBe(text)
 })
+
+test('[R91] a table without outer pipes and a multi-line <blockquote> keep every line together; a <pre> block and a fence too', () => {
+  const table = ['Сервер | Статус | Задержка', ':--- | :---: | ---:', 'Alpha | Работает. | Норма.', 'Beta | Работает. | Норма.',
+    'Backup | Остановлен. | Нет данных.', 'Mirror | Работает. | Норма.']
+  const quote = ['<blockquote>Мост проверил журнал за сутки.', 'Ошибок доставки там нет.', 'Повторять ничего не нужно.',
+    'Всё уже дошло до чата.</blockquote>']
+  const pre = ['<pre>Первая строка вывода.', 'Вторая строка вывода.', 'Третья строка вывода.', 'Четвёртая строка.</pre>']
+  const fence = ['```', 'Первая строка кода.', 'Вторая строка кода.', 'Третья строка кода.', '```']
+  const text = [...pileLines.slice(1, 6), ...table, ...pileLines.slice(6, 8), ...quote, ...pileLines.slice(8, 10), ...pre,
+    ...pileLines.slice(10), ...fence].join('\n')
+  expect(text.length).toBeGreaterThan(600)
+  const split = splitLongBlock(text)
+  // Prose next to a table or a quote keeps its single line break, like next to a code block.
+  expect(split).toContain(pileLines[5] + '\n' + table.join('\n') + '\n' + pileLines[6])
+  expect(split).toContain(quote.join('\n'))
+  expect(split).toContain(pre.join('\n'))
+  expect(split).toContain(fence.join('\n'))
+  expect(split.replace(/\n\n/gu, '\n')).toBe(text)
+  // The prose around them is still grouped.
+  expect(split).toContain('\n\n')
+})

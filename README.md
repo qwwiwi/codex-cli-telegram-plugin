@@ -98,7 +98,7 @@ Set `GROQ_API_KEY` in `plugin/.env`. A voice message is downloaded and sent to t
 
 ## How replies are formatted
 
-Codex writes Markdown. The bridge first tries a **Rich Message**: Telegram's `sendRichMessage`, which renders Markdown on Telegram's side, one message up to 32768 bytes. It is used when the reply has no files, fits the limit and has no expandable quote. If Telegram rejects rich messages, the bridge switches them off for the rest of the process and uses the **HTML fallback**: Markdown converted to Telegram HTML and split into 4096-character parts; on an HTML parse error the part is resent as plain text. Turn rich messages off with `TELEGRAM_RICH_MESSAGES=0`.
+Codex writes Markdown. The bridge first tries a **Rich Message**: Telegram's `sendRichMessage`, which renders Markdown on Telegram's side, one message up to 32768 bytes. It is used when the reply has no files, fits the limit, has no expandable quote and carries Markdown only Telegram renders (a table, math, a task list, `<details>` or a footnote). Any other reply goes as HTML: in a Rich Message Telegram shows paragraphs without the empty line between them. If Telegram rejects rich messages, the bridge switches them off for the rest of the process and uses the **HTML fallback**: Markdown converted to Telegram HTML and split into 4096-character parts; on an HTML parse error the part is resent as plain text. Turn rich messages off with `TELEGRAM_RICH_MESSAGES=0`.
 
 ## Commands
 
@@ -191,7 +191,7 @@ Run `bun run doctor` in `plugin/` to check the environment at any time.
 
 ### Error journal
 
-Every warning and error the bridge logs is also written, one JSON line each, to a daily file in the state directory: `<state dir>/errors-YYYY-MM-DD.jsonl` (UTC date; default state directory `~/.local/state/krotov-plugin`). A line holds the time, level, area, message, the error's name, code and description, and the turn, thread and chat message IDs, redacted; never message text, request payloads or environment values. Files are kept for `KROT_ERROR_LOG_DAYS` days (default 14, at least 7) under a 50 MB total cap (the oldest day goes first, never today). `/doctor` shows the count for the last 24 hours and 7 days and the last 5 errors; `/doctor fix` hands them to the agent. The agent can read the journal itself, for example:
+Every warning and error the bridge logs is also written, one JSON line each, to a daily file in the state directory: `<state dir>/errors-YYYY-MM-DD.jsonl` (UTC date; default state directory `~/.local/state/krotov-plugin`). A line holds the time, level, area, message, the error's name, code and description, and the turn, thread and chat message IDs, redacted; never message text, request payloads or environment values. Files are kept for `KROT_ERROR_LOG_DAYS` days (default 14, at least 7) under a 50 MB total cap (the oldest day goes first, never today). `/doctor` reports a problem only for an error in the last 24 hours or a warning from the same area repeating 5 or more times in 24 hours, and then shows the last 5 such entries; `/doctor fix` hands only those to the agent, quoted as journal data, not instructions. Otherwise `/doctor` shows the counts for 24 hours and 7 days as an info line. The agent can read the journal itself, for example:
 
 ```sh
 tail -n 20 ~/.local/state/krotov-plugin/errors-$(date -u +%F).jsonl

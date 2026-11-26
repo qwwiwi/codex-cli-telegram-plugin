@@ -102,6 +102,16 @@ export class ControlState {
     }
   }
 
+  /** Sets the model and the effort that goes with it in one write: a failed write keeps the previous pair. */
+  selectModelAndEffort(model: string | undefined, effort: string | undefined): void {
+    const previous = this.effort
+    this.effort = effort
+    try { this.save(this.mirror, model, this.threads) } catch (error) {
+      this.effort = previous
+      throw error
+    }
+  }
+
   selectGoal(thread: string | undefined, deliveryPending = false): void {
     const previous = this.goalThread
     const previousDelivery = this.goalDeliveryPending

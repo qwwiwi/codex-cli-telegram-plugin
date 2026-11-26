@@ -8,7 +8,7 @@ type ToolResult = { success: boolean; contentItems: ReadonlyArray<{ type: 'input
 
 // Telegram actions and component tools whose success means the owner sees something in the chat.
 const delivering = new Set(['reply', 'edit', 'pin', 'unpin', 'react', 'send_component', 'update_component'])
-const threadLimit = 500
+const turnLimit = 500
 
 export const sideNoAnswer = 'Параллельный поток не вернул ответ. Отправь сообщение ещё раз.'
 export const sideStopped = 'Параллельная задача остановлена.'
@@ -19,10 +19,18 @@ function delivered(result: ToolResult): boolean {
   // An ambiguous component send may already be on screen: never claim that nothing arrived.
   if (body.delivery === 'unknown') return true
   const name = typeof body.action === 'string' ? body.action : body.tool
-  return result.success && typeof name === 'string' && delivering.has(name)
+  if (typeof name !== 'string' || !delivering.has(name)) return false
+  // A reply whose text went out before a later attachment failed still put a confirmed message in the chat.
+  const confirmed = Array.isArray(body.message_ids) && body.message_ids.some(id => typeof id === 'number')
+  return result.success || confirmed
 }
 
-/** Counts chat deliveries per Codex thread; a side turn compares the count before and after it ran. */
+const turnKey = (thread: string, turn: string): string => JSON.stringify([thread, turn])
+
+/**
+ * Counts chat deliveries per Codex turn (thread and turn ID), so a receipt that arrives after its turn ended is
+ * never counted for the next turn on the same reused side thread.
+ */
 export class SideDeliveries {
   private readonly counts = new Map<string, number>()
 
@@ -30,16 +38,16 @@ export class SideDeliveries {
   record(key: string, result: ToolResult): void {
     let parts: unknown
     try { parts = JSON.parse(key) } catch { return }
-    if (!Array.isArray(parts) || typeof parts[0] !== 'string' || !delivered(result)) return
-    const thread = parts[0]
-    const count = (this.counts.get(thread) ?? 0) + 1
-    this.counts.delete(thread)
-    this.counts.set(thread, count)
-    if (this.counts.size > threadLimit) this.counts.delete(this.counts.keys().next().value!)
+    if (!Array.isArray(parts) || typeof parts[0] !== 'string' || typeof parts[1] !== 'string' || !delivered(result)) return
+    const turn = turnKey(parts[0], parts[1])
+    const count = (this.counts.get(turn) ?? 0) + 1
+    this.counts.delete(turn)
+    this.counts.set(turn, count)
+    if (this.counts.size > turnLimit) this.counts.delete(this.counts.keys().next().value!)
   }
 
-  count(thread: string): number {
-    return this.counts.get(thread) ?? 0
+  count(thread: string, turn: string | undefined): number {
+    return turn === undefined ? 0 : this.counts.get(turnKey(thread, turn)) ?? 0
   }
 }
 

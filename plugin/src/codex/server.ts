@@ -4,12 +4,11 @@ import { dirname, isAbsolute, join, relative } from 'node:path'
 import { Bot } from 'grammy'
 import type { Message } from 'grammy/types'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
-import { carriesExpandableBlockquote, createTelegramApi, type TelegramApi } from '../channel/tools.js'
+import { createTelegramApi, type TelegramApi } from '../channel/tools.js'
 import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
-import { splitMessage } from '../format/chunk.js'
+import { plainTextWithLinks, splitMessage } from '../format/chunk.js'
 import { splitLongBlock } from '../format/paragraphs.js'
 import { isTelegramHtmlParseError, markdownToTelegramHtml } from '../format/html.js'
-import { contentFitsRichLimits } from '../format/rich.js'
 import { createLogger } from '../log.js'
 import { MemoryWriter } from '../memory/writer.js'
 import { Outbox, type OutboxOptions } from '../safety/outbox.js'
@@ -18,7 +17,7 @@ import { createOpenQuestionTick } from '../safety/open-question-sweep.js'
 import { createRateLimitedTelegramApi, parse429 } from '../safety/rate-limited-telegram-api.js'
 import { classifySendError, createReliableTelegramApi } from '../safety/reliable-telegram-api.js'
 import { redactSecrets } from '../safety/redact.js'
-import { createSafeTelegramApi } from '../safety/safe-telegram-api.js'
+import { createSafeTelegramApi, redactOutboundText } from '../safety/safe-telegram-api.js'
 import { createRichLatch } from '../safety/rich-latch.js'
 import { ensureStateDirs, writeDeadLetter } from '../state/store.js'
 import { OpenQuestionStore } from '../state/open-question-store.js'
@@ -55,11 +54,11 @@ import { startExternalTasks } from './external.js'
 import { agentWebhookSettings, routeAgentMessage, startAgentWebhook, type AgentDelivery,
   type DeliverOutcome } from './agent-webhook.js'
 import { codexEnvironment, exactSecrets } from './environment.js'
-import { agentBody, agentProvenance, agentTurnInstructions, ownerProvenance, turnIntent,
+import { agentBody, agentLabel, agentProvenance, agentReplyText, agentTurnInstructions, ownerProvenance, turnIntent,
   type Provenance } from './provenance.js'
 import { recoverInterruptedWork } from './side-recovery.js'
 import { deliverGoalFiles, savedGoalAnswer, savedTurnAnswer, shouldRecoverGoal } from './goal-delivery.js'
-import { deliverReplyPart, type PartStatus } from './reply-delivery.js'
+import { deliverReplyPart, plannedTextParts, sendsAsRich, type PartStatus } from './reply-delivery.js'
 import {
   BridgeRestart, bridgeRestartDirectInstructions, bridgeRestartInstructions, bridgeRestartReply,
   bridgeRestartVerificationInstructions, ownerRequestedBridgeRestart, restartOwnerText,
@@ -88,7 +87,11 @@ import { GUARD_FILE, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor
 import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodexRecord, recoverCodexUpdate, stagedCodexProbe } from './codex-update.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
 import { armShutdownWatchdog, armStartupWatchdog } from './watchdogs.js'
-import { busyNotice, parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle } from './parallel.js'
+import {
+  busyNotice, parallelSettings, queuedNotice, routeWhileBusy, SideRegistry, sideInstructions, taskTitle,
+} from './parallel.js'
+import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from './side-status.js'
+import { QueueNotices } from './queue-notice.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { CodexSession } from './session.js'
@@ -190,7 +193,9 @@ async function main(): Promise<void> {
   let onDeferredDelivery: OutboxOptions['onDelivered']
   const outbox = resolveOutboxEnabled(config)
     ? new Outbox({ stateDir: paths.root, sendFn: (id, text, opts) => safeTelegram.sendMessage(id, text, opts),
-      onDelivered: (item, messageId) => onDeferredDelivery?.(item, messageId), log })
+      onDelivered: (item, messageId) => onDeferredDelivery?.(item, messageId), log,
+      // A legacy reply saved part by part is redacted as a whole on load (a secret may be cut across its parts).
+      redact: (text, parseMode) => redactOutboundText(text, parseMode, secrets) })
     : undefined
   let flushing: Promise<void> | undefined
   let outboxTimer: ReturnType<typeof setInterval> | undefined
@@ -531,6 +536,8 @@ async function main(): Promise<void> {
     const sides = new SideRegistry()
     // What each Codex thread put in the chat through its tools: a side turn that answered that way ends silently.
     const sideDeliveries = new SideDeliveries()
+    // Status cards of running owner side turns, by side thread: they show that side thread's progress.
+    const sideCards = new Map<string, SideStatusCard>()
     let mainStartedAt = 0
     let milestoneThread = ''
     let lastNativePlan: { turnId: string; pending: boolean } | undefined
@@ -601,6 +608,10 @@ async function main(): Promise<void> {
       },
       onActivity: (event, thread) => {
         work.receive(event, thread)
+        const sideThread = event.params.threadId
+        const card = typeof sideThread === 'string' ? sideCards.get(sideThread) : undefined
+        const line = card ? sideActivityLine(event, secrets) : undefined
+        if (card && line) card.show(sideThinking + '\n' + line)
         if (!thread || event.params.threadId !== thread) return
         if (controls.mirror && event.method === 'item/commandExecution/outputDelta' &&
             typeof event.params.delta === 'string' && typeof event.params.itemId === 'string') {
@@ -827,6 +838,17 @@ async function main(): Promise<void> {
       await hudAnchor.settled()
       await telegram.sendMessage(ownerChat, text, {})
     }
+    // The «В очереди» line about one queued owner message: a silent reply to it, so it is no extra ping. Sent only if
+    // the message still waits once the HUD card landed; on pickup a still-queued send is cancelled through the rate
+    // limiter's signal, a sent one deleted.
+    const queueNotices = new QueueNotices({
+      settled: () => hudAnchor.settled(),
+      isQueued: id => inbox.isQueued(id),
+      send: (text, replyTo, signal) => withoutDeletedQuote(id => telegram.sendMessage(ownerChat, text,
+        { ...(id === undefined ? {} : { reply_to_message_id: id }), disable_notification: true, signal }), replyTo),
+      remove: id => telegram.deleteMessage(ownerChat, id),
+      onError: error => warnError(error, 'Could not remove a queue notice'),
+    })
     let learningRetryAfter = 0
     function runLearning(force = false): void {
       if (!learning || stopping || !force && Date.now() < learningRetryAfter) return
@@ -855,10 +877,13 @@ async function main(): Promise<void> {
 
     async function sendFinalText(text: string, containsFiles: boolean, replyTo?: number, messageId?: number,
       onSent?: (id: number) => void): Promise<void> {
-      text = splitLongBlock(normalizeChatReply(text))
+      // Secrets are masked in the source: HTML rendering escapes `&`, `<`, `>` and quotes past exact matching.
+      const normalized = normalizeChatReply(redactSecrets(text, secrets))
+      text = splitLongBlock(normalized)
       if (!text) return
       await hudAnchor.settled()
-      const quote = replyTo === undefined ? {} : { reply_to_message_id: replyTo }
+      // ownerReply: the reply's own send queue and the reserved slots of the minute budget (rate-limited layer).
+      const quote = { ownerReply: true, ...(replyTo === undefined ? {} : { reply_to_message_id: replyTo }) }
       const question = questionConfig.enabled ? detectOpenQuestion(redactSecrets(text, secrets)) : undefined
       async function recordQuestion(messageId: number): Promise<void> {
         if (question) {
@@ -869,14 +894,12 @@ async function main(): Promise<void> {
         else if (questionStore.get(ownerChat)?.code !== 'AQ_CARD') questionStore.clear(ownerChat)
       }
       if (messageId !== undefined) {
-        const richEligible = config.richMessages.enabled && !containsFiles &&
-          !config.richMessages.perChatOptOut.includes(ownerChat) && contentFitsRichLimits(text) &&
-          !carriesExpandableBlockquote(text)
+        const richEligible = sendsAsRich(text, ownerChat, config.richMessages, containsFiles)
         const richState = inbox.replyPart(messageId, 'rich')
         if (richEligible || richState) {
           const result = await deliverReplyPart(richState, state => inbox.setReplyPart(messageId, 'rich', state),
             () => withoutDeletedQuote(id => telegram.sendRichMessage(ownerChat, text,
-              id === undefined ? {} : { reply_to_message_id: id }), replyTo),
+              { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) }), replyTo),
             value => !('message_id' in value))
           if (result.value && 'message_id' in result.value) {
             agentChat.remember(result.value.message_id, true, true, true)
@@ -884,16 +907,17 @@ async function main(): Promise<void> {
           }
           if (result.state !== 'fallback') return
         } else inbox.setReplyPart(messageId, 'rich', 'fallback')
-        for (const [index, part] of splitMessage(markdownToTelegramHtml(text)).entries()) {
+        // The saved chunk plan keeps `text:N` receipts pointing at the chunks they were counted for.
+        for (const [index, part] of plannedTextParts(inbox, messageId, normalized, source => redactSecrets(source, secrets)).entries()) {
           const key = 'text:' + index
           const result = await deliverReplyPart(inbox.replyPart(messageId, key),
             state => inbox.setReplyPart(messageId, key, state),
             () => withoutDeletedQuote(async id => {
-              const options = id === undefined ? {} : { reply_to_message_id: id }
+              const options = { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) }
               try { return await telegram.sendMessage(ownerChat, part, { ...options, parse_mode: 'HTML' }) }
               catch (error) {
                 if (!isTelegramHtmlParseError(error)) throw error
-                return telegram.sendMessage(ownerChat, part, options)
+                return telegram.sendMessage(ownerChat, plainTextWithLinks(part), options)
               }
             }, index === 0 ? replyTo : undefined))
           if (result.value) {
@@ -906,8 +930,7 @@ async function main(): Promise<void> {
       let rich
       let retryAfter: number | undefined
       try {
-        if (config.richMessages.enabled && !containsFiles && !config.richMessages.perChatOptOut.includes(ownerChat) &&
-            contentFitsRichLimits(text) && !carriesExpandableBlockquote(text)) {
+        if (sendsAsRich(text, ownerChat, config.richMessages, containsFiles)) {
           rich = await telegram.sendRichMessage(ownerChat, text, quote)
         }
       } catch (error) {
@@ -922,7 +945,7 @@ async function main(): Promise<void> {
         return
       }
       for (const [index, part] of splitMessage(markdownToTelegramHtml(text)).entries()) {
-        const options = { parse_mode: 'HTML' as const, ...(index === 0 ? quote : {}) }
+        const options = { parse_mode: 'HTML' as const, ownerReply: true, ...(index === 0 ? quote : {}) }
         if (retryAfter !== undefined && outbox) {
           outbox.enqueue(ownerChat, redactSecrets(part, secrets), options, retryAfter, index === 0 ? question : undefined)
           continue
@@ -939,7 +962,8 @@ async function main(): Promise<void> {
             outbox.enqueue(ownerChat, redactSecrets(part, secrets), options, retryAfter, index === 0 ? question : undefined)
           } else {
             if (!isTelegramHtmlParseError(error)) throw error
-            const sent = await telegram.sendMessage(ownerChat, part, index === 0 ? quote : {})
+            const sent = await telegram.sendMessage(ownerChat, plainTextWithLinks(part),
+              index === 0 ? quote : { ownerReply: true })
             agentChat.remember(sent.message_id, true, true)
             onSent?.(sent.message_id)
             if (index === 0) await recordQuestion(sent.message_id)
@@ -962,13 +986,17 @@ async function main(): Promise<void> {
         log, secrets,
       }),
       reactionPalette,
+      redact: text => redactSecrets(text, secrets),
+      // Interim replies wait for the HUD card like every answer, so they never land above it.
+      beforeReply: (): Promise<void> => hudAnchor.settled(),
       replyPolicy: text => leases.replyPolicy(redactSecrets(text, secrets), resolveAskGuardMode(config, log)),
       root: paths.root,
       sendFile: (path, target) => sendAttachment(telegram, ownerChat, workspace, path, target),
-      sendReply: (text, target) => withoutDeletedQuote(async id => {
-        const quote = id === undefined ? {} : { reply_to_message_id: id }
-        if (config.richMessages.enabled && !config.richMessages.perChatOptOut.includes(ownerChat) &&
-            contentFitsRichLimits(text) && !carriesExpandableBlockquote(text)) {
+      sendReply: (source, target) => withoutDeletedQuote(async id => {
+        // Redacted before rendering: HTML escaping hides a secret holding `&`, `<`, `>` or quotes from exact matching.
+        const text = redactSecrets(source, secrets)
+        const quote = { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) }
+        if (sendsAsRich(text, ownerChat, config.richMessages)) {
           const result = await telegram.sendRichMessage(ownerChat, text, quote)
           if ('message_id' in result) return { messageId: result.message_id, rich: true as const }
         }
@@ -1067,7 +1095,8 @@ async function main(): Promise<void> {
         return
       }
       try {
-        await send(await executeChatAction(actionApi, ownerChat, bot.botInfo.id, action, target, args))
+        await send(await executeChatAction(actionApi, ownerChat, bot.botInfo.id, action, target, args,
+          text => redactSecrets(text, secrets)))
       } catch (error) {
         warnError(error, 'Telegram declined an owner chat action', { area: 'telegram' })
         await send('Telegram отклонил действие с этим сообщением.')
@@ -1674,8 +1703,11 @@ async function main(): Promise<void> {
       const waiting = !!task || goalActive || externalQuestion
       startNext()
       if (!waiting) return
-      const notice = () => stopping ? undefined :
-        send('Сообщение в очереди. Возьму его после текущей задачи.').catch(() => undefined)
+      // Built when it is sent: if this message was taken meanwhile, it waits for nothing and gets no notice.
+      const notice = () => stopping || (message && inbox.active?.messages[0]?.message_id === message.message_id)
+        ? undefined : (message && message.message_id > 0
+        ? queueNotices.notify(message.message_id, queuedNotice(mainSummary().title))
+        : send(queuedNotice(mainSummary().title))).catch(() => undefined)
       if (!message || message.message_id <= 0) { void notice(); return }
       void watcher.maybeAutoReply({ chatId: ownerChat, messageId: message.message_id }).then(result => {
         if (!result.replied && result.reason !== 'debounced') void notice()
@@ -1764,6 +1796,12 @@ async function main(): Promise<void> {
       const settleSide = () => {
         try { inbox.finishSide(id) } catch (error) { warnError(error, 'Could not clear a finished parallel turn') }
       }
+      // The owner sees at once that the message went to a parallel turn, not to the queue: a silent reply card,
+      // updated with the side turn's progress and removed once its answer is delivered or it ended.
+      const card = agent || id <= 0 ? undefined : new SideStatusCard(telegram, ownerChat, id,
+        { onError: (error, text) => warnError(error, text, { area: 'side-turn', messageId: id }) })
+      card?.show(sideFirstStage(message))
+      let cardThread: string | undefined
       void (async () => {
         let started = false
         // `thread` set: Codex accepted the turn, keep it as a side job; unset: drop the follow-up.
@@ -1793,10 +1831,13 @@ async function main(): Promise<void> {
             ? [sideInstructions(mainSummary(), provenance), input.text].filter(Boolean).join('\n\n')
             : sideOwnerTurn(formatReminderOn,
               [sideInstructions(mainSummary(), provenance), agentChatInstructions, chatContext([message]), input.text])
-          // A reused side thread runs one turn at a time: what it delivers past this count belongs to this turn.
-          const deliveredBefore = reuse === undefined ? 0 : sideDeliveries.count(reuse)
+          card?.show(sideThinking)
           const result = await codex.runSide(prompt, agent ? [] : input.images, reuse, thread => {
             sides.attach(id, thread)
+            if (card) {
+              cardThread = thread
+              sideCards.set(thread, card)
+            }
             release(thread)
           }, { untrusted: agent })
           if (stopping) return
@@ -1810,7 +1851,8 @@ async function main(): Promise<void> {
             log.info('Codex side reply delivered')
           } else {
             // A turn that answered through its tools (reaction, component, interim reply) ends silently.
-            const delivered = sideDeliveries.count(result.threadId) - deliveredBefore
+            // Counted for this turn's ID: a late receipt of an earlier turn on a reused thread is not this turn's.
+            const delivered = sideDeliveries.count(result.threadId, result.turnId)
             // A failed side turn is an error worth the journal; a finished or stopped one is not.
             const ended = { area: 'side-turn', status: result.status, delivered, threadId: result.threadId, messageId: id }
             if (result.status === 'failed') log.warn('Codex side turn ended without text', ended)
@@ -1833,7 +1875,10 @@ async function main(): Promise<void> {
           // On shutdown the side job stays saved for recovery after the restart.
           if (!stopping) settleSide()
           sides.end(id)
+          if (cardThread !== undefined && sideCards.get(cardThread) === card) sideCards.delete(cardThread)
           sideDone()
+          // The answer (or the notice) is in the chat now: the status card goes away.
+          await card?.close()
         }
       })().catch((error: unknown) => warnError(error, 'Could not finish a parallel Codex turn'))
       return true
@@ -1851,7 +1896,10 @@ async function main(): Promise<void> {
         if (hudReady) hudAnchor.ownerMessage()
         startNext()
         if (inbox.active?.messages[0]?.message_id !== message.message_id) {
-          await send(busyNotice(mainSummary(), sides.titles, parallel.maxParallel))
+          // Not awaited: the notice waits for the HUD card and the send queue, and Telegram updates are handled one
+          // after another, so awaiting it here would hold the routing (and card) of the owner's next message.
+          void queueNotices.notify(message.message_id, busyNotice(mainSummary(), sides.titles, parallel.maxParallel))
+            .catch((error: unknown) => warnError(error, 'Could not send a queue notice', { messageId: message.message_id }))
         }
       } catch (error) {
         warnError(error, 'Could not queue an owner message', { messageId: message.message_id })
@@ -2122,10 +2170,13 @@ async function main(): Promise<void> {
     // A message from another agent: one restricted turn (workspace-write, no approvals) and a plain reply
     // to the owner. No owner-intent classifiers, pending owner task, goal continuation, lease, learning,
     // memory, bridge restart, question cards, chat actions or attachments.
-    async function runAgentTurn(first: Message, text: string, agent: string, epoch: number): Promise<void> {
+    async function runAgentTurn(first: Message, text: string, sender: { agent: string; verified?: boolean },
+      epoch: number): Promise<void> {
       const id = first.message_id
+      // A sender name only the message text claims stays marked wherever it is shown.
+      const agent = agentLabel(sender)
       inbox.start(id)
-      const result = await codex.run([agentTurnInstructions(agent), text].join('\n\n'), [], turnId => {
+      const result = await codex.run([agentTurnInstructions(sender), text].join('\n\n'), [], turnId => {
         try { inbox.assignTurn(id, turnId) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
       }, { untrusted: true })
       if (stopping) return
@@ -2136,7 +2187,7 @@ async function main(): Promise<void> {
         return
       }
       const reply = hideQuestionMarker(hideContinuationMarker(hideLeaseCompletions(result.text)))
-      inbox.complete(id, { text: redactSecrets('Ответ на сообщение агента ' + agent + ':\n\n' + reply, secrets), files: [] })
+      inbox.complete(id, { text: redactSecrets(agentReplyText(sender, reply), secrets), files: [] })
       await finishOrdinaryReply(epoch)
       log.info('Codex answered an agent message', { agent })
     }
@@ -2208,6 +2259,8 @@ async function main(): Promise<void> {
         if (selfRestartEnabled) void bridgeRestart.check()
         return
       }
+      // The message waits for nothing now: its «В очереди» notice goes away.
+      for (const taken of messages) void queueNotices.pickedUp(taken.message_id)
       const epoch = stopEpoch
       work.begin(first.message_id > 0 ? first.message_id : undefined)
       mainStartedAt = Date.now()
@@ -2241,7 +2294,7 @@ async function main(): Promise<void> {
           }
           const sender = inbox.provenance(first.message_id)
           if (sender.origin === 'agent') {
-            await runAgentTurn(first, input.text, sender.agent, epoch)
+            await runAgentTurn(first, input.text, sender, epoch)
             return
           }
           const editTarget = first.text && first.reply_to_message && !first.forward_origin &&
@@ -2361,7 +2414,8 @@ async function main(): Promise<void> {
           await recordMemory(codex.currentThread, input.text, reply.text, Date.now() - began)
           if (reply.text && editTarget) {
             try {
-              await send(await executeChatAction(actionApi, ownerChat, bot.botInfo.id, 'edit', editTarget, reply.text))
+              await send(await executeChatAction(actionApi, ownerChat, bot.botInfo.id, 'edit', editTarget, reply.text,
+                text => redactSecrets(text, secrets)))
             } catch { await send('Telegram отклонил изменение сообщения.') }
             inbox.finish(first.message_id)
             return
@@ -2549,7 +2603,7 @@ async function main(): Promise<void> {
         chat: { id: Number(ownerChat), type: 'private', first_name: 'Telegram' },
         from: { id: Number(ownerChat), is_bot: false, first_name: 'Telegram' },
       }
-      const provenance = agentProvenance(delivery.agentId)
+      const provenance = agentProvenance(delivery.agentId, delivery.senderVerified)
       const notify = () => { void send(redactSecrets(delivery.notice, secrets)).catch((error: unknown) => warnError(error, 'Could not notify the owner about an agent message')) }
       const busy = !!task || goalActive || codex.isRunning
       const route = routeAgentMessage(delivery.input, { busy, parallel, sides })
