@@ -53,6 +53,10 @@ The live product. `rpc.ts` starts app-server and speaks JSON-RPC. `session.ts` m
 - `commands.ts`, `chat-actions.ts`, `lease.ts`, `learning.ts`: commands and their helpers
 - `components.ts`: widget components for the model (`send_component`, `update_component`, `component_schema`), see [Widget components](#widget-components)
 - `restart-bridge.ts`, `restart-handoff.ts`, `continuation.ts`: self-restart and continuation of unfinished tasks
+- `exit-codes.ts`: exit-code contract with the unit (0 stop, 1 crash, 75 planned restart, 78 fatal config, no restart; `<state dir>/fatal.json`)
+- `boot-ledger.ts`: `<state dir>/boot-ledger.json`, one record per start; restart chain, startup backoff, health mark (first `getUpdates`, Codex handshake, 120 s uptime)
+- `safe-mode.ts`: after 3 unhealthy boots in a row only the poller and `/status`, `/doctor`, `/restart` run; one notice per chain; other messages go to `<state dir>/safe-mode-messages.jsonl`
+- `unit-contract.ts`: the restart-loop lines of `krotov-telegram.service`, checked by doctor; `plugin/scripts/notify-failed.sh` is the `OnFailure` notifier
 - `pin-service.ts`: deletes the bot's own "pinned a message" service messages
 - `external.ts`: optional local HTTP server on `127.0.0.1` for external tasks and policy cards
 - `agent-webhook.ts`: optional inter-agent webhook, the entry point for messages from other agents (`agentWebhookSettings`, `startAgentWebhook`, `routeAgentMessage`)
