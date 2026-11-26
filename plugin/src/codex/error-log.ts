@@ -1,9 +1,26 @@
-// Error details the bridge may log: the error's name, its code (Telegram error_code, a Node or RPC code) and a
-// redacted, bounded description. Never the request payload or a message body.
+// The bridge's error journal: every warn or error line the bridge logs is also appended as one JSON line to a daily
+// file <state dir>/errors-YYYY-MM-DD.jsonl (UTC date), so the owner and the agent can look into problems later.
+// Each line holds the time, level, area, message, error name/code/description and the turn, thread and chat message
+// IDs, redacted with the bridge's redactor. Only those fields are kept: no message bodies, payloads or env values.
+// Files older than KROT_ERROR_LOG_DAYS days (default 14, at least 7) are deleted; above a total size cap the oldest
+// day goes first, never the current one. Errors in the journal itself never reach the bridge.
+
+import { appendFileSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { redactSecrets } from '../safety/redact.js'
 
 const descriptionMax = 300
+const messageMax = 300
+const idMax = 128
+const dayMs = 24 * 60 * 60 * 1000
+export const defaultErrorLogDays = 14
+export const minimumErrorLogDays = 7
+export const defaultErrorLogMaxBytes = 50 * 1024 * 1024
+const filePattern = /^errors-(\d{4}-\d{2}-\d{2})\.jsonl$/u
+
+/** The journal's file name pattern inside the state directory, for docs and /doctor. */
+export const errorJournalPattern = 'errors-YYYY-MM-DD.jsonl'
 
 export interface ErrorDetail {
   name: string
@@ -21,4 +38,190 @@ export function errorDetail(error: unknown, secrets: readonly string[] = []): Er
     : error instanceof Error ? error.message : String(error)
   const description = redactSecrets(raw, secrets).replace(/\s+/gu, ' ').trim().slice(0, descriptionMax)
   return { name, ...(code === undefined ? {} : { code: typeof code === 'string' ? redactSecrets(code, secrets) : code }), description }
+}
+
+/** KROT_ERROR_LOG_DAYS: how many days of error files are kept; default 14, never fewer than 7. */
+export function errorLogDays(raw: string | undefined): number {
+  const value = raw === undefined || raw.trim() === '' ? Number.NaN : Number(raw)
+  if (!Number.isInteger(value)) return defaultErrorLogDays
+  return Math.max(minimumErrorLogDays, value)
+}
+
+export type ErrorLevel = 'warn' | 'error'
+
+export interface ErrorEntry {
+  ts: string
+  level: ErrorLevel
+  area: string
+  message: string
+  error?: ErrorDetail
+  status?: string
+  turnId?: string
+  threadId?: string
+  messageId?: number
+  delivered?: number
+  component?: string
+}
+
+export interface ErrorSummary {
+  /** Entries of the last 24 hours and the last 7 days. */
+  day: number
+  week: number
+  /** The newest entries, newest first, at most 5. */
+  last: ErrorEntry[]
+  /** Where the daily files live: <state dir>/errors-YYYY-MM-DD.jsonl. */
+  path: string
+}
+
+export interface ErrorJournalOptions {
+  dir: string
+  days?: number
+  maxBytes?: number
+  secrets?: readonly string[]
+  now?: () => number
+}
+
+function text(value: unknown, max: number, secrets: readonly string[]): string | undefined {
+  if (typeof value !== 'string' || !value) return undefined
+  return redactSecrets(value, secrets).replace(/\s+/gu, ' ').trim().slice(0, max) || undefined
+}
+
+function count(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined
+}
+
+function detail(value: unknown, secrets: readonly string[]): ErrorDetail | undefined {
+  if (value instanceof Error) return errorDetail(value, secrets)
+  // Older log lines carry the error as its message string.
+  if (typeof value === 'string') return { name: 'Error', description: text(value, descriptionMax, secrets) ?? '' }
+  if (typeof value !== 'object' || value === null) return undefined
+  const fields = value as Record<string, unknown>
+  const description = text(fields.description, descriptionMax, secrets)
+  const name = text(fields.name, 64, secrets) ?? 'Error'
+  const code = typeof fields.code === 'number' ? fields.code : text(fields.code, 64, secrets)
+  return { name, ...(code === undefined ? {} : { code }), description: description ?? '' }
+}
+
+/** Daily JSON-lines error files in the bridge's state directory, kept for a number of days under a size cap. */
+export class ErrorJournal {
+  private readonly days: number
+  private readonly maxBytes: number
+  private readonly secrets: readonly string[]
+  private readonly now: () => number
+  private total = 0
+  private prunedFor = ''
+
+  constructor(private readonly options: ErrorJournalOptions) {
+    this.days = Math.max(minimumErrorLogDays, options.days ?? defaultErrorLogDays)
+    this.maxBytes = options.maxBytes ?? defaultErrorLogMaxBytes
+    this.secrets = options.secrets ?? []
+    this.now = options.now ?? Date.now
+    this.prune()
+  }
+
+  /** Appends one entry; only the known fields of `context` are kept. Never throws. */
+  record(level: ErrorLevel, area: string, message: string, context: Record<string, unknown> = {}): void {
+    try {
+      const at = this.now()
+      if (this.prunedFor !== dateOf(at)) this.prune()
+      const entry: ErrorEntry = {
+        ts: new Date(at).toISOString(), level,
+        area: text(context.area, 64, this.secrets) ?? text(area, 64, this.secrets) ?? 'bridge',
+        message: text(message, messageMax, this.secrets) ?? '',
+      }
+      const error = detail(context.error, this.secrets)
+      if (error && error.code === undefined && typeof context.code === 'number') error.code = context.code
+      if (error) entry.error = error
+      const status = text(context.status, 32, this.secrets)
+      if (status) entry.status = status
+      const turnId = text(context.turnId, idMax, this.secrets)
+      if (turnId) entry.turnId = turnId
+      const threadId = text(context.threadId, idMax, this.secrets)
+      if (threadId) entry.threadId = threadId
+      const messageId = count(context.messageId)
+      if (messageId !== undefined) entry.messageId = messageId
+      const delivered = count(context.delivered)
+      if (delivered !== undefined) entry.delivered = delivered
+      const component = text(context.component, 64, this.secrets)
+      if (component) entry.component = component
+      const line = JSON.stringify(entry) + '\n'
+      const bytes = Buffer.byteLength(line)
+      if (this.total + bytes > this.maxBytes) this.prune(bytes)
+      // A log storm on one day stops at the cap instead of filling the disk.
+      if (this.total + bytes > this.maxBytes) return
+      appendFileSync(join(this.options.dir, `errors-${dateOf(at)}.jsonl`), line, { mode: 0o600 })
+      this.total += bytes
+    } catch { /* The journal is best effort: logging never breaks the bridge. */ }
+  }
+
+  /** Counts for the last 24 hours and 7 days and the newest 5 entries. Never throws. */
+  recent(): ErrorSummary {
+    const at = this.now()
+    const entries: ErrorEntry[] = []
+    for (const file of this.files().filter(file => file.time >= startOfDay(at - 7 * dayMs))) {
+      let raw = ''
+      try { raw = readFileSync(join(this.options.dir, file.name), 'utf8') } catch { continue }
+      for (const line of raw.split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const entry = JSON.parse(line) as ErrorEntry
+          if (typeof entry.ts === 'string' && Number.isFinite(Date.parse(entry.ts))) entries.push(entry)
+        } catch { /* A cut line (disk full, crash) is skipped. */ }
+      }
+    }
+    // Reversed first: among entries of the same millisecond the later line is the newer one.
+    const recent = entries.reverse().filter(entry => Date.parse(entry.ts) > at - 7 * dayMs && Date.parse(entry.ts) <= at)
+      .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts))
+    return {
+      day: recent.filter(entry => Date.parse(entry.ts) > at - dayMs).length,
+      week: recent.length,
+      last: recent.slice(0, 5),
+      path: join(this.options.dir, errorJournalPattern),
+    }
+  }
+
+  private files(): Array<{ name: string; time: number; size: number }> {
+    let names: string[]
+    try { names = readdirSync(this.options.dir) } catch { return [] }
+    return names.flatMap(name => {
+      const date = filePattern.exec(name)?.[1]
+      const time = date === undefined ? Number.NaN : Date.parse(date + 'T00:00:00Z')
+      if (!Number.isFinite(time)) return []
+      try { return [{ name, time, size: statSync(join(this.options.dir, name)).size }] } catch { return [] }
+    }).sort((a, b) => a.time - b.time)
+  }
+
+  // Deletes days past the retention, then the oldest days while the total (plus `incoming`) is above the cap.
+  private prune(incoming = 0): void {
+    const at = this.now()
+    const today = startOfDay(at)
+    const oldest = today - this.days * dayMs
+    const kept: Array<{ name: string; time: number; size: number }> = []
+    for (const file of this.files()) {
+      if (file.time < oldest && this.remove(file.name)) continue
+      kept.push(file)
+    }
+    let total = kept.reduce((sum, file) => sum + file.size, 0)
+    for (const file of kept) {
+      if (total + incoming <= this.maxBytes || file.time >= today) break
+      if (this.remove(file.name)) total -= file.size
+    }
+    this.total = total
+    this.prunedFor = dateOf(at)
+  }
+
+  private remove(name: string): boolean {
+    try {
+      unlinkSync(join(this.options.dir, name))
+      return true
+    } catch { return false }
+  }
+}
+
+function dateOf(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10)
+}
+
+function startOfDay(ms: number): number {
+  return Date.parse(dateOf(ms) + 'T00:00:00Z')
 }

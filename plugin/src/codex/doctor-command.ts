@@ -3,13 +3,40 @@ import { dirname, join } from 'node:path'
 import { z } from 'zod'
 
 import { redactSecrets } from '../safety/redact.js'
+import type { ErrorEntry, ErrorSummary } from './error-log.js'
 
 // The /doctor Telegram command: the doctor script's self-check plus a comparison of the installed
-// bridge with its GitHub repository. Read-only: it never edits files, it only fetches the remote.
+// bridge with its GitHub repository and the recent entries of the bridge's error journal. Read-only:
+// it never edits files, it only fetches the remote.
 
 export interface DoctorCheck { status: 'ok' | 'warning' | 'error'; message: string }
 export interface DoctorProblem { text: string; fix?: string }
-export interface DoctorReport { problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string }
+export interface DoctorReport {
+  problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string
+  /** A fact line when the error journal has nothing for the last 7 days. */
+  errorJournal?: string
+}
+
+const errorLineMax = 220
+
+// One journal entry as one short line: time, level, area, message and the error code and description.
+function errorLine(entry: ErrorEntry): string {
+  const cause = entry.error ? [entry.error.code, entry.error.description].filter(part => part !== undefined && part !== '').join(' ') : ''
+  const line = `${entry.ts.slice(0, 16).replace('T', ' ')} UTC ${entry.level} ${entry.area}: ${entry.message}` +
+    (entry.status ? ` [${entry.status}]` : '') + (cause ? ` (${cause})` : '')
+  return line.length > errorLineMax ? line.slice(0, errorLineMax - 1) + '…' : line
+}
+
+/** The error journal as a /doctor problem: counts for 24 hours and 7 days and the newest entries. */
+export function errorJournalProblem(summary: ErrorSummary): DoctorProblem {
+  return {
+    text: `Журнал ошибок моста: за 24 ч: ${summary.day}, за 7 дней: ${summary.week}. Последние ${summary.last.length}:\n` +
+      summary.last.map(entry => `   – ${errorLine(entry)}`).join('\n'),
+    fix: `Полный журнал: ${summary.path} (файл на каждый день по UTC, одна JSON-строка на ошибку). ` +
+      'Последние записи: tail -n 20 <файл за сегодня>; только уровень error: grep \'"level":"error"\' <файл>. ' +
+      'Разберите причины повторяющихся ошибок.',
+  }
+}
 
 // docs/codex-known-problems.md (row 5): the documentation states no minimum Codex CLI version yet,
 // so the default compares nothing; a caller passes one once the docs name it.
@@ -155,6 +182,8 @@ export interface DoctorOptions {
   doctor: () => Promise<DoctorCheck[]>
   codexVersion?: () => Promise<string | undefined>
   minimumCodexVersion?: string
+  /** The error journal's recent entries; reading it must not throw. */
+  errors?: () => ErrorSummary
 }
 
 async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report: DoctorReport): Promise<void> {
@@ -235,6 +264,9 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
       fix: 'Обновите Codex CLI по официальной инструкции от пользователя службы и проверьте codex --version.',
     })
   }
+  const errors = options.errors?.()
+  if (errors && errors.week > 0) report.problems.push(errorJournalProblem(errors))
+  else if (errors) report.errorJournal = `Журнал ошибок моста: за 7 дней ошибок нет (${errors.path}).`
   return report
 }
 
@@ -273,6 +305,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
   const facts = [
     report.commit ? `Версия моста: ${report.commit}` + (report.upstream ? ` (сравнение с ${report.upstream}).` : '.') : '',
     report.codexVersion ? `Codex CLI: ${report.codexVersion}.` : '',
+    report.errorJournal ?? '',
   ].filter(Boolean)
   if (!report.problems.length) return ['🩺 Доктор: всё в порядке.', ...facts].join('\n')
   const head = [`🩺 Доктор нашёл проблемы: ${report.problems.length}.`, '']
