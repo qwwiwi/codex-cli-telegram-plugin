@@ -186,8 +186,8 @@ function findReason(words: Word[], cwd: string, view: SafetyView, plans: Plan[])
 
 // Global git options that take a separate value.
 const GIT_VALUE_OPTIONS = new Set(['-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix', '--attr-source'])
-const GIT_ENV_ASSIGNMENT = /^GIT_\w*=/
-const GIT_ENV_EXPORT = /^GIT_\w*(?:=|$)/
+const GIT_ENV_ASSIGNMENT = /^GIT_\w*\+?=/
+const GIT_ENV_EXPORT = /^GIT_\w*(?:\+?=|$)/
 
 export function gitArgs(args: string[], cwd: string, home: string): { sub: string | undefined; rest: string[]; dir: string; options: string[] } {
   let i = 1

@@ -224,8 +224,10 @@ describe('v0.4 git clean: the snapshot is exactly what the real clean deletes', 
 
   for (const command of [
     'GIT_WORK_TREE=/tmp/x git clean -f',
+    'GIT_WORK_TREE+=fixture git clean -fd',
     'env GIT_DIR=/x git clean -f',
     'export GIT_WORK_TREE=/x; git clean -f',
+    'export GIT_WORK_TREE+=fixture; git clean -fd',
     'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0=/x git clean -d',
     'OTHER=x GIT_WORK_TREE=/x && git clean -fd',
     'export GIT_DIR; git clean -fd',

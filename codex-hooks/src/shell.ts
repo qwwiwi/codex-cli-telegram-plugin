@@ -148,12 +148,12 @@ export function basename(program: string): string {
 const WRAPPERS = new Set(['env', 'command', 'exec', 'builtin', 'nohup', 'time', 'nice', 'ionice', 'timeout', 'stdbuf', 'xargs', 'setsid', 'busybox'])
 const VALUE_OPTIONS = new Set(['-n', '-s', '-k', '-u', '-c', '-C', '-I', '-P', '-d', '-L', '-a', '-E', '-i', '-o', '-e'])
 
-// The argv with leading VAR=value assignments and wrapper programs (env, timeout 10, nohup,
+// The argv with leading VAR=value or VAR+=value assignments and wrapper programs (env, timeout 10, nohup,
 // nice -n 5, xargs ...) removed: the program that actually runs comes first.
 export function program(argv: readonly string[]): string[] {
   let i = 0
   for (;;) {
-    while (i < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i] ?? '')) i++
+    while (i < argv.length && /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(argv[i] ?? '')) i++
     const name = basename(argv[i] ?? '')
     if (!WRAPPERS.has(name)) break
     // `command -v sudo` only looks the program up.
