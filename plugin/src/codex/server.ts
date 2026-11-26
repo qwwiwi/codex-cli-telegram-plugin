@@ -80,7 +80,7 @@ import { EXIT } from './exit-codes.js'
 import { startupFailureExit } from './startup-failure.js'
 import { TurnAdmission } from './turn-admission.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
-import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, type SafeModeEntry } from './safe-mode.js'
+import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, safeModeStop, type SafeModeEntry } from './safe-mode.js'
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
 import { RestartNotices } from './restart-notice.js'
 import { createTelegramStack, ownerNoticeSender } from './telegram-stack.js'
@@ -327,15 +327,23 @@ async function main(): Promise<void> {
   async function runSafeMode(entry: SafeModeEntry): Promise<void> {
     const ownerChat = String(ownerId)
     log.warn('Starting in safe mode', { reason: entry.reason, chain: entry.chain })
-    // Ends safe mode: stops the poller and any back-off between polling attempts.
+    // Ends safe mode: stops the poller and any back-off between polling attempts. S7: the shutdown
+    // watchdog bounds the exit here too (a poller stop waiting on a hanging handler).
     const safeStop = new AbortController()
-    const stopSafe = () => {
-      safeStop.abort()
-      void poller.stop()
-    }
+    const stopSafe = safeModeStop({
+      armWatchdog: () => {
+        armShutdownWatchdog({
+          exit: code => process.exit(code),
+          exitCode: () => typeof process.exitCode === 'number' ? process.exitCode : undefined,
+        })
+      },
+      abort: () => safeStop.abort(),
+      stopPoller: () => { void poller.stop() },
+    })
     const send = sendOwner
     const safe = new SafeMode({
       ledger, entry, send,
+      acknowledge: text => notices.acknowledge(text),
       rollback: async () => {
         const result = await selfUpdate.rollback()
         if (!result.ok) return { ok: false, text: result.text }
@@ -769,6 +777,7 @@ async function main(): Promise<void> {
     // /restart, /update (S6, S9). Behind the root relay Codex belongs to the server, so /update codex is off.
     const updateCommands = new UpdateCommands({
       send: text => send(text),
+      acknowledge: text => notices.acknowledge(text),
       busy: () => !bridgeIdle(),
       // Queued messages do not count: no turn is admitted during maintenance, they run after the restart.
       turnActive: () => Boolean(task || work.busy || codex.isRunning || goalActive || externalQuestion || recoveringInbox ||

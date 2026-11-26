@@ -5,6 +5,7 @@ import { join } from 'node:path'
 
 import { RestartNotices } from '../../src/codex/restart-notice.js'
 import { isCodexUpdateRequest, UpdateCommands, type UpdateCommandDeps } from '../../src/codex/update-commands.js'
+import { settledWithin } from './fake-telegram-chat.js'
 
 const temporary: string[] = []
 afterEach(() => { for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -17,6 +18,8 @@ function harness(overrides: Partial<UpdateCommandDeps> = {}) {
   const events: string[] = []
   const deps: UpdateCommandDeps = {
     send: async text => { sent.push(text); events.push('send') },
+    // As RestartNotices.acknowledge: never rejects.
+    acknowledge: async text => { await deps.send(text).catch(() => undefined) },
     busy: () => false,
     turnActive: () => false,
     sleep: async () => { events.push('sleep') },
@@ -217,4 +220,18 @@ test('[S9c] /update codex rollback puts the kept Codex back and restarts', async
   await h.commands.handle('update', 'codex rollback', 12)
   expect(h.events).toEqual(['codex-rollback', 'send', 'restart:codex:12'])
   expect(h.sent[0]).toContain('0.47.0')
+})
+
+test('[S9] a committed restart command restarts even when Telegram never answers its acknowledgement', async () => {
+  for (const args of ['', 'rollback', 'codex', 'codex rollback']) {
+    const acks: string[] = []
+    const h = harness({
+      // A plain send of the acknowledgement would never be answered; it must take the bounded path.
+      send: text => /перезапускаюсь/i.test(text) ? new Promise(() => undefined) : Promise.resolve(),
+      acknowledge: async text => { acks.push(text) },
+    })
+    expect(await settledWithin(h.commands.handle('update', args, 7), 200)).toBe('resolved')
+    expect(h.events.at(-1)).toMatch(/^restart:/)
+    expect(acks).toHaveLength(1)
+  }
 })

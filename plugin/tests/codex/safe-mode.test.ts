@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { BootLedger } from '../../src/codex/boot-ledger.js'
-import { bootBridge, pollThroughConflicts, SAFE_MODE_CONFLICT_MAX_MS, SafeMode, SafeModeInbox, type SafeModeEntry } from '../../src/codex/safe-mode.js'
+import {
+  bootBridge, pollThroughConflicts, SAFE_MODE_CONFLICT_MAX_MS, SafeMode, SafeModeInbox, safeModeStop, type SafeModeEntry,
+} from '../../src/codex/safe-mode.js'
+import { settledWithin } from './fake-telegram-chat.js'
 
 const temporary: string[] = []
 afterEach(() => { for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -34,7 +37,7 @@ function harness() {
       },
       safe: async (entry: SafeModeEntry) => {
         safe = new SafeMode({
-          ledger, entry, send: async text => { sent.push(text) },
+          ledger, entry, send: async text => { sent.push(text) }, acknowledge: async text => { sent.push(text) },
           restart: () => { restarts++ }, doctor: async () => 'doctor report', inbox: new SafeModeInbox(dir),
         })
         await safe.announce()
@@ -152,6 +155,7 @@ test('[S9] /update rollback in safe mode rolls back, leaves safe mode for a tria
   let rollbacks = 0
   const safe = new SafeMode({
     ledger, entry: { reason: 'chain', chain: 3, notify: false }, send: async text => { sent.push(text) },
+    acknowledge: async text => { sent.push(text) },
     restart: () => { restarts++ }, doctor: async () => '', inbox: new SafeModeInbox(dir),
     rollback: async () => { rollbacks++; return { ok: true, text: 'Вернул версию abc.' } },
   })
@@ -164,6 +168,7 @@ test('[S9] /update rollback in safe mode rolls back, leaves safe mode for a tria
   // A failed rollback says why and stays in safe mode.
   const failing = new SafeMode({
     ledger, entry: { reason: 'chain', chain: 3, notify: false }, send: async text => { sent.push(text) },
+    acknowledge: async text => { sent.push(text) },
     restart: () => { restarts++ }, doctor: async () => '', inbox: new SafeModeInbox(dir),
     rollback: async () => ({ ok: false, text: 'Нечего откатывать.' }),
   })
@@ -202,4 +207,39 @@ test('[S5] safe mode still ends on a polling error other than 409, and a stop du
     signal: control.signal, isConflict: error => error instanceof Conflict,
   })
   expect(starts).toBe(1)
+})
+
+test('[S7] a safe-mode restart command restarts even when Telegram never answers its acknowledgement', async () => {
+  for (const command of ['/restart', '/update rollback', '/update codex rollback']) {
+    const dir = mkdtempSync(join(tmpdir(), 'krotov-safe-'))
+    temporary.push(dir)
+    const ledger = new BootLedger(dir, { now: () => T0 })
+    ledger.begin({ commit: 'abc', invocation: 'one' })
+    const acks: string[] = []
+    let restarts = 0
+    const safe = new SafeMode({
+      ledger, entry: { reason: 'chain', chain: 3, notify: false },
+      // A plain send that Telegram never answers; acknowledgements take the bounded path.
+      send: () => new Promise(() => undefined),
+      acknowledge: async text => { acks.push(text) },
+      restart: () => { restarts++ }, doctor: async () => '', inbox: new SafeModeInbox(dir),
+      rollback: async () => ({ ok: true, text: 'Вернул версию abc.' }),
+      codexRollback: () => ({ ok: true, text: 'Вернул Codex 0.47.0 (был 0.48.0).' }),
+    })
+    expect(await settledWithin(safe.handle({ text: command, messageId: 5 }), 200)).toBe('resolved')
+    expect(restarts).toBe(1)
+    expect(acks).toHaveLength(1)
+  }
+})
+
+test('[S7] ending safe mode arms the shutdown watchdog once, before it stops polling', () => {
+  const events: string[] = []
+  const stop = safeModeStop({
+    armWatchdog: () => { events.push('watchdog') },
+    abort: () => { events.push('abort') },
+    stopPoller: () => { events.push('poller') },
+  })
+  stop()
+  stop()
+  expect(events).toEqual(['watchdog', 'abort', 'poller'])
 })

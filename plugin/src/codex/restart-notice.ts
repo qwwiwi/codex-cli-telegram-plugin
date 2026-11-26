@@ -121,12 +121,26 @@ export class RestartNotices {
       const seconds = toSeconds(median(file.durations))
       text = `${lead}Перезапускаю мост. Обычно это занимает около ${seconds} ${secondsGenitive(seconds)}`
     }
+    await this.sendBounded(text, 'Stop notice not sent within the wait')
+  }
+
+  /**
+   * The owner's acknowledgement of a committed restart (/restart in safe mode, an installed /update, a
+   * rollback): the same bounded, cancelled send as the stop notice, so a silent Telegram never holds the
+   * restart. Resolves once Telegram answered or after the bounded wait; never rejects.
+   */
+  acknowledge(text: string): Promise<void> {
+    return this.sendBounded(text, 'Restart acknowledgement not sent within the wait')
+  }
+
+  /** Sends and waits at most waitMs; then aborts the send, which cancels it wherever it is. */
+  private async sendBounded(text: string, timeoutMessage: string): Promise<void> {
     const abort = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<void>(resolve => {
       timer = setTimeout(() => {
         abort.abort()
-        this.onError(new Error('Stop notice not sent within the wait'), 'timeout')
+        this.onError(new Error(timeoutMessage), 'timeout')
         resolve()
       }, this.deps.waitMs ?? STOP_NOTICE_WAIT_MS)
     })

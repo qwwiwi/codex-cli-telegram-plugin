@@ -191,3 +191,30 @@ test('the ledger reports a crash only when a healthy boot ended with an unplanne
   // The boot after an unhealthy crash is part of a restart loop: the loop guard speaks, not this notice.
   expect(boot({ healthy: false })).toBe(false)
 })
+
+test('an acknowledgement before a committed restart waits for Telegram only a bounded time and cancels the send', async () => {
+  const signals: AbortSignal[] = []
+  const texts: string[] = []
+  const notices = new RestartNotices({
+    stateDir: stateDir(), waitMs: 30,
+    send: (text, signal) => { texts.push(text); signals.push(signal); return new Promise(() => undefined) },
+  })
+  notices.boot({ crashed: false, safe: false })
+  const started = Date.now()
+  await notices.acknowledge('Обновление установлено, перезапускаюсь.')
+  expect(Date.now() - started).toBeLessThan(1_000)
+  expect(texts).toEqual(['Обновление установлено, перезапускаюсь.'])
+  expect(signals[0]?.aborted).toBe(true)
+  // An acknowledgement is not the stop notice: the stop notice still goes out once.
+  await notices.stopping()
+  expect(texts).toEqual(['Обновление установлено, перезапускаюсь.', 'Перезапускаю мост.'])
+})
+
+test('a failed acknowledgement never rejects', async () => {
+  const errors: string[] = []
+  const notices = new RestartNotices({
+    stateDir: stateDir(), send: async () => { throw new Error('telegram down') }, onError: (_error, action) => errors.push(action),
+  })
+  await notices.acknowledge('Перезапускаюсь.')
+  expect(errors).toEqual(['send'])
+})

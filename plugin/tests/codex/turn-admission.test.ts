@@ -12,6 +12,7 @@ function pausedUpdate(busy: () => boolean = () => false) {
   const events: string[] = []
   const deps: UpdateCommandDeps = {
     send: async text => { events.push('send:' + text.slice(0, 20)) },
+    acknowledge: async text => { events.push('send:' + text.slice(0, 20)) },
     busy,
     turnActive: () => false,
     sleep: async () => undefined,

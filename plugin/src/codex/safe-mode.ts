@@ -87,10 +87,27 @@ export class SafeModeInbox {
   }
 }
 
+/**
+ * Ends safe mode once (a /restart, a rollback, SIGTERM): arms the shutdown watchdog first, so a poller
+ * stop that waits on a hanging handler or send cannot keep a deaf bridge alive, then stops polling.
+ */
+export function safeModeStop(steps: { armWatchdog: () => void; abort: () => void; stopPoller: () => void }): () => void {
+  let stopped = false
+  return () => {
+    if (stopped) return
+    stopped = true
+    steps.armWatchdog()
+    steps.abort()
+    steps.stopPoller()
+  }
+}
+
 export interface SafeModeDeps {
   ledger: BootLedger
   entry: SafeModeEntry
   send: (text: string) => Promise<unknown>
+  /** The acknowledgement of a committed restart: bounded and never rejects (RestartNotices.acknowledge). */
+  acknowledge: (text: string) => Promise<void>
   /** Ends the process with exit 75 (planned restart). */
   restart: () => void
   /** The /doctor report as chat text. */
@@ -149,8 +166,7 @@ export class SafeMode {
       if (this.restarting) return
       this.restarting = true
       this.deps.ledger.clearForTrial()
-      await this.deps.send('Перезапускаюсь и пробую запустить агента. Если не получится, вернусь в безопасный режим и напишу.')
-        .catch(() => undefined)
+      await this.deps.acknowledge('Перезапускаюсь и пробую запустить агента. Если не получится, вернусь в безопасный режим и напишу.')
       this.deps.restart()
       return
     }
@@ -171,7 +187,7 @@ export class SafeMode {
       }
       this.restarting = true
       this.deps.ledger.clearForTrial()
-      await this.deps.send(result.text + ' Перезапускаюсь.').catch(() => undefined)
+      await this.deps.acknowledge(result.text + ' Перезапускаюсь.')
       this.deps.restart()
       return
     }
@@ -185,7 +201,7 @@ export class SafeMode {
         return
       }
       this.deps.ledger.clearForTrial()
-      await this.deps.send(result.text + ' Перезапускаюсь.').catch(() => undefined)
+      await this.deps.acknowledge(result.text + ' Перезапускаюсь.')
       this.deps.restart()
       return
     }

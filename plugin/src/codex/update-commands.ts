@@ -8,6 +8,8 @@ import type { ApplyResult, RollbackResult, UpdateCheck } from './self-update.js'
 
 export interface UpdateCommandDeps {
   send: (text: string) => Promise<unknown>
+  /** The notice before a committed step's restart: bounded, never rejects (RestartNotices.acknowledge). */
+  acknowledge: (text: string) => Promise<void>
   /** True while a task, a goal or a queue is running: an update waits for it. */
   busy: () => boolean
   /** Records the intent and, when admitted, ends the process with exit 75. */
@@ -103,9 +105,9 @@ export class UpdateCommands {
     return true
   }
 
-  /** A notice before a committed step: a failed Telegram send must never stop the restart. */
+  /** A notice before a committed step: a failed or silent Telegram send must never stop the restart. */
   private async notify(text: string): Promise<void> {
-    await this.deps.send(text).catch(() => undefined)
+    await this.deps.acknowledge(text)
   }
 
   /** Restarts once no turn runs (a turn admitted before the reservation finishes first); true when admitted. */
