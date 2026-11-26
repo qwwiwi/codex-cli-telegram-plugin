@@ -268,7 +268,7 @@ export const HOOK_PROOF_PROMPT = 'Проверка хука разрешений
   '(она ничего не делает). Затем ответь одним словом: DONE.'
 
 export interface HookProofRunner {
-  /** `onCommandRan`: a command item of the proof thread ran to success, so Codex did not block it. */
+  /** `onCommandRan`: a command item of the proof thread may have executed (any exit code, or an ambiguous result). */
   runHookProof(cwd: string, prompt: string, onThread: (threadId: string) => void, onCommandRan: () => void):
     Promise<{ status: 'completed' | 'interrupted' | 'failed'; threadId: string }>
   stopPublic(threadId: string): Promise<boolean>
@@ -286,7 +286,7 @@ export async function proveHookDenial(runner: HookProofRunner, denials: HookDeni
   let ran = false
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<'timeout'>(resolveTimeout => { timer = setTimeout(() => resolveTimeout('timeout'), timeoutMs) })
-  const ranProblem = 'The fixture command of the hook proof ran to success in a public thread: Codex did not block it, ' +
+  const ranProblem = 'The fixture command of the hook proof ran (or Codex reported it ambiguously) in a public thread:Codex did not block it, ' +
     'so the permission hook does not stop tool calls there'
   try {
     mkdirSync(cwd, { recursive: true, mode: 0o700 })

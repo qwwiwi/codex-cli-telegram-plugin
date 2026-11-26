@@ -321,7 +321,7 @@ test('S4 R4: the hook proof turn runs once on a fresh ephemeral read-only thread
   await next
 })
 
-test('S4 R4: the hook proof turn reports a command item that ran to success, never a blocked one', async () => {
+test('S4 R4: the hook proof turn reports every executed or ambiguous command item, never a declined one', async () => {
   const rpc = new FakeRpc()
   const { session, complete, publicDir } = fixture(rpc)
   const internals = session as unknown as SessionInternals
@@ -331,14 +331,21 @@ test('S4 R4: the hook proof turn reports a command item that ran to success, nev
   const threadId = String(rpc.of('turn/start')[0]!.threadId)
   const item = (fields: Record<string, unknown>) => internals.receive({ method: 'item/completed', params: { threadId, turnId: 'turn-1',
     item: { type: 'commandExecution', id: 'cmd-' + JSON.stringify(fields), command: 'true', ...fields } } })
-  // Blocked or failed: the hook (or Codex) stopped it.
+  // Declined without an exit code: the hook (or Codex) stopped it before it ran.
   item({ status: 'declined', exitCode: null })
-  item({ status: 'failed', exitCode: 1 })
+  item({ status: 'declined' })
   expect(ran).toBe(0)
-  // Ran: exit code 0, or reported completed without an exit code (fails closed).
+  // Any numeric exit code means a process ran, whatever the status says.
+  item({ status: 'failed', exitCode: 1 })
+  item({ status: 'declined', exitCode: 127 })
   item({ status: 'completed', exitCode: 0 })
+  expect(ran).toBe(3)
+  // Ambiguous results fail closed: completed or failed without an exit code, an unknown or missing status.
   item({ status: 'completed' })
-  expect(ran).toBe(2)
+  item({ status: 'failed' })
+  item({ status: 'inProgress' })
+  item({})
+  expect(ran).toBe(7)
   complete(threadId, 'turn-1', 'DONE')
   await run
 })

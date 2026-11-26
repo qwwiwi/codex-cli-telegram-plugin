@@ -169,14 +169,16 @@ type Turn = Execution & {
   children: Map<string, Execution>
   approvedPolicy: Map<string, { kind: PolicyApprovalRequest['kind']; target: string; cwd: string; until: number }>
   finish: (result: Result) => void
-  // Hook proof turns: called for every command item Codex reports as run to success (not blocked).
+  // Hook proof turns: called for every command item Codex may have executed (not declined before it ran).
   onCommandRan?: () => void
 }
 
-// A command item that ran to success: exit code 0, or reported completed without an exit code (fail closed).
+// A command item that may have executed: any numeric exit code (0 or not, a process ran), and any
+// result other than declined without an exit code is ambiguous, so it counts as executed (fail closed).
 function commandRan(item: Record<string, unknown>): boolean {
   if (item.type !== 'commandExecution') return false
-  return item.exitCode === 0 || (item.status === 'completed' && typeof item.exitCode !== 'number')
+  if (typeof item.exitCode === 'number') return true
+  return item.status !== 'declined'
 }
 
 function recordFileChange(execution: Execution, item: Record<string, unknown>): void {
@@ -587,7 +589,7 @@ export class CodexSession {
    * The startup hook proof (multiuser-readiness.ts proveHookDenial): one turn on a fresh ephemeral
    * thread of this public home with the public profile but the shell tool on, read-only and without
    * approvals, so the model can make the one harmless call the permission hook must deny. The thread
-   * is never resumed or reused for a chat. `onCommandRan` hears of every command item that ran to success.
+   * is never resumed or reused for a chat. `onCommandRan` hears of every command item that may have executed.
    */
   async runHookProof(cwd: string, prompt: string, onThread: (threadId: string) => void, onCommandRan: () => void):
     Promise<Result & { threadId: string; toolItems: number }> {
