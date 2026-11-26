@@ -55,8 +55,14 @@ The live product. `rpc.ts` starts app-server and speaks JSON-RPC. `session.ts` m
 - `restart-bridge.ts`, `restart-handoff.ts`, `continuation.ts`: self-restart and continuation of unfinished tasks
 - `exit-codes.ts`: exit-code contract with the unit (0 stop, 1 crash, 75 planned restart, 78 fatal config, no restart; `<state dir>/fatal.json`)
 - `boot-ledger.ts`: `<state dir>/boot-ledger.json`, one record per start; restart chain, startup backoff, health mark (first `getUpdates`, Codex handshake, 120 s uptime)
-- `safe-mode.ts`: after 3 unhealthy boots in a row only the poller and `/status`, `/doctor`, `/restart` run; one notice per chain; other messages go to `<state dir>/safe-mode-messages.jsonl`
+- `safe-mode.ts`: after 3 unhealthy boots in a row only the poller and `/status`, `/doctor`, `/restart`, `/update rollback` run; one notice per chain; other messages go to `<state dir>/safe-mode-messages.jsonl`
 - `unit-contract.ts`: the restart-loop lines of `krotov-telegram.service`, checked by doctor; `plugin/scripts/notify-failed.sh` is the `OnFailure` notifier
+- `restart-intent.ts`: `<state dir>/restart-intent.json`, written before every planned restart (exit 75); an owner message restarts the bridge once, and the third restart without a new owner message within 300 s is refused
+- `update-commands.ts`: `/restart` (reply, then exit 75) and `/update` [`check` | `rollback` | `codex`], plus the plain phrase «обнови кодекс»
+- `self-update.ts`: `/update` in-process: fetch the upstream branch (or `KROT_UPDATE_BRANCH`), refuse a dirty tree, fast-forward only, `bun install --frozen-lockfile`, `tsc`, then exit 75. The trial record `<git dir>/krotov-update-pending` (key=value) is completed at the health mark. No cgroup escape is needed: every step finishes before the bridge exits on its own, and the bridge never calls `systemctl restart` on its unit
+- `plugin/scripts/boot-guard.sh`: `ExecStartPre=-` of the unit, bash only; the boot after a trial that never reached the health mark (or after an interrupted `/update`) runs `git reset --keep <from>` and `bun install --frozen-lockfile`, and the old version tells the owner
+- `codex-update.ts`: `/update codex`: `codex --version` vs `npm view @openai/codex version`, the changelog from developers.openai.com (then GitHub release notes), `npm install -g --prefix <home prefix>`, an App Server handshake plus `model/list`, the previous version back on failure; then exit 75 so `/cc` → Модель lists the new models
+- `watchdogs.ts`: a shutdown that hangs exits after 45 s with its exit code; a boot that is not ready within 180 s exits 75
 - `pin-service.ts`: deletes the bot's own "pinned a message" service messages
 - `external.ts`: optional local HTTP server on `127.0.0.1` for external tasks and policy cards
 - `agent-webhook.ts`: optional inter-agent webhook, the entry point for messages from other agents (`agentWebhookSettings`, `startAgentWebhook`, `routeAgentMessage`)
