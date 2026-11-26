@@ -26,7 +26,8 @@ function checkout() {
   mkdirSync(join(repo, 'plugin/scripts'), { recursive: true })
   mkdirSync(bin)
   mkdirSync(home)
-  for (const file of ['install.sh', 'update.sh', 'plugin/scripts/setup-common.sh', 'plugin/scripts/notify-failed.sh']) {
+  for (const file of ['install.sh', 'update.sh', 'plugin/scripts/setup-common.sh', 'plugin/scripts/notify-failed.sh',
+    'plugin/scripts/boot-guard.sh']) {
     if (existsSync(join(source, file))) cpSync(join(source, file), join(repo, file))
   }
   writeFileSync(join(repo, '.gitignore'), 'plugin/.env\nplugin/node_modules/\n')

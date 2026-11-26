@@ -135,8 +135,9 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
 test('[S9] /update holds one maintenance reservation from its check on: no owner turn, /restart or second update gets in', async () => {
   let release: () => void = () => undefined
-  const h = harness({ selfUpdate: { ...harness().commands.deps.selfUpdate,
-    check: () => new Promise(resolve => { release = () => resolve(plan) }) } })
+  const h = harness()
+  // Replace only check: apply must stay this harness's own, so its event lands in h.events.
+  h.commands.deps.selfUpdate.check = () => new Promise(resolve => { release = () => resolve(plan) })
   expect(h.commands.maintenance()).toBe(false)
   const running = h.commands.handle('update', '', 7)
   // Taken before the first await: the bridge already refuses to start a turn.

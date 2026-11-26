@@ -206,7 +206,9 @@ test('[S9] the fast-forward never overwrites an ignored local file that the targ
   const ignoredBase = git(repo, 'rev-parse', 'HEAD')
   expect(ignoredBase).not.toBe(base)
   writeFileSync(join(repo, 'local.env'), 'MINE=1\n')
-  git(author, 'rm', '-q', '--cached', '.gitignore')
+  // Delete .gitignore from the work tree too: a file left on disk would keep ignoring local.env and
+  // `git add .` would stage it back, so the next commit would have nothing to commit.
+  git(author, 'rm', '-q', '.gitignore')
   commit(author, 'local.env', 'THEIRS=1\n', 'Start tracking local.env')
   git(author, 'push', '-q', 'origin', 'main')
   const { run } = runner()
