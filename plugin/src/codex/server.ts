@@ -537,6 +537,8 @@ async function main(): Promise<void> {
       !resetting && !recoveringInbox && !recoveringGoal && !deliveringGoal && !approvals?.isPending &&
       !questions.isPending && !inbox.active && inbox.size === 0 && !inbox.uncertainFollowUp &&
       Object.keys(inbox.recoveredAlbums).length === 0 && sides.size === 0
+    // Bound to the /restart and /update reservation once UpdateCommands exists (startNext may run earlier).
+    let maintenanceActive: () => boolean = () => false
     // The owner message whose turn asked for the agent-marker restart (S6 intent).
     let agentRestartOwnerId: number | undefined
     function plannedRestart(kind: RestartIntent['kind'], ownerMessageId: number | undefined, toCommit?: string): RestartAdmission {
@@ -551,7 +553,8 @@ async function main(): Promise<void> {
       return admitted
     }
     const bridgeRestart = new BridgeRestart({
-      idle: bridgeIdle,
+      // An update or /restart in progress holds the reservation: the agent's restart waits for it.
+      idle: () => bridgeIdle() && !maintenanceActive(),
       notify: () => telegram.sendMessage(ownerChat, 'Перезапускаюсь. Итоговый ответ доставлен.', {}),
       restart: () => {
         const admitted = plannedRestart('agent', agentRestartOwnerId)
@@ -761,6 +764,7 @@ async function main(): Promise<void> {
         },
       }),
     })
+    maintenanceActive = () => updateCommands.maintenance()
     await codex.initialize()
     health.handshake()
     workerStatusTimer = setInterval(() => {
@@ -2179,7 +2183,7 @@ async function main(): Promise<void> {
     function startNext(): void {
       // A restart or an update holds the maintenance reservation: messages wait in the inbox.
       if (task || stopping || resetting || recoveringInbox || recoveringGoal || deliveringGoal ||
-          goalActive || externalQuestion || codex.isRunning || updateCommands.maintenance()) return
+          goalActive || externalQuestion || codex.isRunning || maintenanceActive()) return
       try { restartHandoff?.recover(inbox) } catch (error) { warnError(error, 'Could not restore a saved restart verification') }
       let messages: Message[] | undefined
       try { messages = inbox.take() } catch (error) {
