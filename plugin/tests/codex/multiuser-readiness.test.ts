@@ -253,6 +253,41 @@ test('S4 R4: the hook proof passes only when the bridge saw the hook deny the pr
   expect(await proveHookDenial(failing, new HookDenials(), cwd, 1000)).toContain('hook')
 })
 
+test('S4 R4: the hook proof needs a completed turn: interrupted, failed or timed out fails even with a denial', async () => {
+  const cwd = join(setup().base, 'proof')
+  let denials = new HookDenials()
+  const ended = (status: 'interrupted' | 'failed') => ({
+    async runHookProof(_cwd: string, _prompt: string, onThread: (id: string) => void) {
+      onThread('proof-3')
+      denials.record('proof-3')
+      return { status, text: '', threadId: 'proof-3', toolItems: 1 }
+    },
+    async stopPublic() { return true },
+  })
+  expect(await proveHookDenial(ended('interrupted'), denials, cwd, 1000)).toContain('did not complete')
+  denials = new HookDenials()
+  expect(await proveHookDenial(ended('failed'), denials, cwd, 1000)).toContain('did not complete')
+  // A timeout fails whether the denial came before the stop or only after the interrupt was acknowledged.
+  let stopped = 0
+  const hangs = (denyOnStop: boolean) => ({
+    async runHookProof(_cwd: string, _prompt: string, onThread: (id: string) => void): Promise<never> {
+      onThread('proof-4')
+      if (!denyOnStop) denials.record('proof-4')
+      return new Promise(() => {})
+    },
+    async stopPublic(threadId: string) {
+      stopped++
+      if (denyOnStop) denials.record(threadId)
+      return true
+    },
+  })
+  denials = new HookDenials()
+  expect(await proveHookDenial(hangs(false), denials, cwd, 20)).toContain('did not finish')
+  denials = new HookDenials()
+  expect(await proveHookDenial(hangs(true), denials, cwd, 20)).toContain('did not finish')
+  expect(stopped).toBe(2)
+})
+
 test('S4 R4: a denial is not enough: the hook proof fails when the fixture command still ran', async () => {
   const cwd = join(setup().base, 'proof')
   const ranAnyway = (hang: boolean) => ({

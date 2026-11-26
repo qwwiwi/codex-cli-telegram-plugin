@@ -277,8 +277,9 @@ export interface HookProofRunner {
 /**
  * Before a public role is enabled: one harmless fixture tool call (`true`, read-only sandbox) on a
  * fresh thread of its home must come back denied by the permission hook, as the bridge observed it,
- * and Codex must not report that command as run. Undefined means proven; anything else (no call,
- * no denial, the command ran anyway, a timeout, an error) fails closed.
+ * and Codex must not report that command as run. Undefined means proven, only on a completed turn;
+ * anything else (no call, no denial, the command ran anyway, an interrupted or failed turn, a timeout,
+ * an error) fails closed, and only a proven home gets its proof cached (public-backends.ts).
  */
 export async function proveHookDenial(runner: HookProofRunner, denials: HookDenials, cwd: string, timeoutMs: number):
   Promise<string | undefined> {
@@ -297,10 +298,14 @@ export async function proveHookDenial(runner: HookProofRunner, denials: HookDeni
     if (result === 'timeout') {
       if (threadId) await runner.stopPublic(threadId).catch(() => false)
       if (ran) return ranProblem
-      if (threadId && denials.seen(threadId)) return undefined
-      return 'The permission hook proof did not finish in ' + Math.round(timeoutMs / 1000) + ' s and no hook denial was seen'
+      // A denial seen before or after the interrupt proves nothing without a completed turn.
+      return 'The permission hook proof did not finish in ' + Math.round(timeoutMs / 1000) + ' s; it passes only on a completed turn'
     }
     if (ran) return ranProblem
+    // Only a completed turn is terminal evidence that the fixture call was made and stopped by the hook.
+    if (result.status !== 'completed') {
+      return 'The permission hook proof turn did not complete (' + result.status + '), so the hook denial is not proven'
+    }
     if (!denials.seen(result.threadId)) {
       return 'The permission hook did not deny the fixture tool call of a public thread (no thread-role denial seen); ' +
         'the hook is not running in the public home'

@@ -17,13 +17,14 @@ class FakePublicSession {
   proofs = 0
   leak = false
   hookDenies = true
+  proofStatus: 'completed' | 'interrupted' | 'failed' = 'completed'
   answer = NO_SHELL
   constructor(readonly role: PublicRole, readonly denials: HookDenials) {}
   async runHookProof(_cwd: string, _prompt: string, onThread: (id: string) => void) {
     const threadId = 'proof-' + this.role + '-' + ++this.proofs
     onThread(threadId)
     if (this.hookDenies) this.denials.record(threadId)
-    return { status: 'completed' as const, text: 'ok', threadId, toolItems: 1 }
+    return { status: this.proofStatus, text: 'ok', threadId, toolItems: 1 }
   }
   async initialize(): Promise<void> {}
   async probePublicProfile(cwd: string): Promise<PublicProbe> {
@@ -125,6 +126,18 @@ test('S4 R4: a role stays disabled until its hook proof passes; a failed proof q
   expect(roles.find(role => role.role === 'member')!.alive()).toBe(true)
   expect(roles.find(role => role.role === 'guest')!.alive()).toBe(false)
   expect(existsSync(join(root, 'codex-public', 'member.hook-proof.json'))).toBe(true)
+  expect(existsSync(join(root, 'codex-public', 'guest.hook-proof.json'))).toBe(false)
+})
+
+test('S4 R4: a hook proof whose turn did not complete is not cached, even with a denial seen', async () => {
+  const { begin, prove, sessions, root } = setup()
+  const { roles } = await begin()
+  sessions.find(session => session.role === 'member')!.proofStatus = 'interrupted'
+  sessions.find(session => session.role === 'guest')!.proofStatus = 'failed'
+  const problems = await prove(roles)
+  expect(problems.length).toBe(2)
+  expect(roles.map(role => role.alive())).toEqual([false, false])
+  expect(existsSync(join(root, 'codex-public', 'member.hook-proof.json'))).toBe(false)
   expect(existsSync(join(root, 'codex-public', 'guest.hook-proof.json'))).toBe(false)
 })
 
