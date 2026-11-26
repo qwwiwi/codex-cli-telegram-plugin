@@ -195,6 +195,7 @@ export function findOnPath(name: string, path: string | undefined): string | und
     const candidate = join(dir, name)
     if (existsSync(candidate)) return candidate
   }
+  return undefined
 }
 
 /** GET with a 10 s timeout and a generic client name; any failure is undefined. */

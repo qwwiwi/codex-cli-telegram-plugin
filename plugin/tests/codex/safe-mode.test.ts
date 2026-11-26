@@ -141,3 +141,33 @@ test('[S5] stopping the service in safe mode does not leave safe mode; only /res
   expect(h.codexStarts).toBe(2)
   expect(h.sent).toHaveLength(1)
 })
+
+test('[S9] /update rollback in safe mode rolls back, leaves safe mode for a trial and restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'krotov-safe-'))
+  temporary.push(dir)
+  const ledger = new BootLedger(dir, { now: () => T0 })
+  ledger.begin({ commit: 'abc', invocation: 'one' })
+  const sent: string[] = []
+  let restarts = 0
+  let rollbacks = 0
+  const safe = new SafeMode({
+    ledger, entry: { reason: 'chain', chain: 3, notify: false }, send: async text => { sent.push(text) },
+    restart: () => { restarts++ }, doctor: async () => '', inbox: new SafeModeInbox(dir),
+    rollback: async () => { rollbacks++; return { ok: true, text: 'Вернул версию abc.' } },
+  })
+  await safe.handle({ text: '/update rollback', messageId: 5 })
+  expect(rollbacks).toBe(1)
+  expect(restarts).toBe(1)
+  expect(sent).toEqual(['Вернул версию abc. Перезапускаюсь.'])
+  const saved = JSON.parse(readFileSync(join(dir, 'boot-ledger.json'), 'utf8')) as { trialNext?: boolean }
+  expect(saved.trialNext).toBe(true)
+  // A failed rollback says why and stays in safe mode.
+  const failing = new SafeMode({
+    ledger, entry: { reason: 'chain', chain: 3, notify: false }, send: async text => { sent.push(text) },
+    restart: () => { restarts++ }, doctor: async () => '', inbox: new SafeModeInbox(dir),
+    rollback: async () => ({ ok: false, text: 'Нечего откатывать.' }),
+  })
+  await failing.handle({ text: '/update rollback', messageId: 6 })
+  expect(restarts).toBe(1)
+  expect(sent.at(-1)).toBe('Нечего откатывать.')
+})

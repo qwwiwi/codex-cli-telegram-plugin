@@ -239,6 +239,7 @@ export class SelfUpdate {
       await this.removeRecord(PENDING_FILE)
       return { kind: pending.phase, from: pending.from, to: pending.to }
     }
+    return undefined
   }
 
   /** Called at the health mark: a trial of this commit becomes the last good update. */

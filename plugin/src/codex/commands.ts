@@ -20,6 +20,8 @@ const specs = [
   { command: 'edit', description: 'заменить текст выбранного ответа агента' },
   { command: 'get', description: 'передать агенту вложение из цитаты' },
   { command: 'doctor', description: 'самопроверка и сравнение с GitHub; fix — передать агенту' },
+  { command: 'restart', description: 'перезапустить мост (и выйти из безопасного режима)' },
+  { command: 'update', description: 'обновить мост; check | rollback | codex' },
 ] as const
 
 export function codexCommands(config: AppConfig, learningEnabled = false) {

@@ -81,13 +81,18 @@ import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
 import { EXIT, exitCodeFor, fatalReason, recordFatal } from './exit-codes.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
 import { bootBridge, SafeMode, SafeModeInbox, type SafeModeEntry } from './safe-mode.js'
+import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
+import { runCommand, SelfUpdate } from './self-update.js'
+import { CodexUpdate, fetchTextOrUndefined, findOnPath } from './codex-update.js'
+import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
+import { armShutdownWatchdog, armStartupWatchdog } from './watchdogs.js'
 import { busyNotice, parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle } from './parallel.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { CodexSession } from './session.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
-import { object } from './rpc.js'
+import { CodexRpc, object } from './rpc.js'
 import type { TodoItem } from '../schemas.js'
 
 const autonomyInstructions = 'Для большой задачи составь план и обновляй его по мере работы. ' +
@@ -213,11 +218,56 @@ async function main(): Promise<void> {
     normal: async () => undefined,
     safe: async entry => entry,
   })
+  const bridgeRepo = join(import.meta.dir, '..', '..', '..')
+  const sendOwner = (text: string) => reliableTelegram.sendMessage(String(ownerId), redactSecrets(text, secrets), {})
+  // S9: /update, /update rollback and the trial-boot record shared with plugin/scripts/boot-guard.sh.
+  const selfUpdate = new SelfUpdate({
+    repo: bridgeRepo, run: runCommand, bun: process.execPath,
+    ...(process.env.KROT_UPDATE_BRANCH ? { branch: process.env.KROT_UPDATE_BRANCH } : {}),
+    guardInstalled: async () => {
+      const unit = await runCommand('systemctl', ['--user', 'show', '--property=ExecStartPre', '--value', 'krotov-telegram.service'],
+        { cwd: bridgeRepo, timeoutMs: 10_000 })
+      return unit.code === 0 && unit.stdout.includes('boot-guard.sh')
+    },
+  })
+  const headCommit = (await runCommand('git', ['rev-parse', 'HEAD'], { cwd: bridgeRepo, timeoutMs: 10_000 })).stdout.trim()
+  // S6: every planned restart is recorded before exit 75; a stale or looping one is refused.
+  const intents = new RestartIntents(paths.root)
+  function admitRestart(kind: RestartIntent['kind'], ownerMessageId: number | undefined, toCommit?: string): RestartAdmission {
+    try {
+      return intents.admit({ kind, invocation: process.env.INVOCATION_ID ?? '', fromCommit: headCommit,
+        ...(ownerMessageId !== undefined ? { ownerMessageId } : {}), ...(toCommit ? { toCommit } : {}) })
+    } catch (error) {
+      // Fails open like the boot ledger: the restart still happens, only the record is missing.
+      warnError(error, 'Could not record the restart intent')
+      return { ok: true }
+    }
+  }
+  // S7: not ready within 180 s → exit 75 (counts in the boot chain; a failed /update trial is rolled back next start).
+  const startup = safeEntry ? undefined : armStartupWatchdog({ onTimeout: () => {
+    log.warn('Bridge not ready within the startup limit; restarting')
+    process.exitCode = EXIT.restart
+    shutdown()
+  } })
   const health = new HealthMark(() => {
     ledger.markHealthy()
+    startup?.ready()
     log.info('Bridge boot marked healthy')
+    void selfUpdate.markHealthy(headCommit).then(done => done && sendOwner('✅ Обновление работает: ' +
+      done.from.slice(0, 12) + ' → ' + done.to.slice(0, 12) + '. Откатить можно командой /update rollback.'))
+      .catch((error: unknown) => warnError(error, 'Could not complete the update trial'))
   }, Date.now())
   healthMark = health
+  try {
+    const report = await selfUpdate.bootReport(headCommit)
+    if (report?.kind === 'rolled_back') {
+      await sendOwner('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало нормально, поэтому я вернул прежнюю версию ' +
+        report.from.slice(0, 12) + '. Бот работает как раньше. Причину видно на сервере: journalctl --user -u krotov-telegram.service -n 80')
+    } else if (report?.kind === 'rollback_failed') {
+      await sendOwner('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало, и вернуть версию ' + report.from.slice(0, 12) +
+        ' автоматически не удалось. Проверь на сервере git status и bun install.')
+    } else if (report?.kind === 'trial') log.info('Trial boot of an update', { from: report.from, to: report.to })
+  } catch (error) { warnError(error, 'Could not read the update record') }
   if (safeEntry) {
     try {
       await runSafeMode(safeEntry)
@@ -232,10 +282,15 @@ async function main(): Promise<void> {
   async function runSafeMode(entry: SafeModeEntry): Promise<void> {
     const ownerChat = String(ownerId)
     log.warn('Starting in safe mode', { reason: entry.reason, chain: entry.chain })
-    const bridgeRepo = join(import.meta.dir, '..', '..', '..')
-    const send = (text: string) => reliableTelegram.sendMessage(ownerChat, redactSecrets(text, secrets), {})
+    const send = sendOwner
     const safe = new SafeMode({
       ledger, entry, send,
+      rollback: async () => {
+        const result = await selfUpdate.rollback()
+        if (!result.ok) return { ok: false, text: result.text }
+        admitRestart('rollback', undefined, result.to)
+        return { ok: true, text: 'Вернул версию ' + result.to.slice(0, 12) + ' (была ' + result.from.slice(0, 12) + ').' }
+      },
       restart: () => {
         log.info('Owner asked to leave safe mode; restarting for a trial boot')
         process.exitCode = EXIT.restart
@@ -350,6 +405,12 @@ async function main(): Promise<void> {
   function shutdown(): void {
     if (stopping) return
     stopping = true
+    // S7: a hanging close must not leave the bridge alive and deaf; the chosen exit code is kept.
+    armShutdownWatchdog({
+      exit: code => process.exit(code),
+      exitCode: () => typeof process.exitCode === 'number' ? process.exitCode : undefined,
+    })
+    startup?.ready()
     health.cancel()
     learningAbort.abort()
     albums.flushAll()
@@ -421,16 +482,29 @@ async function main(): Promise<void> {
     let lastNativePlan: { turnId: string; pending: boolean } | undefined
     const selfRestartEnabled = process.platform === 'linux' && process.env.KROT_CODEX_SELF_RESTART === '1'
     const restartHandoff = selfRestartEnabled && !proxy ? new BridgeRestartHandoff(paths.root, randomUUID(), ownerId) : undefined
+    const bridgeIdle = () => !stopping && !task && !work.busy && !codex.isRunning && !goalActive && !externalQuestion &&
+      !resetting && !recoveringInbox && !recoveringGoal && !deliveringGoal && !approvals?.isPending &&
+      !questions.isPending && !inbox.active && inbox.size === 0 && !inbox.uncertainFollowUp &&
+      Object.keys(inbox.recoveredAlbums).length === 0 && sides.size === 0
+    // The owner message whose turn asked for the agent-marker restart (S6 intent).
+    let agentRestartOwnerId: number | undefined
+    function plannedRestart(kind: RestartIntent['kind'], ownerMessageId: number | undefined, toCommit?: string): RestartAdmission {
+      const admitted = admitRestart(kind, ownerMessageId, toCommit)
+      if (!admitted.ok) {
+        log.warn('Planned restart refused', { kind, reason: admitted.reason })
+        return admitted
+      }
+      log.info('Restarting bridge', { kind })
+      process.exitCode = EXIT.restart
+      shutdown()
+      return admitted
+    }
     const bridgeRestart = new BridgeRestart({
-      idle: () => !stopping && !task && !work.busy && !codex.isRunning && !goalActive && !externalQuestion &&
-        !resetting && !recoveringInbox && !recoveringGoal && !deliveringGoal && !approvals?.isPending &&
-        !questions.isPending && !inbox.active && inbox.size === 0 && !inbox.uncertainFollowUp &&
-        Object.keys(inbox.recoveredAlbums).length === 0 && sides.size === 0,
+      idle: bridgeIdle,
       notify: () => telegram.sendMessage(ownerChat, 'Перезапускаюсь. Итоговый ответ доставлен.', {}),
       restart: () => {
-        log.info('Restarting bridge after owner notification')
-        process.exitCode = 75
-        shutdown()
+        const admitted = plannedRestart('agent', agentRestartOwnerId)
+        if (!admitted.ok) void send(refusedRestartText(admitted.reason)).catch(() => undefined)
       },
       onNotifyError: () => log.warn('Could not notify owner about requested restart'),
     })
@@ -603,6 +677,32 @@ async function main(): Promise<void> {
     const modelMenu = new ModelMenu({
       ownerId, chat: ownerChat, telegram, controls, models: () => codex.models(), efforts: !proxy,
       ...(process.env.KROT_CODEX_MODEL ? { defaultModel: process.env.KROT_CODEX_MODEL } : {}),
+    })
+    // /restart, /update (S6, S9). Behind the root relay Codex belongs to the server, so /update codex is off.
+    const updateCommands = new UpdateCommands({
+      send: text => send(text),
+      busy: () => !bridgeIdle(),
+      restart: plannedRestart,
+      selfUpdate,
+      codexUpdate: proxy ? undefined : new CodexUpdate({
+        run: runCommand, fetchText: fetchTextOrUndefined, home: process.env.HOME ?? workspace,
+        codexPath: () => findOnPath('codex', process.env.PATH),
+        // A separate short-lived App Server of the newly installed binary: handshake plus model/list.
+        probe: async () => {
+          const rpc = new CodexRpc(workspace, codexEnv, () => undefined, () => undefined)
+          try {
+            await rpc.initialize()
+            const reply = await rpc.request('model/list', { limit: 100, includeHidden: false })
+            const models = Array.isArray(reply.data)
+              ? reply.data.map(object).flatMap(item => typeof item.model === 'string' ? [item.model] : []) : []
+            return { ok: true, models }
+          } catch (error) {
+            return { ok: false, detail: error instanceof Error ? error.message : 'App Server did not answer' }
+          } finally {
+            rpc.close()
+          }
+        },
+      }),
     })
     await codex.initialize()
     health.handshake()
@@ -1328,6 +1428,15 @@ async function main(): Promise<void> {
       }
       if (name === 'stop') return stop()
       if (name === 'compact') return compact()
+      if (name === 'restart' || name === 'update') {
+        // In the background: npm and bun install take minutes and must not hold /stop and other updates.
+        void updateCommands.handle(name, args, messageId)
+          .catch((error: unknown) => {
+            warnError(error, 'Could not finish /' + name)
+            return send('Команда /' + name + ' не выполнилась. Подробности в /doctor.')
+          }).catch(() => undefined)
+        return
+      }
       if (name === 'doctor') {
         // In the background: the checks take up to a minute and must not hold /stop and other updates.
         void doctor.handle(args, async text => {
@@ -1786,6 +1895,11 @@ async function main(): Promise<void> {
       if (text && !ctx.message.forward_origin && questions.reply(ctx.message.reply_to_message?.message_id, text)) {
         return
       }
+      // «обнови кодекс» in plain words: the same as /update codex, at once.
+      if (!ctx.message.forward_origin && !ctx.message.reply_to_message && isCodexUpdateRequest(text) && commands.accepts('update')) {
+        await handleCommand('update', 'codex', ctx.message.message_id)
+        return
+      }
       if (text && !ctx.message.forward_origin && !ctx.message.reply_to_message &&
           (task || codex.isRunning || goalActive || recoveringGoal || deliveringGoal) &&
           commands.accepts('status') && isStatusQuestion(text, agentName)) {
@@ -1997,7 +2111,10 @@ async function main(): Promise<void> {
         if (!shouldRestart && !alreadyRestored) await send('Не удалось сохранить проверку после перезапуска. Мост продолжает работу.')
       }
       inbox.finish(id)
-      if (shouldRestart && epoch === stopEpoch) bridgeRestart.request()
+      if (shouldRestart && epoch === stopEpoch) {
+        agentRestartOwnerId = id > 0 ? id : undefined
+        bridgeRestart.request()
+      }
     }
 
     function startNext(): void {

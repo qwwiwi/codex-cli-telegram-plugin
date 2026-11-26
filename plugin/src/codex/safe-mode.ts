@@ -59,6 +59,8 @@ export interface SafeModeDeps {
   /** The /doctor report as chat text. */
   doctor: () => Promise<string>
   inbox: SafeModeInbox
+  /** /update rollback (S9): returns the checkout to the commit before the last /update. */
+  rollback?: () => Promise<{ ok: boolean; text: string }>
   now?: () => number
 }
 
@@ -67,6 +69,7 @@ const commandsHelp = [
   '/status — что случилось',
   '/doctor — самопроверка',
   '/restart — попробовать запуститься снова (если снова не получится, я вернусь в безопасный режим)',
+  '/update rollback — вернуть версию до последнего /update',
 ].join('\n')
 
 function reasonText(entry: SafeModeEntry): string {
@@ -117,6 +120,20 @@ export class SafeMode {
     }
     if (name === 'doctor') {
       await this.deps.send(await this.deps.doctor())
+      return
+    }
+    if (name === 'update' && args === 'rollback' && this.deps.rollback) {
+      if (this.restarting) return
+      this.restarting = true
+      const result = await this.deps.rollback()
+      if (!result.ok) {
+        this.restarting = false
+        await this.deps.send(result.text)
+        return
+      }
+      this.deps.ledger.clearForTrial()
+      await this.deps.send(result.text + ' Перезапускаюсь.').catch(() => undefined)
+      this.deps.restart()
       return
     }
     if (name === 'update' && args === 'rollback') {
