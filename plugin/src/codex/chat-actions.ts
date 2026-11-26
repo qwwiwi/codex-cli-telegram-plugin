@@ -65,6 +65,22 @@ export async function executeChatAction(
   return 'Сообщение обновлено.'
 }
 
+/**
+ * Edits a message that is not a Rich Message, rendered like the HTML reply path: Markdown becomes Telegram HTML and
+ * blank lines stay as written; text Telegram cannot parse as HTML is resent plain. `redact` runs on the source text
+ * first, because rendering escapes `&`, `<`, `>` and quotes past an exact-match secret redaction.
+ */
+export async function editAsHtml(api: Pick<TelegramApi, 'editMessageText'>, ownerChat: string, id: number,
+  text: string, redact: (text: string) => string = source => source): Promise<void> {
+  const source = redact(text)
+  try {
+    await api.editMessageText(ownerChat, id, markdownToTelegramHtml(source), { parse_mode: 'HTML' })
+  } catch (error) {
+    if (!isTelegramHtmlParseError(error)) throw error
+    await api.editMessageText(ownerChat, id, source, {})
+  }
+}
+
 export async function downloadQuotedAttachment(api: Pick<TelegramApi, 'downloadFile'>, target: Message | undefined,
   ownerChat: string, inbox: string): Promise<DownloadResult | undefined> {
   if (!safeActionTarget(target) || target.chat.type !== 'private' || String(target.chat.id) !== ownerChat) return
@@ -141,6 +157,8 @@ type AgentChatOptions = {
   components?: AgentComponents
   // The emoji the agent may react with (KROT_REACTION_PALETTE); default DEFAULT_REACTION_PALETTE.
   reactionPalette?: readonly string[]
+  // Masks configured secrets in edit text before it is rendered to HTML (rendering escapes them past exact matching).
+  redact?: (text: string) => string
 }
 
 function parseAction(raw: unknown, legacy = false): ActionArguments | undefined {
@@ -335,15 +353,8 @@ export class AgentChatActions {
     return execution
   }
 
-  // An edit of a message that is not a Rich Message, rendered like the HTML reply path: Markdown becomes Telegram HTML
-  // and blank lines stay as written; text Telegram cannot parse as HTML is resent plain.
   private async editAsHtml(id: number, text: string): Promise<void> {
-    try {
-      await this.api.editMessageText(this.ownerChat, id, markdownToTelegramHtml(text), { parse_mode: 'HTML' })
-    } catch (error) {
-      if (!isTelegramHtmlParseError(error)) throw error
-      await this.api.editMessageText(this.ownerChat, id, text, {})
-    }
+    await editAsHtml(this.api, this.ownerChat, id, text, this.options.redact)
   }
 
   private enqueue(args: ActionArguments, current: () => boolean, details: ActionDetails,

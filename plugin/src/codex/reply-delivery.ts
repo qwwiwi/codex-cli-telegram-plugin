@@ -64,12 +64,16 @@ export interface ReplyReceipts {
  * The Telegram HTML text parts of a pending reply; `text` is the normalized reply. The first call saves the plan, so
  * a resumed delivery sends exactly the chunks its `text:N` receipts count, whatever the renderer does by then.
  * Receipts saved without a plan come from a bridge before paragraph grouping: they resume with its chunking.
+ * `redact` masks secrets in the source text: the renderer escapes `&`, `<`, `>` and quotes, so an exact-match
+ * redaction of the rendered parts would no longer find a value that holds one of them.
  */
-export function plannedTextParts(receipts: ReplyReceipts, id: number, text: string): string[] {
+export function plannedTextParts(receipts: ReplyReceipts, id: number, text: string,
+  redact: (text: string) => string = text => text): string[] {
   const saved = receipts.replyPlan(id)
   if (saved) return [...saved]
   const legacy = receipts.replyPart(id, 'text:0') !== undefined
-  const parts = splitMessage(markdownToTelegramHtml(legacy ? splitLongBlockLegacy(text) : splitLongBlock(text)))
+  const source = redact(text)
+  const parts = splitMessage(markdownToTelegramHtml(legacy ? splitLongBlockLegacy(source) : splitLongBlock(source)))
   receipts.setReplyPlan(id, parts)
   return parts
 }

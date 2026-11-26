@@ -635,7 +635,8 @@ async function main(): Promise<void> {
 
     async function sendFinalText(text: string, containsFiles: boolean, replyTo?: number, messageId?: number,
       onSent?: (id: number) => void): Promise<void> {
-      const normalized = normalizeChatReply(text)
+      // Secrets are masked in the source: HTML rendering escapes `&`, `<`, `>` and quotes past exact matching.
+      const normalized = normalizeChatReply(redactSecrets(text, secrets))
       text = splitLongBlock(normalized)
       if (!text) return
       await hudAnchor.settled()
@@ -664,7 +665,7 @@ async function main(): Promise<void> {
           if (result.state !== 'fallback') return
         } else inbox.setReplyPart(messageId, 'rich', 'fallback')
         // The saved chunk plan keeps `text:N` receipts pointing at the chunks they were counted for.
-        for (const [index, part] of plannedTextParts(inbox, messageId, normalized).entries()) {
+        for (const [index, part] of plannedTextParts(inbox, messageId, normalized, source => redactSecrets(source, secrets)).entries()) {
           const key = 'text:' + index
           const result = await deliverReplyPart(inbox.replyPart(messageId, key),
             state => inbox.setReplyPart(messageId, key, state),
@@ -741,10 +742,13 @@ async function main(): Promise<void> {
         log, secrets,
       }),
       reactionPalette,
+      redact: text => redactSecrets(text, secrets),
       replyPolicy: text => leases.replyPolicy(redactSecrets(text, secrets), resolveAskGuardMode(config, log)),
       root: paths.root,
       sendFile: (path, target) => sendAttachment(telegram, ownerChat, workspace, path, target),
-      sendReply: (text, target) => withoutDeletedQuote(async id => {
+      sendReply: (source, target) => withoutDeletedQuote(async id => {
+        // Redacted before rendering: HTML escaping hides a secret holding `&`, `<`, `>` or quotes from exact matching.
+        const text = redactSecrets(source, secrets)
         const quote = id === undefined ? {} : { reply_to_message_id: id }
         if (sendsAsRich(text, ownerChat, config.richMessages)) {
           const result = await telegram.sendRichMessage(ownerChat, text, quote)

@@ -33,6 +33,7 @@ import type {
   SendWidgetParams,
   TelegramApi,
 } from '../channel/tools.js'
+import { escapeHtml, escapeHtmlAttr } from '../format/html.js'
 import { redactSecrets } from './redact.js'
 import { validateTelegramHtml } from './html-validator.js'
 import { richErrorClass } from '../format/rich.js'
@@ -121,12 +122,18 @@ export function createSafeTelegramApi(
   extraSecrets?: ReadonlyArray<string>,
   richLatch?: RichLatch,
 ): TelegramApi {
+  const htmlSecrets = extraSecrets === undefined ? undefined
+    : [...new Set(extraSecrets.flatMap(secret => [secret, escapeHtml(secret), escapeHtmlAttr(secret),
+      // The Markdown renderer escapes only the three characters Telegram requires.
+      secret.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')]))]
   const sanitize = (
     text: string,
     parseMode: 'MarkdownV2' | 'HTML' | undefined,
   ): { text: string; parseMode: 'MarkdownV2' | 'HTML' | undefined } => {
-    // Redact first — secrets must be stripped regardless of parse mode.
-    const redacted = redactSecrets(text, extraSecrets)
+    // Redact first — secrets must be stripped regardless of parse mode. HTML text
+    // carries a secret in its escaped form (`&` as `&amp;`), so those forms are
+    // masked too; callers still redact the source before rendering.
+    const redacted = redactSecrets(text, parseMode === 'HTML' ? htmlSecrets : extraSecrets)
     if (parseMode !== 'HTML') {
       return { text: redacted, parseMode }
     }
