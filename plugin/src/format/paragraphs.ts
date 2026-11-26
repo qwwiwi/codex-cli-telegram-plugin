@@ -1,10 +1,12 @@
 // Delivery-side paragraph safety net for final answers (TOV rule 6, see format-check.ts P450).
 //
-// When an answer arrives as one block longer than SPLIT_ABOVE characters with no blank line, every
-// prose line longer than PARAGRAPH_MAX is split into paragraphs of 1-3 sentences at sentence ends.
-// Only the whitespace between two sentences changes (to a blank line); no word is added, removed or
-// moved. Code fences, <pre> blocks, list items, headings, quotes and tables stay as written, and no
-// split lands inside inline code, a link, a URL, an HTML element or tag or a bold/italic/strike/spoiler span.
+// When an answer arrives as one block longer than SPLIT_ABOVE characters with no blank line, runs of
+// prose lines are grouped into paragraphs of 1-3 sentences (at most PARAGRAPH_MAX characters) and a
+// prose line longer than PARAGRAPH_MAX is split at sentence ends. A bold-only first line becomes a
+// heading and a list stays one contiguous block; both get a blank line around them. Only whitespace
+// between two sentences or lines changes (to a blank line); no word is added, removed or moved. Code
+// fences, <pre> blocks, list items, headings, quotes and tables stay as written, and no split lands
+// inside inline code, a link, a URL, an HTML element or tag or a bold/italic/strike/spoiler span.
 
 import { BLOCK_START_RE } from './format-check.js'
 import { fenceProtectedLines } from './rich.js'
@@ -83,6 +85,50 @@ function splitLine(line: string): string {
   return paragraphs.join('\n\n')
 }
 
+type LineKind = 'prose' | 'list' | 'heading' | 'other'
+
+const LIST_ITEM_RE = /^\s*(?:[-*+]\s|\d+[.)]\s)/u
+// A first line that is only a bold span: the answer's title.
+const BOLD_LINE_RE = /^\s*(?:\*\*[^*\n]+\*\*|<b>[^<\n]+<\/b>|<strong>[^<\n]+<\/strong>)\s*$/u
+
+function lineKind(line: string, index: number, inFence: boolean, previous: LineKind | undefined): LineKind {
+  if (inFence) return 'other'
+  if (LIST_ITEM_RE.test(line)) return 'list'
+  if (BLOCK_START_RE.test(line)) return 'other'
+  // An indented line under a list item continues that item.
+  if (previous === 'list' && /^\s+\S/u.test(line)) return 'list'
+  if (index === 0 && BOLD_LINE_RE.test(line)) return 'heading'
+  return 'prose'
+}
+
+/** Groups consecutive prose lines into paragraphs of at most SENTENCES_MAX sentences and PARAGRAPH_MAX chars. */
+function groupProse(lines: readonly string[]): string {
+  const paragraphs: string[] = []
+  let current: string[] = []
+  let count = 0
+  let length = 0
+  const flush = (): void => {
+    if (current.length) paragraphs.push(current.join('\n'))
+    current = []
+    count = 0
+    length = 0
+  }
+  for (const line of lines) {
+    if (line.length > PARAGRAPH_MAX) {
+      flush()
+      paragraphs.push(splitLine(line))
+      continue
+    }
+    const added = sentences(line).length
+    if (current.length && (count + added > SENTENCES_MAX || length + 1 + line.length > PARAGRAPH_MAX)) flush()
+    length += (current.length ? 1 : 0) + line.length
+    current.push(line)
+    count += added
+  }
+  flush()
+  return paragraphs.join('\n\n')
+}
+
 /**
  * Splits a final answer that is one long block without blank lines into paragraphs at sentence
  * ends. Any other text is returned unchanged. Deterministic, so a retried delivery sends the same
@@ -94,7 +140,18 @@ export function splitLongBlock(text: string): string {
   const pre = preProtectedLines(lines)
   const fence = fenceProtectedLines(lines).map((inFence, index) => inFence || pre[index] === true)
   if (lines.some((line, index) => !fence[index] && line.trim() === '')) return text
-  return lines.map((line, index) =>
-    fence[index] || BLOCK_START_RE.test(line) || line.length <= PARAGRAPH_MAX ? line : splitLine(line),
-  ).join('\n')
+  const runs: Array<{ kind: LineKind; lines: string[] }> = []
+  for (const [index, line] of lines.entries()) {
+    const previous = runs.at(-1)
+    const kind = lineKind(line, index, fence[index] === true, previous?.kind)
+    if (previous && previous.kind === kind && kind !== 'heading') previous.lines.push(line)
+    else runs.push({ kind, lines: [line] })
+  }
+  return runs.map((run, index) => {
+    const body = run.kind === 'prose' ? groupProse(run.lines) : run.lines.join('\n')
+    if (index === 0) return body
+    const before = runs[index - 1]!.kind
+    // A list and the bold heading stand apart; prose next to code, quotes or tables keeps its line break.
+    return (before === 'list' || before === 'heading' || run.kind === 'list' ? '\n\n' : '\n') + body
+  }).join('')
 }
