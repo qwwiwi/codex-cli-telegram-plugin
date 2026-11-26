@@ -122,19 +122,26 @@ export function createSnapshotBuilder(options: SnapshotBuilderOptions): Snapshot
       const stored = readStoredSnapshot(paths, request.sessionId)
       if (stored !== null && stored.meta.boundary === request.boundary) return stored.text
 
+      // The delta cursor is taken before the facts are read: an edit logged while HOT renders may
+      // be missing from it, so it must stay unseen and come out of `delta` (twice at worst).
+      const cursor = maxDeltaSeq()
       const built = await render()
       ensureScope(brainHome, scope)
       return withLock(paths.lockDir, async () => {
         // Another process may have built this boundary while we rendered: its bytes win.
         const again = readStoredSnapshot(paths, request.sessionId)
         if (again !== null && again.meta.boundary === request.boundary) return again.text
+        // A newer boundary opened while we rendered (a slow compact build overtaken by a clear):
+        // this build is answered but never stored, so it cannot overwrite the newer snapshot.
+        const open = readJson(paths.boundary(request.sessionId), OpenBoundarySchema)
+        if (open !== null && open.session_id === request.sessionId && open.boundary !== request.boundary) return built.text
         const meta = SnapshotMetaSchema.parse({
           session_id: request.sessionId,
           source: request.source,
           boundary: request.boundary,
           sha256: sha256(built.text),
-          // The new HOT already reflects every edit logged so far.
-          delta_seen: maxDeltaSeq(),
+          // The new HOT reflects every edit logged before its facts were read.
+          delta_seen: cursor,
           facts: built.revisions,
         })
         // Text first: a crash before the meta leaves a hash mismatch, which reads as "not stored".

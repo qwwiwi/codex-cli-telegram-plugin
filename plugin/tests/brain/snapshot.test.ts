@@ -357,3 +357,65 @@ test('a pinned fact that fails the integrity check (not in the index) stays out 
   expect(hot).toContain('- pin-a · pinned · ')
   expect(hot).not.toContain('pin-b')
 })
+
+// ---------------------------------------------------------------- review fixes: publication race
+
+/** FactReader whose first `priority()` call waits until `release()`; `entered` resolves when it starts waiting. */
+function gatedFacts(facts: FakeFacts): { reader: FactReader; entered: Promise<void>; release: () => void } {
+  let release = (): void => undefined
+  let signal = (): void => undefined
+  const entered = new Promise<void>(resolve => { signal = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let first = true
+  const reader: FactReader = {
+    get: id => facts.get(id),
+    list: kind => facts.list(kind),
+    priority: async () => {
+      if (first) {
+        first = false
+        signal()
+        await gate
+      }
+      return facts.priority()
+    },
+    indexText: () => facts.indexText(),
+    manifest: () => facts.manifest(),
+    integrity: () => facts.integrity(),
+  }
+  return { reader, entered, release }
+}
+
+function gatedRig(): Rig & { entered: Promise<void>; release: () => void } {
+  const base = rig()
+  const gated = gatedFacts(base.facts)
+  const builder = createSnapshotBuilder({ brainHome: dir, scope: SCOPE, facts: gated.reader, recent: base.recent, summaries: base.summaries, sessions: base.sessions, clock: base.clock, config: () => base.config })
+  return { ...base, builder, entered: gated.entered, release: gated.release }
+}
+
+test('a slow compact build does not overwrite the snapshot of a newer clear boundary', async () => {
+  const r = gatedRig()
+  await seedIndex(r.facts, 2)
+  const compact = await r.builder.beginBoundary(SID, 'compact')
+  const slow = r.builder.build({ sessionId: SID, source: 'compact', boundary: compact })
+  await r.entered
+  await put(r.facts, fact('late', 'user', 'Added before the clear'))
+  const clear = await r.builder.beginBoundary(SID, 'clear')
+  const fresh = await r.builder.build({ sessionId: SID, source: 'clear', boundary: clear })
+  r.release()
+  await slow
+  const meta = SnapshotMetaSchema.parse(JSON.parse(readFileSync(scopePaths(dir, SCOPE).snapshotMeta(SID), 'utf8')))
+  expect(meta.boundary).toBe(clear)
+  expect(await r.builder.build({ sessionId: SID, source: 'clear', boundary: clear })).toBe(fresh)
+})
+
+test('an owner edit logged while HOT renders is still delivered as a delta', async () => {
+  const r = gatedRig()
+  await seedIndex(r.facts, 2)
+  const boundary = await r.builder.beginBoundary(SID, 'startup')
+  const building = r.builder.build({ sessionId: SID, source: 'startup', boundary })
+  await r.entered
+  appendLine(scopePaths(dir, SCOPE).delta, JSON.stringify({ seq: 1, id: 'fact-001', action: 'changed', revision: 2, at: '2026-11-26T10:05:00Z' }))
+  r.release()
+  await building
+  expect(await r.builder.delta(SID)).toBe('memory update: fact fact-001 changed by the owner, read it before use\n')
+})
