@@ -14,6 +14,8 @@ const descriptionMax = 300
 const messageMax = 300
 const idMax = 128
 const dayMs = 24 * 60 * 60 * 1000
+/** A warn area repeating this many times in 24 hours counts as a /doctor problem. */
+export const repeatedWarnLimit = 5
 export const defaultErrorLogDays = 14
 export const minimumErrorLogDays = 7
 export const defaultErrorLogMaxBytes = 50 * 1024 * 1024
@@ -67,8 +69,10 @@ export interface ErrorSummary {
   /** Entries of the last 24 hours and the last 7 days. */
   day: number
   week: number
-  /** The newest entries, newest first, at most 5. */
-  last: ErrorEntry[]
+  /** Entries of the last 24 hours that need attention: level error, or a warn area seen at least 5 times. */
+  problemCount: number
+  /** The newest of those entries, newest first, at most 5. */
+  problems: ErrorEntry[]
   /** Where the daily files live: <state dir>/errors-YYYY-MM-DD.jsonl. */
   path: string
 }
@@ -154,7 +158,7 @@ export class ErrorJournal {
     } catch { /* The journal is best effort: logging never breaks the bridge. */ }
   }
 
-  /** Counts for the last 24 hours and 7 days and the newest 5 entries. Never throws. */
+  /** Counts for the last 24 hours and 7 days and the newest 5 entries that need attention. Never throws. */
   recent(): ErrorSummary {
     const at = this.now()
     const entries: ErrorEntry[] = []
@@ -172,10 +176,17 @@ export class ErrorJournal {
     // Reversed first: among entries of the same millisecond the later line is the newer one.
     const recent = entries.reverse().filter(entry => Date.parse(entry.ts) > at - 7 * dayMs && Date.parse(entry.ts) <= at)
       .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts))
+    const day = recent.filter(entry => Date.parse(entry.ts) > at - dayMs)
+    const warnsByArea = new Map<string, number>()
+    for (const entry of day) if (entry.level === 'warn') warnsByArea.set(entry.area, (warnsByArea.get(entry.area) ?? 0) + 1)
+    // A single warning is noise (a flaky network, a refused edit); an error or a warning that keeps repeating is not.
+    const problems = day.filter(entry => entry.level === 'error' ||
+      (entry.level === 'warn' && (warnsByArea.get(entry.area) ?? 0) >= repeatedWarnLimit))
     return {
-      day: recent.filter(entry => Date.parse(entry.ts) > at - dayMs).length,
+      day: day.length,
       week: recent.length,
-      last: recent.slice(0, 5),
+      problemCount: problems.length,
+      problems: problems.slice(0, 5),
       path: join(this.options.dir, errorJournalPattern),
     }
   }
