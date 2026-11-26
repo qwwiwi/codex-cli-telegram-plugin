@@ -640,7 +640,8 @@ async function main(): Promise<void> {
       text = splitLongBlock(normalized)
       if (!text) return
       await hudAnchor.settled()
-      const quote = replyTo === undefined ? {} : { reply_to_message_id: replyTo }
+      // ownerReply: the reply's own send queue and the reserved slots of the minute budget (rate-limited layer).
+      const quote = { ownerReply: true, ...(replyTo === undefined ? {} : { reply_to_message_id: replyTo }) }
       const question = questionConfig.enabled ? detectOpenQuestion(redactSecrets(text, secrets)) : undefined
       async function recordQuestion(messageId: number): Promise<void> {
         if (question) {
@@ -656,7 +657,7 @@ async function main(): Promise<void> {
         if (richEligible || richState) {
           const result = await deliverReplyPart(richState, state => inbox.setReplyPart(messageId, 'rich', state),
             () => withoutDeletedQuote(id => telegram.sendRichMessage(ownerChat, text,
-              id === undefined ? {} : { reply_to_message_id: id }), replyTo),
+              { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) }), replyTo),
             value => !('message_id' in value))
           if (result.value && 'message_id' in result.value) {
             agentChat.remember(result.value.message_id, true, true, true)
@@ -670,7 +671,7 @@ async function main(): Promise<void> {
           const result = await deliverReplyPart(inbox.replyPart(messageId, key),
             state => inbox.setReplyPart(messageId, key, state),
             () => withoutDeletedQuote(async id => {
-              const options = id === undefined ? {} : { reply_to_message_id: id }
+              const options = { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) }
               try { return await telegram.sendMessage(ownerChat, part, { ...options, parse_mode: 'HTML' }) }
               catch (error) {
                 if (!isTelegramHtmlParseError(error)) throw error
@@ -702,7 +703,7 @@ async function main(): Promise<void> {
         return
       }
       for (const [index, part] of splitMessage(markdownToTelegramHtml(text)).entries()) {
-        const options = { parse_mode: 'HTML' as const, ...(index === 0 ? quote : {}) }
+        const options = { parse_mode: 'HTML' as const, ownerReply: true, ...(index === 0 ? quote : {}) }
         if (retryAfter !== undefined && outbox) {
           outbox.enqueue(ownerChat, redactSecrets(part, secrets), options, retryAfter, index === 0 ? question : undefined)
           continue
@@ -719,7 +720,8 @@ async function main(): Promise<void> {
             outbox.enqueue(ownerChat, redactSecrets(part, secrets), options, retryAfter, index === 0 ? question : undefined)
           } else {
             if (!isTelegramHtmlParseError(error)) throw error
-            const sent = await telegram.sendMessage(ownerChat, htmlToPlainText(part), index === 0 ? quote : {})
+            const sent = await telegram.sendMessage(ownerChat, htmlToPlainText(part),
+              index === 0 ? quote : { ownerReply: true })
             agentChat.remember(sent.message_id, true, true)
             onSent?.(sent.message_id)
             if (index === 0) await recordQuestion(sent.message_id)
@@ -751,7 +753,7 @@ async function main(): Promise<void> {
       sendReply: (source, target) => withoutDeletedQuote(async id => {
         // Redacted before rendering: HTML escaping hides a secret holding `&`, `<`, `>` or quotes from exact matching.
         const text = redactSecrets(source, secrets)
-        const quote = id === undefined ? {} : { reply_to_message_id: id }
+        const quote = { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) }
         if (sendsAsRich(text, ownerChat, config.richMessages)) {
           const result = await telegram.sendRichMessage(ownerChat, text, quote)
           if ('message_id' in result) return { messageId: result.message_id, rich: true as const }

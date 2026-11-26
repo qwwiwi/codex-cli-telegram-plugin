@@ -135,6 +135,12 @@ export interface SendMessageOpts {
   // gets the late result. Consumed by the rate-limited layer; the raw layer
   // copies only Telegram fields, so it never reaches the wire.
   signal?: AbortSignal
+  // The owner's reply (final or interim answer text), not an auxiliary send
+  // (side card, queue notice, HUD card). Replies run on their own per-chat
+  // queue and may use the slots of the minute budget auxiliary sends must
+  // leave free (perChatReplyReserve), so they never wait behind those. Consumed
+  // by the rate-limited layer; the raw layer copies only Telegram fields.
+  ownerReply?: boolean
   // The send keeps its place in the chat's send queue until it leaves the
   // process, but does not hold the queue while Telegram answers: the next send
   // waits only for its own rate-limit capacity. For the context HUD card,
@@ -187,6 +193,8 @@ export interface SendFileResult {
 // Options for the rich-message send. Threading only for M1; M3/M4 extend.
 export interface SendRichMessageOpts {
   reply_to_message_id?: number
+  // See SendMessageOpts.ownerReply.
+  ownerReply?: boolean
 }
 
 // Result of a rich send. Either Telegram accepted it (we got a message_id)
