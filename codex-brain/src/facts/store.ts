@@ -13,8 +13,8 @@
 // Revisions never repeat: a removed fact leaves its last revision in `manifest.removed`.
 // No write touches a stored snapshot (cache rule 1): HOT picks facts up at the next boundary.
 
-import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { z } from 'zod'
@@ -280,6 +280,12 @@ export class FactStore implements FactReader {
    * a revision is never half-visible and a receipt is only ever written for a committed write.
    */
   private commit(paths: ScopePaths, intent: CommitIntent): void {
+    // Everything that can refuse the write is checked before the commit point: an unreadable
+    // receipt would otherwise stop `apply` after the fact and the manifest were already written.
+    const receipt = paths.receipt(intent.turn_id)
+    if (existsSync(receipt) && readReceipt(receipt) === null) {
+      throw new Error(`receipt of turn ${intent.turn_id} is unreadable; nothing was written (run \`brain doctor\`)`)
+    }
     writeFileAtomic(this.intentPath(paths), `${JSON.stringify(CommitIntentSchema.parse(intent))}\n`)
     this.apply(paths, intent)
   }
@@ -309,9 +315,12 @@ export class FactStore implements FactReader {
       const parsed = CommitIntentSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
       if (parsed.success) return parsed.data
     } catch {
-      // A torn intent: the atomic write never published it, so nothing of it was applied.
+      // Falls through: the file is not an intent this code can apply.
     }
-    rmSync(path, { force: true })
+    // Kept for repair, never deleted: it may describe a write that was only partly applied (the
+    // manifest hash check then flags that fact file). Moved aside so later writes are not blocked.
+    const stamp = this.clock.now().toISOString().replace(/[^0-9TZ]/g, '')
+    renameSync(path, join(paths.stateDir, `fact-commit.unreadable-${stamp}-${randomBytes(3).toString('hex')}.json`))
     return null
   }
 
