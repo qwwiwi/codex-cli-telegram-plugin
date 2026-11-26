@@ -16,8 +16,40 @@ export type Plan =
   | { kind: 'stash'; dir: string; target?: string }
   // git branch -D: the branch tip as refs/backup/branches/<name>-<stamp>.
   | { kind: 'branch'; dir: string; name: string }
-  // git clean: every path of its own dry-run list, hardlinked.
-  | { kind: 'clean'; dir: string; args: string[] }
+  // git clean: every path of a dry run built from the parsed command, hardlinked.
+  | { kind: 'clean'; dir: string; model: CleanModel }
+
+// A git clean command as the safety guard's strict parser read it. Only these fields ever reach the
+// dry run: no word of the agent's command is forwarded as an option.
+export interface CleanModel {
+  // How often -f/--force was given: twice also removes nested repositories.
+  force: number
+  // -d, -x, -X.
+  dirs: boolean
+  ignored: boolean
+  onlyIgnored: boolean
+  // The patterns of -e/--exclude, in order.
+  excludes: string[]
+  // The pathspecs, in order.
+  paths: string[]
+}
+
+// The arguments after `git clean` for the dry run of `model`: -n first, then only canonical words,
+// each pattern as one --exclude=<pattern> word and the paths after `--`. Nothing here can turn the
+// dry run off.
+export function cleanPreviewArgs(model: CleanModel): string[] {
+  return [
+    '-n',
+    // -ff also lists nested repositories; -f never disables -n.
+    ...(model.force > 1 ? ['-f', '-f'] : []),
+    ...(model.dirs ? ['-d'] : []),
+    ...(model.ignored ? ['-x'] : []),
+    ...(model.onlyIgnored ? ['-X'] : []),
+    ...model.excludes.map(pattern => `--exclude=${pattern}`),
+    '--',
+    ...model.paths,
+  ]
+}
 
 export interface Limits { maxFiles: number; maxBytes: number }
 export const DEFAULT_LIMITS: Limits = { maxFiles: 50_000, maxBytes: 256 * 1024 * 1024 }
@@ -128,10 +160,10 @@ export function unquoteGitPath(value: string): string {
   return Buffer.from(bytes).toString('utf8')
 }
 
-// The absolute paths `git clean <args>` would remove, from its own dry run in the C locale with
-// core.quotePath off; a line it cannot read refuses the snapshot.
-function cleanList(env: SnapshotEnv, dir: string, args: readonly string[]): string[] {
-  const result = env.run(['env', 'LC_ALL=C', 'LANGUAGE=', 'git', '-C', dir, '-c', 'core.quotePath=false', 'clean', '-n', ...args], { timeoutMs: 10_000 })
+// The absolute paths the parsed git clean would remove, from its canonical dry run in the C locale
+// with core.quotePath off; a line it cannot read refuses the snapshot.
+function cleanList(env: SnapshotEnv, dir: string, model: CleanModel): string[] {
+  const result = env.run(['env', 'LC_ALL=C', 'LANGUAGE=', 'git', '-C', dir, '-c', 'core.quotePath=false', 'clean', ...cleanPreviewArgs(model)], { timeoutMs: 10_000 })
   if (result.code !== 0) throw new Error(`git clean -n failed in ${dir} (exit ${result.code})`)
   // "Would skip repository" lines name nested repositories the real run keeps too.
   return result.stdout.split('\n').filter(line => line !== '' && !line.startsWith('Would skip repository ')).map(line => {
@@ -202,7 +234,7 @@ export function takeSnapshots(plans: readonly Plan[], env: SnapshotEnv): string[
       git(env, plan.dir, ['update-ref', ref, sha])
       saved.push(ref)
     } else {
-      for (const path of cleanList(env, plan.dir, plan.args)) {
+      for (const path of cleanList(env, plan.dir, plan.model)) {
         // A listed path that is not there means the listing was misread: never a silent pass.
         if (!exists(path)) throw new SnapshotRefused(`git clean показал путь, которого нет: ${path}`)
         saved.push(...takeSnapshots([{ kind: 'link', path }], env))

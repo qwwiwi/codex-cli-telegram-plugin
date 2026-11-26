@@ -187,7 +187,8 @@ describe('S2 guards: deletion is allowed with a hook-made snapshot plan', () => 
   }
 
   test('[R17] git clean, branch -D and discarding commands plan git snapshots', () => {
-    expect(assess('git clean -fdx', onBranch('feature/x')).plans).toEqual([{ kind: 'clean', dir: '/work/repo', args: ['-fdx'] }])
+    expect(assess('git clean -fdx', onBranch('feature/x')).plans).toEqual([{ kind: 'clean', dir: '/work/repo',
+      model: { force: 1, dirs: true, ignored: true, onlyIgnored: false, excludes: [], paths: [] } }])
     expect(assess('git branch -D old-local', onBranch('feature/x')).plans).toEqual([{ kind: 'branch', dir: '/work/repo', name: 'old-local' }])
     expect(assess('git reset --hard origin/feature/x', onBranch('feature/x')).plans).toEqual([{ kind: 'stash', dir: '/work/repo', target: 'origin/feature/x' }])
     for (const command of ['git checkout -- .', 'git restore .']) {
@@ -195,16 +196,10 @@ describe('S2 guards: deletion is allowed with a hook-made snapshot plan', () => 
     }
   })
 
-  test('[R17] git clean long-option abbreviations: the dry run drops --quiet/--interactive prefixes, --forc counts as force', () => {
-    const plan = (command: string) => assess(command, onBranch('feature/x')).plans
-    expect(plan('git clean --qui --inter -fd -- tools')).toEqual([{ kind: 'clean', dir: '/work/repo', args: ['-fd', '--', 'tools'] }])
-    expect(plan('git clean --i --q -f')).toEqual([{ kind: 'clean', dir: '/work/repo', args: ['-f'] }])
-    expect(plan('git clean --forc -d')).toEqual([{ kind: 'clean', dir: '/work/repo', args: ['--force', '-d'] }])
-    // After -- a word is a path, not an option.
-    expect(plan('git clean -f -- --qui')).toEqual([{ kind: 'clean', dir: '/work/repo', args: ['-f', '--', '--qui'] }])
-    // The value of -e/--exclude is a pattern, not an option.
-    expect(plan('git clean -fe --quiet')).toEqual([{ kind: 'clean', dir: '/work/repo', args: ['-fe', '--quiet'] }])
-    expect(plan('git clean -f --excl --qui')).toEqual([{ kind: 'clean', dir: '/work/repo', args: ['-f', '--exclude', '--qui'] }])
+  test('[R17] git clean long-option abbreviations are denied; full names are required (more in clean.test.ts)', () => {
+    for (const command of ['git clean --qui --inter -fd -- tools', 'git clean --i --q -f', 'git clean --forc -d', 'git clean -f --excl --qui']) {
+      expect(dangerReason(command, onBranch('feature/x'))).toContain('полностью')
+    }
   })
 
   test('[R17] a variable target and a local Postgres DROP are still denied', () => {

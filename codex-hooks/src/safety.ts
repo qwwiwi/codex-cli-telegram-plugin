@@ -1,7 +1,7 @@
 // Hook 4 (PreToolUse): the safety guard. Blocks destructive shell commands and printing secret
 // files to the model, and plans the snapshot (snapshot.ts) a recognised deletion or overwrite needs
 // before it may run. Fails closed: dispatch.ts turns any exception here into a deny.
-import type { Plan } from './snapshot.js'
+import type { CleanModel, Plan } from './snapshot.js'
 import { basename, guardedMention, normalizePath, program, readCommand, resolveDir, SHELLS, viaXargs, type SimpleCommand, type Word } from './shell.js'
 
 export interface SafetyView {
@@ -241,19 +241,16 @@ function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[])
     }
     plans.push({ kind: 'stash', dir, target: revisions[0] ?? 'HEAD' })
   } else if (discards) plans.push({ kind: 'stash', dir })
-  const clean = sub === 'clean' ? cleanArgs(rest) : []
-  if (sub === 'clean' && (flags(clean).has('f') || flags(clean).has('--force'))) {
-    // The dry run lists exactly what the real run removes. -f stays: -ff also removes nested
-    // repositories, and the dry run lists them only with it. -i makes no sense with -n, and -q
-    // silences the dry run's listing (an empty list would snapshot nothing).
-    const end = clean.indexOf('--')
-    const options = end < 0 ? clean : clean.slice(0, end)
-    const dry = [
-      ...options.map((arg, index) => isCleanValue(options, index) ? arg : cleanDryArg(arg))
-        .filter((arg, index) => isCleanValue(options, index) || (arg !== '-' && arg !== '--interactive' && arg !== '--quiet')),
-      ...(end < 0 ? [] : clean.slice(end)),
-    ]
-    plans.push({ kind: 'clean', dir, args: dry })
+  if (sub === 'clean') {
+    // The snapshot comes from a dry run built only from this parsed model (cleanPreviewArgs), so
+    // a word the parser does not know is a deny, never forwarded.
+    const clean = parseClean(rest)
+    if (typeof clean === 'string') return clean
+    // A dry run deletes nothing; without -f git refuses to clean (clean.requireForce).
+    if (clean.force > 0 && !clean.dryRun) {
+      const { dryRun: _dryRun, ...model } = clean
+      plans.push({ kind: 'clean', dir, model })
+    }
   }
   if (sub === 'branch') {
     const set = flags(rest)
@@ -266,45 +263,56 @@ function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[])
   return
 }
 
-// git clean's long options. git accepts any unambiguous prefix of one (`--qui` is --quiet,
-// `--forc` is --force), so each is read in its full form before -f/-q/-i are looked at.
-const CLEAN_LONG = ['force', 'interactive', 'quiet', 'dry-run', 'exclude']
+const CLEAN_DENY = 'git clean: параметр «%» не проверить. Пиши параметры полностью и только эти: -f/--force, -d, -x, -X, -q/--quiet, -n/--dry-run, -e/--exclude <шаблон>; пути после --.'
 
-// The arguments of git clean with every option before `--` in its full form (`--forc` -> --force,
-// `--e=x` -> --exclude=x). The value of -e/--exclude and the paths after `--` stay as written.
-function cleanArgs(rest: string[]): string[] {
-  const end = rest.indexOf('--')
-  const options = end < 0 ? rest : rest.slice(0, end)
-  return [
-    ...options.map((arg, index) => {
-      const match = /^--([^=]+)(=.*)?$/.exec(arg)
-      if (!match || isCleanValue(options, index)) return arg
-      const hits = CLEAN_LONG.filter(option => option.startsWith(match[1] ?? ''))
-      return hits.length === 1 ? `--${hits[0]}${match[2] ?? ''}` : arg
-    }),
-    ...(end < 0 ? [] : rest.slice(end)),
-  ]
-}
-
-// Whether options[index] is the separate value of the option before it (-e <pattern>, --exclude <pattern>).
-function isCleanValue(options: string[], index: number): boolean {
-  const previous = options[index - 1]
-  if (previous === undefined || isCleanValue(options, index - 1)) return false
-  if (/^--/.test(previous)) {
-    const name = /^--([^=]+)$/.exec(previous)?.[1]
-    return name !== undefined && name.length > 0 && 'exclude'.startsWith(name)
-      && CLEAN_LONG.filter(option => option.startsWith(name)).length === 1
+// git clean's arguments read with a strict allowlist, the way git's parse-options reads them:
+// options and paths may mix, the first `--` that is not an option's value ends the options, and
+// -e/--exclude without an attached value takes the next word whatever it is (`--` too). Anything
+// else that looks like an option is a deny reason: an abbreviation (`--qui`), a negation
+// (`--no-dry-run`), -i, an unknown or a valueless option.
+function parseClean(rest: string[]): (CleanModel & { dryRun: boolean }) | string {
+  const model = { force: 0, dirs: false, ignored: false, onlyIgnored: false, excludes: [] as string[], paths: [] as string[], dryRun: false }
+  const deny = (word: string) => CLEAN_DENY.replace('%', word)
+  let index = 0
+  // The value of -e/--exclude: the attached text, else the next word.
+  const value = (attached: string): string | undefined => {
+    if (attached !== '') return attached
+    index++
+    return rest[index]
   }
-  // A cluster whose first `e` is its last letter: the pattern is the next word.
-  return /^-[a-df-zA-Z]*e$/.test(previous)
-}
-
-// A short-option cluster of git clean without -i and -q; after -e the rest is its pattern and stays.
-function cleanDryArg(arg: string): string {
-  if (!/^-[a-zA-Z]/.test(arg) || arg.startsWith('--')) return arg
-  const value = arg.indexOf('e')
-  const flagsPart = value >= 0 ? arg.slice(1, value) : arg.slice(1)
-  return `-${flagsPart.replace(/[iq]/g, '')}${value >= 0 ? arg.slice(value) : ''}`
+  for (; index < rest.length; index++) {
+    const word = rest[index] ?? ''
+    if (word === '--') { model.paths.push(...rest.slice(index + 1)); break }
+    if (!word.startsWith('-')) { model.paths.push(word); continue }
+    if (word.startsWith('--')) {
+      if (word === '--force') model.force++
+      else if (word === '--quiet') continue
+      else if (word === '--dry-run') model.dryRun = true
+      else if (word === '--exclude' || word.startsWith('--exclude=')) {
+        const pattern = word === '--exclude' ? value('') : word.slice('--exclude='.length)
+        if (pattern === undefined) return deny(word)
+        model.excludes.push(pattern)
+      } else return deny(word)
+      continue
+    }
+    if (word === '-') return deny(word)
+    for (let at = 1; at < word.length; at++) {
+      const letter = word[at]
+      if (letter === 'f') model.force++
+      else if (letter === 'd') model.dirs = true
+      else if (letter === 'x') model.ignored = true
+      else if (letter === 'X') model.onlyIgnored = true
+      else if (letter === 'n') model.dryRun = true
+      else if (letter === 'q') continue
+      else if (letter === 'e') {
+        const pattern = value(word.slice(at + 1))
+        if (pattern === undefined) return deny(word)
+        model.excludes.push(pattern)
+        break
+      } else return deny(word)
+    }
+  }
+  return model
 }
 
 function ghReason(args: string[]): string | undefined {

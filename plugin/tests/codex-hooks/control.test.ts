@@ -62,14 +62,14 @@ describe('v0.4 control: git clean listing is complete', () => {
       expect(readFileSync(saved(join(repo, 'untracked.txt')), 'utf8')).toBe('untracked work\n')
     })
   }
-  // git accepts any unambiguous prefix of a long option: --qui is --quiet, --forc is --force.
+  // git accepts any unambiguous prefix of a long option (--qui is --quiet, --forc is --force): the
+  // guard does not guess and denies every abbreviation.
   for (const command of ['git clean --qui -fd -- tools', 'git clean --q -fd -- tools', 'git clean --quie -fd -- tools',
     'git clean --forc -d -- tools', 'git clean --f --qu -d -- tools']) {
-    test(`[R17] ${command} snapshots every file it removes`, () => {
+    test(`[R17] ${command} is denied with a hint to use full option names`, () => {
       mkdirSync(join(repo, 'tools'))
       writeFileSync(join(repo, 'tools', 'run.sh'), 'my tool\n')
-      expect(hook(command).deny).toBeUndefined()
-      expect(readFileSync(saved(join(repo, 'tools', 'run.sh')), 'utf8')).toBe('my tool\n')
+      expect(hook(command).deny).toContain('полностью')
     })
   }
 })
