@@ -35,14 +35,20 @@ Each scope (`local` for the terminal, `b-<hash>` for a bridge pair) is a directo
 layout of spec §5.1, created by `ensureScope(brainHome, scope)`:
 
 ```
-<scope>/
-  facts/<id>.md   INDEX.md   journal/<day>.jsonl   recent.md   recent-summary.md
-  digest/<day>.md|.json   archive/<month>.tar.gz(.sha256)
-  handoff/current.md|.json   handoff/history/   pending/<id>.json
-  state/  snapshot/<session>.txt|.json   permits/<turn>.json   sessions/<session>.json
-          receipts/<turn>.json   prompts/<turn>.json   manifest.json   delta.jsonl
-          evicted.jsonl   plan.json   questions.json   note.json   lock/
+<brain_home>/
+  config.json   scope.json (default scope for the CLI)   summarizer.json
+  sessions/<session>.json      session -> scope and role
+  <scope>/
+    facts/<id>.md   INDEX.md   journal/<day>.jsonl   recent.md   recent-summary.md
+    digest/<day>.md|.json   archive/<month>.tar.gz(.sha256)
+    handoff/current.md|.json   handoff/history/   pending/<id>.json
+    state/  snapshot/<session>.txt|.json   permits/<turn>.json   receipts/<turn>.json
+            prompts/<turn>.json   manifest.json   delta.jsonl   evicted.jsonl
+            plan.json   questions.json   note.json   lock/
 ```
+
+One deviation from §5.1: the session registry sits in `<brain_home>/sessions/`, not under a
+scope, because a hook knows only its `session_id` and must find the scope from it.
 
 Directories are `0700`, files `0600`. External ids (sessions, turns, proposals) go through
 `safeSegment`, so they can never leave the scope directory.
@@ -54,7 +60,8 @@ Directories are `0700`, files `0600`. External ids (sessions, turns, proposals) 
   `.<name>.tmp-*` file, which no reader looks at and which may be deleted.
 - Hold the scope lock (`withLock(paths.lockDir, fn)`) for every write that must not interleave
   with another process. The lock is `state/lock/held`; a dead holder's lock is broken, a live one
-  makes the caller give up after 2 seconds (the hook step budget).
+  makes the caller give up after 2 seconds (the hook step budget). Keep the locked section to
+  file work: never hold it across a model call. Do not nest it; a nested call times out.
 - Parse everything read from disk with the schema in `contract.ts`.
 - Pass every text through `redactSecrets` (`plugin/src/safety/redact.ts`) before it is written.
 - Budgets use `estimateTokens`, which deliberately over-counts (Russian text included).

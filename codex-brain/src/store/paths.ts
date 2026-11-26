@@ -6,8 +6,10 @@
 // asks for it explicitly.
 
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
+
+import { z } from 'zod'
 
 import { DaySchema, FactIdSchema, MonthSchema, ScopeSchema } from '../contract.js'
 import { DIR_MODE, writeFileAtomic } from './atomic.js'
@@ -34,6 +36,49 @@ export function resolveBrainHome(env: Record<string, string | undefined>, option
 
 export function brainConfigPath(brainHome: string): string {
   return join(brainHome, CONFIG_FILE)
+}
+
+/** Files above the scopes: settings and the lookups a hook or the CLI needs to find its scope (K3). */
+export interface HomePaths {
+  brainHome: string
+  config: string
+  /** `{ "scope": "<id>" }`: the scope the CLI uses when no session says otherwise; absent → `local`. */
+  defaultScope: string
+  /** Last `model/list` check of the summarizer (`SummarizerStateSchema`). */
+  summarizerState: string
+  /** Session → scope registry (`SessionEntrySchema`), one file per session. */
+  sessionsDir: string
+  session(sessionId: string): string
+}
+
+export function homePaths(brainHome: string): HomePaths {
+  const sessionsDir = join(brainHome, 'sessions')
+  return {
+    brainHome,
+    config: brainConfigPath(brainHome),
+    defaultScope: join(brainHome, 'scope.json'),
+    summarizerState: join(brainHome, 'summarizer.json'),
+    sessionsDir,
+    session: sessionId => join(sessionsDir, `${safeSegment(sessionId)}.json`),
+  }
+}
+
+const DefaultScopeFileSchema = z.object({ scope: ScopeSchema }).strict()
+
+/** The scope the bridge registered as default, or `local` when none is set or the file is unusable. */
+export function readDefaultScope(brainHome: string): string {
+  try {
+    const parsed = DefaultScopeFileSchema.safeParse(JSON.parse(readFileSync(homePaths(brainHome).defaultScope, 'utf8')))
+    return parsed.success ? parsed.data.scope : LOCAL_SCOPE
+  } catch {
+    return LOCAL_SCOPE
+  }
+}
+
+export function writeDefaultScope(brainHome: string, scope: string): void {
+  const value = DefaultScopeFileSchema.parse({ scope })
+  ensureDir(brainHome)
+  writeFileAtomic(homePaths(brainHome).defaultScope, `${JSON.stringify(value)}\n`)
 }
 
 /** Opaque scope id of a bridge pair (bot + owner); no Telegram id appears in the path. */
@@ -73,7 +118,6 @@ export interface ScopePaths {
   stateDir: string
   snapshotDir: string
   permitsDir: string
-  sessionsDir: string
   receiptsDir: string
   promptsDir: string
   manifest: string
@@ -93,7 +137,6 @@ export interface ScopePaths {
   snapshotText(sessionId: string): string
   snapshotMeta(sessionId: string): string
   permit(turnId: string): string
-  session(sessionId: string): string
   receipt(turnId: string): string
   prompt(turnId: string): string
 }
@@ -110,7 +153,6 @@ export function scopePaths(brainHome: string, scope: string): ScopePaths {
   const pendingDir = join(root, 'pending')
   const snapshotDir = join(state, 'snapshot')
   const permitsDir = join(state, 'permits')
-  const sessionsDir = join(state, 'sessions')
   const receiptsDir = join(state, 'receipts')
   const promptsDir = join(state, 'prompts')
   return {
@@ -132,7 +174,6 @@ export function scopePaths(brainHome: string, scope: string): ScopePaths {
     stateDir: state,
     snapshotDir,
     permitsDir,
-    sessionsDir,
     receiptsDir,
     promptsDir,
     manifest: join(state, 'manifest.json'),
@@ -152,7 +193,6 @@ export function scopePaths(brainHome: string, scope: string): ScopePaths {
     snapshotText: sessionId => join(snapshotDir, `${safeSegment(sessionId)}.txt`),
     snapshotMeta: sessionId => join(snapshotDir, `${safeSegment(sessionId)}.json`),
     permit: turnId => join(permitsDir, `${safeSegment(turnId)}.json`),
-    session: sessionId => join(sessionsDir, `${safeSegment(sessionId)}.json`),
     receipt: turnId => join(receiptsDir, `${safeSegment(turnId)}.json`),
     prompt: turnId => join(promptsDir, `${safeSegment(turnId)}.json`),
   }
@@ -171,16 +211,19 @@ function ensureFile(path: string, content: string): void {
 export const EMPTY_MANIFEST = `${JSON.stringify({ version: 1, facts: {} })}\n`
 
 /**
- * Creates brain_home and the §5.1 layout of one scope: directories 0700, files 0600. Idempotent:
- * existing files keep their bytes, and `config.json` is never created or touched here, so an
- * explicit `{"enabled": false}` survives every later init.
+ * Creates brain_home with its session registry and the §5.1 layout of one scope: directories
+ * 0700, files 0600. Deviation from §5.1: sessions are registered in `<brain_home>/sessions/`,
+ * not under the scope, because the scope is what a hook looks up from its session (K3).
+ * Idempotent: existing files keep their bytes, and `config.json` is never created or touched here,
+ * so an explicit `{"enabled": false}` survives every later init.
  */
 export function ensureScope(brainHome: string, scope: string): ScopePaths {
   const paths = scopePaths(brainHome, scope)
   ensureDir(brainHome)
+  ensureDir(homePaths(brainHome).sessionsDir)
   for (const dir of [paths.root, paths.factsDir, paths.journalDir, paths.digestDir, paths.archiveDir,
     paths.handoffDir, paths.handoffHistoryDir, paths.pendingDir, paths.stateDir, paths.snapshotDir,
-    paths.permitsDir, paths.sessionsDir, paths.receiptsDir, paths.promptsDir, paths.lockDir]) {
+    paths.permitsDir, paths.receiptsDir, paths.promptsDir, paths.lockDir]) {
     ensureDir(dir)
   }
   ensureFile(paths.index, '')

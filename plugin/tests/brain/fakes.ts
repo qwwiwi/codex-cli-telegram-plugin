@@ -4,7 +4,8 @@
 // in memory and never touch the file system.
 
 import {
-  type BindInput, type BrainOrigin, type BrainPort, type BrainStatus, BrainStatusSchema, type Clock,
+  type BindInput, type BrainJobs, type BrainOrigin, type BrainPort, type SealRunResult, type SessionRole,
+  type SummaryRunResult, type BrainStatus, BrainStatusSchema, type Clock,
   compareIndexLines, type CompactionEvent, type Day, type Exchange, ExchangeSchema, type Fact, type FactId,
   type FactInput, FactInputSchema, type FactKind, type FactReader, type FactRemoveResult, FactSchema,
   type FactWriter, type FactWriteResult, formatIndexLine, formatJournalRef, type Handoff, type HandoffBuilder,
@@ -148,6 +149,10 @@ export class FakeJournal implements JournalWriter, JournalReader {
   private transition(ref: JournalRef, status: JournalLine['status'], extra: Partial<JournalLine> = {}): void {
     const { day: d, first } = this.find(ref)
     this.append(d, { n: first.n, key: first.key, origin: first.origin, input_kind: first.input_kind, status, ...extra })
+  }
+
+  async started(ref: JournalRef, turn: string): Promise<void> {
+    this.transition(ref, 'bound', { turn })
   }
 
   async answered(ref: JournalRef, reply: string): Promise<void> {
@@ -344,9 +349,28 @@ export function stubSummarizer(responses: (string | Error)[]): StubSummarizer {
   return Object.assign(fn, { calls })
 }
 
+/** Background jobs that report preset results and count their runs. */
+export class FakeBrainJobs implements BrainJobs {
+  summaryRuns: boolean[] = []
+  sealRuns = 0
+  nextSummary: SummaryRunResult = { summarized: 0, proposals: 0, queued: 0 }
+  nextSeal: SealRunResult = { sealed: [], archived: [] }
+
+  async summarize(_signal: AbortSignal, force: boolean): Promise<SummaryRunResult> {
+    this.summaryRuns.push(force)
+    return this.nextSummary
+  }
+
+  async sealDays(_signal: AbortSignal): Promise<SealRunResult> {
+    this.sealRuns += 1
+    return this.nextSeal
+  }
+}
+
 // ---------------------------------------------------------------- bridge port
 
 export type PortCall =
+  | { method: 'sessionStarted'; sessionId: string; role: SessionRole }
   | { method: 'turnStarting'; input: TurnStartInput }
   | { method: 'turnStarted'; ticket: TurnTicket; turnId: string }
   | { method: 'turnAnswered'; ticket: TurnTicket; reply: string }
@@ -373,6 +397,10 @@ export class FakeBrainPort implements BrainPort {
   statusValue: BrainStatus = FAKE_STATUS
   private n = 0
   constructor(private readonly clock: Clock = fixedClock('2026-11-26T00:00:00Z'), private readonly enabled = true) {}
+
+  async sessionStarted(sessionId: string, role: SessionRole): Promise<void> {
+    this.calls.push({ method: 'sessionStarted', sessionId, role })
+  }
 
   async turnStarting(input: TurnStartInput): Promise<TurnTicket | null> {
     this.calls.push({ method: 'turnStarting', input })

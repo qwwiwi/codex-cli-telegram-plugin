@@ -1,26 +1,34 @@
 // Single-writer lock for one Brain scope, shared by every process that writes it (bridge, CLI,
 // hooks). It is the file `<lockDir>/held`, created with O_EXCL and removed on release.
 //
-// Inside one process an async mutex queues callers first, so they do not spin on the file.
-// A holder that died is detected by its pid (same host) or by age, and its lock is broken by
-// renaming it aside; the rename is checked so that two breakers cannot remove a fresh lock.
+// Every caller, in this process or another, polls the same file, so `timeoutMs` bounds the whole
+// wait and a nested `withLock` on the same scope fails with LockTimeoutError instead of
+// deadlocking. Keep critical sections short: file work only, never a model call or network I/O.
+//
+// Abandoned locks are broken:
+// - holder pid is dead (same host) → at once;
+// - holder pid is alive → only after LOCK_MAX_HOLD_MS (guards against pid reuse);
+// - file is empty or unreadable (crash between create and write) → after LOCK_UNREADABLE_MS.
+// Breakers serialise on `<lockDir>/held.break` and re-check the bytes before removing the lock,
+// so two breakers cannot remove a lock that a third process just took.
 
 import { randomBytes } from 'node:crypto'
-import { closeSync, linkSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { lockFor } from '../../../plugin/src/memory/_mutex.js'
 import { FILE_MODE } from './atomic.js'
 
 export const LOCK_FILE = 'held'
+const BREAK_FILE = 'held.break'
 /** Hook steps have a 2-second budget (slice plan K5), so waiting longer is pointless by default. */
 export const LOCK_TIMEOUT_MS = 2000
-/** A lock older than this is treated as abandoned even if its pid looks alive (pid reuse). */
-export const LOCK_STALE_MS = 30_000
+/** A live holder older than this is treated as a reused pid and broken. */
+export const LOCK_MAX_HOLD_MS = 10 * 60 * 1000
+/** An empty or unreadable lock (or break marker) older than this is a crash leftover. */
+export const LOCK_UNREADABLE_MS = 5000
 
 export interface LockOptions {
   timeoutMs?: number
-  staleMs?: number
   pollMs?: number
 }
 
@@ -36,22 +44,32 @@ interface Holder {
   acquired: string
 }
 
-function readHolder(path: string): { raw: string; holder: Holder | null } | null {
+interface LockState {
+  raw: string
+  mtimeMs: number
+  holder: Holder | null
+}
+
+const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT'
+
+function readLock(path: string): LockState | null {
   let raw: string
+  let mtimeMs: number
   try {
+    mtimeMs = statSync(path).mtimeMs
     raw = readFileSync(path, 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    if (isMissing(error)) return null
     throw error
   }
   try {
     const value: unknown = JSON.parse(raw)
     if (typeof value === 'object' && value !== null && 'pid' in value && 'acquired' in value
       && typeof value.pid === 'number' && typeof value.acquired === 'string') {
-      return { raw, holder: { pid: value.pid, acquired: value.acquired } }
+      return { raw, mtimeMs, holder: { pid: value.pid, acquired: value.acquired } }
     }
-  } catch { /* A half-written or foreign file counts as a holder with unknown state. */ }
-  return { raw, holder: null }
+  } catch { /* Empty, half-written or foreign content: judged by age below. */ }
+  return { raw, mtimeMs, holder: null }
 }
 
 function pidAlive(pid: number): boolean {
@@ -64,61 +82,63 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-function isStale(holder: Holder | null, staleMs: number, now: number): boolean {
-  if (holder === null) return false
-  const age = now - Date.parse(holder.acquired)
-  if (!Number.isFinite(age) || age > staleMs) return true
-  return holder.pid !== process.pid && !pidAlive(holder.pid)
+function isStale(state: LockState, now: number): boolean {
+  if (state.holder === null) return now - state.mtimeMs > LOCK_UNREADABLE_MS
+  const age = now - Date.parse(state.holder.acquired)
+  if (!Number.isFinite(age) || age > LOCK_MAX_HOLD_MS) return true
+  return !pidAlive(state.holder.pid)
 }
 
-// Returns the bytes written into the new lock file, or null when another holder has it.
-function tryCreate(path: string): string | null {
+// Creates `path` exclusively with `raw` as content; false when it exists already.
+function createExclusive(path: string, raw: string): boolean {
   let fd: number
   try {
     fd = openSync(path, 'wx', FILE_MODE)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return null
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
     throw error
   }
-  const raw = JSON.stringify({ pid: process.pid, acquired: new Date().toISOString() } satisfies Holder)
   try {
     writeSync(fd, raw)
   } finally {
     closeSync(fd)
   }
-  return raw
+  return true
 }
 
-// Moves a stale lock aside. If what was moved is not the lock judged stale (another process broke
-// it and took a fresh one in between), the fresh lock is put back.
-function breakStale(path: string, judgedRaw: string): void {
-  const aside = `${path}.stale-${process.pid}-${randomBytes(4).toString('hex')}`
+// The nonce makes every acquisition's bytes unique, so release can tell its own lock apart.
+function holderBytes(): string {
+  return JSON.stringify({ pid: process.pid, acquired: new Date().toISOString(), nonce: randomBytes(8).toString('hex') })
+}
+
+// Removes the lock judged stale, unless it changed meanwhile.
+function breakStale(lockDir: string, judged: LockState): void {
+  const marker = join(lockDir, BREAK_FILE)
+  if (!createExclusive(marker, holderBytes())) {
+    const other = readLock(marker)
+    // A breaker that died mid-break leaves its marker; clear it and retry on the next poll.
+    if (other !== null && Date.now() - other.mtimeMs > LOCK_UNREADABLE_MS) rmSync(marker, { force: true })
+    return
+  }
   try {
-    renameSync(path, aside)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-    throw error
+    const now = readLock(join(lockDir, LOCK_FILE))
+    if (now !== null && now.raw === judged.raw && now.mtimeMs === judged.mtimeMs) rmSync(join(lockDir, LOCK_FILE), { force: true })
+  } finally {
+    rmSync(marker, { force: true })
   }
-  const moved = readHolder(aside)
-  if (moved !== null && moved.raw !== judgedRaw) {
-    try {
-      linkSync(aside, path)
-    } catch { /* A newer lock exists already; the moved one is lost either way. */ }
-  }
-  rmSync(aside, { force: true })
 }
 
-async function acquire(path: string, lockDir: string, options: LockOptions): Promise<string> {
+async function acquire(lockDir: string, options: LockOptions): Promise<string> {
+  const path = join(lockDir, LOCK_FILE)
   const timeoutMs = options.timeoutMs ?? LOCK_TIMEOUT_MS
-  const staleMs = options.staleMs ?? LOCK_STALE_MS
-  const pollMs = options.pollMs ?? 10
+  const pollMs = options.pollMs ?? 5
   const started = Date.now()
   for (;;) {
-    const mine = tryCreate(path)
-    if (mine !== null) return mine
-    const current = readHolder(path)
-    if (current !== null && isStale(current.holder, staleMs, Date.now())) {
-      breakStale(path, current.raw)
+    const mine = holderBytes()
+    if (createExclusive(path, mine)) return mine
+    const current = readLock(path)
+    if (current !== null && isStale(current, Date.now())) {
+      breakStale(lockDir, current)
       continue
     }
     const waited = Date.now() - started
@@ -129,14 +149,12 @@ async function acquire(path: string, lockDir: string, options: LockOptions): Pro
 
 /** Runs `fn` while holding the scope lock in `lockDir` (which must exist). */
 export async function withLock<T>(lockDir: string, fn: () => Promise<T>, options: LockOptions = {}): Promise<T> {
-  const path = join(lockDir, LOCK_FILE)
-  return lockFor(path).run(async () => {
-    const mine = await acquire(path, lockDir, options)
-    try {
-      return await fn()
-    } finally {
-      // Remove only our own lock: after an overlong hold another process may have broken it.
-      if (readHolder(path)?.raw === mine) rmSync(path, { force: true })
-    }
-  })
+  const mine = await acquire(lockDir, options)
+  try {
+    return await fn()
+  } finally {
+    // Remove only our own lock: after an overlong hold another process may have broken it.
+    const path = join(lockDir, LOCK_FILE)
+    if (readLock(path)?.raw === mine) rmSync(path, { force: true })
+  }
 }

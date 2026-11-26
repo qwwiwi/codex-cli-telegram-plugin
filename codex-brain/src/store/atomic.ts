@@ -3,7 +3,7 @@
 // bytes, never a mix.
 
 import { randomBytes } from 'node:crypto'
-import { chmodSync, closeSync, fsyncSync, openSync, renameSync, rmSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, fstatSync, fsyncSync, openSync, readSync, renameSync, rmSync, writeSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
 export const FILE_MODE = 0o600
@@ -33,7 +33,7 @@ export function writeFileAtomic(path: string, data: string | Uint8Array, options
   let fd: number | undefined
   try {
     fd = openSync(temp, 'wx', FILE_MODE)
-    writeSync(fd, typeof data === 'string' ? Buffer.from(data, 'utf8') : data)
+    writeAll(fd, typeof data === 'string' ? Buffer.from(data, 'utf8') : data)
     fsyncSync(fd)
     closeSync(fd)
     fd = undefined
@@ -49,15 +49,29 @@ export function writeFileAtomic(path: string, data: string | Uint8Array, options
   fsyncDir(dir)
 }
 
+function writeAll(fd: number, bytes: Uint8Array): void {
+  let offset = 0
+  while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset)
+}
+
 /**
- * Appends one line (a `\n` is added) with a single write on an O_APPEND descriptor, then fsyncs.
- * Callers that need ordering across processes hold the store lock.
+ * Appends one line (a `\n` is added) on an O_APPEND descriptor, then fsyncs. If the file does not
+ * end with `\n` (an earlier append was cut short by a crash), a `\n` is written first so the torn
+ * line stays on its own and readers can skip it. Callers that need ordering across processes hold
+ * the store lock.
  */
 export function appendLine(path: string, line: string): void {
   if (line.includes('\n') || line.includes('\r')) throw new Error('appendLine: the line must not contain a line break')
-  const fd = openSync(path, 'a', FILE_MODE)
+  const fd = openSync(path, 'a+', FILE_MODE)
   try {
-    writeSync(fd, Buffer.from(`${line}\n`, 'utf8'))
+    const size = fstatSync(fd).size
+    let prefix = ''
+    if (size > 0) {
+      const last = Buffer.alloc(1)
+      readSync(fd, last, 0, 1, size - 1)
+      if (last[0] !== 0x0a) prefix = '\n'
+    }
+    writeAll(fd, Buffer.from(`${prefix}${line}\n`, 'utf8'))
     fsyncSync(fd)
   } finally {
     closeSync(fd)

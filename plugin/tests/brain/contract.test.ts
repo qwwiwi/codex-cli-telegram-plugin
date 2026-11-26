@@ -6,13 +6,13 @@ import {
   estimateTokens, ExchangeSchema, FactKindSchema, FactSchema, formatIndexLine, formatJournalRef, HANDOFF_MAX_TOKENS,
   HandoffSchema, HOT_MAX_TOKENS, IndexLineSchema, JournalLineSchema, ManifestSchema, parseJournalRef,
   PermitSchema, PRIORITY_MAX_TOKENS, ProposalSchema, RECENT_TAIL_MAX_TOKENS, ReceiptSchema, SessionEntrySchema,
-  SUMMARY_BATCH, SummaryLineSchema, type BrainPort, type FactReader, type FactWriter, type HandoffBuilder,
+  SnapshotMetaSchema, SUMMARY_BATCH, SummarizerStateSchema, SummaryLineSchema, type BrainJobs, type BrainPort, type FactReader, type FactWriter, type HandoffBuilder,
   type IndexLine, type JournalReader, type JournalWriter, type PermitStore, type ProposalStore, type ReceiptStore,
   type SessionRegistry, type SnapshotBuilder, type Summarizer,
 } from '../../../codex-brain/src/contract.js'
 import { estimateTokens as storeEstimate } from '../../../codex-brain/src/store/estimate.js'
 import {
-  FakeBrainPort, FakeFacts, FakeHandoffBuilder, FakeJournal, FakePermits, FakeProposals, FakeReceipts, FakeSessions,
+  FakeBrainJobs, FakeBrainPort, FakeFacts, FakeHandoffBuilder, FakeJournal, FakePermits, FakeProposals, FakeReceipts, FakeSessions,
   FakeSnapshotBuilder, fixedClock, stubSummarizer,
 } from './fakes.js'
 
@@ -232,6 +232,41 @@ test('FakePermits, FakeReceipts, FakeSessions and the stub summarizer behave lik
   expect(await summarizer('p', {}, signal)).toBe('first')
   await expect(summarizer('p', {}, signal)).rejects.toThrow('model down')
   expect(summarizer.calls.length).toBe(2)
+})
+
+// ---------------------------------------------------------------- review follow-ups
+
+test('snapshot meta records fact revisions at the boundary, so the handoff can list changed facts', () => {
+  roundTrip(SnapshotMetaSchema, {
+    session_id: 's1', source: 'startup', boundary: 1, sha256: 'c'.repeat(64), delta_seen: 0,
+    facts: { 'report-day-friday': 3, 'ship-digest': 1 },
+  })
+})
+
+test('the summarizer state carries the fallback warning S6 shows in /memory', () => {
+  roundTrip(SummarizerStateSchema, {
+    configured: { model: 'gpt-6.1-terra', effort: 'high' }, used: { model: 'gpt-main', effort: 'low' },
+    fallback: true, warning: 'gpt-6.1-terra is not in model/list', checked: '2026-11-26T10:00:00Z',
+  })
+})
+
+test('the journal records the turn id once the turn has started', async () => {
+  const journal = new FakeJournal(fixedClock('2026-11-26T10:00:00Z'))
+  const ref = await journal.bind({ key: 'c:9', origin: 'owner-direct', input: 'go', input_kind: 'text' })
+  await journal.started(ref, 'turn-9')
+  const exchange = await journal.get(ref)
+  expect(exchange?.turn).toBe('turn-9')
+  expect(exchange?.status).toBe('bound')
+})
+
+test('the port registers a session before its first turn, and background jobs have an interface', async () => {
+  const port = new FakeBrainPort()
+  await port.sessionStarted('s1', 'owner')
+  expect(port.calls).toEqual([{ method: 'sessionStarted', sessionId: 's1', role: 'owner' }])
+  const jobs: BrainJobs = new FakeBrainJobs()
+  const signal = new AbortController().signal
+  expect(await jobs.summarize(signal, false)).toEqual({ summarized: 0, proposals: 0, queued: 0 })
+  expect(await jobs.sealDays(signal)).toEqual({ sealed: [], archived: [] })
 })
 
 // ---------------------------------------------------------------- packaging

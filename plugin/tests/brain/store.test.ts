@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { readBrainConfig, writeBrainConfig } from '../../../codex-brain/src/config.js'
@@ -8,7 +8,7 @@ import { appendLine, writeFileAtomic } from '../../../codex-brain/src/store/atom
 import { estimateTokens } from '../../../codex-brain/src/store/estimate.js'
 import { LockTimeoutError, withLock } from '../../../codex-brain/src/store/lock.js'
 import {
-  bridgeScope, ensureScope, resolveBrainHome, safeSegment, scopePaths,
+  bridgeScope, ensureScope, homePaths, readDefaultScope, resolveBrainHome, safeSegment, scopePaths, writeDefaultScope,
 } from '../../../codex-brain/src/store/paths.js'
 
 const BRAIN_SRC = resolve(import.meta.dir, '../../../codex-brain/src')
@@ -52,7 +52,7 @@ test('a fresh directory gets the §5.1 layout with 0700 directories and 0600 fil
   const paths = ensureScope(home, 'local')
   expect(mode(home)).toBe(0o700)
   const dirs = [paths.root, paths.factsDir, paths.journalDir, paths.digestDir, paths.archiveDir, paths.handoffDir,
-    paths.handoffHistoryDir, paths.pendingDir, paths.stateDir, paths.snapshotDir, paths.permitsDir, paths.sessionsDir,
+    paths.handoffHistoryDir, paths.pendingDir, paths.stateDir, paths.snapshotDir, paths.permitsDir,
     paths.receiptsDir, paths.promptsDir, paths.lockDir]
   for (const d of dirs) {
     expect(statSync(d).isDirectory()).toBe(true)
@@ -63,6 +63,22 @@ test('a fresh directory gets the §5.1 layout with 0700 directories and 0600 fil
     expect(mode(f)).toBe(0o600)
   }
   expect(JSON.parse(readFileSync(paths.manifest, 'utf8'))).toEqual({ version: 1, facts: {} })
+  // Session -> scope registry sits above the scopes: a hook knows only session_id and brain_home (K3).
+  expect(mode(homePaths(home).sessionsDir)).toBe(0o700)
+})
+
+test('hooks and the CLI find the scope from files under brain_home alone (K3)', () => {
+  const home = join(dir, 'brain')
+  const h = homePaths(home)
+  expect(h.session('../x').startsWith(join(home, 'sessions') + '/')).toBe(true)
+  expect(h.config).toBe(join(home, 'config.json'))
+  expect(readDefaultScope(home)).toBe('local')
+  writeDefaultScope(home, bridgeScope('bot', 'owner'))
+  expect(readDefaultScope(home)).toBe(bridgeScope('bot', 'owner'))
+  expect(mode(h.defaultScope)).toBe(0o600)
+  writeFileSync(h.defaultScope, '{"scope": "../etc"}')
+  expect(readDefaultScope(home)).toBe('local')
+  expect(() => writeDefaultScope(home, '../etc')).toThrow()
 })
 
 test('ensureScope is idempotent and never overwrites existing data or config', () => {
@@ -116,6 +132,13 @@ test('a process killed between temp write and rename leaves the old file intact'
   expect(readFileSync(target, 'utf8')).toBe('old content')
   // The orphaned temp file holds the new bytes but never replaced the target.
   expect(readdirSync(dir).filter(name => name.startsWith('.fact.md.tmp-')).length).toBe(1)
+})
+
+test('appendLine starts a new line after a torn tail, so a crashed append cannot swallow the next line', () => {
+  const target = join(dir, 'j.jsonl')
+  writeFileSync(target, '{"n":1}\n{"n":2,"tor')
+  appendLine(target, '{"n":3}')
+  expect(readFileSync(target, 'utf8')).toBe('{"n":1}\n{"n":2,"tor\n{"n":3}\n')
 })
 
 test('appendLine appends whole lines with mode 0600 and rejects embedded newlines', () => {
@@ -194,6 +217,41 @@ test('a lock left by a dead process is broken; a live holder makes the caller ti
   writeFileSync(join(lockDir, 'held'), JSON.stringify({ pid: process.pid, acquired: new Date().toISOString() }))
   await expect(withLock(lockDir, async () => 'never', { timeoutMs: 80 })).rejects.toBeInstanceOf(LockTimeoutError)
   expect(existsSync(join(lockDir, 'held'))).toBe(true)
+})
+
+test('an empty lock file left by a crash between create and write is broken once it is old', async () => {
+  const lockDir = join(dir, 'lock')
+  mkdirSync(lockDir)
+  const held = join(lockDir, 'held')
+  writeFileSync(held, '')
+  const old = new Date(Date.now() - 60_000)
+  utimesSync(held, old, old)
+  expect(await withLock(lockDir, async () => 'recovered', { timeoutMs: 500 })).toBe('recovered')
+})
+
+test('a nested lock on the same scope times out instead of deadlocking', async () => {
+  const lockDir = join(dir, 'lock')
+  mkdirSync(lockDir)
+  const inner = withLock(lockDir, async () => withLock(lockDir, async () => 'inner', { timeoutMs: 80 }))
+  await expect(inner).rejects.toBeInstanceOf(LockTimeoutError)
+  expect(existsSync(join(lockDir, 'held'))).toBe(false)
+}, 3000)
+
+test('a waiter queued behind a long holder in the same process still gives up on time', async () => {
+  const lockDir = join(dir, 'lock')
+  mkdirSync(lockDir)
+  const long = withLock(lockDir, async () => { await Bun.sleep(400); return 'long' })
+  const started = Date.now()
+  await expect(withLock(lockDir, async () => 'late', { timeoutMs: 80 })).rejects.toBeInstanceOf(LockTimeoutError)
+  expect(Date.now() - started).toBeLessThan(300)
+  expect(await long).toBe('long')
+})
+
+test('a live holder is not broken just because it holds the lock for a while', async () => {
+  const lockDir = join(dir, 'lock')
+  mkdirSync(lockDir)
+  writeFileSync(join(lockDir, 'held'), JSON.stringify({ pid: process.pid, acquired: new Date(Date.now() - 60_000).toISOString() }))
+  await expect(withLock(lockDir, async () => 'stolen', { timeoutMs: 80 })).rejects.toBeInstanceOf(LockTimeoutError)
 })
 
 // ---------------------------------------------------------------- estimateTokens

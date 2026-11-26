@@ -9,7 +9,7 @@
 // - Field names in persisted JSON are snake_case, as in the spec examples.
 // - Dates are UTC: `Day` = YYYY-MM-DD, `Timestamp` = ISO 8601 with a zone.
 // - Every store and builder interface is bound to one scope when it is constructed; methods do not
-//   take a scope argument.
+//   take a scope argument. Exception: `SessionRegistry`, which maps sessions to scopes.
 // - Anything read from disk is parsed with the schema here before use.
 
 import { z } from 'zod'
@@ -304,6 +304,8 @@ export const SnapshotMetaSchema = z.object({
   sha256: Sha256Schema,
   /** Highest `delta.jsonl` seq already announced to this session (D9). */
   delta_seen: z.number().int().min(0),
+  /** Fact id → revision at this boundary; the handoff diffs the manifest against it (spec §8.3). */
+  facts: z.record(FactIdSchema, z.number().int().min(1)),
 }).strict()
 export type SnapshotMeta = z.infer<typeof SnapshotMetaSchema>
 
@@ -378,6 +380,19 @@ export const DigestSchema = z.object({
   lines: z.array(DigestLineSchema).max(DIGEST_MAX_LINES),
 }).strict()
 export type Digest = z.infer<typeof DigestSchema>
+
+/**
+ * `<brain_home>/summarizer.json`: result of the last `model/list` check (A3, slice plan K11).
+ * S4 writes it, S6 shows `warning` in `/memory` and `BrainStatus.summarizer`.
+ */
+export const SummarizerStateSchema = z.object({
+  configured: z.object({ model: z.string().min(1), effort: z.string().min(1) }).strict(),
+  used: z.object({ model: z.string().min(1), effort: z.string().min(1) }).strict(),
+  fallback: z.boolean(),
+  warning: z.string().max(500).optional(),
+  checked: TimestampSchema,
+}).strict()
+export type SummarizerState = z.infer<typeof SummarizerStateSchema>
 
 // ---------------------------------------------------------------- handoff (§8)
 
@@ -507,9 +522,15 @@ export interface BindInput {
   ts_in?: Timestamp
 }
 
+/**
+ * Journal writer of one scope. An exchange is "in flight" while its folded status is `bound` or
+ * `answered`; the handoff takes the in-flight exchange of the active turn (spec §8.2).
+ */
 export interface JournalWriter {
   /** Appends a `bound` entry; idempotent by key (a retried bind returns the existing ref). */
   bind(input: BindInput): Promise<JournalRef>
+  /** Records the turn id once `turn/start` returned it (a `bound` line carrying `turn`). */
+  started(ref: JournalRef, turn: string): Promise<void>
   answered(ref: JournalRef, reply: string): Promise<void>
   delivered(ref: JournalRef): Promise<void>
   failed(ref: JournalRef, error?: string): Promise<void>
@@ -551,6 +572,11 @@ export interface ProposalStore {
   remove(id: string): Promise<void>
 }
 
+/**
+ * Session → scope registry. Unlike the other stores it lives above the scopes, in
+ * `<brain_home>/sessions/`, because a hook knows only `session_id` and brain_home (slice plan K3)
+ * and must find the scope from it. Unknown session → no personal memory.
+ */
 export interface SessionRegistry {
   register(entry: SessionEntry): Promise<void>
   resolve(sessionId: string): Promise<SessionEntry | null>
@@ -587,6 +613,28 @@ export interface HandoffBuilder {
   /** Rendered handoff if it belongs to `sessionId` and is not delivered yet; marks it delivered. */
   take(sessionId: string): Promise<string>
   current(): Promise<Handoff | null>
+}
+
+export interface SummaryRunResult {
+  /** Evicted exchanges that got summary lines in this run. */
+  summarized: number
+  /** Proposals written to `pending/`. */
+  proposals: number
+  /** Evicted exchanges still waiting (failure or batch not full). */
+  queued: number
+}
+
+export interface SealRunResult {
+  sealed: Day[]
+  archived: Month[]
+}
+
+/** S4 background jobs, started by the bridge off the turn path (never inside a hook). */
+export interface BrainJobs {
+  /** Runs the rolling summary when `SUMMARY_BATCH` evictions are queued, or always with `force` (boundary). */
+  summarize(signal: AbortSignal, force: boolean): Promise<SummaryRunResult>
+  /** Seals finished days (digest + proposals) and archives days past retention. */
+  sealDays(signal: AbortSignal): Promise<SealRunResult>
 }
 
 /** A JSON schema object passed to the structured-output call. */
@@ -661,6 +709,8 @@ export interface MemoryReply {
 }
 
 export interface BrainPort {
+  /** Registers a thread in the session registry before its first turn starts (spec §7.2). */
+  sessionStarted(sessionId: string, role: SessionRole): Promise<void>
   /** Journal `bound` before `turn/start`; null when Brain is disabled or the store is unavailable. */
   turnStarting(input: TurnStartInput): Promise<TurnTicket | null>
   /** Writes the turn permit once the turn id is known. */
