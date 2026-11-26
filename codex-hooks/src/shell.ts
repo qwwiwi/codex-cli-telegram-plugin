@@ -21,6 +21,9 @@ export interface SimpleCommand {
   // Every directory the command may run in: a `cd` not joined by && may fail, so the directory
   // before it stays possible. `cwd` comes first.
   cwds: string[]
+  // Every directory the shell itself may be in for this command: redirects resolve here, before
+  // a wrapper such as `env -C` changes the program's directory.
+  shellCwds: string[]
   // True when stdout goes to a file (> file, >> file, &> file), not to the terminal.
   stdoutToFile: boolean
   // The program of the previous command when this one reads it through a pipe.
@@ -275,7 +278,7 @@ export function readCommand(input: string, cwd: string, home = ''): Reading {
       const piped = joinedBy === '|' || joinedBy === '|&'
       const cwds = [...new Set(dirs.map(candidate => wrapperDir(argv, candidate, home)))]
       const command: SimpleCommand = {
-        words, argv, joinedBy, cwd: cwds[0] ?? cwd, cwds, stdoutToFile, raw: raws.join(' '), writes, reads, stdinRedirect,
+        words, argv, joinedBy, cwd: cwds[0] ?? cwd, cwds, shellCwds: [...new Set(dirs)], stdoutToFile, raw: raws.join(' '), writes, reads, stdinRedirect,
         pipedFrom: piped && previousArgv?.[0] ? basename(previousArgv[0]) : undefined,
         pipedFromArgv: piped ? previousArgv : undefined,
       }

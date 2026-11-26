@@ -231,12 +231,21 @@ function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[])
   const discards = (sub === 'reset' && rest.includes('--hard'))
     || (sub === 'checkout' && (rest.includes('--') || rest.includes('.')) && !rest.some(arg => /^-[bB]$/.test(arg)))
     || (sub === 'restore' && !(rest.includes('--staged') && !rest.includes('--worktree') && !rest.includes('-W')))
-  if (discards) plans.push({ kind: 'stash', dir })
+  if (sub === 'reset' && rest.includes('--hard')) {
+    // A hard reset also replaces untracked files at the paths its target tracks: they are
+    // snapshotted too, so the target must be one plain revision.
+    const end = rest.indexOf('--')
+    const revisions = (end >= 0 ? rest.slice(0, end) : rest).filter(arg => !arg.startsWith('-'))
+    if (revisions.length > 1 || (end >= 0 && end < rest.length - 1)) {
+      return 'git reset --hard с несколькими целями или путями нельзя проверить. Укажи одну ревизию.'
+    }
+    plans.push({ kind: 'stash', dir, target: revisions[0] ?? 'HEAD' })
+  } else if (discards) plans.push({ kind: 'stash', dir })
   if (sub === 'clean' && (flags(rest).has('f') || flags(rest).has('--force'))) {
     // The dry run lists exactly what the real run removes. -f stays: -ff also removes nested
-    // repositories, and the dry run lists them only with it. -i makes no sense with -n.
-    const dry = rest.map(arg => /^-[a-zA-Z]+$/.test(arg) ? `-${arg.slice(1).replace(/i/g, '')}` : arg)
-      .filter(arg => arg !== '-' && arg !== '--interactive')
+    // repositories, and the dry run lists them only with it. -i makes no sense with -n, and -q
+    // silences the dry run's listing (an empty list would snapshot nothing).
+    const dry = rest.map(cleanDryArg).filter(arg => arg !== '-' && arg !== '--interactive' && arg !== '--quiet')
     plans.push({ kind: 'clean', dir, args: dry })
   }
   if (sub === 'branch') {
@@ -248,6 +257,14 @@ function gitReason(args: string[], cwd: string, view: SafetyView, plans: Plan[])
     }
   }
   return
+}
+
+// A short-option cluster of git clean without -i and -q; after -e the rest is its pattern and stays.
+function cleanDryArg(arg: string): string {
+  if (!/^-[a-zA-Z]/.test(arg) || arg.startsWith('--')) return arg
+  const value = arg.indexOf('e')
+  const flagsPart = value >= 0 ? arg.slice(1, value) : arg.slice(1)
+  return `-${flagsPart.replace(/[iq]/g, '')}${value >= 0 ? arg.slice(value) : ''}`
 }
 
 function ghReason(args: string[]): string | undefined {
@@ -485,11 +502,15 @@ function overwriteReason(word: Word, cwd: string, view: SafetyView, plans: Plan[
   return
 }
 
+// A `>` redirect is opened by the shell, so it resolves against the shell's directories, not a
+// wrapper's (`env -C out printf x > notes.md` writes the caller's notes.md).
 function truncationReason(command: SimpleCommand, view: SafetyView, plans: Plan[]): string | undefined {
   for (const write of command.writes) {
     if (write.append) continue
-    const reason = overwriteReason(write.word, command.cwd, view, plans)
-    if (reason) return reason
+    for (const cwd of command.shellCwds) {
+      const reason = overwriteReason(write.word, cwd, view, plans)
+      if (reason) return reason
+    }
   }
   return
 }
@@ -500,9 +521,12 @@ function unparsedWriteReason(commands: SimpleCommand[], view: SafetyView): strin
   for (const command of commands) {
     for (const write of command.writes) {
       if (write.append || /^\/dev\//.test(write.word.text)) continue
-      const target = targetOf(write.word, command.cwd, view.home ?? '')
-      const path = target && !target.glob ? real(view, target.path, false) : undefined
-      if (path && !inTrash(path, view) && (scratch(path, view) || (view.exists && !view.exists(path)))) continue
+      const harmless = command.shellCwds.every(cwd => {
+        const target = targetOf(write.word, cwd, view.home ?? '')
+        const path = target && !target.glob ? real(view, target.path, false) : undefined
+        return path !== undefined && !inTrash(path, view) && (scratch(path, view) || (view.exists !== undefined && !view.exists(path)))
+      })
+      if (harmless) continue
       return `команду нельзя разобрать, а она перезаписывает ${write.word.text}. Напиши её простыми командами, по одной в строке (${PLAIN_HINT}), тогда хук сохранит снимок файла.`
     }
   }
@@ -609,8 +633,8 @@ export function assess(line: string, view: SafetyView): Assessment {
     for (const cwd of command.cwds) {
       const at = { ...command, cwd }
       reason ??= sqlReason(at, args, words, line, view, plans) ?? deletionCommandReason(at, args, words, view, plans)
-        ?? truncationReason(at, view, plans)
     }
+    reason ??= truncationReason(command, view, plans)
     reason ??= secretReadReason(args, command)
     if (reason) return denied(PREFIX + reason)
     if (decodes(command.argv.slice(command.argv.length - args.length))) decoded = true

@@ -189,7 +189,8 @@ describe('S2 guards: deletion is allowed with a hook-made snapshot plan', () => 
   test('[R17] git clean, branch -D and discarding commands plan git snapshots', () => {
     expect(assess('git clean -fdx', onBranch('feature/x')).plans).toEqual([{ kind: 'clean', dir: '/work/repo', args: ['-fdx'] }])
     expect(assess('git branch -D old-local', onBranch('feature/x')).plans).toEqual([{ kind: 'branch', dir: '/work/repo', name: 'old-local' }])
-    for (const command of ['git reset --hard origin/feature/x', 'git checkout -- .', 'git restore .']) {
+    expect(assess('git reset --hard origin/feature/x', onBranch('feature/x')).plans).toEqual([{ kind: 'stash', dir: '/work/repo', target: 'origin/feature/x' }])
+    for (const command of ['git checkout -- .', 'git restore .']) {
       expect(assess(command, onBranch('feature/x')).plans).toEqual([{ kind: 'stash', dir: '/work/repo' }])
     }
   })

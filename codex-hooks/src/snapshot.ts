@@ -11,8 +11,9 @@ export type Plan =
   | { kind: 'link'; path: string }
   // In-place destruction (> file, truncate, shred, mv/cp onto a file, patch update): a real copy.
   | { kind: 'copy'; path: string }
-  // git reset --hard / checkout -- / restore: the uncommitted work as refs/backup/<stamp>.
-  | { kind: 'stash'; dir: string }
+  // git reset --hard / checkout -- / restore: the uncommitted work as refs/backup/<stamp>. With
+  // `target` (git reset --hard <target>) also every untracked path the target's tree replaces.
+  | { kind: 'stash'; dir: string; target?: string }
   // git branch -D: the branch tip as refs/backup/branches/<name>-<stamp>.
   | { kind: 'branch'; dir: string; name: string }
   // git clean: every path of its own dry-run list, hardlinked.
@@ -140,6 +141,37 @@ function cleanList(env: SnapshotEnv, dir: string, args: readonly string[]): stri
   })
 }
 
+// NUL-separated git output, untrimmed (a name may start or end with a space).
+function gitList(env: SnapshotEnv, dir: string, args: string[]): string[] {
+  const result = env.run(['git', '-C', dir, ...args], { timeoutMs: 10_000 })
+  if (result.code !== 0) throw new SnapshotRefused(`git ${args[0]} не выполнился в ${dir}, снимок невозможен`)
+  return result.stdout.split('\0').filter(name => name !== '')
+}
+
+// The absolute untracked paths (ignored ones too) that `git reset --hard <target>` overwrites or
+// removes: a path the target tracks, a file standing where the target has a directory, or a file
+// inside a directory where the target has a file. A target git cannot resolve refuses the snapshot.
+function collidingUntracked(env: SnapshotEnv, dir: string, target: string): string[] {
+  const top = git(env, dir, ['rev-parse', '--show-toplevel'])
+  const tree = env.run(['git', '-C', top, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${target}^{tree}`], { timeoutMs: 10_000 })
+  const treeId = tree.stdout.trim()
+  if (tree.code !== 0 || !treeId) throw new SnapshotRefused(`цель git reset --hard ${target} не найдена, неотслеживаемые файлы нельзя сохранить`)
+  const tracked = new Set<string>()
+  const trackedDirs = new Set<string>()
+  // 'a/b/c' -> ['a', 'a/b']
+  const ancestors = (path: string) => {
+    const parts = path.split('/')
+    return parts.slice(1).map((_part, index) => parts.slice(0, index + 1).join('/'))
+  }
+  for (const path of gitList(env, top, ['ls-tree', '-r', '-z', '--full-tree', '--name-only', treeId])) {
+    tracked.add(path)
+    for (const parent of ancestors(path)) trackedDirs.add(parent)
+  }
+  return gitList(env, top, ['ls-files', '-z', '--others', '--full-name'])
+    .filter(path => tracked.has(path) || trackedDirs.has(path) || ancestors(path).some(parent => tracked.has(parent)))
+    .map(path => join(top, path))
+}
+
 const refName =(value: string) => value.replace(/[^\w./-]/g, '_').replace(/\.{2,}/g, '_')
 
 // Makes every planned snapshot; returns what was saved (paths in the trash, refs).
@@ -156,6 +188,9 @@ export function takeSnapshots(plans: readonly Plan[], env: SnapshotEnv): string[
       saved.push(target)
     } else if (plan.kind === 'stash') {
       // `stash create` makes the commit without touching the tree; empty output = nothing to lose.
+      if (plan.target !== undefined) {
+        for (const path of collidingUntracked(env, plan.dir, plan.target)) saved.push(...takeSnapshots([{ kind: 'link', path }], env))
+      }
       const sha = git(env, plan.dir, ['stash', 'create'])
       if (!sha) continue
       const ref = `refs/backup/${env.stamp}`
