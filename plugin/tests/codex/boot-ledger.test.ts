@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { backoffDelayMs, BootLedger, chainLength, emptyLedger, type LedgerState } from '../../src/codex/boot-ledger.js'
+import { backoffDelayMs, BootLedger, chainLength, emptyLedger, HealthMark, type LedgerState } from '../../src/codex/boot-ledger.js'
 
 const temporary: string[] = []
 afterEach(() => { for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -102,4 +102,36 @@ test('[S4] begin counts boots in the last 120 s for the backoff', () => {
   expect(delays).toEqual([0, 0, 0, 0, 0, 10_000, 20_000])
   now += 600_000
   expect(new BootLedger(dir, { now: () => now }).begin({ commit: 'abc', invocation: 'late' }).delayMs).toBe(0)
+})
+
+test('[S3] the health mark waits for the first getUpdates, the Codex handshake and 120 s of uptime', () => {
+  let now = T0
+  const timers: Array<{ ms: number; run: () => void }> = []
+  let marks = 0
+  const health = new HealthMark(() => { marks++ }, T0, {
+    now: () => now,
+    setTimer: (run, ms) => { timers.push({ ms, run }); return () => undefined },
+  })
+  now += 5_000
+  health.polled()
+  expect(timers).toHaveLength(0)
+  now += 5_000
+  health.handshake()
+  expect(timers.map(timer => timer.ms)).toEqual([110_000])
+  health.polled()
+  expect(timers).toHaveLength(1)
+  timers[0]!.run()
+  expect(marks).toBe(1)
+})
+
+test('[S3] a health mark cancelled at shutdown never fires', () => {
+  let cancelled = 0
+  const health = new HealthMark(() => { throw new Error('must not mark') }, T0, {
+    now: () => T0 + 200_000,
+    setTimer: () => () => { cancelled++ },
+  })
+  health.handshake()
+  health.polled()
+  health.cancel()
+  expect(cancelled).toBe(1)
 })

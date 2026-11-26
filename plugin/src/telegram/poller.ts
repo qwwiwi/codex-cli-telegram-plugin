@@ -61,6 +61,8 @@ export interface PollerDeps {
   statePaths: StatePaths
   log: Logger
   onUpdate: (update: Update) => Promise<void>
+  // Called after every successful getUpdates round (the boot health mark needs the first one).
+  onPollSuccess?: () => void
 }
 
 export interface PollResult {
@@ -612,6 +614,7 @@ export class TelegramPoller {
         conflict401Counter = 0
         unauthorizedCounter = 0
         floodCounter = 0
+        this.deps.onPollSuccess?.()
 
         for (const update of updates as unknown[]) {
           if (this.stopping) break

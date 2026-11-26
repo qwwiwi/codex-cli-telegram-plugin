@@ -57,6 +57,54 @@ export function backoffDelayMs(bootsInWindow: number): number {
   return Math.min(300, 5 * 2 ** (bootsInWindow - BACKOFF_FREE_BOOTS)) * 1000
 }
 
+export interface HealthMarkOptions {
+  now?: () => number
+  /** Schedules run after ms; returns a cancel function. */
+  setTimer?: (run: () => void, ms: number) => () => void
+}
+
+/**
+ * Healthy = the first successful getUpdates and the Codex handshake, then HEALTHY_UPTIME_MS of uptime
+ * counted from bootAt. Calls mark once.
+ */
+export class HealthMark {
+  private seenPoll = false
+  private seenHandshake = false
+  private cancelTimer: (() => void) | undefined
+  private readonly now: () => number
+  private readonly setTimer: (run: () => void, ms: number) => () => void
+
+  constructor(private readonly mark: () => void, private readonly bootAt: number, options: HealthMarkOptions = {}) {
+    this.now = options.now ?? Date.now
+    this.setTimer = options.setTimer ?? ((run, ms) => {
+      const timer = setTimeout(run, ms)
+      timer.unref?.()
+      return () => clearTimeout(timer)
+    })
+  }
+
+  polled(): void {
+    this.seenPoll = true
+    this.arm()
+  }
+
+  handshake(): void {
+    this.seenHandshake = true
+    this.arm()
+  }
+
+  cancel(): void {
+    this.cancelTimer?.()
+    this.cancelTimer = undefined
+  }
+
+  private arm(): void {
+    if (!this.seenPoll || !this.seenHandshake || this.cancelTimer) return
+    const wait = Math.max(0, this.bootAt + HEALTHY_UPTIME_MS - this.now())
+    this.cancelTimer = this.setTimer(() => this.mark(), wait)
+  }
+}
+
 export interface BootStart {
   /** Unhealthy boots in the current chain, this one included. */
   chain: number
