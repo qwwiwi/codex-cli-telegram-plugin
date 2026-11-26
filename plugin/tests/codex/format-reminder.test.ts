@@ -192,7 +192,7 @@ test('[R91] a hard-wrapped sentence stays in one paragraph, a bold title mid-ans
 })
 
 test('[R91] a table without outer pipes and a multi-line <blockquote> keep every line together; a <pre> block and a fence too', () => {
-  const table = ['Сервер | Статус | Задержка', ':--- | :---: | ---:', 'Thrall | Работает. | Норма.', 'Tyrande | Работает. | Норма.',
+  const table = ['Сервер | Статус | Задержка', ':--- | :---: | ---:', 'Alpha | Работает. | Норма.', 'Beta | Работает. | Норма.',
     'Backup | Остановлен. | Нет данных.', 'Mirror | Работает. | Норма.']
   const quote = ['<blockquote>Мост проверил журнал за сутки.', 'Ошибок доставки там нет.', 'Повторять ничего не нужно.',
     'Всё уже дошло до чата.</blockquote>']
