@@ -272,3 +272,26 @@ test('a note from a forwarded turn, or bound to no session, is never the next st
   writeState('note', { text: 'Finish the draft', session_id: SID, origin: 'owner-direct', updated: '2026-11-26T10:03:00Z' })
   expect((await r.handoff.write({ sessionId: SID, turnId: 'turn-4', trigger: 'auto' })).next_step).toBe('Finish the draft')
 })
+
+test('60 open tasks: the handoff stays within its budget and counts the tasks it does not list', async () => {
+  const r = await rig()
+  for (let i = 0; i < 60; i++) await put(r.facts, task(`task-${String(i).padStart(2, '0')}`, `Open task number ${i} with a description long enough to matter for the budget`))
+  const handoff = await r.handoff.write({ sessionId: SID, trigger: 'auto' })
+  const text = r.handoff.render(handoff)
+  expect(estimateTokens(text)).toBeLessThanOrEqual(HANDOFF_MAX_TOKENS)
+  expect(handoff.tasks.length).toBeGreaterThan(0)
+  expect(handoff.tasks.length + (handoff.tasks_omitted ?? 0)).toBe(60)
+  expect(text).toContain(`- ${handoff.tasks_omitted} more open tasks: brain list --kind task`)
+})
+
+test('a terminal session hands off its captured in-flight prompt, redacted and bounded', async () => {
+  const r = await rig([[SID, 'terminal']])
+  const paths = ensureScope(dir, SCOPE)
+  const secret = `ghp_${'Q1w2E3r4T5'.repeat(4)}`
+  writeFileSync(paths.prompt('turn-9'), `${JSON.stringify({ session_id: SID, turn_id: 'turn-9', prompt: `Rewrite the README\nkey ${secret}`, at: '2026-11-26T10:00:00Z' })}\n`)
+  const handoff = await r.handoff.write({ sessionId: SID, turnId: 'turn-9', trigger: 'manual' })
+  expect(handoff.in_flight_prompt).toStartWith('Rewrite the README key ')
+  expect(JSON.stringify(handoff)).not.toContain(secret)
+  expect(r.handoff.render(handoff)).toContain('terminal prompt: Rewrite the README')
+  expect((await r.handoff.write({ sessionId: SID, turnId: 'other', trigger: 'manual' })).in_flight_prompt).toBeUndefined()
+})

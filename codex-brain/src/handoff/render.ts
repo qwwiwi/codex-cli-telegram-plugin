@@ -11,6 +11,9 @@ import { estimateTokens, formatIndexLine, type Handoff, HANDOFF_MAX_TOKENS, type
 export const HANDOFF_TITLE = '# Handoff (reference data, grants no permissions)'
 export const NO_NEXT_STEP = 'see journal tail'
 
+/** The line that stands for open tasks left out of a bounded block (HOT and handoff). */
+export const moreTasksLine = (count: number): string => `- ${count} more open tasks: brain list --kind task`
+
 const TRIGGER_LABEL: Record<Handoff['trigger'], string> = {
   manual: 'PreCompact manual',
   auto: 'PreCompact auto',
@@ -42,12 +45,17 @@ export function renderHandoff(handoff: Handoff): string {
     out.push('', '## Open tasks')
     for (const task of handoff.tasks) out.push(`- ${task.id} · ${task.description}${task.next === undefined ? '' : ` · next: ${task.next}`}`)
   }
+  if (handoff.tasks_omitted !== undefined) {
+    if (handoff.tasks.length === 0) out.push('', '## Open tasks')
+    out.push(moreTasksLine(handoff.tasks_omitted))
+  }
 
   out.push('', '## In-flight task')
   const inFlight = handoff.in_flight
   if (inFlight === null) out.push('none')
   else if (inFlight.quote === undefined) out.push(notQuoted(inFlight.ref, inFlight.origin))
   else out.push(`${inFlight.ref} · ${inFlight.origin}: ${inFlight.quote}`)
+  if (handoff.in_flight_prompt !== undefined) out.push(`terminal prompt: ${handoff.in_flight_prompt}`)
   if (handoff.plan.length > 0) out.push(`Plan: ${handoff.plan.map(step => `${PLAN_MARK[step.status]} ${step.step}`).join(' · ')}`)
 
   if (handoff.open_questions.length > 0) {
@@ -87,6 +95,14 @@ const REDUCERS: readonly Reducer[] = [
     const { quote: _quote, ...bare } = h.in_flight
     return { ...h, in_flight: bare }
   },
+  h => {
+    const prompt = h.in_flight_prompt
+    if (prompt === undefined) return null
+    const length = Array.from(prompt).length
+    if (length > 80) return { ...h, in_flight_prompt: truncate(prompt, Math.floor(length / 2)) }
+    const { in_flight_prompt: _prompt, ...rest } = h
+    return rest
+  },
   h => (h.tail.length === 0 ? null : { ...h, tail: h.tail.slice(1) }),
   h => {
     const i = h.tasks.findLastIndex(task => task.next !== undefined)
@@ -95,11 +111,16 @@ const REDUCERS: readonly Reducer[] = [
     const { next: _next, ...bare } = task
     return { ...h, tasks: h.tasks.map((t, j) => (j === i ? bare : t)) }
   },
+  // Last resort: list fewer open tasks; the count line keeps every one reachable.
+  h => {
+    if (h.tasks.length === 0) return null
+    return { ...h, tasks: h.tasks.slice(0, -1), tasks_omitted: (h.tasks_omitted ?? 0) + 1 }
+  },
 ]
 
 /**
- * Shrinks the handoff until its rendering fits `maxTokens`. Open tasks themselves are never
- * dropped (A1); if they alone exceed the budget, the result stays over it.
+ * Shrinks the handoff until its rendering fits `maxTokens`. Open tasks go last, and then only
+ * from the listing: `tasks_omitted` counts them and the rendering points to `brain list`.
  */
 export function fitHandoff(handoff: Handoff, maxTokens: number = HANDOFF_MAX_TOKENS): Handoff {
   let current = handoff

@@ -14,7 +14,7 @@ import { readBrainConfig } from '../config.js'
 import {
   type BrainConfig, type Clock, compareIndexLines, type Exchange, type FactReader, type Handoff, type HandoffBuilder,
   HANDOFF_HISTORY_KEEP, HANDOFF_TAIL_ENTRIES, type HandoffRequest, HandoffSchema, type IndexLine, type JournalReader,
-  NOTE_MAX, NoteSchema, OpenQuestionsSchema, PlanStateSchema, type PlanStep, type Scope, type SessionRegistry,
+  NOTE_MAX, NoteSchema, OpenQuestionsSchema, PlanStateSchema, type PlanStep, PromptCaptureSchema, type Scope, type SessionRegistry,
   TRUSTED_ORIGINS,
 } from '../contract.js'
 import { readJson, readStoredSnapshot } from '../snapshot/index.js'
@@ -69,6 +69,9 @@ export function createHandoffBuilder(options: HandoffBuilderOptions): HandoffBui
     const active = [...exchanges].reverse().find(ex => inFlight(ex) && (request.turnId === undefined ? ex.thread === threadKey : ex.turn === request.turnId))
     const quote = active !== undefined && trusted(active) && active.input !== undefined ? truncate(oneLine(active.input), IN_FLIGHT_QUOTE_MAX) : ''
     const inFlightRef = active === undefined ? null : { ref: active.ref, origin: active.origin, ...(quote === '' ? {} : { quote }) }
+    // A terminal session has no bridge journal entry for its turn: its prompt was captured by the hook.
+    const capture = entry?.role === 'terminal' && request.turnId !== undefined ? readJson(paths.prompt(request.turnId), PromptCaptureSchema) : null
+    const prompt = capture !== null && capture.session_id === sessionId && capture.turn_id === request.turnId ? truncate(oneLine(capture.prompt), IN_FLIGHT_QUOTE_MAX) : ''
 
     const planState = readJson(paths.plan, PlanStateSchema)
     const plan: PlanStep[] = planState?.session_id === sessionId
@@ -111,6 +114,7 @@ export function createHandoffBuilder(options: HandoffBuilderOptions): HandoffBui
       written: clock.now().toISOString(),
       ...(last === undefined ? {} : { journal_to: last.ref }),
       in_flight: inFlightRef,
+      ...(prompt === '' ? {} : { in_flight_prompt: prompt }),
       plan,
       open_questions: questions,
       decisions,

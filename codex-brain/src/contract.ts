@@ -561,12 +561,16 @@ export const HandoffSchema = z.object({
   written: TimestampSchema,
   journal_to: JournalRefSchema.optional(),
   in_flight: QuotedRef.nullable(),
+  /** Terminal session: the in-flight prompt captured at UserPromptSubmit (`PromptCapture`), redacted. */
+  in_flight_prompt: z.string().max(2000).optional(),
   plan: z.array(PlanStepSchema),
   open_questions: z.array(z.string().min(1).max(500)),
   /** Facts written or changed since the last snapshot. */
   decisions: z.array(IndexLineSchema),
   /** Open tasks first (A1); `next` is the `brain note` text when the note names this task (`Note.task`). */
   tasks: z.array(z.object({ id: FactIdSchema, description: DescriptionSchema, next: z.string().max(NOTE_MAX).optional() }).strict()),
+  /** Open tasks left out to fit the budget; the rendering points to `brain list --kind task`. */
+  tasks_omitted: z.number().int().min(1).optional(),
   next_step: z.string().max(NOTE_MAX).nullable(),
   tail: z.array(TailEntry),
   delivered: TimestampSchema.optional(),

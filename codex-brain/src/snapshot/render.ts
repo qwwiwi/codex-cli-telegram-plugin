@@ -1,11 +1,14 @@
 // Pure HOT renderer (spec §6.1, A1, cache rules 1, 2, 4).
 //
 // Block order is fixed: memory rule → pinned facts → open tasks → rest of the index → digests of
-// yesterday and today → newest rolling-summary lines. The rule and the priority block are never
-// trimmed (A1); everything below is cut from the bottom only, whole lines at a time. The output
+// yesterday and today → newest rolling-summary lines → reference-only lines. The rule and pinned
+// facts are never trimmed (A1); open tasks past `PRIORITY_MAX_TOKENS` are replaced by one count
+// line pointing to `brain list --kind task`; everything below is cut from the bottom only, whole
+// lines at a time. The output
 // depends on its input alone: no clock, no counters, no map order.
 
 import { redactSecrets } from '../../../plugin/src/safety/redact.js'
+import { moreTasksLine } from '../handoff/render.js'
 import {
   compareIndexLines, type Day, type Digest, estimateTokens, FACT_KINDS, type Fact, type FactKind, formatDigestLine,
   formatIndexLine, formatSummaryLine, HOT_MAX_TOKENS, type IndexLine, isReferenceKind, PRIORITY_MAX_TOKENS, type ReferenceSource,
@@ -59,11 +62,27 @@ const indexLine = (line: IndexLine): string => clean(formatIndexLine(line))
 
 const join = (lines: readonly string[]): string => (lines.length === 0 ? '' : `${lines.join('\n')}\n`)
 
+/**
+ * Pinned facts are never dropped (A1). Open tasks fill the block up to `PRIORITY_MAX_TOKENS`; the
+ * rest are counted in one line that points to `brain list --kind task`, so the block stays
+ * bounded and every open task stays reachable.
+ */
 function priorityBlock(priority: readonly Fact[]): string[] {
   if (priority.length === 0) return []
-  const lines = priority.map(fact => indexLine({ id: fact.id, kind: fact.kind, description: fact.description }))
-  const block = [PRIORITY_HEADER, ...lines]
-  if (estimateTokens(join(block)) > PRIORITY_MAX_TOKENS) block.push(PRIORITY_WARNING)
+  const line = (fact: Fact): string => indexLine({ id: fact.id, kind: fact.kind, description: fact.description })
+  const block = [PRIORITY_HEADER, ...priority.filter(fact => fact.kind !== 'task').map(line)]
+  const tasks = priority.filter(fact => fact.kind === 'task')
+  let shown = 0
+  for (const task of tasks) {
+    const rest = tasks.length - shown - 1
+    const candidate = [...block, line(task), ...(rest > 0 ? [moreTasksLine(rest)] : [])]
+    if (estimateTokens(join(candidate)) > PRIORITY_MAX_TOKENS) break
+    block.push(line(task))
+    shown += 1
+  }
+  const omitted = tasks.length - shown
+  if (omitted > 0) block.push(moreTasksLine(omitted))
+  if (omitted > 0 || estimateTokens(join(block)) > PRIORITY_MAX_TOKENS) block.push(PRIORITY_WARNING)
   return block
 }
 

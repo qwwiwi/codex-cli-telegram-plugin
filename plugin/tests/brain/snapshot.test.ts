@@ -419,3 +419,18 @@ test('an owner edit logged while HOT renders is still delivered as a delta', asy
   await building
   expect(await r.builder.delta(SID)).toBe('memory update: fact fact-001 changed by the owner, read it before use\n')
 })
+
+// ---------------------------------------------------------------- review fixes: open-task overflow
+
+test('60 open tasks: HOT stays within its budget, shows what fits and points to the rest with a count', async () => {
+  const { builder, facts } = rig()
+  await put(facts, fact('pin-a', 'pinned', 'Always answer in Russian'))
+  for (let i = 0; i < 60; i++) await put(facts, fact(`task-${String(i).padStart(2, '0')}`, 'task', `Open task number ${i} with a description long enough to matter for the budget`))
+  const hot = await startup(builder)
+  expect(estimateTokens(hot)).toBeLessThanOrEqual(HOT_MAX_TOKENS)
+  expect(hot).toContain('- pin-a · pinned · ')
+  const shown = hot.match(/^- task-\d\d · task · /gm)?.length ?? 0
+  expect(shown).toBeGreaterThan(0)
+  expect(shown).toBeLessThan(60)
+  expect(hot).toContain(`- ${60 - shown} more open tasks: brain list --kind task`)
+})
