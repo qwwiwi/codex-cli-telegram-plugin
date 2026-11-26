@@ -977,6 +977,8 @@ export class CodexSession {
   async requestPolicyApproval({ operation, ...request }: PolicyApprovalRequest): Promise<ApprovalDecision> {
     const approve = this.settings.approve
     if (!approve) return 'decline'
+    // A member or guest thread never reaches owner approval cards, running or not.
+    if (operation && this.publicThreads.has(operation.threadId)) return 'decline'
     if (!operation || !request.cwd) return approve(request)
     const matches = this.runningTurns().filter(turn => turn.threadId === operation.threadId)
       .flatMap(owner => [owner, ...owner.children.values()].filter(execution => execution.id === operation.turnId)

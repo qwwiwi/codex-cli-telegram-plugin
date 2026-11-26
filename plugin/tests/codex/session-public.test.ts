@@ -120,6 +120,19 @@ test('S3: a public turn declines approvals, questions and chat actions', async (
   expect((await run).toolItems).toBe(1)
 })
 
+test('S3: a policy request from a public thread whose turn already ended never reaches the owner', async () => {
+  const rpc = new FakeRpc()
+  const { session, complete, publicDir, approvals } = fixture(rpc)
+  const run = session.runPublic('a', { cwd: publicDir, instructions: 'x' })
+  await until(() => rpc.of('turn/start').length === 1)
+  const threadId = String(rpc.of('turn/start')[0]!.threadId)
+  complete(threadId, 'turn-1')
+  await run
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd: publicDir,
+    operation: { threadId, turnId: 'turn-1', itemId: 'i1' } })).toBe('decline')
+  expect(approvals).toEqual([])
+})
+
 test('S3: a saved public thread is resumed with the same profile; a lost one starts fresh', async () => {
   const rpc = new FakeRpc()
   const { session, complete, publicDir } = fixture(rpc)
