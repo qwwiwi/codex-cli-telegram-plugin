@@ -10,9 +10,16 @@ entries into `$CODEX_HOME/hooks.json` (keeping hooks of other tools), creates th
 `~/.config/krotov-plugin/codex-hooks.json` if it is missing and sets `KROT_CODEX_HOOKS=1` in
 `plugin/.env`, so `bun run doctor` checks the pack.
 
-**Trust step.** Codex runs a new or changed hook only after its trust is persisted. After
-installing, open `codex` in a terminal as the bridge user and trust the hooks; `bun run doctor`
-then reports them as trusted. The installer does not write the trust record itself (see below).
+**Managed hooks (v0.4).** The installer also stages a root-owned copy of the pack: a one-file
+bundle and `/etc/codex/requirements.toml` with `[hooks] managed_dir` and one handler per event
+(`timeout = 30`, PreToolUse `onFailure = "block"`, so a crash or timeout denies instead of letting
+the tool run). It never runs sudo: it prints one `sudo install …` line for the owner. Codex runs
+system-layer hooks without a trust step and the agent cannot edit them. Run `./install.sh --hooks`
+again after the sudo line: it then drops the user-level copy from `hooks.json` and, in mode
+`never`, writes `KROT_CODEX_SANDBOX=danger-full-access` to `plugin/.env`; full access is never
+written before the managed guards are seen (root-owned, our block present). `safety` and
+`git-gate` cannot be switched off in the switchboard. Until then the user-level hooks need the
+trust step: open `codex` as the bridge user and trust them.
 
 ## The hooks
 
@@ -30,7 +37,7 @@ closed: if they crash, the tool call is denied.
 | 3 | `correction` | UserPromptSubmit | «не надо», «так не работает», «неправильно», «я же просил»: create `learning/` in the session cwd and ask to record the lesson there |
 | 12 | `subagent-nudge` | UserPromptSubmit | research or multi-part ask («параллельно», «изучи», «сравни», 3+ list items or questions): split into subagents |
 | 4 | `safety` | PreToolUse | denies `rm -r` on `/`, `~`, a top-level directory or a variable path; force push, remote branch delete, `filter-branch`/`filter-repo`, `reset --hard`/`rebase` on main; DROP/TRUNCATE against a non-local database; `sudo`; `curl \| sh`; printing `.env`, `*.key`, `*.pem`, `~/.secrets/*`, `gbrain.env`, bare `printenv` |
-| 5 | `git-gate` | PreToolUse | denies a push to main/master, a push or `gh pr merge` without a green `scripts/check.sh` receipt for the commit, a merge without `--match-head-commit`; a repo without `scripts/check.sh` is reported, not blocked |
+| 5 | `git-gate` | PreToolUse | allows only `git push [-u] <remote> <branch>` to a non-main branch; merges are gated by the GitHub ruleset and the `codex-hooks/check` status, not by receipts |
 | 14a | `main-branch-edit` | PreToolUse | editing a repo that is on main: reminds to branch, once per repo per turn |
 | 6 | `secret-warning` | PostToolUse | a token-shaped secret in tool output (the bridge redactor's shapes, `findSecretKinds`): tells the model not to repeat it |
 | 7 | `activity-log` | PostToolUse | one JSON line per tool call (tool, cwd, redacted command, exit code; never the output) in `~/.local/state/krotov-plugin/codex-hooks/activity.jsonl`, rotated to `.1` at 5 MB |
@@ -40,22 +47,41 @@ closed: if they crash, the tool call is denied.
 | 10 | `turn-summary` | Stop | heartbeat `online` to gbrain with the turn summary (redacted) as its note |
 
 Stop returns at most once per turn and never while `stop_hook_active` is set, so a hook cannot
-loop the agent. The check receipt is written only when the command is exactly the repo's
-`scripts/check.sh` (optionally `bash scripts/check.sh`, after `cd DIR &&`), the exit code 0 is
-known, and HEAD and a clean tree (`git status --porcelain` empty) are the same before
-(PreToolUse) and after (PostToolUse): the pre-run commit is recorded in
-`~/.local/state/krotov-plugin/codex-hooks/checks.json` (0600, outside the repo). A push needs a
-receipt for the sha of every pushed source ref; `gh pr merge` needs `--match-head-commit <literal sha>`.
+loop the agent.
 
-**Deletion needs a backup.** `rm`, `rmdir`, `unlink`, `shred`, `truncate`, `find -delete`,
-`git clean -f`, `git branch -D`, `> existing-file`, a local `DROP`/`TRUNCATE`, and
-`git reset --hard` / `checkout -- .` / `restore .` on a dirty tree are denied unless every target
-is scratch (temp dirs, `~/.cache`, `~/.trash`, `node_modules`, `dist`, `build`, `.next`, `target`,
-`__pycache__`, `.venv`, git-ignored paths) or a backup receipt younger than 60 minutes covers it.
-Receipts come from a successful `tar c…f ~/backups/…`, `cp -a … ~/backups/…`, `rsync -a … ~/backups/…`,
-`mv … ~/.trash/…`, `pg_dump`/`mysqldump` into `~/backups/` (`db:<name>`), `git stash` or
-`git branch backup/…` (the repository). `bun codex-hooks/src/install.ts --uninstall` removes exactly
-the pack's handlers and `KROT_CODEX_HOOKS` from `plugin/.env`.
+**Strict reader.** The guards read only plain commands: literal words joined by `&&`, `||`, `;`,
+`|` and literal redirects. Keywords (`if`, `for`, …), subshells and groups, `$(...)`/backticks,
+heredocs into a shell, `&`, `bash -c`, `eval` and a variable in program position are unparsed.
+An unparsed line that mentions a guarded token (`rm`, `git push/reset/clean/…`, `gh`, a DB client,
+`sudo`, a secret path, `curl … sh`) is denied with «write it as plain commands, one per line»;
+any other unparsed line runs.
+
+**Push and checks.** The only push form is `git push [-u] <remote> <branch>` to a literal branch
+that is not main/master (`git -C <dir>` is the only global option). Checks are GitHub's job:
+`bun codex-hooks/src/main.ts check <sha>` runs `scripts/check.sh` in a clean worktree at that
+commit and posts the commit status `codex-hooks/check` through `gh`. Protect main with a ruleset
+(required PR, required status `codex-hooks/check`, no force push or deletion, empty bypass list);
+doctor and session start warn when main has no pull-request rule.
+
+**Secrets.** A command naming a secret path (`.env`, `*.key`, `*.pem`, `~/.secrets/`, …) anywhere
+in a word runs only with a non-printing program: `test`, `[`, `ls`, `stat`, `chmod`,
+`grep -q/-c/-l`, `source`, `rm`, or `cp`/`mv` writing onto it. The activity log and the turn
+state hold tool, program names, verdict and exit code, never command text; the recall query drops
+paths, links, addresses and token-like words.
+
+**Snapshot before delete.** For a recognised deletion with literal targets the hook saves what
+would be lost under `~/.trash/<stamp>-<call>/<absolute path>` and checks the copy before the
+command runs: removal (`rm`, `rmdir`, `unlink`, `find -delete`, `git clean`, a patch delete) as a
+hardlink copy; in-place destruction (`> file`, `truncate`, `shred`, `mv`/`cp` onto a file, a patch
+update, a sqlite `DROP`) as a real copy; `git reset --hard`/`checkout --`/`restore` as
+`refs/backup/<stamp>` (from `git stash create`); `git branch -D` as `refs/backup/branches/<name>-<stamp>`.
+Paths go through `realpath`; temp dirs, `~/.cache`, `node_modules`, `dist`, `build`, `.next`,
+`target`, `__pycache__` and `.venv` need no snapshot; git-ignored files are snapshotted like any
+other. Nothing inside `~/.trash` may be deleted, overwritten or moved out. A snapshot that fails or
+exceeds the caps (50 000 files, 256 MB copied, another filesystem) denies with an `mv … ~/.trash/`
+hint. Local Postgres/MySQL `DROP`/`TRUNCATE` is denied in v0.4. Deletions inside scripts and
+interpreters are invisible to any hook. `bun codex-hooks/src/install.ts --uninstall` removes
+exactly the pack's handlers and `KROT_CODEX_HOOKS` from `plugin/.env`.
 
 ### gbrain
 

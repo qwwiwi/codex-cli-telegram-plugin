@@ -25,6 +25,9 @@ export const HOOK_IDS = [
 
 export type HookId = typeof HOOK_IDS[number]
 
+// Guards the switchboard cannot turn off: the file is writable by the agent the guards protect.
+export const SAFETY_HOOKS: readonly HookId[] = ['safety', 'git-gate']
+
 // The hooks that talk to gbrain: they skip when gbrain is not configured (no agent id or no URL).
 export const GBRAIN_HOOKS: readonly HookId[] = ['gbrain-inbox', 'recall', 'turn-summary']
 
@@ -109,6 +112,10 @@ export function loadConfig(path: string, log: (message: string) => void = () => 
   const enabled = { ...DEFAULT_CONFIG.enabled }
   for (const [id, on] of Object.entries(record(file.enabled))) {
     if ((HOOK_IDS as readonly string[]).includes(id) && typeof on === 'boolean') enabled[id as HookId] = on
+  }
+  for (const id of SAFETY_HOOKS) {
+    if (!enabled[id]) log(`config ${path} tries to switch ${id} off: ignored, safety guards always run`)
+    enabled[id] = true
   }
   const agent = nonEmpty(env[AGENT_ENV]) ?? nonEmpty(file.agent)
   const gbrain = record(file.gbrain)

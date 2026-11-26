@@ -162,7 +162,7 @@ test('[R01] the installer offers never and keeps standard selectable, on a fresh
   expect(command(repo, env, 'bash', './install.sh', '--approval-mode', 'sometimes').code).not.toBe(0)
 })
 
-test('[R17] every install sets up the Codex hooks pack unless --no-hooks; a fresh install is autonomous with full access', () => {
+test('[R17] every install sets up the Codex hooks pack unless --no-hooks; full access is left to the hooks installer', () => {
   const envOf = (repo: string) => readFileSync(join(repo, 'plugin/.env'), 'utf8')
   const hooksOn = (repo: string) => envOf(repo).includes('KROT_CODEX_HOOKS=1')
   const autonomous = checkout()
@@ -171,7 +171,9 @@ test('[R17] every install sets up the Codex hooks pack unless --no-hooks; a fres
   expect(readFileSync(autonomous.env.SETUP_CALLS, 'utf8')).toContain('codex-hooks/src/install.ts')
   expect(hooksOn(autonomous.repo)).toBe(true)
   expect(envOf(autonomous.repo)).toContain('KROT_CODEX_APPROVAL_MODE=never')
-  expect(envOf(autonomous.repo)).toContain('KROT_CODEX_SANDBOX=danger-full-access')
+  // Full access is written by the hooks installer only after it sees the managed guards active.
+  expect(envOf(autonomous.repo)).not.toContain('KROT_CODEX_SANDBOX=danger-full-access')
+  expect(readFileSync(autonomous.env.SETUP_CALLS, 'utf8')).toContain('--full-access')
   // No leftover copy of plugin/.env (it holds the bot token).
   expect(readdirSync(join(autonomous.repo, 'plugin')).filter(name => name.startsWith('.env.'))).toEqual([])
   const standard = checkout()

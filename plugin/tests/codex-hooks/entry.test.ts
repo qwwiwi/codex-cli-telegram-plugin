@@ -26,11 +26,11 @@ test('[R17] an unknown event is answered with an empty object and logged', async
   expect(readFileSync(join(home, '.local', 'state', 'krotov-plugin', 'codex-hooks', 'hooks.log'), 'utf8')).toContain('unknown event Nope')
 })
 
-test('[R17] the config file switches a guard off end to end', async () => {
+test('[R17] the config file cannot switch the safety guard off end to end', async () => {
   expect(JSON.parse(await runHook('PreToolUse', pre('sudo ls'), {}, home, noProcess)).hookSpecificOutput.permissionDecision).toBe('deny')
   const config = join(home, 'hooks-config.json')
-  writeFileSync(config, JSON.stringify({ enabled: { safety: false } }))
-  expect(await runHook('PreToolUse', pre('sudo ls'), { CODEX_HOOKS_CONFIG: config }, home, noProcess)).toBe('{}')
+  writeFileSync(config, JSON.stringify({ enabled: { safety: false, 'git-gate': false } }))
+  expect(JSON.parse(await runHook('PreToolUse', pre('sudo ls'), { CODEX_HOOKS_CONFIG: config }, home, noProcess)).hookSpecificOutput.permissionDecision).toBe('deny')
 })
 
 interface Seen { path: string; auth: string | null; tool: string | undefined; args: unknown }

@@ -4,7 +4,7 @@ import { loadConfig, type RuntimeEnv, RuntimeEnvSchema } from '../src/config.js'
 import { type ApprovalSetup, resolveApprovalSetup } from '../src/codex/approval-mode.js'
 import { ackReactionMode, parseReactionPalette } from '../src/codex/reactions.js'
 import { CodexRpc, object } from '../src/codex/rpc.js'
-import { checkHooksPack, defaultPaths, listedHooks, rulesetCheck, type ListedHook } from '../../codex-hooks/src/install.js'
+import { checkHooksPack, defaultPaths, listedHooks, managedCheck, rulesetCheck, type ListedHook } from '../../codex-hooks/src/install.js'
 import type { Runner } from '../../codex-hooks/src/types.js'
 
 // A plain process runner for the ruleset probe (git, gh); never throws for a non-zero exit.
@@ -20,6 +20,8 @@ type Probes = {
   telegram: (method: TelegramMethod, token: string) => Promise<Record<string, unknown> | null>
   // Hooks as Codex lists them (App Server hooks/list, trust included); used only with KROT_CODEX_HOOKS=1.
   listHooks?: (env: NodeJS.ProcessEnv, workspace: string) => Promise<ListedHook[]>
+  // Whether the managed (root-owned) guards are installed; default reads /etc/codex.
+  managedCheck?: () => { status: 'ok' | 'warning' | 'error'; message: string }
 }
 
 function directory(path: string | undefined, writable = true): string | undefined {
@@ -196,6 +198,7 @@ export async function runDoctor(
     checks.push(...await checkHooksPack(defaultPaths(env),
       () => workspace ? list(env, workspace) : Promise.reject(new Error('no workspace'))))
     // main is protected by GitHub, not by the hooks: warn when the workspace repo has no ruleset.
+    checks.push((probes.managedCheck ?? managedCheck)())
     const ruleset = workspace ? rulesetCheck(spawnRun, workspace) : undefined
     if (ruleset) checks.push(ruleset)
   }

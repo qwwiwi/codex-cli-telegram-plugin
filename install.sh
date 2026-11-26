@@ -32,8 +32,9 @@ usage() {
 --approval-mode risky пропускает обычную диагностику и оставляет карточки для действий с риском.
 --hooks ставит пакет хуков Codex: защита от опасных команд, удаление только с бэкапом, git-гейт,
   память gbrain, контроль хода. Ставится по умолчанию при любой установке; --no-hooks отключает.
-Новая установка в режиме never получает полный доступ (KROT_CODEX_SANDBOX=danger-full-access):
-  агент работает автономно, а защиту дают хуки. Запускай мост под отдельным пользователем без sudo.
+Режим never получает полный доступ (KROT_CODEX_SANDBOX=danger-full-access) только после того,
+  как защита установлена от root: установщик печатает одну строку sudo install, выполни её и
+  запусти ./install.sh --hooks ещё раз. Запускай мост под отдельным пользователем без sudo.
 --start включает пользовательскую службу и автозапуск. Нужен вход в Codex через ChatGPT.
 HELP
 }
@@ -193,8 +194,8 @@ else
     # An autonomous agent by default: no approval cards. KROT_CODEX_APPROVALS=1 stays,
     # so switching to standard or risky is one line.
     printf 'KROT_CODEX_APPROVALS=1\nKROT_CODEX_APPROVAL_MODE=%s\n' "${approval_mode:-never}"
-    # Autonomy by default: never + full access; the hooks pack carries the protection.
-    if [[ ${approval_mode:-never} == never ]]; then printf 'KROT_CODEX_SANDBOX=danger-full-access\n'; fi
+    # Full access (never mode) is written later by the hooks installer, and only once it sees the
+    # managed guards active: never before the protection runs.
     # The working bubble streams the agent's redacted reasoning summaries; 0 turns it off.
     printf 'TELEGRAM_STATUS_THOUGHTS=1\n'
     # No automatic 👀 on every message: the agent reacts itself, rarely, from KROT_REACTION_PALETTE.
@@ -229,7 +230,9 @@ setup_install_deps
 if [[ -z $hooks ]]; then hooks=1; fi
 if [[ $hooks == 1 ]]; then
   printf '%s\n' 'Устанавливаю хуки Codex.'
-  "$setup_bun" --no-env-file run "$setup_repo/codex-hooks/src/install.ts" ||
+  hooks_args=(--env-file "$env_file")
+  if [[ ${approval_mode:-never} == never ]]; then hooks_args+=(--full-access); fi
+  "$setup_bun" --no-env-file run "$setup_repo/codex-hooks/src/install.ts" "${hooks_args[@]}" ||
     setup_fail 'Не удалось записать хуки Codex. Проверь права на ~/.codex.'
   if ! grep -qx 'KROT_CODEX_HOOKS=1' "$env_file"; then
     # A fresh install leaves tmp_env as a hard link of plugin/.env: drop it before reusing the name.
