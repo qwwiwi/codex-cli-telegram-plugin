@@ -86,6 +86,30 @@ const CREDENTIAL_LIKE = /token|secret|password|auth|header|cookie|key/iu
 // Process environment a public app-server keeps; HOME and CODEX_HOME point at the public home.
 const PUBLIC_ENV = /^(PATH|USER|LOGNAME|SHELL|LANG|LC_\w+|TERM|TMPDIR|TEMP|TMP)$/u
 
+// Key names the allowlist schema owns, per level: the only key names an error message prints.
+const FILE_KEYS = Object.keys(fileSchema.shape)
+const ROLE_KEYS = Object.keys(roleSchema.shape)
+const MCP_ENTRY_KEYS = ['name', 'public_safe']
+const KNOWN_KEYS = new Set([...FILE_KEYS, ...ROLE_KEYS, ...MCP_ENTRY_KEYS])
+// Zod issue codes whose message is the schema's own text (expected type, literal, pattern), never the input.
+const SCHEMA_MESSAGES = new Set<string>(['invalid_type', 'invalid_literal', 'invalid_union', 'invalid_string', 'too_small', 'too_big'])
+
+// One line of printable text: control characters and Unicode line and paragraph separators become a space.
+function oneLine(text: string): string {
+  return text.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
+}
+
+// An allowlist issue in schema-owned words: known key names and indexes only, never an input key or value.
+function issueText(issue: z.ZodIssue): string {
+  const where = issue.path.map(part => typeof part === 'number' || KNOWN_KEYS.has(part) ? String(part) : '?').join('.')
+  let what = SCHEMA_MESSAGES.has(issue.code) ? issue.message : 'is invalid'
+  if (issue.code === 'unrecognized_keys') {
+    const allowed = issue.path.length === 0 ? FILE_KEYS : issue.path.length === 1 ? ROLE_KEYS : MCP_ENTRY_KEYS
+    what = 'has an unknown key (allowed: ' + allowed.join(', ') + ')'
+  }
+  return (where ? where + ' ' : '') + what
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
@@ -99,13 +123,12 @@ export function loadPublicPolicy(stateRoot: string, env: Record<string, string |
     try {
       raw = Bun.TOML.parse(readFileSync(path, 'utf8'))
     } catch {
-      throw new PublicHomeError('The public allowlist ' + path + ' is missing or is not valid TOML')
+      throw new PublicHomeError(oneLine('The public allowlist ' + path + ' is missing or is not valid TOML'))
     }
   }
   const parsed = fileSchema.safeParse(raw)
   if (!parsed.success) {
-    throw new PublicHomeError('The public allowlist ' + path + ' is invalid: ' +
-      parsed.error.issues.map(issue => issue.path.join('.') + ' ' + issue.message).join('; '))
+    throw new PublicHomeError(oneLine('The public allowlist ' + path + ' is invalid: ' + parsed.error.issues.map(issueText).join('; ')))
   }
   if (parsed.data.guest.web_search) throw new PublicHomeError('web_search is for members only; remove it from [guest]')
   const role = (input: z.infer<typeof roleSchema>): RolePolicy => ({
