@@ -165,7 +165,7 @@ async function expectHomeFailure(path: string) {
   expect(result.stderr).toContain(path)
 
   const stop = JSON.stringify({ hook_event_name: 'Stop', session_id: 's', turn_id: 't', cwd: home })
-  expect(await runMain('Stop', stop, env, noRepo)).toEqual({ stdout: '{}', code: 0, stderr: result.stderr })
+  expect(await runMain('Stop', stop, env, noRepo)).toEqual({ stdout: '{}', code: 0, ...(result.stderr === undefined ? {} : { stderr: result.stderr }) })
 }
 
 test('[R17] a missing HOME fails before hook dispatch', async () => {
