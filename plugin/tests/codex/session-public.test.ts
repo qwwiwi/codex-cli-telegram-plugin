@@ -220,7 +220,12 @@ test('S4: a fresh public thread whose folder shows skills outside the allowlist 
   rpc.skillsReply = { data: [{ cwd: publicDir, errors: [], skills: [
     { name: 'faq', enabled: true, scope: 'repo', path: join(publicDir, '.agents', 'skills', 'faq', 'SKILL.md') },
   ] }] }
-  await expect(session.runPublic('a', { cwd: publicDir, instructions: 'x' })).rejects.toThrow('faq')
+  // Raced against a timer: without the check the turn would start and wait for Codex forever.
+  const refused = Promise.race([
+    session.runPublic('a', { cwd: publicDir, instructions: 'x' }),
+    new Promise((_resolve, reject) => setTimeout(() => reject(new Error('the turn was started')), 1000)),
+  ])
+  await expect(refused).rejects.toThrow('faq')
   expect(rpc.of('skills/list')).toEqual([{ cwds: [publicDir], forceReload: true }])
   expect(rpc.of('turn/start')).toEqual([])
   // The same thread passes once its skills are exactly the home's copies.
