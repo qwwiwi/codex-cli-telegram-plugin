@@ -30,6 +30,8 @@ type Probes = {
   listHooks?: (env: NodeJS.ProcessEnv, workspace: string) => Promise<ListedHook[]>
   // Whether the managed (root-owned) guards are installed; default reads /etc/codex.
   managedCheck?: () => Check
+  // Lock status for owner instruction files in the resolved Codex home.
+  ownerInstructionChecks?: (codexHome: string) => Check[]
 }
 
 function readUnitFile(env: NodeJS.ProcessEnv): string | undefined {
@@ -211,7 +213,8 @@ export async function runDoctor(
     'Укажите один и тот же числовой ID владельца в TELEGRAM_ALLOWED_USER_IDS и TELEGRAM_ALLOWED_CHAT_IDS.')
 
   const workspace = directory(config?.workspace_root, !env.KROT_CODEX_PROXY)
-  checks.push(...ownerInstructionChecks(ownerInstructionsHome(env, workspace)))
+  const codexHome = ownerInstructionsHome(env, workspace)
+  checks.push(...(probes.ownerInstructionChecks ?? ownerInstructionChecks)(codexHome))
   const state = directory(env.TELEGRAM_STATE_DIR)
   report(Boolean(workspace), env.KROT_CODEX_PROXY ? 'Рабочая папка доступна мосту на чтение.' : 'Рабочая папка доступна на запись.',
     'Создайте рабочую папку по абсолютному пути TELEGRAM_WORKSPACE_ROOT и проверьте права.')
