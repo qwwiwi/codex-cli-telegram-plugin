@@ -29,6 +29,9 @@ export function gitGate(line: string, view: GitView): GateResult {
     if (basename(args[0] ?? '') !== 'git') continue
     const { sub, rest, options } = gitArgs(args, command.cwd, home)
     if (sub !== 'push') continue
+    // VAR=value (GIT_DIR, GIT_SSH_COMMAND...), env, xargs and other wrappers change what a push does.
+    const prefix = command.argv.slice(0, command.argv.length - args.length)
+    if (prefix.length) return deny(`${prefix[0]} перед git push меняет, что и куда уйдёт. ${CANONICAL}`)
     if (options.length) return deny(`git ${options.join(' ')} перед push меняет, что и куда уйдёт. ${CANONICAL}`)
     const offset = command.argv.length - rest.length
     if (command.words.slice(offset).some(word => word.variable)) return deny(`push с переменной нельзя проверить. ${CANONICAL}`)

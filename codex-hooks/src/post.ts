@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { findSecretKinds } from '../../plugin/src/safety/redact.js'
 import { shellCommand } from './pre.js'
 import { cwdOf, toplevelOf } from './repo.js'
+import { scrub } from './secrets.js'
 import { basename, parseCommand, program, readCommand } from './shell.js'
 import { updateTurn } from './state.js'
 import { record, type HookContext, type HookResult } from './types.js'
@@ -70,7 +71,8 @@ export function appendActivity(ctx: HookContext, verdict: 'ran' | 'denied'): voi
     verdict,
     exit: verdict === 'ran' ? exitCode(ctx.input.tool_response) : undefined,
   }
-  const line = JSON.stringify(entry) + '\n'
+  // Program names, cwd and ids are free text too: every string field is scrubbed.
+  const line = JSON.stringify(entry, (_key, value: unknown) => typeof value === 'string' ? scrub(ctx, value) : value) + '\n'
   mkdirSync(ctx.stateDir, { recursive: true, mode: 0o700 })
   const file = join(ctx.stateDir, 'activity.jsonl')
   let size = 0

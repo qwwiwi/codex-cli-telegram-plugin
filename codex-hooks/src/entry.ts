@@ -7,6 +7,7 @@ import { AGENT_ENV, loadConfig, URL_ENV_PREFIX, type HooksConfig } from './confi
 import { dispatch } from './dispatch.js'
 import { createGbrain, mcpUrlFromToml, tokenFromEnvFile } from './mcp.js'
 import { knownSecrets } from './secrets.js'
+import { commandOf, SHELL_TOOLS } from './shell.js'
 import { record, type Gbrain, type HookContext, type HookEvent, type McpClient, type Runner } from './types.js'
 
 export const EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
@@ -65,16 +66,19 @@ export async function runHook(eventName: string | undefined, stdin: string,
     log(`unknown event ${eventName ?? '(none)'}`)
     return '{}'
   }
-  let input
-  try {
-    input = record(JSON.parse(stdin))
-  } catch {
+  const unreadable = () => {
     log(`${event}: unreadable hook input`)
     return event === 'PreToolUse'
       ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
         permissionDecisionReason: 'Заблокировано: хук не смог прочитать вызов инструмента.' } })
       : '{}'
   }
+  let parsed: unknown
+  try { parsed = JSON.parse(stdin) } catch { return unreadable() }
+  const input = record(parsed)
+  // A PreToolUse must be an object naming its tool; a shell tool must carry a readable command.
+  if (event === 'PreToolUse' && (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) || typeof input.tool_name !== 'string'
+    || (SHELL_TOOLS.has(input.tool_name) && commandOf(input.tool_name, input.tool_input) === undefined))) return unreadable()
   const configFile = env.CODEX_HOOKS_CONFIG ?? join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'krotov-plugin', 'codex-hooks.json')
   const config = loadConfig(configFile, log, env)
   const codexHome = env.CODEX_HOME ?? join(home, '.codex')

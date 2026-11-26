@@ -175,10 +175,13 @@ export function rulesetCheck(run: Runner, dir: string): Check | undefined {
   if (!Array.isArray(rules)) {
     return { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: не удалось проверить ruleset на main в ${repo} (gh api). Проверьте, что ruleset требует PR и статус codex-hooks/check.` }
   }
-  if (rules.some(rule => record(rule).type === 'pull_request')) {
+  const types = new Set(rules.map(rule => record(rule).type))
+  const checked = rules.some(rule => record(rule).type === 'required_status_checks'
+    && groups(record(record(rule).parameters).required_status_checks).some(check => check.context === 'codex-hooks/check'))
+  if (types.has('pull_request') && types.has('non_fast_forward') && types.has('deletion') && checked) {
     return { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: main в ${repo} защищён ruleset.` }
   }
-  return { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: на main в ${repo} нет ruleset. Включите в GitHub ruleset: обязательный PR, запрет force push и удаления, обязательный статус codex-hooks/check, пустой список обхода.` }
+  return { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: на main в ${repo} нет полного ruleset. Включите в GitHub ruleset: обязательный PR, запрет force push и удаления, обязательный статус codex-hooks/check, пустой список обхода.` }
 }
 
 // Managed hooks: a root-owned copy of the pack registered in /etc/codex/requirements.toml. Codex

@@ -296,6 +296,9 @@ function dbCall(command: SimpleCommand, args: string[], words: Word[], line: str
     if (arg === '-d' || arg === '--dbname' || (arg === '-D' && name !== 'psql') || arg === '--database') { database = next; i++; continue }
     if (/^--(?:dbname|database)=/.test(arg)) { database = arg.slice(arg.indexOf('=') + 1); continue }
     if (arg === '-c' || arg === '--command' || arg === '-e' || arg === '--execute' || arg === '--eval') { sql.push(next); i++; continue }
+    // The attached forms: -cSQL, -eSQL, --command=SQL, --execute=SQL, --eval=SQL.
+    if (/^-[ce]./.test(arg)) { sql.push(arg.slice(2)); continue }
+    if (/^--(?:command|execute|eval)=/.test(arg)) { sql.push(arg.slice(arg.indexOf('=') + 1)); continue }
     if (arg === '-f' || arg === '--file') { const word = words[i + 1]; if (word) files.push(word); i++; continue }
     if (/^--file=/.test(arg)) { files.push({ text: arg.slice(7), variable: words[i]?.variable ?? false, tilde: false }); continue }
     if (/^-[UpPW]$|^--(?:user|port|username)$/.test(arg)) { i++; continue }
@@ -354,6 +357,29 @@ function namesSecret(arg: string): boolean {
   return arg.split(/[\s'"()=,;:`]+/).some(piece => piece !== '' && (isSecretPath(piece) || globHitsEnv(piece)))
 }
 
+// grep/rg flags read like getopt does: a value-taking letter (-e PATTERN, -f FILE, -m N, -A N...)
+// takes the rest of its word or the next word, so `grep -e -q` has the pattern -q, not the flag.
+function grepFlags(args: readonly string[]): Set<string> {
+  const set = new Set<string>()
+  const values = new Set(['e', 'f', 'm', 'A', 'B', 'C', 'd', 'D', 'g', 't', 'j', 'M', 'r', 'T'])
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? ''
+    if (arg === '--') break
+    if (arg.startsWith('--')) {
+      if (/^--(?:regexp|file|max-count|context|before-context|after-context|glob|type|replace)$/.test(arg)) i++
+      else set.add(arg)
+      continue
+    }
+    if (!/^-./.test(arg)) continue
+    for (let j = 1; j < arg.length; j++) {
+      const letter = arg[j] ?? ''
+      if (values.has(letter)) { if (j === arg.length - 1) i++; break }
+      set.add(letter)
+    }
+  }
+  return set
+}
+
 function secretReadReason(args: string[], command: SimpleCommand): string | undefined {
   const name = basename(args[0] ?? '')
   if (name === 'printenv' && (args.length === 1 || args.slice(1).some(arg => /TOKEN|KEY|SECRET|PASS|BEARER/i.test(arg)))) return ENV_DUMP
@@ -365,10 +391,12 @@ function secretReadReason(args: string[], command: SimpleCommand): string | unde
   const named = args.slice(1).filter(namesSecret)
   if (!named.length || SECRET_OK.has(name)) return
   if (/grep$/.test(name) || name === 'rg') {
-    const set = flags(args.slice(1))
+    const set = grepFlags(args.slice(1))
     if (set.has('q') || set.has('l') || set.has('L') || set.has('c') || set.has('--quiet')) return
   }
-  if (WRITERS.has(name) && named.length === 1 && named[0] === operandsOnly.at(-1)) return
+  // With -t / --target-directory every operand is a source: none is only written.
+  const targetDir = args.some(arg => arg === '-t' || arg.startsWith('--target-directory') || /^-[a-zA-Z]*t/.test(arg))
+  if (WRITERS.has(name) && !targetDir && named.length === 1 && named[0] === operandsOnly.at(-1)) return
   return `секретный файл (${named[0]}) упомянут в команде ${name}: её вывод или копия покажет ключ. С секретами можно только test, [, ls, stat, chmod, grep -q/-c/-l, source и rm; ключ проверяй без вывода значения.`
 }
 

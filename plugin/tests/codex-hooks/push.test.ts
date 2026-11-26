@@ -110,7 +110,8 @@ describe('S3 ruleset on main', () => {
   test('[R17] doctor warns when main has no ruleset and is quiet when a pull-request rule applies', () => {
     expect(rulesetCheck(answer('[]'), '/work/repo')?.status).toBe('warning')
     expect(rulesetCheck(answer('[]'), '/work/repo')?.message).toContain('ruleset')
-    expect(rulesetCheck(answer('[{"type":"pull_request"},{"type":"non_fast_forward"}]'), '/work/repo')?.status).toBe('ok')
+    expect(rulesetCheck(answer(JSON.stringify([{ type: 'pull_request' }, { type: 'non_fast_forward' }, { type: 'deletion' },
+      { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'codex-hooks/check' }] } }])), '/work/repo')?.status).toBe('ok')
     expect(rulesetCheck(answer('', 1), '/work/repo')?.status).toBe('warning')
   })
 
