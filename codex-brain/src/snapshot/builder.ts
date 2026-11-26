@@ -13,7 +13,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { readBrainConfig } from '../config.js'
 import {
   type BoundaryId, type BrainConfig, type Clock, type Day, type Digest, DeltaLineSchema, type FactReader,
-  type OpenBoundary, OpenBoundarySchema, PERSONAL_MEMORY_ROLES, RECENT_TAIL_MAX_TOKENS, type RecentReader,
+  type OpenBoundary, OpenBoundarySchema, PERSONAL_MEMORY_ROLES, PROVENANCE_VERSION, RECENT_TAIL_MAX_TOKENS, type RecentReader,
   renderRecentTail, type Scope, type SessionRegistry, type SnapshotBuilder, type SnapshotMeta, SnapshotMetaSchema,
   type SnapshotRequest, type SessionSource, type SummaryReader,
 } from '../contract.js'
@@ -142,6 +142,7 @@ export function createSnapshotBuilder(options: SnapshotBuilderOptions): Snapshot
           source: request.source,
           boundary: request.boundary,
           sha256: sha256(built.text),
+          provenance: PROVENANCE_VERSION,
           // The new HOT reflects every edit logged before its facts were read.
           delta_seen: cursor,
           facts: built.revisions,

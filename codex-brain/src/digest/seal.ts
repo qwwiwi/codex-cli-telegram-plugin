@@ -1,5 +1,6 @@
 // Day sealing (spec §9 level 2, D7, D14): every finished UTC day with a plain journal file gets a
-// digest of at most `DIGEST_MAX_LINES` lines built from the full day, each line with a journal ref
+// digest of at most `DIGEST_MAX_LINES` lines built from the full day (an owner pass over trusted
+// owner text and a reference pass over the rest, see summary/provenance.ts), each line with a journal ref
 // of that day, plus reviewer proposals. Job key = day + input hash: a day whose input is unchanged
 // is skipped without a model call. Any failure keeps the previous digest. Days past
 // `ARCHIVE_RETENTION_DAYS` whose digest matches their input are then archived (archive.ts).
@@ -16,21 +17,22 @@ import { z } from 'zod'
 
 import {
   ARCHIVE_RETENTION_DAYS, type Clock, type Day, type Digest, DIGEST_MAX_LINES, type DigestLine, DigestSchema,
-  estimateTokens, type Exchange, formatDigestLine, type JournalRef, type Month, type ProposalStore,
+  type Exchange, formatDigestLine, type JournalRef, type Month, type ProposalStore, PROVENANCE_VERSION,
   type ReceiptStore, type SealRunResult, type Summarizer,
 } from '../contract.js'
 import { writeFileAtomic } from '../store/atomic.js'
 import { withLock } from '../store/lock.js'
 import type { ScopePaths } from '../store/paths.js'
-import { DIGEST_OUTPUT_SCHEMA, digestPrompt, promptExchange } from '../summary/prompt.js'
+import { DIGEST_OUTPUT_SCHEMA, ownerDigestPrompt, REFERENCE_OUTPUT_SCHEMA, referenceDigestPrompt } from '../summary/prompt.js'
 import { addProposals, isProposalKind, type ProposalCandidate } from '../summary/proposals.js'
-import { readDigestMeta } from '../summary/reader.js'
+import { type Pass, passRefs, passTexts, planPasses, referenceSource } from '../summary/provenance.js'
+import { readDigestMeta, readDigestRevision } from '../summary/reader.js'
 import { JOB_LOCK_TIMEOUT_MS } from '../summary/rolling.js'
-import { type Cited, citedRef, cleanLineText, isVerbatimFragment, parseModelJson } from '../summary/validate.js'
+import { allowedRef, cleanLineText, isVerbatimFragment, parseModelJson } from '../summary/validate.js'
 import { archiveMonth, type ArchiveHooks, monthOf } from './archive.js'
 import { type DayRead, journalDays, readDay } from './day.js'
 
-/** Journal tokens per digest call; a larger day is digested in chunks of whole exchanges. */
+/** Token target of one digest prompt, rules included; a larger day or text is sent in several calls. */
 export const DIGEST_CHUNK_TOKENS = 16_000
 /** Model calls one seal run may make. */
 export const SEAL_MAX_CALLS = 24
@@ -61,63 +63,47 @@ export interface SealReport extends SealRunResult {
 const DAY_MS = 24 * 60 * 60 * 1000
 const utcDay = (date: Date): Day => date.toISOString().slice(0, 10)
 
-/** Whole exchanges in order, each chunk within `DIGEST_CHUNK_TOKENS` unless one exchange alone is larger. */
-export function chunkExchanges(exchanges: readonly Exchange[], maxTokens = DIGEST_CHUNK_TOKENS): Exchange[][] {
-  const chunks: Exchange[][] = []
-  let current: Exchange[] = []
-  let tokens = 0
-  for (const exchange of exchanges) {
-    const size = estimateTokens(JSON.stringify(promptExchange(exchange)))
-    if (current.length > 0 && tokens + size > maxTokens) {
-      chunks.push(current)
-      current = []
-      tokens = 0
-    }
-    current.push(exchange)
-    tokens += size
-  }
-  if (current.length > 0) chunks.push(current)
-  return chunks
-}
-
 const DigestAnswerSchema = z.object({ lines: z.array(z.unknown()), proposals: z.array(z.unknown()).optional() }).passthrough()
 const RawItemSchema = z.object({ kind: z.unknown().optional(), text: z.unknown(), ref: z.unknown() }).passthrough()
 
-interface ChunkResult {
+interface PassResult {
   lines: DigestLine[]
   proposals: ProposalCandidate[]
 }
 
-function validateChunk(raw: string, chunk: readonly Exchange[], quota: number): ChunkResult {
+/**
+ * Valid lines and proposals of one pass's answer. Provenance is decided here, from the pass and the
+ * journal: an owner pass (trusted owner text only) gives owner lines and proposals; a reference
+ * pass gives lines with the source of the cited exchange and never a proposal.
+ */
+function validatePass(raw: string, pass: Pass, byRef: ReadonlyMap<JournalRef, Exchange>, quota: number): PassResult {
   const answer = DigestAnswerSchema.safeParse(parseModelJson(raw))
   if (!answer.success) throw new Error('the model answer is not the digest JSON')
-  const byRef = new Map<JournalRef, Exchange>(chunk.map(exchange => [exchange.ref, exchange]))
-  const origins = new Map(chunk.map(exchange => [exchange.ref, exchange.origin]))
-  const sources = chunk.flatMap(exchange => [exchange.input, exchange.reply].filter((text): text is string => text !== undefined))
-  const clean = (item: unknown): { text: string; cited: Cited; kind: unknown } | null => {
+  const refs = passRefs(pass)
+  const sources = passTexts(pass)
+  const clean = (item: unknown): { text: string; exchange: Exchange; kind: unknown } | null => {
     const parsed = RawItemSchema.safeParse(item)
     if (!parsed.success) return null
     const text = cleanLineText(parsed.data.text)
-    const cited = citedRef(parsed.data.ref, byRef)
-    if (text === null || cited === null || isVerbatimFragment(text, sources)) return null
-    return { text, cited, kind: parsed.data.kind }
+    const ref = allowedRef(parsed.data.ref, refs)
+    const exchange = ref === null ? undefined : byRef.get(ref)
+    if (text === null || exchange === undefined || isVerbatimFragment(text, sources)) return null
+    return { text, exchange, kind: parsed.data.kind }
   }
   const lines: DigestLine[] = []
   for (const item of answer.data.lines) {
     const line = clean(item)
     if (line === null) continue
     // A reference-only line keeps its provenance; HOT never shows it as the owner's.
-    lines.push(line.cited.source === 'owner' ? { text: line.text, ref: line.cited.ref } : { text: line.text, ref: line.cited.ref, source: line.cited.source })
+    lines.push(pass.kind === 'owner' ? { text: line.text, ref: line.exchange.ref } : { text: line.text, ref: line.exchange.ref, source: referenceSource(line.exchange) })
   }
   if (answer.data.lines.length > 0 && lines.length === 0) throw new Error('no digest line passed validation')
   const proposals: ProposalCandidate[] = []
-  for (const item of answer.data.proposals ?? []) {
+  // Proposals only from the owner pass; whatever a reference pass puts there is ignored.
+  for (const item of pass.kind === 'owner' ? answer.data.proposals ?? [] : []) {
     const candidate = clean(item)
-    // Proposals only from the owner's own words.
-    if (candidate === null || candidate.cited.source !== 'owner' || typeof candidate.kind !== 'string' || !isProposalKind(candidate.kind)) continue
-    const ref = candidate.cited.ref
-    const origin = origins.get(ref)
-    proposals.push({ kind: candidate.kind, text: candidate.text, ref, ...(origin === undefined ? {} : { origin }) })
+    if (candidate === null || typeof candidate.kind !== 'string' || !isProposalKind(candidate.kind)) continue
+    proposals.push({ kind: candidate.kind, text: candidate.text, ref: candidate.exchange.ref, origin: candidate.exchange.origin })
   }
   // Whole lines beyond the quota are dropped; no text is cut.
   return { lines: lines.slice(0, quota), proposals }
@@ -153,26 +139,35 @@ async function updateAttempts(deps: SealDeps, day: Day, inputHash: string | null
   }, { timeoutMs: deps.lockTimeoutMs ?? JOB_LOCK_TIMEOUT_MS })
 }
 
-async function digestDay(deps: SealDeps, read: DayRead, chunks: readonly Exchange[][], previous: Digest | null, signal: AbortSignal): Promise<void> {
-  const quota = chunks.length === 1 ? DIGEST_MAX_LINES : Math.max(1, Math.floor(DIGEST_MAX_LINES / chunks.length))
-  const lines: DigestLine[] = []
+async function digestDay(deps: SealDeps, read: DayRead, passes: readonly Pass[], signal: AbortSignal): Promise<void> {
+  const byRef = new Map<JournalRef, Exchange>(read.exchanges.map(exchange => [exchange.ref, exchange]))
+  const count = { owner: passes.filter(pass => pass.kind === 'owner').length, reference: passes.filter(pass => pass.kind === 'reference').length }
+  const seen = { owner: 0, reference: 0 }
+  const lines: Record<Pass['kind'], DigestLine[]> = { owner: [], reference: [] }
   const candidates: ProposalCandidate[] = []
-  for (const [i, chunk] of chunks.entries()) {
-    const prompt = digestPrompt(read.day, chunk, quota, { index: i + 1, of: chunks.length })
-    const raw = await deps.summarizer(prompt, DIGEST_OUTPUT_SCHEMA, signal)
+  for (const pass of passes) {
+    const of = count[pass.kind]
+    const quota = of === 1 ? DIGEST_MAX_LINES : Math.max(1, Math.floor(DIGEST_MAX_LINES / of))
+    const part = { index: (seen[pass.kind] += 1), of }
+    const owner = pass.kind === 'owner'
+    const prompt = owner ? ownerDigestPrompt(read.day, pass.items, quota, part) : referenceDigestPrompt(read.day, pass.items, quota, part)
+    const raw = await deps.summarizer(prompt, owner ? DIGEST_OUTPUT_SCHEMA : REFERENCE_OUTPUT_SCHEMA, signal)
     if (signal.aborted) throw new Error('cancelled')
-    const result = validateChunk(raw, chunk, quota)
-    lines.push(...result.lines)
+    const result = validatePass(raw, pass, byRef, quota)
+    lines[pass.kind].push(...result.lines)
     candidates.push(...result.proposals)
   }
   const last = read.exchanges.at(-1)
   if (last === undefined) throw new Error('the day has no exchange')
   const digest = DigestSchema.parse({
     day: read.day,
-    revision: (previous?.revision ?? 0) + 1,
+    // Counts on from a digest of an older provenance version too (the reader no longer returns it).
+    revision: readDigestRevision(deps.paths, read.day) + 1,
     input_hash: read.inputHash,
     covered_to: last.ref,
-    lines: lines.slice(0, DIGEST_MAX_LINES),
+    provenance: PROVENANCE_VERSION,
+    // The owner's lines first; reference lines take what is left of the day's ten.
+    lines: [...lines.owner, ...lines.reference].slice(0, DIGEST_MAX_LINES),
   })
   // Proposals before publishing: content-derived ids make a retry harmless.
   await addProposals('reviewer', candidates, deps)
@@ -217,16 +212,17 @@ export async function sealDays(deps: SealDeps, signal: AbortSignal): Promise<Sea
           report.errors.push(`digest ${day}: skipped after ${SEAL_MAX_ATTEMPTS} failed attempts; new journal lines for the day retry it`)
           continue
         }
-        const chunks = chunkExchanges(read.exchanges)
-        if (chunks.length > budget) {
-          report.errors.push(`digest ${day}: skipped, needs ${chunks.length} model calls, over the run budget of ${budget}`)
+        // One call per pass; no prompt exceeds `DIGEST_CHUNK_TOKENS` (an oversized text goes in parts).
+        const passes = planPasses(read.exchanges, DIGEST_CHUNK_TOKENS)
+        if (passes.length > budget) {
+          report.errors.push(`digest ${day}: skipped, needs ${passes.length} model calls, over the run budget of ${budget}`)
           continue
         }
         // Not enough budget left this run: the day waits for the next one (not an error).
-        if (calls + chunks.length > budget) continue
-        calls += chunks.length
+        if (calls + passes.length > budget) continue
+        calls += passes.length
         started = read
-        await digestDay(deps, read, chunks, previous, signal)
+        await digestDay(deps, read, passes, signal)
         await updateAttempts(deps, day, null)
         report.sealed.push(day)
       }

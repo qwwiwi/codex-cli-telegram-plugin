@@ -123,7 +123,7 @@ test('A2/A3 summary lines, digest, handoff, config and status round-trip', () =>
   roundTrip(SummaryLineSchema, { kind: 'decision', text: 'Reports move to Friday', ref: 'j:2026-11-26#17' })
   roundTrip(DigestLineSchema, { text: 'Report day moved to Friday', ref: 'j:2026-11-26#17' })
   roundTrip(DigestSchema, {
-    day: '2026-11-26', revision: 1, input_hash: 'b'.repeat(64), covered_to: 'j:2026-11-26#17',
+    day: '2026-11-26', revision: 1, provenance: 2, input_hash: 'b'.repeat(64), covered_to: 'j:2026-11-26#17',
     lines: [{ text: 'Report day moved to Friday', ref: 'j:2026-11-26#17' }],
   })
   roundTrip(BrainConfigFileSchema, { enabled: false, summarizer: { model: 'gpt-6.1-terra', effort: 'high' }, resume_reemit: true })
@@ -238,7 +238,7 @@ test('FakePermits, FakeReceipts, FakeSessions and the stub summarizer behave lik
 
 test('snapshot meta records fact revisions at the boundary, so the handoff can list changed facts', () => {
   roundTrip(SnapshotMetaSchema, {
-    session_id: 's1', source: 'startup', boundary: 'b-1', sha256: 'c'.repeat(64), delta_seen: 0,
+    session_id: 's1', source: 'startup', boundary: 'b-1', sha256: 'c'.repeat(64), provenance: 2, delta_seen: 0,
     facts: { 'report-day-friday': 3, 'ship-digest': 1 },
   })
 })

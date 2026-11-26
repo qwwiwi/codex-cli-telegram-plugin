@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto'
 
 import {
-  type BrainOrigin, type Clock, DESCRIPTION_MAX, type FactKind, type JournalRef, type ProposalStore, ProposalSchema,
+  type BrainOrigin, type Clock, DESCRIPTION_MAX, type FactKind, type JournalRef, type ProposalStore, ProposalSchema, PROVENANCE_VERSION,
   type ReceiptStore,
 } from '../contract.js'
 
@@ -56,6 +56,7 @@ export async function addProposals(from: 'summarizer' | 'reviewer', candidates: 
       source: candidate.ref,
       from,
       reason: 'model',
+      provenance: PROVENANCE_VERSION,
       ...(candidate.origin === undefined ? {} : { origin: candidate.origin }),
       created: deps.clock.now().toISOString(),
     }))

@@ -18,7 +18,7 @@ import { packTar, unpackTar } from '../../../codex-brain/src/digest/tar.js'
 import { appendLine } from '../../../codex-brain/src/store/atomic.js'
 import { ensureScope, type ScopePaths } from '../../../codex-brain/src/store/paths.js'
 import { DATA_BEGIN, DATA_END } from '../../../codex-brain/src/summary/prompt.js'
-import { FakeProposals, FakeReceipts, fixedClock, stubSummarizer } from './fakes.js'
+import { FakeProposals, FakeReceipts, fixedClock, ownerPassOnly, stubSummarizer } from './fakes.js'
 
 const TODAY = '2026-11-26'
 const OLD_A = '2026-08-03'
@@ -60,7 +60,7 @@ function model(calls: string[] = []): Summarizer {
 }
 
 const deps = (summarizer: Summarizer, extra: object = {}) => ({
-  paths, receipts: new FakeReceipts(), proposals: new FakeProposals(), summarizer, clock, ...extra,
+  paths, receipts: new FakeReceipts(), proposals: new FakeProposals(), summarizer: ownerPassOnly(summarizer), clock, ...extra,
 })
 const signal = (): AbortSignal => new AbortController().signal
 

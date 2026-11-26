@@ -75,7 +75,7 @@ test('receipt store appends writes per turn and finds a journal ref', async () =
 
 test('proposal store keeps one file per proposal under pending/', async () => {
   const proposals = new FileProposalStore(home, SCOPE)
-  const proposal: Proposal = { id: 'p-1', fact: { kind: 'decision', description: 'Use Bun', body: '' }, from: 'summarizer', reason: 'model', created: NOW, source: 'j:2026-11-26#1' }
+  const proposal: Proposal = { id: 'p-1', fact: { kind: 'decision', description: 'Use Bun', body: '' }, from: 'summarizer', reason: 'model', provenance: 2, created: NOW, source: 'j:2026-11-26#1' }
   await proposals.add(proposal)
   await proposals.add({ ...proposal, id: 'p-0' })
   expect((await proposals.list()).map(p => p.id)).toEqual(['p-0', 'p-1'])

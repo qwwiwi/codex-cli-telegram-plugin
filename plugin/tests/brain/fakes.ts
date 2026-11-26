@@ -3,6 +3,7 @@
 // (revisions, fold by key, priority order, permit expiry, one-shot handoff) but keep everything
 // in memory and never touch the file system.
 
+import { REFERENCE_OUTPUT_SCHEMA } from '../../../codex-brain/src/summary/prompt.js'
 import {
   type BindInput, type BrainJobs, type BrainOrigin, type BrainPort, type SealRunResult, type SessionRole,
   type SummaryRunResult, type BrainStatus, BrainStatusSchema, type Clock,
@@ -436,6 +437,15 @@ export function stubSummarizer(responses: (string | Error)[]): StubSummarizer {
     return next
   }
   return Object.assign(fn, { calls })
+}
+
+/**
+ * Answers every reference pass (replies, forwarded text) with no lines and hands only the owner
+ * pass to `inner`, so a test about the owner pass scripts one answer per batch. The reference pass
+ * has its own tests (provenance.test.ts).
+ */
+export function ownerPassOnly(inner: Summarizer): Summarizer {
+  return async (prompt, schema, signal) => (schema === REFERENCE_OUTPUT_SCHEMA ? JSON.stringify({ lines: [] }) : inner(prompt, schema, signal))
 }
 
 /** Background jobs that report preset results and count their runs. */

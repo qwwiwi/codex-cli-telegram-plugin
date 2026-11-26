@@ -209,7 +209,7 @@ test('A1: a priority block within its cap carries no warning', async () => {
 
 test('the digests of today and yesterday sit below the index, with their coverage ref; older ones do not', async () => {
   const digest = (day: string, text: string): Digest => ({
-    day, revision: 1, input_hash: 'a'.repeat(64), covered_to: `j:${day}#9`, lines: [{ text, ref: `j:${day}#3` }],
+    day, revision: 1, provenance: 2, input_hash: 'a'.repeat(64), covered_to: `j:${day}#9`, lines: [{ text, ref: `j:${day}#3` }],
   })
   const summaries = new FakeSummaries(
     [{ kind: 'decision', text: 'Switched invoices to the new template', ref: 'j:2026-11-26#2' }],
@@ -230,7 +230,7 @@ test('the digests of today and yesterday sit below the index, with their coverag
 
 test('blocks below the index are trimmed from the bottom when the budget runs out', async () => {
   const lines = Array.from({ length: 10 }, (_, i) => ({ text: `Digest line ${i} ${'detail '.repeat(30).trim()}`, ref: `j:2026-11-26#${i + 1}` }))
-  const summaries = new FakeSummaries([], [{ day: '2026-11-26', revision: 1, input_hash: 'b'.repeat(64), covered_to: 'j:2026-11-26#10', lines }])
+  const summaries = new FakeSummaries([], [{ day: '2026-11-26', revision: 1, provenance: 2, input_hash: 'b'.repeat(64), covered_to: 'j:2026-11-26#10', lines }])
   const { builder, facts } = rig({ summaries })
   await seedIndex(facts, 40)
   const hot = await startup(builder)

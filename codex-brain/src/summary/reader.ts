@@ -3,14 +3,34 @@
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 
-import { type Day, type Digest, DigestSchema, DaySchema, parseSummaryLine, type SummaryLine, type SummaryReader } from '../contract.js'
+import { type Day, type Digest, DigestSchema, DaySchema, parseSummaryLine, SUMMARY_VERSION_LINE, type SummaryLine, type SummaryReader } from '../contract.js'
 import type { ScopePaths } from '../store/paths.js'
+
+/** True when `recent-summary.md` text starts with the current provenance version line. */
+export const isVersionedSummary = (text: string): boolean => text.split('\n', 1)[0] === SUMMARY_VERSION_LINE
+
+/**
+ * Revision stored in `digest/<day>.json`, also of a digest the reader no longer accepts (an older
+ * provenance version), so a regenerated digest keeps counting up; 0 when there is none.
+ */
+export function readDigestRevision(paths: ScopePaths, day: Day): number {
+  try {
+    const raw = JSON.parse(readFileSync(paths.digestMeta(day), 'utf8')) as { revision?: unknown } | null
+    return typeof raw?.revision === 'number' && Number.isInteger(raw.revision) && raw.revision >= 1 ? raw.revision : 0
+  } catch {
+    return 0
+  }
+}
 
 /** Parsed lines of `recent-summary.md`, oldest first; invalid lines are skipped. */
 export function readSummaryLines(path: string): SummaryLine[] {
   if (!existsSync(path)) return []
+  const text = readFileSync(path, 'utf8')
+  // A file without the version line predates the two-pass provenance rules: nothing of it is
+  // emitted; the next rolling run quarantines it and regenerates its lines (rolling.ts).
+  if (!isVersionedSummary(text)) return []
   const lines: SummaryLine[] = []
-  for (const raw of readFileSync(path, 'utf8').split('\n')) {
+  for (const raw of text.split('\n')) {
     const line = parseSummaryLine(raw)
     if (line !== null) lines.push(line)
   }

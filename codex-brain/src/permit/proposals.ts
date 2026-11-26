@@ -3,7 +3,7 @@
 
 import { rmSync } from 'node:fs'
 
-import { type Proposal, ProposalSchema, type ProposalStore, type Scope } from '../contract.js'
+import { isQuarantinedProposal, type Proposal, ProposalSchema, type ProposalStore, type Scope } from '../contract.js'
 import { writeFileAtomic } from '../store/atomic.js'
 import { ensureScope, type ScopePaths, scopePaths } from '../store/paths.js'
 import { compareBy, readJsonDir, readJsonFile } from './files.js'
@@ -22,12 +22,12 @@ export class FileProposalStore implements ProposalStore {
   }
 
   async list(): Promise<Proposal[]> {
-    return readJsonDir(this.paths.pendingDir, ProposalSchema).sort(compareBy(p => p.id))
+    return readJsonDir(this.paths.pendingDir, ProposalSchema).filter(p => !isQuarantinedProposal(p)).sort(compareBy(p => p.id))
   }
 
   async get(id: string): Promise<Proposal | null> {
     const proposal = readJsonFile(this.paths.proposal(id), ProposalSchema)
-    return proposal?.id === id ? proposal : null
+    return proposal?.id === id && !isQuarantinedProposal(proposal) ? proposal : null
   }
 
   async remove(id: string): Promise<void> {

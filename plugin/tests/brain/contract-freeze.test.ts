@@ -86,7 +86,7 @@ test('summary and digest lines have one shared format; summary lines parse back'
   }
   expect(formatDigestLine({ text: 'Report day moved to Friday', ref: 'j:2026-11-26#17' })).toBe('- Report day moved to Friday · j:2026-11-26#17')
   const summaries: SummaryReader = new FakeSummaries([line], [{
-    day: '2026-11-26', revision: 1, input_hash: 'b'.repeat(64), covered_to: 'j:2026-11-26#17', lines: [{ text: 'T', ref: 'j:2026-11-26#17' }],
+    day: '2026-11-26', revision: 1, provenance: 2, input_hash: 'b'.repeat(64), covered_to: 'j:2026-11-26#17', lines: [{ text: 'T', ref: 'j:2026-11-26#17' }],
   }])
   expect(await summaries.summary()).toEqual([line])
   expect(await summaries.digestDays()).toEqual(['2026-11-26'])

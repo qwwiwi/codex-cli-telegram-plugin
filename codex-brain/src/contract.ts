@@ -54,6 +54,14 @@ export const DEFAULT_SUMMARIZER: Readonly<{ model: string; effort: string }> = O
 export const SOURCE_TG_COMMAND = 'tg-command'
 /** Fact `source` for a fact carried over from the legacy learning store (S6 migration). */
 export const SOURCE_MIGRATION = 'migration'
+/**
+ * Version of the provenance rules stored model output was produced under. 2: owner memory comes
+ * only from a pass over trusted owner text, sources are assigned from journal metadata. Stored
+ * output without this version is not emitted (docs/design/brain/provenance-consistency.md §1.5).
+ */
+export const PROVENANCE_VERSION = 2
+/** First line of a `recent-summary.md` written under `PROVENANCE_VERSION`. */
+export const SUMMARY_VERSION_LINE = `<!-- brain-provenance: ${PROVENANCE_VERSION} -->`
 
 // ---------------------------------------------------------------- primitives
 
@@ -324,9 +332,15 @@ export const ProposalSchema = z.object({
   from: z.enum(['remember', 'summarizer', 'reviewer', 'migration']),
   reason: ProposalReasonSchema,
   origin: BrainOriginSchema.optional(),
+  /** Set on model proposals (`summarizer`, `reviewer`); one without it is not listed. */
+  provenance: z.literal(PROVENANCE_VERSION).optional(),
   created: TimestampSchema,
 }).strict()
 export type Proposal = z.infer<typeof ProposalSchema>
+
+/** A model proposal made before the two-pass rules: kept on disk, never shown to the owner. */
+export const isQuarantinedProposal = (proposal: Proposal): boolean =>
+  (proposal.from === 'summarizer' || proposal.from === 'reviewer') && proposal.provenance !== PROVENANCE_VERSION
 
 /**
  * Who a session belongs to (spec §7.2, D16):
@@ -399,6 +413,8 @@ export const SnapshotMetaSchema = z.object({
   /** Boundary these bytes were built for; the same boundary asked again returns them unchanged. */
   boundary: BoundaryIdSchema,
   sha256: Sha256Schema,
+  /** Provenance rules the summary and digest lines in these bytes were produced under. */
+  provenance: z.literal(PROVENANCE_VERSION),
   /** Highest `delta.jsonl` seq already announced to this session (D9). */
   delta_seen: z.number().int().min(0),
   /** Fact id → revision at this boundary; the handoff diffs the manifest against it (spec §8.3). */
@@ -524,6 +540,8 @@ export const DigestSchema = z.object({
   revision: z.number().int().min(1),
   input_hash: Sha256Schema,
   covered_to: JournalRefSchema,
+  /** A digest without it predates the two-pass rules and is never emitted. */
+  provenance: z.literal(PROVENANCE_VERSION),
   lines: z.array(DigestLineSchema).max(DIGEST_MAX_LINES),
 }).strict()
 export type Digest = z.infer<typeof DigestSchema>

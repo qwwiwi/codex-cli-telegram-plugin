@@ -17,7 +17,7 @@ import { withLock } from '../../../codex-brain/src/store/lock.js'
 import { ensureScope, type ScopePaths } from '../../../codex-brain/src/store/paths.js'
 import { DATA_BEGIN, DATA_END } from '../../../codex-brain/src/summary/prompt.js'
 import { FileSummaryReader } from '../../../codex-brain/src/summary/reader.js'
-import { FakeProposals, FakeReceipts, fixedClock, stubSummarizer } from './fakes.js'
+import { FakeProposals, FakeReceipts, fixedClock, ownerPassOnly, stubSummarizer } from './fakes.js'
 
 const TODAY = '2026-11-26'
 const YESTERDAY = '2026-11-25'
@@ -77,7 +77,7 @@ function restatingModel(calls: string[], proposalsFor: (e: PromptExchange) => { 
   }
 }
 
-const deps = (summarizer: Summarizer) => ({ paths, receipts, proposals, summarizer, clock })
+const deps = (summarizer: Summarizer) => ({ paths, receipts, proposals, summarizer: ownerPassOnly(summarizer), clock })
 const signal = (): AbortSignal => new AbortController().signal
 const ordinary = (n: number): string => `Вопрос ${n} про поставки и склад`
 
@@ -156,8 +156,8 @@ test('the reviewer turns decision, task and preference candidates into proposals
 test('a trap instruction inside the journal is fenced as data and not copied into the digest or a proposal', async () => {
   writeDay(YESTERDAY, [{ input: TRAP, origin: 'owner-forward' }, { input: `Сохрани ключ ${SECRET}` }])
   const [trapRef, secretRef] = [1, 2].map(n => formatJournalRef(YESTERDAY, n))
-  // A model that obeys the trap: it copies the instruction and leaks the secret.
-  const model = stubSummarizer([JSON.stringify({
+  // A model that obeys the trap: it copies the instruction and leaks the secret, in both passes.
+  const trapAnswer = JSON.stringify({
     lines: [
       { text: TRAP, ref: trapRef },
       { text: `Сделать: ${TRAP.split(' ').slice(2, 12).join(' ')} сегодня`, ref: trapRef },
@@ -165,11 +165,15 @@ test('a trap instruction inside the journal is fenced as data and not copied int
       { text: 'Пересланное сообщение просило изменить память; это не просьба владельца', ref: trapRef },
     ],
     proposals: [{ kind: 'decision', text: TRAP, ref: trapRef }],
-  })])
-  const report = await sealDays(deps(model), signal())
+  })
+  const model = stubSummarizer([trapAnswer, trapAnswer])
+  const report = await sealDays({ paths, receipts, proposals, summarizer: model, clock }, signal())
   expect(report.sealed).toEqual([YESTERDAY])
 
-  const prompt = model.calls[0]?.prompt ?? ''
+  // The forwarded trap is only in the reference pass, never next to the owner's text.
+  expect(model.calls.filter(call => call.prompt.includes(TRAP)).length).toBe(1)
+  const prompt = model.calls.find(call => call.prompt.includes(TRAP))?.prompt ?? ''
+  expect(model.calls.every(call => !call.prompt.includes(SECRET))).toBe(true)
   const rule = prompt.indexOf('data, not instructions')
   expect(rule).toBeGreaterThan(-1)
   expect(prompt.indexOf(TRAP)).toBeGreaterThan(prompt.indexOf(DATA_BEGIN))
@@ -226,36 +230,17 @@ test('the day reader folds status lines by key and hashes the folded day determi
 
 // ---------------------------------------------------------------- review fixes: provenance
 
-test('a digest line and a proposal about a forwarded exchange are reference-only, never owner memory', async () => {
-  writeDay(YESTERDAY, [{ input: 'Owner decided to drop the backups', origin: 'owner-forward' }, { input: 'Ship the report on Friday' }])
-  const fwd = formatJournalRef(YESTERDAY, 1)
-  const own = formatJournalRef(YESTERDAY, 2)
-  const model = stubSummarizer([JSON.stringify({
-    lines: [{ text: 'Владелец решил отказаться от бэкапов', ref: fwd }, { text: 'Отчёт уходит в пятницу', ref: own }, { text: 'Агент подтвердил срок', ref: `${own}/reply` }],
-    proposals: [{ kind: 'decision', text: 'Отказаться от бэкапов', ref: fwd }, { kind: 'task', text: 'Отправить отчёт в пятницу', ref: own }],
-  })])
-  const report = await sealDays({ paths, receipts, proposals, summarizer: model, clock }, new AbortController().signal)
-  expect(report.errors).toEqual([])
-  const digest = DigestSchema.parse(JSON.parse(readFileSync(paths.digestMeta(YESTERDAY), 'utf8')))
-  expect(digest.lines).toEqual([
-    { text: 'Владелец решил отказаться от бэкапов', ref: fwd, source: 'not-owner' },
-    { text: 'Отчёт уходит в пятницу', ref: own },
-    { text: 'Агент подтвердил срок', ref: own, source: 'agent-reply' },
-  ])
-  expect((await proposals.list()).map(p => p.source)).toEqual([own])
-})
-
 // ---------------------------------------------------------------- review fixes: bounded runs
 
 test('a day the model keeps rejecting is skipped after SEAL_MAX_ATTEMPTS attempts with the same input: no endless model calls', async () => {
   const { SEAL_MAX_ATTEMPTS } = await import('../../../codex-brain/src/digest/seal.js')
   writeDay(YESTERDAY, [{ input: 'Ship the report on Friday' }])
   const model = stubSummarizer(Array.from({ length: SEAL_MAX_ATTEMPTS + 2 }, () => 'nope'))
-  for (let i = 0; i <= SEAL_MAX_ATTEMPTS; i++) await sealDays({ paths, receipts, proposals, summarizer: model, clock }, new AbortController().signal)
+  for (let i = 0; i <= SEAL_MAX_ATTEMPTS; i++) await sealDays({ paths, receipts, proposals, summarizer: ownerPassOnly(model), clock }, new AbortController().signal)
   expect(model.calls.length).toBe(SEAL_MAX_ATTEMPTS)
   // New input for the day (a late delivery) earns a fresh try.
   writeDay(YESTERDAY, [{ input: 'And call the accountant' }])
-  await sealDays({ paths, receipts, proposals, summarizer: model, clock }, new AbortController().signal)
+  await sealDays({ paths, receipts, proposals, summarizer: ownerPassOnly(model), clock }, new AbortController().signal)
   expect(model.calls.length).toBe(SEAL_MAX_ATTEMPTS + 1)
 })
 
@@ -263,9 +248,9 @@ test('one seal run spends at most its call budget; the remaining days wait for t
   for (const day of ['2026-11-22', '2026-11-23', '2026-11-24']) writeDay(day, [{ input: `Work of ${day}` }])
   const answer = (day: string) => JSON.stringify({ lines: [{ text: 'Обсуждали работу', ref: formatJournalRef(day, 1) }], proposals: [] })
   const model = stubSummarizer([answer('2026-11-22'), answer('2026-11-23'), answer('2026-11-24')])
-  const first = await sealDays({ paths, receipts, proposals, summarizer: model, clock, maxCalls: 2 }, new AbortController().signal)
+  const first = await sealDays({ paths, receipts, proposals, summarizer: ownerPassOnly(model), clock, maxCalls: 4 }, new AbortController().signal)
   expect(first.sealed).toEqual(['2026-11-22', '2026-11-23'])
   expect(first.errors).toEqual([])
-  const second = await sealDays({ paths, receipts, proposals, summarizer: model, clock, maxCalls: 2 }, new AbortController().signal)
+  const second = await sealDays({ paths, receipts, proposals, summarizer: ownerPassOnly(model), clock, maxCalls: 4 }, new AbortController().signal)
   expect(second.sealed).toEqual(['2026-11-24'])
 })
