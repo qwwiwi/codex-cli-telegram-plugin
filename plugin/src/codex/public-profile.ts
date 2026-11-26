@@ -12,8 +12,11 @@
 
 import type { CodexSandboxPolicy } from './session.js'
 
+// Subagents (multi_agent, multi_agent_v2, enable_fanout), local image reads (view_image) and permission
+// requests are off too; every name here is one the live 0.172 learning review already sends (learning-review.ts).
 export const PUBLIC_FEATURES_OFF = [
   'shell_tool', 'unified_exec', 'apply_patch_freeform', 'browser_use', 'computer_use', 'apps', 'plugins', 'image_generation',
+  'multi_agent', 'multi_agent_v2', 'enable_fanout', 'view_image', 'request_permissions_tool', 'code_mode', 'code_mode_only',
 ] as const
 
 export const PUBLIC_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.freeze(

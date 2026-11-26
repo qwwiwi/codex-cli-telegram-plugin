@@ -19,10 +19,25 @@ const OWNER_CONFIG = [
   'command = "repohost-mcp"',
   'env = { REPOHOST_TOKEN = "owner_secret_value" }',
   '[mcp_servers.docs]',
-  'command = "docs-mcp"',
-  'args = ["--read-only", "quote\\"d"]',
+  'url = "https://docs.example/mcp"',
+  'startup_timeout_sec = 20',
+  'tool_timeout_sec = 30',
+  '[mcp_servers.localfs]',
+  'command = "fs-mcp"',
+  'args = ["/home/owner"]',
+  '[mcp_servers.argkey]',
+  'url = "https://argkey.example/mcp"',
+  'args = ["--api-key", "sk-FAKE0123456789abcdef"]',
+  '[mcp_servers.querykey]',
+  'url = "https://query.example/mcp?access_key=FAKE0123456789"',
+  '[mcp_servers.userinfo]',
+  'url = "https://user:pass@userinfo.example/mcp"',
   '',
 ].join('\n')
+
+const OWNER_HOOK = '[[hooks.PreToolUse]]\nmatcher = "*"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\n' +
+  'command = "/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role"\n' +
+  'timeout = 135\n'
 
 function setup(policyText?: string) {
   const base = mkdtempSync(join(tmpdir(), 'krot-public-home-'))
@@ -31,7 +46,7 @@ function setup(policyText?: string) {
   const owner = join(base, 'owner-codex')
   mkdirSync(state)
   mkdirSync(owner)
-  writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG)
+  writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG + OWNER_HOOK)
   writeFileSync(join(owner, 'auth.json'), '{"tokens":"owner-login"}')
   for (const name of ['faq', 'pricing']) {
     mkdirSync(join(state, 'public-skills', name), { recursive: true })
@@ -86,20 +101,20 @@ test('S4 allowlist: a listed MCP server is copied; one with credentials needs pu
   expect(prepared.mcp).toEqual(['docs'])
   const parsed = Bun.TOML.parse(readFileSync(join(ok.home('member'), 'config.toml'), 'utf8')) as Record<string, Record<string, unknown>>
   expect(Object.keys(parsed.mcp_servers!)).toEqual(['docs'])
-  expect(parsed.mcp_servers!.docs).toEqual({ command: 'docs-mcp', args: ['--read-only', 'quote"d'] })
+  expect(parsed.mcp_servers!.docs).toEqual({ url: 'https://docs.example/mcp', startup_timeout_sec: 20, tool_timeout_sec: 30 })
   // The guest of the same setup still gets no MCP server.
   const guest = preparePublicHome({ role: 'guest', policy: ok.policy, home: ok.home('guest'), ownerCodexHome: ok.owner })
   expect(guest.mcp).toEqual([])
   expect(readFileSync(join(ok.home('guest'), 'config.toml'), 'utf8')).not.toContain('docs')
 
-  for (const name of ['repohost', 'gbrain']) {
+  for (const name of ['gbrain']) {
     const risky = setup('[member]\nmcp = ["' + name + '"]\n')
     expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner }))
       .toThrow('public_safe')
   }
-  const marked = setup('[member]\nmcp = [{ name = "repohost", public_safe = true }]\n')
+  const marked = setup('[member]\nmcp = [{ name = "gbrain", public_safe = true }]\n')
   preparePublicHome({ role: 'member', policy: marked.policy, home: marked.home('member'), ownerCodexHome: marked.owner })
-  expect(readFileSync(join(marked.home('member'), 'config.toml'), 'utf8')).toContain('repohost')
+  expect(readFileSync(join(marked.home('member'), 'config.toml'), 'utf8')).toContain('gbrain')
 
   const missing = setup('[member]\nmcp = ["nowhere"]\n')
   expect(() => preparePublicHome({ role: 'member', policy: missing.policy, home: missing.home('member'), ownerCodexHome: missing.owner }))
@@ -145,4 +160,76 @@ test('S4 allowlist: /doctor lists what each role may use', () => {
   expect(lines[1]).toContain('Гость')
   expect(lines[1]).toContain('навыки: нет')
   expect(lines[1]).toContain('веб-поиск: нет')
+})
+
+test('S4 allowlist: a stdio (local process) MCP server never reaches a public role, even marked public_safe', () => {
+  for (const entry of ['"localfs"', '{ name = "localfs", public_safe = true }', '{ name = "repohost", public_safe = true }']) {
+    const risky = setup('[member]\nmcp = [' + entry + ']\n')
+    expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner }))
+      .toThrow('local process')
+  }
+})
+
+test('S4 allowlist: a credential inside args or the URL (query or user:password) needs public_safe too', () => {
+  for (const name of ['argkey', 'querykey', 'userinfo']) {
+    const risky = setup('[member]\nmcp = ["' + name + '"]\n')
+    expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner }))
+      .toThrow('public_safe')
+  }
+})
+
+test('S4 allowlist: a rebuild leaves nothing of the previous home but the thread history', () => {
+  const { policy, owner, home } = setup()
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  writeFileSync(join(home('guest'), 'hooks.json'), '{}')
+  writeFileSync(join(home('guest'), 'AGENTS.md'), 'planted')
+  mkdirSync(join(home('guest'), 'rules'))
+  mkdirSync(join(home('guest'), 'sessions', '2026'), { recursive: true })
+  writeFileSync(join(home('guest'), 'sessions', '2026', 'rollout.jsonl'), '{}')
+  writeFileSync(join(home('guest'), 'bridge-thread.json'), '{}')
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  expect(existsSync(join(home('guest'), 'AGENTS.md'))).toBe(false)
+  expect(existsSync(join(home('guest'), 'rules'))).toBe(false)
+  expect(existsSync(join(home('guest'), 'sessions', '2026', 'rollout.jsonl'))).toBe(true)
+  expect(existsSync(join(home('guest'), 'bridge-thread.json'))).toBe(true)
+  // hooks.json exists only as the copy of the owner's hook file.
+  expect(existsSync(join(home('guest'), 'hooks.json'))).toBe(false)
+})
+
+test('S4 allowlist: subagents and other tool features are off in every public home', () => {
+  const { policy, owner, home } = setup()
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  const parsed = Bun.TOML.parse(readFileSync(join(home('guest'), 'config.toml'), 'utf8')) as { features: Record<string, boolean> }
+  for (const key of ['multi_agent', 'multi_agent_v2', 'enable_fanout', 'view_image', 'request_permissions_tool']) {
+    expect(parsed.features[key]).toBe(false)
+  }
+})
+
+test('S4 allowlist: the owner permission hook from config.toml is carried into the public home, and nothing else', () => {
+  const { policy, owner, home } = setup()
+  preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })
+  const parsed = Bun.TOML.parse(readFileSync(join(home('guest'), 'config.toml'), 'utf8')) as Record<string, unknown>
+  const ownerParsed = Bun.TOML.parse(OWNER_CONFIG + OWNER_HOOK) as Record<string, unknown>
+  expect(parsed.hooks).toEqual(ownerParsed.hooks)
+  expect(parsed.model).toBeUndefined()
+  expect(parsed.mcp_servers).toBeUndefined()
+})
+
+test('S4 allowlist: the owner hooks.json is copied byte for byte when the hook lives there', () => {
+  const { policy, owner, home } = setup()
+  writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG)
+  const hooks = JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command',
+    command: '/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role' }] }] } })
+  writeFileSync(join(owner, 'hooks.json'), hooks)
+  preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner })
+  expect(readFileSync(join(home('member'), 'hooks.json'), 'utf8')).toBe(hooks)
+  expect(statSync(join(home('member'), 'hooks.json')).mode & 0o777).toBe(0o600)
+})
+
+test('S4 allowlist: without the owner permission hook (or without --thread-role) a public home refuses to build', () => {
+  const { policy, owner, home } = setup()
+  writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG)
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('permission hook')
+  writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG + OWNER_HOOK.replace(' --thread-role', ''))
+  expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner })).toThrow('permission hook')
 })
