@@ -1,0 +1,183 @@
+// Day sealing (spec §9 level 2, D7, D14): every finished UTC day with a plain journal file gets a
+// digest of at most `DIGEST_MAX_LINES` lines built from the full day, each line with a journal ref
+// of that day, plus reviewer proposals. Job key = day + input hash: a day whose input is unchanged
+// is skipped without a model call. Any failure keeps the previous digest. Days past
+// `ARCHIVE_RETENTION_DAYS` whose digest matches their input are then archived (archive.ts).
+
+import { z } from 'zod'
+
+import {
+  ARCHIVE_RETENTION_DAYS, type Clock, type Day, type Digest, DIGEST_MAX_LINES, type DigestLine, DigestSchema,
+  estimateTokens, type Exchange, formatDigestLine, type JournalRef, type Month, type ProposalStore,
+  type ReceiptStore, type SealRunResult, type Summarizer,
+} from '../contract.js'
+import { writeFileAtomic } from '../store/atomic.js'
+import { withLock } from '../store/lock.js'
+import type { ScopePaths } from '../store/paths.js'
+import { DIGEST_OUTPUT_SCHEMA, digestPrompt, promptExchange } from '../summary/prompt.js'
+import { addProposals, isProposalKind, type ProposalCandidate } from '../summary/proposals.js'
+import { readDigestMeta } from '../summary/reader.js'
+import { JOB_LOCK_TIMEOUT_MS } from '../summary/rolling.js'
+import { allowedRef, cleanLineText, isVerbatimFragment, parseModelJson } from '../summary/validate.js'
+import { archiveMonth, type ArchiveHooks, monthOf } from './archive.js'
+import { type DayRead, journalDays, readDay } from './day.js'
+
+/** Journal tokens per digest call; a larger day is digested in chunks of whole exchanges. */
+export const DIGEST_CHUNK_TOKENS = 16_000
+
+export interface SealDeps {
+  paths: ScopePaths
+  receipts: ReceiptStore
+  proposals: ProposalStore
+  summarizer: Summarizer
+  clock: Clock
+  archiveHooks?: ArchiveHooks
+  lockTimeoutMs?: number
+}
+
+export interface SealReport extends SealRunResult {
+  /** One line per day or month that failed; its previous state is kept. */
+  errors: string[]
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000
+const utcDay = (date: Date): Day => date.toISOString().slice(0, 10)
+
+/** Whole exchanges in order, each chunk within `DIGEST_CHUNK_TOKENS` unless one exchange alone is larger. */
+export function chunkExchanges(exchanges: readonly Exchange[], maxTokens = DIGEST_CHUNK_TOKENS): Exchange[][] {
+  const chunks: Exchange[][] = []
+  let current: Exchange[] = []
+  let tokens = 0
+  for (const exchange of exchanges) {
+    const size = estimateTokens(JSON.stringify(promptExchange(exchange)))
+    if (current.length > 0 && tokens + size > maxTokens) {
+      chunks.push(current)
+      current = []
+      tokens = 0
+    }
+    current.push(exchange)
+    tokens += size
+  }
+  if (current.length > 0) chunks.push(current)
+  return chunks
+}
+
+const DigestAnswerSchema = z.object({ lines: z.array(z.unknown()), proposals: z.array(z.unknown()).optional() }).passthrough()
+const RawItemSchema = z.object({ kind: z.unknown().optional(), text: z.unknown(), ref: z.unknown() }).passthrough()
+
+interface ChunkResult {
+  lines: DigestLine[]
+  proposals: ProposalCandidate[]
+}
+
+function validateChunk(raw: string, chunk: readonly Exchange[], quota: number): ChunkResult {
+  const answer = DigestAnswerSchema.safeParse(parseModelJson(raw))
+  if (!answer.success) throw new Error('the model answer is not the digest JSON')
+  const refs = new Set<JournalRef>(chunk.map(exchange => exchange.ref))
+  const origins = new Map(chunk.map(exchange => [exchange.ref, exchange.origin]))
+  const sources = chunk.flatMap(exchange => [exchange.input, exchange.reply].filter((text): text is string => text !== undefined))
+  const clean = (item: unknown): { text: string; ref: JournalRef; kind: unknown } | null => {
+    const parsed = RawItemSchema.safeParse(item)
+    if (!parsed.success) return null
+    const text = cleanLineText(parsed.data.text)
+    const ref = allowedRef(parsed.data.ref, refs)
+    if (text === null || ref === null || isVerbatimFragment(text, sources)) return null
+    return { text, ref, kind: parsed.data.kind }
+  }
+  const lines: DigestLine[] = []
+  for (const item of answer.data.lines) {
+    const line = clean(item)
+    if (line !== null) lines.push({ text: line.text, ref: line.ref })
+  }
+  if (answer.data.lines.length > 0 && lines.length === 0) throw new Error('no digest line passed validation')
+  const proposals: ProposalCandidate[] = []
+  for (const item of answer.data.proposals ?? []) {
+    const candidate = clean(item)
+    if (candidate === null || typeof candidate.kind !== 'string' || !isProposalKind(candidate.kind)) continue
+    const origin = origins.get(candidate.ref)
+    proposals.push({ kind: candidate.kind, text: candidate.text, ref: candidate.ref, ...(origin === undefined ? {} : { origin }) })
+  }
+  // Whole lines beyond the quota are dropped; no text is cut.
+  return { lines: lines.slice(0, quota), proposals }
+}
+
+function renderDigest(digest: Digest): string {
+  const head = `# Digest ${digest.day} · revision ${digest.revision} · covered to ${digest.covered_to}\n`
+  return `${head}${digest.lines.map(line => `${formatDigestLine(line)}\n`).join('')}`
+}
+
+async function digestDay(deps: SealDeps, read: DayRead, previous: Digest | null, signal: AbortSignal): Promise<void> {
+  const chunks = chunkExchanges(read.exchanges)
+  const quota = chunks.length === 1 ? DIGEST_MAX_LINES : Math.max(1, Math.floor(DIGEST_MAX_LINES / chunks.length))
+  const lines: DigestLine[] = []
+  const candidates: ProposalCandidate[] = []
+  for (const [i, chunk] of chunks.entries()) {
+    const prompt = digestPrompt(read.day, chunk, quota, { index: i + 1, of: chunks.length })
+    const raw = await deps.summarizer(prompt, DIGEST_OUTPUT_SCHEMA, signal)
+    if (signal.aborted) throw new Error('cancelled')
+    const result = validateChunk(raw, chunk, quota)
+    lines.push(...result.lines)
+    candidates.push(...result.proposals)
+  }
+  const last = read.exchanges.at(-1)
+  if (last === undefined) throw new Error('the day has no exchange')
+  const digest = DigestSchema.parse({
+    day: read.day,
+    revision: (previous?.revision ?? 0) + 1,
+    input_hash: read.inputHash,
+    covered_to: last.ref,
+    lines: lines.slice(0, DIGEST_MAX_LINES),
+  })
+  // Proposals before publishing: content-derived ids make a retry harmless.
+  await addProposals('reviewer', candidates, deps)
+  await withLock(deps.paths.lockDir, async () => {
+    // The .md is a rendered view; the .json is what readers trust, so it is written last.
+    writeFileAtomic(deps.paths.digest(read.day), renderDigest(digest))
+    writeFileAtomic(deps.paths.digestMeta(read.day), `${JSON.stringify(digest, null, 2)}\n`)
+  }, { timeoutMs: deps.lockTimeoutMs ?? JOB_LOCK_TIMEOUT_MS })
+}
+
+const message = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+/** Seals every finished day that needs it, then archives days past retention. */
+export async function sealDays(deps: SealDeps, signal: AbortSignal): Promise<SealReport> {
+  const now = deps.clock.now()
+  const today = utcDay(now)
+  const report: SealReport = { sealed: [], archived: [], errors: [] }
+  const verified: Day[] = []
+  for (const day of journalDays(deps.paths)) {
+    if (day >= today || signal.aborted) continue
+    try {
+      const read = readDay(deps.paths, day)
+      if (read.exchanges.length === 0) continue
+      const previous = readDigestMeta(deps.paths, day)
+      if (previous?.input_hash !== read.inputHash) {
+        await digestDay(deps, read, previous, signal)
+        report.sealed.push(day)
+      }
+      verified.push(day)
+    } catch (error) {
+      report.errors.push(`digest ${day}: ${message(error)}`)
+    }
+  }
+
+  const cutoff = utcDay(new Date(now.getTime() - ARCHIVE_RETENTION_DAYS * DAY_MS))
+  const byMonth = new Map<Month, Day[]>()
+  for (const day of verified) {
+    if (day >= cutoff) continue
+    byMonth.set(monthOf(day), [...byMonth.get(monthOf(day)) ?? [], day])
+  }
+  for (const [month, days] of byMonth) {
+    if (signal.aborted) break
+    try {
+      await archiveMonth(deps.paths, month, days, {
+        ...(deps.archiveHooks === undefined ? {} : { hooks: deps.archiveHooks }),
+        lockTimeoutMs: deps.lockTimeoutMs ?? JOB_LOCK_TIMEOUT_MS,
+      })
+      report.archived.push(month)
+    } catch (error) {
+      report.errors.push(message(error))
+    }
+  }
+  return report
+}
