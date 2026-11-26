@@ -11,6 +11,12 @@ export type AuditEvent =
   | 'pairing.deny'
   | 'pairing.bad_code'
   | 'pairing.lockout'
+  | 'chat.pending'
+  | 'chat.approve'
+  | 'chat.deny'
+  | 'chat.remove'
+  | 'chat.leave'
+  | 'chat.migrate'
 
 export interface AuditRecord {
   event: AuditEvent
@@ -19,6 +25,10 @@ export interface AuditRecord {
   previous_role?: StoredRole
   reason?: string
   by?: string
+  /** A group ID for chat.* events. */
+  chat_id?: string
+  /** chat.approve: members or open. */
+  mode?: string
 }
 
 /**

@@ -30,15 +30,45 @@ const InviteSchema = z.object({
   expires_at: z.string(),
 }).strict()
 
-// chats, guest_mode and any later keys belong to later slices: kept as is on write.
+// A group or supergroup ID: negative, no leading zero.
+const GROUP_ID = /^-[1-9]\d{0,19}$/u
+const PENDING_CHAT_CAP = 20
+
+const ApprovedChatSchema = z.object({
+  mode: z.enum(['members', 'open']),
+  title: z.string().max(NOTE_MAX).optional(),
+  topics: z.enum(['per-topic', 'shared']).default('per-topic'),
+  approved_at: z.string(),
+  approved_by: z.string(),
+}).strict()
+
+const PendingChatSchema = z.object({
+  title: z.string().max(NOTE_MAX).optional(),
+  added_by: z.string(),
+  added_at: z.string(),
+}).strict()
+
+// guest_mode and any later keys belong to later slices: kept as is on write.
 const AccessFileSchema = z.object({
   version: z.literal(1),
   users: z.record(z.string().regex(USER_ID), StoredUserSchema).default({}),
   invites: z.record(z.string().regex(/^[0-9a-f]{64}$/u), InviteSchema).default({}),
+  chats: z.record(z.string().regex(GROUP_ID), ApprovedChatSchema).default({}),
+  pending_chats: z.record(z.string().regex(GROUP_ID), PendingChatSchema).default({}),
 }).passthrough()
 
 type AccessFile = z.infer<typeof AccessFileSchema>
 type StoredUser = z.infer<typeof StoredUserSchema>
+export type ApprovedChat = z.infer<typeof ApprovedChatSchema>
+export type PendingChat = z.infer<typeof PendingChatSchema>
+export type ChatMode = ApprovedChat['mode']
+export type ChatResult =
+  | { ok: true; was?: 'approved' | 'pending'; title?: string }
+  | { ok: false; reason: AccessRefusal | 'full' }
+
+export function isGroupId(value: string): boolean {
+  return GROUP_ID.test(value)
+}
 
 export interface AccessEntry {
   id: string
@@ -71,6 +101,10 @@ export function cleanNote(value: string | undefined): string | undefined {
   return clean ? clean : undefined
 }
 
+function emptyFile(): AccessFile {
+  return { version: 1, users: {}, invites: {}, chats: {}, pending_chats: {} }
+}
+
 function hashCode(code: string): string {
   return createHash('sha256').update(code).digest('hex')
 }
@@ -83,7 +117,7 @@ function hashCode(code: string): string {
  */
 export class AccessStore {
   readonly path: string
-  private data: AccessFile = { version: 1, users: {}, invites: {} }
+  private data: AccessFile = emptyFile()
   private readonly envMembers: ReadonlySet<string>
   private readonly now: () => number
   private broken = false
@@ -176,6 +210,89 @@ export class AccessStore {
     return this.commit({ ...this.data, invites }, {}).ok ? invite.role : undefined
   }
 
+  /** An approved group; a pending or unknown group is undefined. */
+  chat(id: string): ApprovedChat | undefined {
+    return this.data.chats[id]
+  }
+
+  chats(): Array<ApprovedChat & { id: string }> {
+    return Object.entries(this.data.chats).map(([id, chat]) => ({ id, ...chat }))
+  }
+
+  /** Groups the bot was added to that wait for the owner's card, oldest first. */
+  pendingChats(): Array<PendingChat & { id: string }> {
+    return Object.entries(this.data.pending_chats).map(([id, chat]) => ({ id, ...chat }))
+      .sort((a, b) => Date.parse(a.added_at) - Date.parse(b.added_at))
+  }
+
+  addPendingChat(id: string, entry: { title?: string | undefined; added_by: string }): ChatResult {
+    const refused = this.refuseChat(id)
+    if (refused) return refused
+    if (this.data.chats[id]) return { ok: false, reason: 'exists' }
+    if (!this.data.pending_chats[id] && Object.keys(this.data.pending_chats).length >= PENDING_CHAT_CAP) {
+      return { ok: false, reason: 'full' }
+    }
+    const title = cleanNote(entry.title)
+    const pending: PendingChat = {
+      added_by: entry.added_by, added_at: new Date(this.now()).toISOString(), ...(title ? { title } : {}),
+    }
+    return this.commitChat({ ...this.data, pending_chats: { ...this.data.pending_chats, [id]: pending } }, {})
+  }
+
+  /** Approves a pending group; a group that is not pending is `unknown`. */
+  approveChat(id: string, mode: ChatMode, by: string): ChatResult {
+    const refused = this.refuseChat(id)
+    if (refused) return refused
+    const pending = this.data.pending_chats[id]
+    if (!pending) return { ok: false, reason: 'unknown' }
+    const pendingChats = { ...this.data.pending_chats }
+    delete pendingChats[id]
+    const chat: ApprovedChat = {
+      mode, topics: 'per-topic', approved_at: new Date(this.now()).toISOString(), approved_by: by,
+      ...(pending.title ? { title: pending.title } : {}),
+    }
+    return this.commitChat({ ...this.data, chats: { ...this.data.chats, [id]: chat }, pending_chats: pendingChats },
+      pending.title ? { title: pending.title } : {})
+  }
+
+  /** Drops an approved or pending group. */
+  removeChat(id: string): ChatResult {
+    const refused = this.refuseChat(id)
+    if (refused) return refused
+    const approved = this.data.chats[id]
+    const pending = this.data.pending_chats[id]
+    if (!approved && !pending) return { ok: false, reason: 'unknown' }
+    const chats = { ...this.data.chats }
+    const pendingChats = { ...this.data.pending_chats }
+    delete chats[id]
+    delete pendingChats[id]
+    const title = approved?.title ?? pending?.title
+    return this.commitChat({ ...this.data, chats, pending_chats: pendingChats },
+      { was: approved ? 'approved' : 'pending', ...(title ? { title } : {}) })
+  }
+
+  /** A group upgraded to a supergroup gets a new ID; its approval moves with it. */
+  migrateChat(from: string, to: string): ChatResult {
+    const refused = this.refuseChat(from) ?? this.refuseChat(to)
+    if (refused) return refused
+    const approved = this.data.chats[from]
+    if (!approved) return { ok: false, reason: 'unknown' }
+    const chats = { ...this.data.chats, [to]: approved }
+    delete chats[from]
+    return this.commitChat({ ...this.data, chats }, { was: 'approved' })
+  }
+
+  private refuseChat(id: string): ChatResult | undefined {
+    if (!isGroupId(id)) return { ok: false, reason: 'bad_id' }
+    if (this.broken) return { ok: false, reason: 'degraded' }
+    return undefined
+  }
+
+  private commitChat(next: AccessFile, ok: { was?: 'approved' | 'pending'; title?: string }): ChatResult {
+    const result = this.commit(next, {})
+    return result.ok ? { ok: true, ...ok } : result
+  }
+
   private liveInvites(): Record<string, z.infer<typeof InviteSchema>> {
     const now = this.now()
     return Object.fromEntries(Object.entries(this.data.invites)
@@ -230,7 +347,7 @@ export class AccessStore {
 
   private failClosed(message: string): void {
     this.broken = true
-    this.data = { version: 1, users: {}, invites: {} }
+    this.data = emptyFile()
     this.options.warn?.(message)
   }
 }
