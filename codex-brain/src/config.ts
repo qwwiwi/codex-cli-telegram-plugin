@@ -7,11 +7,12 @@
 // reported in `problems`: the file shows the owner meant to configure something, and writing
 // memory against a possible refusal is worse than pausing it until `/memory` shows why.
 
-import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 
 import { type BrainConfig, BrainConfigFileSchema, DEFAULT_SUMMARIZER } from './contract.js'
-import { DIR_MODE, writeFileAtomic } from './store/atomic.js'
-import { brainConfigPath } from './store/paths.js'
+import { writeFileAtomic } from './store/atomic.js'
+import { type LockOptions, withLock } from './store/lock.js'
+import { brainConfigPath, ensureHome } from './store/paths.js'
 
 function defaults(): BrainConfig {
   return { enabled: true, summarizer: { ...DEFAULT_SUMMARIZER }, resume_reemit: false, problems: [] }
@@ -68,18 +69,20 @@ export interface BrainConfigPatch {
 
 /**
  * Merges `patch` into config.json (unknown keys kept) and writes it atomically with mode 0600.
+ * The read-modify-write runs under the brain_home lock, so two writers (the bridge's `/memory`
+ * and the CLI) cannot lose each other's keys; a held lock rejects with `LockTimeoutError`.
  * `/memory off` uses `{ enabled: false }`; that value survives updates because nothing else writes it.
  * An unreadable existing file is replaced, since the owner asked for an explicit state.
  */
-export function writeBrainConfig(brainHome: string, patch: BrainConfigPatch): void {
-  mkdirSync(brainHome, { recursive: true, mode: DIR_MODE })
-  chmodSync(brainHome, DIR_MODE)
-  const path = brainConfigPath(brainHome)
-  const raw = readRaw(path)
-  const current = raw !== null && 'value' in raw ? raw.value : {}
-  const next: Record<string, unknown> = { ...current }
-  if (patch.enabled !== undefined) next.enabled = patch.enabled
-  if (patch.summarizer !== undefined) next.summarizer = { ...patch.summarizer }
-  if (patch.resume_reemit !== undefined) next.resume_reemit = patch.resume_reemit
-  writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`)
+export async function writeBrainConfig(brainHome: string, patch: BrainConfigPatch, options: LockOptions = {}): Promise<void> {
+  const home = ensureHome(brainHome)
+  await withLock(home.lockDir, async () => {
+    const raw = readRaw(home.config)
+    const current = raw !== null && 'value' in raw ? raw.value : {}
+    const next: Record<string, unknown> = { ...current }
+    if (patch.enabled !== undefined) next.enabled = patch.enabled
+    if (patch.summarizer !== undefined) next.summarizer = { ...patch.summarizer }
+    if (patch.resume_reemit !== undefined) next.resume_reemit = patch.resume_reemit
+    writeFileAtomic(home.config, `${JSON.stringify(next, null, 2)}\n`)
+  }, options)
 }

@@ -238,7 +238,7 @@ test('FakePermits, FakeReceipts, FakeSessions and the stub summarizer behave lik
 
 test('snapshot meta records fact revisions at the boundary, so the handoff can list changed facts', () => {
   roundTrip(SnapshotMetaSchema, {
-    session_id: 's1', source: 'startup', boundary: 1, sha256: 'c'.repeat(64), delta_seen: 0,
+    session_id: 's1', source: 'startup', boundary: 'b-1', sha256: 'c'.repeat(64), delta_seen: 0,
     facts: { 'report-day-friday': 3, 'ship-digest': 1 },
   })
 })

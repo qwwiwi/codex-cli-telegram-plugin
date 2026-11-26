@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { readBrainConfig, writeBrainConfig } from '../../../codex-brain/src/config.js'
@@ -211,7 +211,7 @@ test('a lock left by a dead process is broken; a live holder makes the caller ti
   mkdirSync(lockDir)
   const dead = Bun.spawn(['true'])
   await dead.exited
-  writeFileSync(join(lockDir, 'held'), JSON.stringify({ pid: dead.pid, acquired: new Date().toISOString() }))
+  writeFileSync(join(lockDir, 'held'), JSON.stringify({ pid: dead.pid, pidns: readlinkSync('/proc/self/ns/pid'), acquired: new Date().toISOString() }))
   expect(await withLock(lockDir, async () => 'took over')).toBe('took over')
 
   writeFileSync(join(lockDir, 'held'), JSON.stringify({ pid: process.pid, acquired: new Date().toISOString() }))
@@ -297,15 +297,15 @@ test('the legacy plugin memory.enabled=false changes nothing', () => {
   expect(config.problems).toEqual([])
 })
 
-test('writeBrainConfig keeps other keys, writes 0600 and round-trips', () => {
+test('writeBrainConfig keeps other keys, writes 0600 and round-trips', async () => {
   const home = join(dir, 'brain')
-  writeBrainConfig(home, { summarizer: { model: 'm', effort: 'low' }, resume_reemit: true })
-  writeBrainConfig(home, { enabled: false })
+  await writeBrainConfig(home, { summarizer: { model: 'm', effort: 'low' }, resume_reemit: true })
+  await writeBrainConfig(home, { enabled: false })
   expect(mode(join(home, 'config.json'))).toBe(0o600)
   expect(readBrainConfig(home)).toEqual({
     enabled: false, summarizer: { model: 'm', effort: 'low' }, resume_reemit: true, problems: [],
   })
-  writeBrainConfig(home, { enabled: true })
+  await writeBrainConfig(home, { enabled: true })
   expect(readBrainConfig(home).enabled).toBe(true)
   expect(readBrainConfig(home).resume_reemit).toBe(true)
 })

@@ -49,10 +49,16 @@ export interface HomePaths {
   /** Session → scope registry (`SessionEntrySchema`), one file per session. */
   sessionsDir: string
   session(sessionId: string): string
+  /** Session intents of the bridge (`SessionIntentSchema`), one file per intent. */
+  intentsDir: string
+  intent(intentId: string): string
+  /** Lock for read-modify-write of the files above the scopes (config.json, intents). */
+  lockDir: string
 }
 
 export function homePaths(brainHome: string): HomePaths {
   const sessionsDir = join(brainHome, 'sessions')
+  const intentsDir = join(brainHome, 'intents')
   return {
     brainHome,
     config: brainConfigPath(brainHome),
@@ -60,7 +66,17 @@ export function homePaths(brainHome: string): HomePaths {
     summarizerState: join(brainHome, 'summarizer.json'),
     sessionsDir,
     session: sessionId => join(sessionsDir, `${safeSegment(sessionId)}.json`),
+    intentsDir,
+    intent: intentId => join(intentsDir, `${safeSegment(intentId)}.json`),
+    lockDir: join(brainHome, 'lock'),
   }
+}
+
+/** Creates brain_home and the directories above the scopes, 0700. */
+export function ensureHome(brainHome: string): HomePaths {
+  const home = homePaths(brainHome)
+  for (const dir of [brainHome, home.sessionsDir, home.intentsDir, home.lockDir]) ensureDir(dir)
+  return home
 }
 
 const DefaultScopeFileSchema = z.object({ scope: ScopeSchema }).strict()
@@ -120,6 +136,8 @@ export interface ScopePaths {
   permitsDir: string
   receiptsDir: string
   promptsDir: string
+  /** Open boundary per session (`OpenBoundarySchema`). */
+  boundariesDir: string
   manifest: string
   delta: string
   evicted: string
@@ -136,6 +154,7 @@ export interface ScopePaths {
   proposal(id: string): string
   snapshotText(sessionId: string): string
   snapshotMeta(sessionId: string): string
+  boundary(sessionId: string): string
   permit(turnId: string): string
   receipt(turnId: string): string
   prompt(turnId: string): string
@@ -155,6 +174,7 @@ export function scopePaths(brainHome: string, scope: string): ScopePaths {
   const permitsDir = join(state, 'permits')
   const receiptsDir = join(state, 'receipts')
   const promptsDir = join(state, 'prompts')
+  const boundariesDir = join(state, 'boundaries')
   return {
     brainHome,
     scope,
@@ -176,6 +196,7 @@ export function scopePaths(brainHome: string, scope: string): ScopePaths {
     permitsDir,
     receiptsDir,
     promptsDir,
+    boundariesDir,
     manifest: join(state, 'manifest.json'),
     delta: join(state, 'delta.jsonl'),
     evicted: join(state, 'evicted.jsonl'),
@@ -192,6 +213,7 @@ export function scopePaths(brainHome: string, scope: string): ScopePaths {
     proposal: id => join(pendingDir, `${safeSegment(id)}.json`),
     snapshotText: sessionId => join(snapshotDir, `${safeSegment(sessionId)}.txt`),
     snapshotMeta: sessionId => join(snapshotDir, `${safeSegment(sessionId)}.json`),
+    boundary: sessionId => join(boundariesDir, `${safeSegment(sessionId)}.json`),
     permit: turnId => join(permitsDir, `${safeSegment(turnId)}.json`),
     receipt: turnId => join(receiptsDir, `${safeSegment(turnId)}.json`),
     prompt: turnId => join(promptsDir, `${safeSegment(turnId)}.json`),
@@ -211,7 +233,7 @@ function ensureFile(path: string, content: string): void {
 export const EMPTY_MANIFEST = `${JSON.stringify({ version: 1, facts: {} })}\n`
 
 /**
- * Creates brain_home with its session registry and the §5.1 layout of one scope: directories
+ * Creates brain_home (`ensureHome`) and the §5.1 layout of one scope: directories
  * 0700, files 0600. Deviation from §5.1: sessions are registered in `<brain_home>/sessions/`,
  * not under the scope, because the scope is what a hook looks up from its session (K3).
  * Idempotent: existing files keep their bytes, and `config.json` is never created or touched here,
@@ -219,11 +241,10 @@ export const EMPTY_MANIFEST = `${JSON.stringify({ version: 1, facts: {} })}\n`
  */
 export function ensureScope(brainHome: string, scope: string): ScopePaths {
   const paths = scopePaths(brainHome, scope)
-  ensureDir(brainHome)
-  ensureDir(homePaths(brainHome).sessionsDir)
+  ensureHome(brainHome)
   for (const dir of [paths.root, paths.factsDir, paths.journalDir, paths.digestDir, paths.archiveDir,
     paths.handoffDir, paths.handoffHistoryDir, paths.pendingDir, paths.stateDir, paths.snapshotDir,
-    paths.permitsDir, paths.receiptsDir, paths.promptsDir, paths.lockDir]) {
+    paths.permitsDir, paths.receiptsDir, paths.promptsDir, paths.boundariesDir, paths.lockDir]) {
     ensureDir(dir)
   }
   ensureFile(paths.index, '')

@@ -57,12 +57,13 @@ function writeAll(fd: number, bytes: Uint8Array): void {
 /**
  * Appends one line (a `\n` is added) on an O_APPEND descriptor, then fsyncs. If the file does not
  * end with `\n` (an earlier append was cut short by a crash), a `\n` is written first so the torn
- * line stays on its own and readers can skip it. Callers that need ordering across processes hold
+ * line stays on its own and readers can skip it. When the call creates the file, the directory is
+ * fsynced too, so the new name survives a crash. Callers that need ordering across processes hold
  * the store lock.
  */
 export function appendLine(path: string, line: string): void {
   if (line.includes('\n') || line.includes('\r')) throw new Error('appendLine: the line must not contain a line break')
-  const fd = openSync(path, 'a+', FILE_MODE)
+  const { fd, created } = openForAppend(path)
   try {
     const size = fstatSync(fd).size
     let prefix = ''
@@ -77,4 +78,15 @@ export function appendLine(path: string, line: string): void {
     closeSync(fd)
   }
   chmodSync(path, FILE_MODE)
+  if (created) fsyncDir(dirname(path))
+}
+
+// Exclusive create first, so exactly the process that made the file knows it did.
+function openForAppend(path: string): { fd: number; created: boolean } {
+  try {
+    return { fd: openSync(path, 'ax+', FILE_MODE), created: true }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  }
+  return { fd: openSync(path, 'a+', FILE_MODE), created: false }
 }

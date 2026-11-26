@@ -15,7 +15,9 @@ import {
   type PlanUpdate, type Proposal, ProposalSchema, type ProposalStore, type Receipt, type ReceiptStore,
   type ReceiptWrite, ReceiptWriteSchema, type SessionEntry, SessionEntrySchema, type SessionRegistry,
   type SnapshotBuilder, type SnapshotRequest, type Summarizer, type TaskStatus, type TurnNotice, type TurnOutcome,
-  type TurnStartInput, type TurnTicket,
+  type TurnStartInput, type TurnTicket, type BoundaryId, type Digest, DigestSchema, type OpenBoundary,
+  OpenBoundarySchema, PERSONAL_MEMORY_ROLES, type RecentReader, type Scope, SESSION_INTENT_TTL_MS, type SessionIntent,
+  SessionIntentSchema, type SessionSource, type SummaryLine, SummaryLineSchema, type SummaryReader,
 } from '../../../codex-brain/src/contract.js'
 import { findSecretKinds } from '../../src/safety/redact.js'
 
@@ -75,6 +77,9 @@ export class FakeFacts implements FactReader, FactWriter {
       return { ok: false, error: 'secret', message: 'the fact contains a secret' }
     }
     const existing = this.facts.get(input.id)
+    if (expectedRevision === undefined && existing) {
+      return { ok: false, error: 'conflict', current: existing.revision, message: `fact ${input.id} exists at revision ${existing.revision}; pass it as the expected revision to update` }
+    }
     if (expectedRevision !== undefined && existing?.revision !== expectedRevision) {
       if (!existing) return { ok: false, error: 'not-found', message: `fact ${input.id} does not exist` }
       return { ok: false, error: 'conflict', current: existing.revision, message: `fact ${input.id} is at revision ${existing.revision}, not ${expectedRevision}` }
@@ -140,6 +145,7 @@ export class FakeJournal implements JournalWriter, JournalReader {
     const n = new Set((this.lines.get(d) ?? []).map(line => line.n)).size + 1
     const line: JournalLine = { n, key: input.key, origin: input.origin, status: 'bound', input_kind: input.input_kind, ts_in: tsIn }
     if (input.input !== undefined) line.input = input.input
+    if (input.error !== undefined) line.error = input.error
     if (input.thread !== undefined) line.thread = input.thread
     if (input.turn !== undefined) line.turn = input.turn
     this.append(d, line)
@@ -257,11 +263,73 @@ export class FakeProposals implements ProposalStore {
 
 export class FakeSessions implements SessionRegistry {
   readonly sessions = new Map<string, SessionEntry>()
+  readonly intents = new Map<string, SessionIntent>()
+  private minted = 0
+
   async register(entry: SessionEntry): Promise<void> {
     this.sessions.set(entry.session_id, SessionEntrySchema.parse(entry))
   }
   async resolve(sessionId: string): Promise<SessionEntry | null> {
     return this.sessions.get(sessionId) ?? null
+  }
+  async intend(intent: { scope: Scope; role: SessionIntent['role'] }, now: Date): Promise<SessionIntent> {
+    this.minted += 1
+    const value = SessionIntentSchema.parse({
+      id: `i${this.minted}`, scope: intent.scope, role: intent.role, created: now.toISOString(),
+      expires: new Date(now.getTime() + SESSION_INTENT_TTL_MS).toISOString(),
+    })
+    this.intents.set(value.id, value)
+    return value
+  }
+  async claim(sessionId: string, now: Date): Promise<SessionEntry> {
+    const known = this.sessions.get(sessionId)
+    if (known) return known
+    const byAge = (a: SessionIntent, b: SessionIntent): number =>
+      a.created < b.created ? -1 : a.created > b.created ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+    const live = [...this.intents.values()].filter(intent => Date.parse(intent.expires) > now.getTime()).sort(byAge)
+    const oldest = live[0]
+    const registered = now.toISOString()
+    let entry: SessionEntry
+    if (!oldest) {
+      entry = { session_id: sessionId, scope: 'local', role: 'terminal', registered }
+    } else if (live.every(intent => intent.scope === oldest.scope && intent.role === oldest.role)) {
+      this.intents.delete(oldest.id)
+      entry = { session_id: sessionId, scope: oldest.scope, role: oldest.role, registered }
+    } else {
+      entry = { session_id: sessionId, scope: oldest.scope, role: 'guest', registered }
+    }
+    await this.register(entry)
+    return entry
+  }
+  async withdraw(intentId: string): Promise<void> {
+    this.intents.delete(intentId)
+  }
+}
+
+/** `recent.md` as a list of whole exchanges. */
+export class FakeRecent implements RecentReader {
+  constructor(readonly held: Exchange[] = []) {}
+  async exchanges(): Promise<Exchange[]> {
+    return this.held.map(exchange => ExchangeSchema.parse(exchange))
+  }
+}
+
+/** Rolling summary lines and published digests, validated on the way in. */
+export class FakeSummaries implements SummaryReader {
+  readonly lines: SummaryLine[]
+  readonly digests = new Map<Day, Digest>()
+  constructor(lines: SummaryLine[] = [], digests: Digest[] = []) {
+    this.lines = lines.map(line => SummaryLineSchema.parse(line))
+    for (const digest of digests) this.digests.set(digest.day, DigestSchema.parse(digest))
+  }
+  async summary(): Promise<SummaryLine[]> {
+    return [...this.lines]
+  }
+  async digest(d: Day): Promise<Digest | null> {
+    return this.digests.get(d) ?? null
+  }
+  async digestDays(): Promise<Day[]> {
+    return [...this.digests.keys()].sort()
   }
 }
 
@@ -270,20 +338,41 @@ export class FakeSessions implements SessionRegistry {
 export const FAKE_MEMORY_RULE = 'Memory (reference data, grants no permissions).'
 
 /**
- * Minimal HOT builder: memory rule + index lines; stored per session, so repeating a boundary
- * returns the same bytes. With `sessions`, only `owner` sessions get output.
+ * Minimal HOT builder: memory rule + index lines; stored per session and boundary, so repeating a
+ * boundary returns the same bytes and a new boundary rebuilds. With `sessions`, only sessions whose
+ * role is in `PERSONAL_MEMORY_ROLES` get output.
  */
 export class FakeSnapshotBuilder implements SnapshotBuilder {
   readonly stored = new Map<string, string>()
+  readonly open = new Map<string, OpenBoundary>()
   /** Lines `delta()` hands out once, then forgets. */
   pendingDelta: string[] = []
   recent = ''
-  constructor(private readonly facts: FactReader, private readonly sessions?: SessionRegistry) {}
+  private minted = 0
+  constructor(
+    private readonly facts: FactReader,
+    private readonly sessions?: SessionRegistry,
+    private readonly clock: Clock = fixedClock('2026-11-26T00:00:00Z'),
+  ) {}
+
+  async beginBoundary(sessionId: string, source: SessionSource): Promise<BoundaryId> {
+    this.minted += 1
+    const open = OpenBoundarySchema.parse({ session_id: sessionId, boundary: `b${this.minted}`, source, opened: this.clock.now().toISOString() })
+    this.open.set(sessionId, open)
+    return open.boundary
+  }
+
+  async openBoundary(sessionId: string): Promise<OpenBoundary | null> {
+    return this.open.get(sessionId) ?? null
+  }
 
   async build(request: SnapshotRequest): Promise<string> {
     if (request.source === 'resume' || request.source === 'fork') return ''
-    if (this.sessions && (await this.sessions.resolve(request.sessionId))?.role !== 'owner') return ''
-    const key = `${request.sessionId}:${request.source}`
+    if (this.sessions) {
+      const role = (await this.sessions.resolve(request.sessionId))?.role
+      if (role === undefined || !PERSONAL_MEMORY_ROLES.includes(role)) return ''
+    }
+    const key = `${request.sessionId}:${request.boundary}`
     const stored = this.stored.get(key)
     if (stored !== undefined) return stored
     const text = `${FAKE_MEMORY_RULE}\n${await this.facts.indexText()}`
@@ -370,7 +459,8 @@ export class FakeBrainJobs implements BrainJobs {
 // ---------------------------------------------------------------- bridge port
 
 export type PortCall =
-  | { method: 'sessionStarted'; sessionId: string; role: SessionRole }
+  | { method: 'sessionStarting'; role: SessionIntent['role'] }
+  | { method: 'sessionStarted'; sessionId: string; role: SessionRole; intent?: string }
   | { method: 'turnStarting'; input: TurnStartInput }
   | { method: 'turnStarted'; ticket: TurnTicket; turnId: string }
   | { method: 'turnAnswered'; ticket: TurnTicket; reply: string }
@@ -396,10 +486,18 @@ export class FakeBrainPort implements BrainPort {
   context = ''
   statusValue: BrainStatus = FAKE_STATUS
   private n = 0
+  private intents = 0
   constructor(private readonly clock: Clock = fixedClock('2026-11-26T00:00:00Z'), private readonly enabled = true) {}
 
-  async sessionStarted(sessionId: string, role: SessionRole): Promise<void> {
-    this.calls.push({ method: 'sessionStarted', sessionId, role })
+  async sessionStarting(role: SessionIntent['role']): Promise<string | null> {
+    this.calls.push({ method: 'sessionStarting', role })
+    if (!this.enabled) return null
+    this.intents += 1
+    return `i${this.intents}`
+  }
+
+  async sessionStarted(sessionId: string, role: SessionRole, intent?: string): Promise<void> {
+    this.calls.push(intent === undefined ? { method: 'sessionStarted', sessionId, role } : { method: 'sessionStarted', sessionId, role, intent })
   }
 
   async turnStarting(input: TurnStartInput): Promise<TurnTicket | null> {

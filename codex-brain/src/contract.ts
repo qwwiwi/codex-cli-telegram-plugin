@@ -14,7 +14,9 @@
 
 import { z } from 'zod'
 
-export { estimateTokens } from './store/estimate.js'
+import { estimateTokens } from './store/estimate.js'
+
+export { estimateTokens }
 
 // ---------------------------------------------------------------- constants
 
@@ -64,8 +66,12 @@ export type Month = z.infer<typeof MonthSchema>
 export const TimestampSchema = z.string().datetime({ offset: true })
 export type Timestamp = z.infer<typeof TimestampSchema>
 
+/** Names of the directories directly under brain_home that are not scopes. */
+export const RESERVED_SCOPE_NAMES: readonly string[] = ['sessions', 'intents', 'lock']
+
 /** Scope directory name: `local` for the terminal, `b-<hash>` for a bridge pair (spec §5.1). */
 export const ScopeSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, 'invalid scope id')
+  .refine(s => !RESERVED_SCOPE_NAMES.includes(s), 'this name is reserved under brain_home')
 export type Scope = z.infer<typeof ScopeSchema>
 
 /** Fact id: a lowercase slug, which is also its file name `facts/<id>.md`. */
@@ -211,6 +217,45 @@ export type JournalLine = z.infer<typeof JournalLineSchema>
 export const ExchangeSchema = JournalLineSchema.extend({ ref: JournalRefSchema }).strict()
 export type Exchange = z.infer<typeof ExchangeSchema>
 
+/**
+ * One whole exchange as it appears in `recent.md` (level 1, spec §9) and in the recent tail:
+ *
+ * ```
+ * ### <ref> · <origin> · <status>
+ * **Input:** <input>            (or "(no text: <error>)" when there is no input)
+ * **Reply:** <reply>            (omitted while there is no reply)
+ * ```
+ *
+ * `recent.md` is these entries joined by one blank line, oldest first. It is a derived view: S1
+ * rewrites it, nobody parses it (S3 reads exchanges through `RecentReader`). The trust rule of the
+ * handoff applies: for an origin outside `TRUSTED_ORIGINS` neither input nor reply is quoted, the
+ * entry points to the journal instead. An entry is never cut.
+ */
+export function formatRecentEntry(exchange: Exchange): string {
+  const head = `### ${exchange.ref} · ${exchange.origin} · ${exchange.status}\n`
+  if (!TRUSTED_ORIGINS.includes(exchange.origin)) return `${head}(${exchange.origin} text not quoted: brain journal show ${exchange.ref})\n`
+  const input = exchange.input ?? `(no text${exchange.error === undefined ? '' : `: ${exchange.error}`})`
+  const reply = exchange.reply === undefined ? '' : `**Reply:** ${exchange.reply}\n`
+  return `${head}**Input:** ${input}\n${reply}`
+}
+
+/**
+ * Recent tail printed at startup / clear (spec §6.2): the newest whole entries whose joined text
+ * fits `maxTokens` (`estimateTokens`), oldest first, joined like `recent.md`. Stops at the first
+ * entry that does not fit, so the tail is always contiguous; '' when not even the newest fits.
+ */
+export function renderRecentTail(exchanges: readonly Exchange[], maxTokens: number): string {
+  let tail = ''
+  for (let i = exchanges.length - 1; i >= 0; i--) {
+    const entry = exchanges[i]
+    if (entry === undefined) break
+    const next = tail === '' ? formatRecentEntry(entry) : `${formatRecentEntry(entry)}\n${tail}`
+    if (estimateTokens(next) > maxTokens) break
+    tail = next
+  }
+  return tail
+}
+
 /** `state/evicted.jsonl`: exchanges evicted from `recent.md` and waiting for a summary (A2). */
 export const EvictedLineSchema = z.object({
   ref: JournalRefSchema,
@@ -274,10 +319,19 @@ export const ProposalSchema = z.object({
 }).strict()
 export type Proposal = z.infer<typeof ProposalSchema>
 
-export const SessionRoleSchema = z.enum(['owner', 'side', 'guest'])
+/**
+ * Who a session belongs to (spec §7.2, D16):
+ * - `owner`: the owner's main bridge thread; `side` / `guest`: other bridge threads;
+ * - `terminal`: a plain Codex session the bridge did not start (no live intent, see
+ *   `SessionRegistry.claim`); it uses scope `local`, separate from every bridge scope.
+ */
+export const SessionRoleSchema = z.enum(['owner', 'side', 'guest', 'terminal'])
 export type SessionRole = z.infer<typeof SessionRoleSchema>
 
-/** `state/sessions/<session_id>.json`: only `owner` sessions get personal memory (spec §7.2, D16). */
+/** Roles whose sessions get personal memory (HOT, recent tail, handoff); all others get none. */
+export const PERSONAL_MEMORY_ROLES: readonly SessionRole[] = ['owner', 'terminal']
+
+/** `<brain_home>/sessions/<session_id>.json`: session → scope and role (spec §7.2, D16). */
 export const SessionEntrySchema = z.object({
   session_id: z.string().min(1),
   scope: ScopeSchema,
@@ -287,6 +341,23 @@ export const SessionEntrySchema = z.object({
 }).strict()
 export type SessionEntry = z.infer<typeof SessionEntrySchema>
 
+/** Lifetime of a session intent: `thread/start` and its SessionStart hook happen well within it. */
+export const SESSION_INTENT_TTL_MS = 2 * 60 * 1000
+
+/**
+ * `<brain_home>/intents/<id>.json`: written by the bridge before `thread/start`, because the
+ * SessionStart hook of the new thread may run before the bridge learns the thread id (spec §7.2,
+ * §13 item 3). Never `terminal`: that role is what an unclaimed session gets.
+ */
+export const SessionIntentSchema = z.object({
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  scope: ScopeSchema,
+  role: SessionRoleSchema.exclude(['terminal']),
+  created: TimestampSchema,
+  expires: TimestampSchema,
+}).strict()
+export type SessionIntent = z.infer<typeof SessionIntentSchema>
+
 // ---------------------------------------------------------------- hook-side state
 
 export const SessionSourceSchema = z.enum(['startup', 'resume', 'clear', 'compact', 'fork'])
@@ -295,12 +366,29 @@ export type SessionSource = z.infer<typeof SessionSourceSchema>
 export const CompactTriggerSchema = z.enum(['manual', 'auto'])
 export type CompactTrigger = z.infer<typeof CompactTriggerSchema>
 
+/**
+ * Opaque id of one context boundary of a session (a startup, clear or compaction; spec §6.2).
+ * The same id asked twice returns the same HOT bytes; a new id builds from the current state.
+ * Minted only by `SnapshotBuilder.beginBoundary`.
+ */
+export const BoundaryIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, 'invalid boundary id')
+export type BoundaryId = z.infer<typeof BoundaryIdSchema>
+
+/** `state/boundaries/<session_id>.json`: the boundary the session entered last. */
+export const OpenBoundarySchema = z.object({
+  session_id: z.string().min(1),
+  boundary: BoundaryIdSchema,
+  source: SessionSourceSchema,
+  opened: TimestampSchema,
+}).strict()
+export type OpenBoundary = z.infer<typeof OpenBoundarySchema>
+
 /** `state/snapshot/<session_id>.json` next to the exact HOT bytes in `<session_id>.txt` (cache rule 1). */
 export const SnapshotMetaSchema = z.object({
   session_id: z.string().min(1),
   source: SessionSourceSchema,
-  /** Boundary counter of this session; the same boundary asked twice returns the same bytes. */
-  boundary: z.number().int().min(1),
+  /** Boundary these bytes were built for; the same boundary asked again returns them unchanged. */
+  boundary: BoundaryIdSchema,
   sha256: Sha256Schema,
   /** Highest `delta.jsonl` seq already announced to this session (D9). */
   delta_seen: z.number().int().min(0),
@@ -351,9 +439,14 @@ export const OpenQuestionsSchema = z.object({
 }).strict()
 export type OpenQuestions = z.infer<typeof OpenQuestionsSchema>
 
-/** `state/note.json`: the agent's single next-step line from `brain note` (spec §8.3). */
+/**
+ * `state/note.json`: the agent's single next-step line from `brain note` (spec §8.3). With `task`
+ * (`brain note --task <id>`), the handoff shows it as `tasks[].next` of that open task as well
+ * as `next_step`; a later note replaces it.
+ */
 export const NoteSchema = z.object({
   text: singleLine(NOTE_MAX),
+  task: FactIdSchema.optional(),
   session_id: z.string().min(1).optional(),
   updated: TimestampSchema,
 }).strict()
@@ -368,8 +461,29 @@ export type SummaryKind = z.infer<typeof SummaryKindSchema>
 export const SummaryLineSchema = z.object({ kind: SummaryKindSchema, text: singleLine(300), ref: JournalRefSchema }).strict()
 export type SummaryLine = z.infer<typeof SummaryLineSchema>
 
+const LINE_SEPARATOR = ' · '
+
+/** `recent-summary.md` holds one `- <kind> · <text> · <ref>` line per summary line, oldest first, `\n` ends. */
+export function formatSummaryLine(line: SummaryLine): string {
+  return `- ${line.kind}${LINE_SEPARATOR}${line.text}${LINE_SEPARATOR}${line.ref}`
+}
+
+/** Inverse of `formatSummaryLine`: kind is the first field, ref the last, the text may contain ` · `. */
+export function parseSummaryLine(line: string): SummaryLine | null {
+  if (!line.startsWith('- ')) return null
+  const parts = line.slice(2).split(LINE_SEPARATOR)
+  if (parts.length < 3) return null
+  const parsed = SummaryLineSchema.safeParse({ kind: parts[0], text: parts.slice(1, -1).join(LINE_SEPARATOR), ref: parts.at(-1) })
+  return parsed.success ? parsed.data : null
+}
+
 export const DigestLineSchema = z.object({ text: singleLine(300), ref: JournalRefSchema }).strict()
 export type DigestLine = z.infer<typeof DigestLineSchema>
+
+/** One line of `digest/<day>.md` and of the HOT digest block: `- <text> · <ref>`. */
+export function formatDigestLine(line: DigestLine): string {
+  return `- ${line.text}${LINE_SEPARATOR}${line.ref}`
+}
 
 /** `digest/<day>.json` meta of `digest/<day>.md`; job key = day + input hash (D7). */
 export const DigestSchema = z.object({
@@ -422,7 +536,7 @@ export const HandoffSchema = z.object({
   open_questions: z.array(z.string().min(1).max(500)),
   /** Facts written or changed since the last snapshot. */
   decisions: z.array(IndexLineSchema),
-  /** Open tasks first, with the next step per task (A1). */
+  /** Open tasks first (A1); `next` is the `brain note` text when the note names this task (`Note.task`). */
   tasks: z.array(z.object({ id: FactIdSchema, description: DescriptionSchema, next: z.string().max(NOTE_MAX).optional() }).strict()),
   next_step: z.string().max(NOTE_MAX).nullable(),
   tail: z.array(TailEntry),
@@ -491,12 +605,17 @@ export type FactRemoveResult =
   | { ok: false; error: FactWriteError; current?: number; message: string }
 
 export interface FactReader {
+  /** Any fact file, closed tasks included. */
   get(id: FactId): Promise<Fact | null>
-  /** Active facts as index lines, in the fixed order (`compareIndexLines`). */
+  /**
+   * Active facts as index lines, in the fixed order (`compareIndexLines`). A closed task (status
+   * `done` or `dropped`) is not active: it leaves the list, `INDEX.md` and HOT, while its file
+   * stays readable through `get`.
+   */
   list(kind?: FactKind): Promise<IndexLine[]>
   /** Pinned facts, then open tasks, each sorted by id (A1). */
   priority(): Promise<Fact[]>
-  /** Current `INDEX.md` bytes. */
+  /** Current `INDEX.md` bytes: `formatIndexLine` + `\n` for each line of `list()`, no other text. */
   indexText(): Promise<string>
   manifest(): Promise<Manifest>
   /** Fact files that do not match the manifest; they are excluded from the index and HOT. */
@@ -504,7 +623,11 @@ export interface FactReader {
 }
 
 export interface FactWriter {
-  /** Create (no expected revision) or update (expected revision must match). Rejects secrets. */
+  /**
+   * Without `expectedRevision`: create only; an existing id → `conflict` with `current`, never a
+   * blind overwrite. With it: update only; a missing id → `not-found`, another revision →
+   * `conflict`. Rejects secrets (`secret`) and invalid input (`invalid`).
+   */
   put(input: FactInput, expectedRevision?: number): Promise<FactWriteResult>
   remove(id: FactId, expectedRevision: number): Promise<FactRemoveResult>
   /** Closes a task: status `done` (default) or `dropped`. */
@@ -516,6 +639,8 @@ export interface BindInput {
   origin: BrainOrigin
   input_kind: InputKind
   input?: string
+  /** Why there is no `input`, e.g. a failed voice recognition; never an invented transcript (spec §5.3). */
+  error?: string
   thread?: string
   turn?: string
   /** Defaults to the writer's clock. */
@@ -549,6 +674,25 @@ export interface JournalReader {
   days(): Promise<Day[]>
 }
 
+/** Level 1 (`recent.md`): written by S1, read by S3 for the recent tail. */
+export interface RecentReader {
+  /** The exchanges `recent.md` currently holds, oldest first, each whole (`formatRecentEntry`). */
+  exchanges(): Promise<Exchange[]>
+}
+
+/**
+ * Rolling summary and daily digests: written by S4, read by S3 (HOT digest block, boundary
+ * summary) and S6 (`/memory day`, `BrainStatus.last_digest`). Only validated output is returned.
+ */
+export interface SummaryReader {
+  /** Lines of `recent-summary.md`, oldest first (`formatSummaryLine` / `parseSummaryLine`). */
+  summary(): Promise<SummaryLine[]>
+  /** The published digest of `day` (`digest/<day>.json`), or null. */
+  digest(day: Day): Promise<Digest | null>
+  /** Days with a published digest, ascending. */
+  digestDays(): Promise<Day[]>
+}
+
 export interface PermitStore {
   put(permit: Permit): Promise<void>
   get(turnId: string): Promise<Permit | null>
@@ -575,26 +719,56 @@ export interface ProposalStore {
 /**
  * Session → scope registry. Unlike the other stores it lives above the scopes, in
  * `<brain_home>/sessions/`, because a hook knows only `session_id` and brain_home (slice plan K3)
- * and must find the scope from it. Unknown session → no personal memory.
+ * and must find the scope from it. Unknown session → no personal memory until it is claimed.
+ *
+ * New bridge thread (spec §7.2, §13 item 3): the bridge calls `intend` before `thread/start`; the
+ * thread's SessionStart hook calls `claim` with its `session_id`; after `thread/start` returns, the
+ * bridge calls `register` with the thread id (it wins over a claim) and `withdraw`.
  */
 export interface SessionRegistry {
   register(entry: SessionEntry): Promise<void>
   resolve(sessionId: string): Promise<SessionEntry | null>
+  /** Records an intent valid for `SESSION_INTENT_TTL_MS` from `now`. */
+  intend(intent: { scope: Scope; role: SessionIntent['role'] }, now: Date): Promise<SessionIntent>
+  /**
+   * SessionStart for a session `resolve` does not know (every source but `resume`); always
+   * registers and returns an entry. A registered session → its entry, unchanged. Else, among the
+   * intents live at `now`: none → `local` + `terminal`; all with one scope and role → that scope
+   * and role, and the oldest of them is used up; different scopes or roles → `guest` in the
+   * oldest intent's scope (no personal memory) and none is used up.
+   */
+  claim(sessionId: string, now: Date): Promise<SessionEntry>
+  /** Removes an intent; a missing or already claimed intent is fine. */
+  withdraw(intentId: string): Promise<void>
 }
 
 export interface SnapshotRequest {
   sessionId: string
   source: SessionSource
+  /** The boundary this HOT belongs to (`beginBoundary` / `openBoundary`). */
+  boundary: BoundaryId
 }
 
 export interface SnapshotBuilder {
   /**
-   * HOT text for a boundary; stored per session and returned unchanged when the same boundary is
-   * asked again. Empty for `resume` (unless `resume_reemit`), `fork`, unregistered sessions and
-   * when Brain is disabled.
+   * Starts a new boundary of `sessionId`: mints a fresh id and stores it as the session's open
+   * boundary, replacing the previous one. Called once per boundary by whoever sees it begin:
+   * - `compact`: PreCompact (S5), or the bridge on `contextCompaction` start in degraded mode;
+   *   SessionStart(compact) then builds with `openBoundary(sessionId)` when its source is
+   *   `compact`, and begins one itself only when there is none (PreCompact not installed).
+   * - `startup` / `clear`: the SessionStart step itself; no earlier event announces them.
+   */
+  beginBoundary(sessionId: string, source: SessionSource): Promise<BoundaryId>
+  /** The boundary the session entered last, or null. */
+  openBoundary(sessionId: string): Promise<OpenBoundary | null>
+  /**
+   * HOT text for `request.boundary`; stored per session and returned unchanged while the same
+   * boundary is asked again, rebuilt from the current state for a new one. Empty for `resume`
+   * (unless `resume_reemit`, then the stored bytes), `fork`, sessions whose role is not in
+   * `PERSONAL_MEMORY_ROLES` or unregistered, and when Brain is disabled.
    */
   build(request: SnapshotRequest): Promise<string>
-  /** Tail of `recent.md` within `RECENT_TAIL_MAX_TOKENS`. */
+  /** `renderRecentTail(RecentReader.exchanges(), RECENT_TAIL_MAX_TOKENS)`. */
   recentTail(): Promise<string>
   /** One line per unseen out-of-band owner edit for this session, once (D9); usually empty. */
   delta(sessionId: string): Promise<string>
@@ -652,6 +826,8 @@ export interface TurnStartInput {
   origin: BrainOrigin
   inputKind: InputKind
   input?: string
+  /** Why there is no `input`, e.g. a failed voice recognition (journal `error`). */
+  error?: string
   /** Explicit "remember / correction" wording seen by the bridge (spec §7.3). */
   cue: boolean
 }
@@ -709,8 +885,17 @@ export interface MemoryReply {
 }
 
 export interface BrainPort {
-  /** Registers a thread in the session registry before its first turn starts (spec §7.2). */
-  sessionStarted(sessionId: string, role: SessionRole): Promise<void>
+  /**
+   * Before `thread/start`: records a session intent (`SessionRegistry.intend`) so the new
+   * thread's SessionStart hook can claim it. Returns the intent id; null when Brain is disabled
+   * or the store is unavailable.
+   */
+  sessionStarting(role: SessionIntent['role']): Promise<string | null>
+  /**
+   * After `thread/start` (or resume) returned the thread id: registers it before its first turn
+   * (spec §7.2) and withdraws `intent`, claimed or not.
+   */
+  sessionStarted(sessionId: string, role: SessionRole, intent?: string): Promise<void>
   /** Journal `bound` before `turn/start`; null when Brain is disabled or the store is unavailable. */
   turnStarting(input: TurnStartInput): Promise<TurnTicket | null>
   /** Writes the turn permit once the turn id is known. */

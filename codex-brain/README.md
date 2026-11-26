@@ -38,17 +38,24 @@ layout of spec §5.1, created by `ensureScope(brainHome, scope)`:
 <brain_home>/
   config.json   scope.json (default scope for the CLI)   summarizer.json
   sessions/<session>.json      session -> scope and role
+  intents/<id>.json            bridge session intents, claimed by the new thread's SessionStart
+  lock/                        lock for config.json and intents
   <scope>/
     facts/<id>.md   INDEX.md   journal/<day>.jsonl   recent.md   recent-summary.md
     digest/<day>.md|.json   archive/<month>.tar.gz(.sha256)
     handoff/current.md|.json   handoff/history/   pending/<id>.json
-    state/  snapshot/<session>.txt|.json   permits/<turn>.json   receipts/<turn>.json
-            prompts/<turn>.json   manifest.json   delta.jsonl   evicted.jsonl
-            plan.json   questions.json   note.json   lock/
+    state/  snapshot/<session>.txt|.json   boundaries/<session>.json   permits/<turn>.json
+            receipts/<turn>.json   prompts/<turn>.json   manifest.json   delta.jsonl
+            evicted.jsonl   plan.json   questions.json   note.json   lock/
 ```
 
 One deviation from §5.1: the session registry sits in `<brain_home>/sessions/`, not under a
-scope, because a hook knows only its `session_id` and must find the scope from it.
+scope, because a hook knows only its `session_id` and must find the scope from it. `sessions`,
+`intents` and `lock` are therefore not valid scope names.
+
+How a session gets its scope: the bridge records an intent before `thread/start`; the
+SessionStart hook of an unknown session claims it (`SessionRegistry.claim`). No live intent → a
+terminal session in scope `local`; conflicting intents → a guest with no personal memory.
 
 Directories are `0700`, files `0600`. External ids (sessions, turns, proposals) go through
 `safeSegment`, so they can never leave the scope directory.
@@ -60,8 +67,11 @@ Directories are `0700`, files `0600`. External ids (sessions, turns, proposals) 
   `.<name>.tmp-*` file, which no reader looks at and which may be deleted.
 - Hold the scope lock (`withLock(paths.lockDir, fn)`) for every write that must not interleave
   with another process. The lock is `state/lock/held`; a dead holder's lock is broken, a live one
-  makes the caller give up after 2 seconds (the hook step budget). Keep the locked section to
+  makes the caller give up after 1 second (half the 2-second hook step budget). A holder from
+  another pid namespace (container) is judged by age only. Files above the scopes use
+  `<brain_home>/lock` the same way (`writeBrainConfig` does). Keep the locked section to
   file work: never hold it across a model call. Do not nest it; a nested call times out.
+- `appendLine` fsyncs the directory when it creates the file.
 - Parse everything read from disk with the schema in `contract.ts`.
 - Pass every text through `redactSecrets` (`plugin/src/safety/redact.ts`) before it is written.
 - Budgets use `estimateTokens`, which deliberately over-counts (Russian text included).

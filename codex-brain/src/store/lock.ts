@@ -6,22 +6,28 @@
 // deadlocking. Keep critical sections short: file work only, never a model call or network I/O.
 //
 // Abandoned locks are broken:
-// - holder pid is dead (same host) → at once;
+// - holder pid is dead (same pid namespace) → at once;
 // - holder pid is alive → only after LOCK_MAX_HOLD_MS (guards against pid reuse);
+// - holder from another pid namespace (e.g. a container sharing the directory) → only after
+//   LOCK_MAX_HOLD_MS, since its pid means nothing here; every holder records its namespace,
+//   the `/proc/self/ns/pid` link (`pid:[<inode>]`);
 // - file is empty or unreadable (crash between create and write) → after LOCK_UNREADABLE_MS.
 // Breakers serialise on `<lockDir>/held.break` and re-check the bytes before removing the lock,
 // so two breakers cannot remove a lock that a third process just took.
 
 import { randomBytes } from 'node:crypto'
-import { closeSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, readlinkSync, rmSync, statSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { FILE_MODE } from './atomic.js'
 
 export const LOCK_FILE = 'held'
 const BREAK_FILE = 'held.break'
-/** Hook steps have a 2-second budget (slice plan K5), so waiting longer is pointless by default. */
-export const LOCK_TIMEOUT_MS = 2000
+/**
+ * Default wait for the lock. Hook steps have a 2-second budget (slice plan K5,
+ * `HOOK_STEP_BUDGET_MS`), so the wait leaves room for the work done under the lock.
+ */
+export const LOCK_TIMEOUT_MS = 1000
 /** A live holder older than this is treated as a reused pid and broken. */
 export const LOCK_MAX_HOLD_MS = 10 * 60 * 1000
 /** An empty or unreadable lock (or break marker) older than this is a crash leftover. */
@@ -41,8 +47,20 @@ export class LockTimeoutError extends Error {
 
 interface Holder {
   pid: number
+  /** Pid namespace of the holder; null when it recorded none (no /proc, or foreign content). */
+  pidns: string | null
   acquired: string
 }
+
+function readPidNamespace(): string | null {
+  try {
+    return readlinkSync('/proc/self/ns/pid')
+  } catch {
+    return null
+  }
+}
+
+const OWN_PID_NAMESPACE = readPidNamespace()
 
 interface LockState {
   raw: string
@@ -66,7 +84,8 @@ function readLock(path: string): LockState | null {
     const value: unknown = JSON.parse(raw)
     if (typeof value === 'object' && value !== null && 'pid' in value && 'acquired' in value
       && typeof value.pid === 'number' && typeof value.acquired === 'string') {
-      return { raw, mtimeMs, holder: { pid: value.pid, acquired: value.acquired } }
+      const pidns = 'pidns' in value && typeof value.pidns === 'string' ? value.pidns : null
+      return { raw, mtimeMs, holder: { pid: value.pid, pidns, acquired: value.acquired } }
     }
   } catch { /* Empty, half-written or foreign content: judged by age below. */ }
   return { raw, mtimeMs, holder: null }
@@ -86,6 +105,8 @@ function isStale(state: LockState, now: number): boolean {
   if (state.holder === null) return now - state.mtimeMs > LOCK_UNREADABLE_MS
   const age = now - Date.parse(state.holder.acquired)
   if (!Number.isFinite(age) || age > LOCK_MAX_HOLD_MS) return true
+  // A pid from another namespace cannot be checked from here: judged by age only.
+  if (state.holder.pidns !== OWN_PID_NAMESPACE) return false
   return !pidAlive(state.holder.pid)
 }
 
@@ -108,7 +129,7 @@ function createExclusive(path: string, raw: string): boolean {
 
 // The nonce makes every acquisition's bytes unique, so release can tell its own lock apart.
 function holderBytes(): string {
-  return JSON.stringify({ pid: process.pid, acquired: new Date().toISOString(), nonce: randomBytes(8).toString('hex') })
+  return JSON.stringify({ pid: process.pid, pidns: OWN_PID_NAMESPACE, acquired: new Date().toISOString(), nonce: randomBytes(8).toString('hex') })
 }
 
 // Removes the lock judged stale, unless it changed meanwhile.
