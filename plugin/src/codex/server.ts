@@ -82,6 +82,7 @@ import {
   busyNotice, parallelSettings, queuedNotice, routeWhileBusy, SideRegistry, sideInstructions, taskTitle,
 } from './parallel.js'
 import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from './side-status.js'
+import { QueueNotices } from './queue-notice.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { CodexSession } from './session.js'
@@ -596,12 +597,16 @@ async function main(): Promise<void> {
       await hudAnchor.settled()
       await telegram.sendMessage(ownerChat, text, {})
     }
-    // A status line about one owner message (queued): a silent reply to it, so it is no extra ping.
-    const sendStatusReply = async (text: string, replyTo: number): Promise<void> => {
-      await hudAnchor.settled()
-      await withoutDeletedQuote(id => telegram.sendMessage(ownerChat, text,
-        { ...(id === undefined ? {} : { reply_to_message_id: id }), disable_notification: true }), replyTo > 0 ? replyTo : undefined)
-    }
+    // The «В очереди» line about one queued owner message: a silent reply to it, so it is no extra ping. Sent only if
+    // the message still waits once the HUD card landed; deleted when the main turn picks the message up.
+    const queueNotices = new QueueNotices({
+      settled: () => hudAnchor.settled(),
+      isQueued: id => inbox.isQueued(id),
+      send: (text, replyTo) => withoutDeletedQuote(id => telegram.sendMessage(ownerChat, text,
+        { ...(id === undefined ? {} : { reply_to_message_id: id }), disable_notification: true }), replyTo),
+      remove: id => telegram.deleteMessage(ownerChat, id),
+      onError: error => warnError(error, 'Could not remove a queue notice'),
+    })
     let learningRetryAfter = 0
     function runLearning(force = false): void {
       if (!learning || stopping || !force && Date.now() < learningRetryAfter) return
@@ -1425,7 +1430,7 @@ async function main(): Promise<void> {
       // Built when it is sent: if this message was taken meanwhile, it waits for nothing and gets no notice.
       const notice = () => stopping || (message && inbox.active?.messages[0]?.message_id === message.message_id)
         ? undefined : (message && message.message_id > 0
-        ? sendStatusReply(queuedNotice(mainSummary().title), message.message_id)
+        ? queueNotices.notify(message.message_id, queuedNotice(mainSummary().title))
         : send(queuedNotice(mainSummary().title))).catch(() => undefined)
       if (!message || message.message_id <= 0) { void notice(); return }
       void watcher.maybeAutoReply({ chatId: ownerChat, messageId: message.message_id }).then(result => {
@@ -1615,7 +1620,7 @@ async function main(): Promise<void> {
         if (hudReady) hudAnchor.ownerMessage()
         startNext()
         if (inbox.active?.messages[0]?.message_id !== message.message_id) {
-          await sendStatusReply(busyNotice(mainSummary(), sides.titles, parallel.maxParallel), message.message_id)
+          await queueNotices.notify(message.message_id, busyNotice(mainSummary(), sides.titles, parallel.maxParallel))
         }
       } catch (error) {
         warnError(error, 'Could not queue an owner message', { messageId: message.message_id })
@@ -1964,6 +1969,8 @@ async function main(): Promise<void> {
         if (selfRestartEnabled) void bridgeRestart.check()
         return
       }
+      // The message waits for nothing now: its «В очереди» notice goes away.
+      for (const taken of messages) void queueNotices.pickedUp(taken.message_id)
       const epoch = stopEpoch
       work.begin(first.message_id > 0 ? first.message_id : undefined)
       mainStartedAt = Date.now()
