@@ -458,8 +458,23 @@ export type Note = z.infer<typeof NoteSchema>
 
 // ---------------------------------------------------------------- summaries and digest (A2, §9)
 
-export const SummaryKindSchema = z.enum(['decision', 'fact', 'task', 'preference', 'done'])
+/** Kinds of owner memory: a summary line of these kinds restates what the owner wrote. */
+export const OWNER_SUMMARY_KINDS = ['decision', 'fact', 'task', 'preference', 'done'] as const
+
+/**
+ * Reference-only provenance: `agent-reply` restates the agent's reply, `not-owner` restates an
+ * exchange whose origin is outside `TRUSTED_ORIGINS` (forwarded text, other agents). Such a line
+ * is never owner memory: HOT renders it in its own block with the provenance, and it never
+ * becomes a proposal.
+ */
+export const REFERENCE_SOURCES = ['agent-reply', 'not-owner'] as const
+export const ReferenceSourceSchema = z.enum(REFERENCE_SOURCES)
+export type ReferenceSource = z.infer<typeof ReferenceSourceSchema>
+
+export const SummaryKindSchema = z.enum([...OWNER_SUMMARY_KINDS, ...REFERENCE_SOURCES])
 export type SummaryKind = z.infer<typeof SummaryKindSchema>
+
+export const isReferenceKind = (kind: SummaryKind): kind is ReferenceSource => (REFERENCE_SOURCES as readonly string[]).includes(kind)
 
 /** One line of `recent-summary.md`. */
 export const SummaryLineSchema = z.object({ kind: SummaryKindSchema, text: singleLine(300), ref: JournalRefSchema }).strict()
@@ -481,12 +496,14 @@ export function parseSummaryLine(line: string): SummaryLine | null {
   return parsed.success ? parsed.data : null
 }
 
-export const DigestLineSchema = z.object({ text: singleLine(300), ref: JournalRefSchema }).strict()
+/** `source` set: a reference-only line (see `REFERENCE_SOURCES`); absent: the owner's own content. */
+export const DigestLineSchema = z.object({ text: singleLine(300), ref: JournalRefSchema, source: ReferenceSourceSchema.optional() }).strict()
 export type DigestLine = z.infer<typeof DigestLineSchema>
 
 /** One line of `digest/<day>.md` and of the HOT digest block: `- <text> · <ref>`. */
 export function formatDigestLine(line: DigestLine): string {
-  return `- ${line.text}${LINE_SEPARATOR}${line.ref}`
+  const source = line.source === undefined ? '' : `[${line.source}] `
+  return `- ${source}${line.text}${LINE_SEPARATOR}${line.ref}`
 }
 
 /** `digest/<day>.json` meta of `digest/<day>.md`; job key = day + input hash (D7). */

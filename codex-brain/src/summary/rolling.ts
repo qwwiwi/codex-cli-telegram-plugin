@@ -12,7 +12,7 @@ import { z } from 'zod'
 
 import {
   type Clock, EvictedLineSchema, type Exchange, formatSummaryLine, type JournalReader, type JournalRef,
-  type ProposalStore, type ReceiptStore, SUMMARY_BATCH, type Summarizer, type SummaryLine, SummaryKindSchema,
+  isReferenceKind, type ProposalStore, type ReceiptStore, SUMMARY_BATCH, type Summarizer, type SummaryLine, SummaryKindSchema,
   type SummaryRunResult,
 } from '../contract.js'
 import { appendLine, writeFileAtomic } from '../store/atomic.js'
@@ -21,7 +21,7 @@ import type { ScopePaths } from '../store/paths.js'
 import { summaryPrompt, SUMMARY_OUTPUT_SCHEMA } from './prompt.js'
 import { addProposals, isProposalKind, type ProposalCandidate } from './proposals.js'
 import { readSummaryLines } from './reader.js'
-import { allowedRef, cleanLineText, isVerbatimFragment, parseModelJson } from './validate.js'
+import { citedRef, cleanLineText, isVerbatimFragment, parseModelJson } from './validate.js'
 
 /** Lock wait of the background jobs: longer than a hook's, they are off the turn path. */
 export const JOB_LOCK_TIMEOUT_MS = 10_000
@@ -69,7 +69,7 @@ const RawLineSchema = z.object({ kind: z.unknown(), text: z.unknown(), ref: z.un
 function validateSummary(raw: string, batch: readonly Exchange[]): SummaryLine[] | null {
   const answer = ModelAnswerSchema.safeParse(parseModelJson(raw))
   if (!answer.success) return null
-  const refs = new Set(batch.map(exchange => exchange.ref))
+  const byRef = new Map(batch.map(exchange => [exchange.ref, exchange]))
   const sources = batch.flatMap(exchange => [exchange.input, exchange.reply].filter((text): text is string => text !== undefined))
   const lines: SummaryLine[] = []
   for (const item of answer.data.lines) {
@@ -77,9 +77,10 @@ function validateSummary(raw: string, batch: readonly Exchange[]): SummaryLine[]
     if (!line.success) continue
     const kind = SummaryKindSchema.safeParse(line.data.kind)
     const text = cleanLineText(line.data.text)
-    const ref = allowedRef(line.data.ref, refs)
-    if (!kind.success || text === null || ref === null || isVerbatimFragment(text, sources)) continue
-    lines.push({ kind: kind.data, text, ref })
+    const cited = citedRef(line.data.ref, byRef)
+    if (!kind.success || isReferenceKind(kind.data) || text === null || cited === null || isVerbatimFragment(text, sources)) continue
+    // Owner kinds only for the owner's own words; anything else keeps its provenance as its kind.
+    lines.push({ kind: cited.source === 'owner' ? kind.data : cited.source, text, ref: cited.ref })
   }
   // Lines were offered but none survived: treat as a failure rather than publish nothing.
   if (answer.data.lines.length > 0 && lines.length === 0) return null

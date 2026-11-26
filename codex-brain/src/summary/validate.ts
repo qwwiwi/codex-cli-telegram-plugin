@@ -2,8 +2,8 @@
 // before publish"). A line that fails a check is dropped whole; no text is ever cut to fit.
 
 import { redactSecrets } from '../../../plugin/src/safety/redact.js'
-import { type JournalRef, parseJournalRef } from '../contract.js'
-import { LINE_TEXT_MAX } from './prompt.js'
+import { type Exchange, type JournalRef, parseJournalRef, type ReferenceSource, TRUSTED_ORIGINS } from '../contract.js'
+import { LINE_TEXT_MAX, REPLY_REF_SUFFIX } from './prompt.js'
 
 /** A line with at least this many words that appears verbatim in a message is a copied fragment. */
 export const VERBATIM_MIN_WORDS = 8
@@ -44,6 +44,28 @@ export function isVerbatimFragment(text: string, sources: readonly string[]): bo
     if (haystacks.some(haystack => haystack.includes(run))) return true
   }
   return false
+}
+
+export interface Cited {
+  ref: JournalRef
+  /** `owner`: the owner's own words (trusted origin, owner input); otherwise reference-only. */
+  source: 'owner' | ReferenceSource
+}
+
+/**
+ * Where a model line comes from, decided from the journal, never from the model's say-so: an
+ * exchange of an untrusted origin is `not-owner` whatever the line claims; a cited reply, or an
+ * exchange with no owner text, is `agent-reply`. Null when the ref is not one of `exchanges`.
+ */
+export function citedRef(raw: unknown, exchanges: ReadonlyMap<JournalRef, Exchange>): Cited | null {
+  if (typeof raw !== 'string') return null
+  const reply = raw.endsWith(REPLY_REF_SUFFIX)
+  const ref = reply ? raw.slice(0, -REPLY_REF_SUFFIX.length) : raw
+  const exchange = parseJournalRef(ref) === null ? undefined : exchanges.get(ref)
+  if (exchange === undefined) return null
+  if (!TRUSTED_ORIGINS.includes(exchange.origin)) return { ref, source: 'not-owner' }
+  if (reply || exchange.input === undefined) return { ref, source: 'agent-reply' }
+  return { ref, source: 'owner' }
 }
 
 /** The ref when it is well-formed and one of `allowed`; else null. */

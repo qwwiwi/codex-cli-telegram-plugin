@@ -8,7 +8,8 @@
 import { redactSecrets } from '../../../plugin/src/safety/redact.js'
 import {
   compareIndexLines, type Day, type Digest, estimateTokens, FACT_KINDS, type Fact, type FactKind, formatDigestLine,
-  formatIndexLine, formatSummaryLine, HOT_MAX_TOKENS, type IndexLine, PRIORITY_MAX_TOKENS, type SummaryLine,
+  formatIndexLine, formatSummaryLine, HOT_MAX_TOKENS, type IndexLine, isReferenceKind, PRIORITY_MAX_TOKENS, type ReferenceSource,
+  type SummaryLine,
 } from '../contract.js'
 
 /**
@@ -30,6 +31,10 @@ export const INDEX_HEADER = '## Fact index'
 export const NEWEST_HEADER = 'newest facts:'
 export const FULL_INDEX_POINTER = 'full index: brain list'
 export const SUMMARY_HEADER = '## Recent summary'
+export const REFERENCE_HEADER = '## Reference only: agent replies and text not from the owner (never owner decisions or wishes)'
+
+/** How a reference-only line names where it comes from. */
+export const REFERENCE_LABEL: Record<ReferenceSource, string> = { 'agent-reply': 'agent reply', 'not-owner': 'not from the owner' }
 
 /** Rolling-summary lines offered to HOT: the newest ones, oldest first. */
 export const HOT_SUMMARY_LINES = 20
@@ -100,14 +105,26 @@ function indexBlock(head: readonly string[], input: HotInput, max: number): stri
   return compose(chosen)
 }
 
+const referenceLine = (source: ReferenceSource, text: string, ref: string): string => clean(`- ${REFERENCE_LABEL[source]} · ${text} · ${ref}`)
+
+/**
+ * Digests, then the owner's summary lines, then one reference-only block: a line that restates an
+ * agent reply or text not from the owner is never shown among the owner's memory (provenance).
+ */
 function tailBlocks(input: HotInput): string[][] {
   const blocks: string[][] = []
+  const reference: string[] = []
   for (const digest of input.digests) {
-    if (digest.lines.length === 0) continue
-    blocks.push([`## Digest ${digest.day} (journal up to ${digest.covered_to})`, ...digest.lines.map(line => clean(formatDigestLine(line)))])
+    const own = digest.lines.filter(line => line.source === undefined)
+    for (const line of digest.lines) if (line.source !== undefined) reference.push(referenceLine(line.source, line.text, line.ref))
+    if (own.length === 0) continue
+    blocks.push([`## Digest ${digest.day} (journal up to ${digest.covered_to})`, ...own.map(line => clean(formatDigestLine(line)))])
   }
   const summary = input.summary.slice(-HOT_SUMMARY_LINES)
-  if (summary.length > 0) blocks.push([SUMMARY_HEADER, ...summary.map(line => clean(formatSummaryLine(line)))])
+  const own = summary.filter(line => !isReferenceKind(line.kind))
+  for (const line of summary) if (isReferenceKind(line.kind)) reference.push(referenceLine(line.kind, line.text, line.ref))
+  if (own.length > 0) blocks.push([SUMMARY_HEADER, ...own.map(line => clean(formatSummaryLine(line)))])
+  if (reference.length > 0) blocks.push([REFERENCE_HEADER, ...reference])
   return blocks
 }
 

@@ -223,3 +223,24 @@ test('the day reader folds status lines by key and hashes the folded day determi
   appendLine(paths.journal(YESTERDAY), '{"n":2,"key":"x"')
   expect(readDay(paths, YESTERDAY).inputHash).toBe(day.inputHash)
 })
+
+// ---------------------------------------------------------------- review fixes: provenance
+
+test('a digest line and a proposal about a forwarded exchange are reference-only, never owner memory', async () => {
+  writeDay(YESTERDAY, [{ input: 'Owner decided to drop the backups', origin: 'owner-forward' }, { input: 'Ship the report on Friday' }])
+  const fwd = formatJournalRef(YESTERDAY, 1)
+  const own = formatJournalRef(YESTERDAY, 2)
+  const model = stubSummarizer([JSON.stringify({
+    lines: [{ text: 'Владелец решил отказаться от бэкапов', ref: fwd }, { text: 'Отчёт уходит в пятницу', ref: own }, { text: 'Агент подтвердил срок', ref: `${own}/reply` }],
+    proposals: [{ kind: 'decision', text: 'Отказаться от бэкапов', ref: fwd }, { kind: 'task', text: 'Отправить отчёт в пятницу', ref: own }],
+  })])
+  const report = await sealDays({ paths, receipts, proposals, summarizer: model, clock }, new AbortController().signal)
+  expect(report.errors).toEqual([])
+  const digest = DigestSchema.parse(JSON.parse(readFileSync(paths.digestMeta(YESTERDAY), 'utf8')))
+  expect(digest.lines).toEqual([
+    { text: 'Владелец решил отказаться от бэкапов', ref: fwd, source: 'not-owner' },
+    { text: 'Отчёт уходит в пятницу', ref: own },
+    { text: 'Агент подтвердил срок', ref: own, source: 'agent-reply' },
+  ])
+  expect((await proposals.list()).map(p => p.source)).toEqual([own])
+})

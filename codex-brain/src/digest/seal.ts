@@ -18,7 +18,7 @@ import { DIGEST_OUTPUT_SCHEMA, digestPrompt, promptExchange } from '../summary/p
 import { addProposals, isProposalKind, type ProposalCandidate } from '../summary/proposals.js'
 import { readDigestMeta } from '../summary/reader.js'
 import { JOB_LOCK_TIMEOUT_MS } from '../summary/rolling.js'
-import { allowedRef, cleanLineText, isVerbatimFragment, parseModelJson } from '../summary/validate.js'
+import { type Cited, citedRef, cleanLineText, isVerbatimFragment, parseModelJson } from '../summary/validate.js'
 import { archiveMonth, type ArchiveHooks, monthOf } from './archive.js'
 import { type DayRead, journalDays, readDay } from './day.js'
 
@@ -73,29 +73,33 @@ interface ChunkResult {
 function validateChunk(raw: string, chunk: readonly Exchange[], quota: number): ChunkResult {
   const answer = DigestAnswerSchema.safeParse(parseModelJson(raw))
   if (!answer.success) throw new Error('the model answer is not the digest JSON')
-  const refs = new Set<JournalRef>(chunk.map(exchange => exchange.ref))
+  const byRef = new Map<JournalRef, Exchange>(chunk.map(exchange => [exchange.ref, exchange]))
   const origins = new Map(chunk.map(exchange => [exchange.ref, exchange.origin]))
   const sources = chunk.flatMap(exchange => [exchange.input, exchange.reply].filter((text): text is string => text !== undefined))
-  const clean = (item: unknown): { text: string; ref: JournalRef; kind: unknown } | null => {
+  const clean = (item: unknown): { text: string; cited: Cited; kind: unknown } | null => {
     const parsed = RawItemSchema.safeParse(item)
     if (!parsed.success) return null
     const text = cleanLineText(parsed.data.text)
-    const ref = allowedRef(parsed.data.ref, refs)
-    if (text === null || ref === null || isVerbatimFragment(text, sources)) return null
-    return { text, ref, kind: parsed.data.kind }
+    const cited = citedRef(parsed.data.ref, byRef)
+    if (text === null || cited === null || isVerbatimFragment(text, sources)) return null
+    return { text, cited, kind: parsed.data.kind }
   }
   const lines: DigestLine[] = []
   for (const item of answer.data.lines) {
     const line = clean(item)
-    if (line !== null) lines.push({ text: line.text, ref: line.ref })
+    if (line === null) continue
+    // A reference-only line keeps its provenance; HOT never shows it as the owner's.
+    lines.push(line.cited.source === 'owner' ? { text: line.text, ref: line.cited.ref } : { text: line.text, ref: line.cited.ref, source: line.cited.source })
   }
   if (answer.data.lines.length > 0 && lines.length === 0) throw new Error('no digest line passed validation')
   const proposals: ProposalCandidate[] = []
   for (const item of answer.data.proposals ?? []) {
     const candidate = clean(item)
-    if (candidate === null || typeof candidate.kind !== 'string' || !isProposalKind(candidate.kind)) continue
-    const origin = origins.get(candidate.ref)
-    proposals.push({ kind: candidate.kind, text: candidate.text, ref: candidate.ref, ...(origin === undefined ? {} : { origin }) })
+    // Proposals only from the owner's own words.
+    if (candidate === null || candidate.cited.source !== 'owner' || typeof candidate.kind !== 'string' || !isProposalKind(candidate.kind)) continue
+    const ref = candidate.cited.ref
+    const origin = origins.get(ref)
+    proposals.push({ kind: candidate.kind, text: candidate.text, ref, ...(origin === undefined ? {} : { origin }) })
   }
   // Whole lines beyond the quota are dropped; no text is cut.
   return { lines: lines.slice(0, quota), proposals }
