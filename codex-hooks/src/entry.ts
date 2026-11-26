@@ -13,7 +13,7 @@ import { knownSecrets, scrub } from './secrets.js'
 import { commandOf, SHELL_TOOLS } from './shell.js'
 import { record, type Gbrain, type HookContext, type HookEvent, type McpClient, type Runner } from './types.js'
 
-export const EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
+export const EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'PreCompact']
 
 function readText(path: string): string | undefined {
   try { return readFileSync(path, 'utf8') } catch { return }

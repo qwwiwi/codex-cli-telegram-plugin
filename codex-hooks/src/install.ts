@@ -13,6 +13,9 @@ import { ALLOW_TOKEN, BRIDGE_UID_FILE, bridgeUidContent, CONTEXT_PREFIX, CONTEXT
 import { record, type HookEvent, type Json, type Runner } from './types.js'
 
 export const PACK_EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
+export const BRAIN_EVENTS: readonly HookEvent[] = ['PreCompact']
+const INSTALL_EVENTS = [...PACK_EVENTS, ...BRAIN_EVENTS]
+const SESSION_CONTEXT_LIMIT = 6000
 const MARK = '/codex-hooks/src/main.ts'
 // Every doctor line about the pack starts with this, so /doctor can show the pack's state.
 export const HOOKS_CHECK_PREFIX = 'Хуки Codex'
@@ -44,7 +47,7 @@ function groups(value: unknown): Json[] {
 
 // Our handler is exactly `'<bun>' '<...>/codex-hooks/src/main.ts' <Event>`: a sibling that merely
 // mentions the pack path (an audit log line, a wrapper) is not ours.
-const OURS = new RegExp(`^'[^']*' '[^']*${MARK.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}' (?:${PACK_EVENTS.join('|')})$`)
+const OURS = new RegExp(`^'[^']*' '[^']*${MARK.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}' (?:${INSTALL_EVENTS.join('|')})$`)
 const isOurs = (hook: Json) => typeof hook.command === 'string' && OURS.test(hook.command)
 
 // The event's groups without our handlers; a group left with no handler is dropped, a mixed group
@@ -86,8 +89,10 @@ export function installHooks(paths: PackPaths, now = new Date()): { hooksFile: s
   const hooksFile = join(paths.codexHome, 'hooks.json')
   const file = readHooksFile(hooksFile)
   const hooks = { ...record(file.hooks) }
-  for (const event of PACK_EVENTS) {
-    hooks[event] = [...withoutOurs(hooks[event]), { hooks: [{ type: 'command', command: packCommand(paths, event) }] }]
+  for (const event of INSTALL_EVENTS) {
+    const handler = { type: 'command', command: packCommand(paths, event),
+      ...(event === 'SessionStart' ? { additionalContextLimit: SESSION_CONTEXT_LIMIT } : {}) }
+    hooks[event] = [...withoutOurs(hooks[event]), { hooks: [handler] }]
   }
   writeHooks(hooksFile, file, hooks, now)
   const configWritten = !existsSync(paths.configFile)
@@ -104,7 +109,7 @@ export function uninstallHooks(paths: PackPaths, envFile: string | undefined, no
     const hooks: Json = {}
     for (const [event, value] of Object.entries(record(file.hooks))) {
       const kept = withoutOurs(value)
-      if (kept.length || !PACK_EVENTS.includes(event as HookEvent)) hooks[event] = kept
+      if (kept.length || !INSTALL_EVENTS.includes(event as HookEvent)) hooks[event] = kept
     }
     writeHooks(hooksFile, file, hooks, now)
   }
@@ -123,8 +128,8 @@ const eventKey = (value: unknown) => typeof value === 'string' ? value.toLowerCa
 // For each event, whether Codex trusts OUR handler. Our handler is the listed hook with our exact
 // command; without commands in the listing, the one at our handler's position among the event's
 // handlers in hooks.json (Codex lists a file's handlers in file order).
-function ourTrust(listed: ListedHook[], hooks: Json, paths: PackPaths): boolean {
-  return PACK_EVENTS.every(event => {
+function ourTrust(listed: ListedHook[], hooks: Json, paths: PackPaths, events = PACK_EVENTS): boolean {
+  return events.every(event => {
     const forEvent = listed.filter(hook => eventKey(hook.eventName) === eventKey(event))
     const command = packCommand(paths, event)
     if (forEvent.some(hook => typeof hook.command === 'string')) {
@@ -136,11 +141,19 @@ function ourTrust(listed: ListedHook[], hooks: Json, paths: PackPaths): boolean 
   })
 }
 
+const brainCheck = (installed: boolean): Check => ({
+  status: installed ? 'ok' : 'warning',
+  blocking: false,
+  message: installed ? `${HOOKS_CHECK_PREFIX}: Brain PreCompact установлен и включён.`
+    : `${HOOKS_CHECK_PREFIX}: Brain PreCompact недоступен. Запустите ./install.sh --hooks и выполните напечатанную команду установки или подтвердите доверие к пользовательскому хуку.`,
+})
+
 export async function checkHooksPack(paths: PackPaths, listHooks: () => Promise<ListedHook[]>): Promise<Check[]> {
   let listed: ListedHook[] | undefined
   try { listed = await listHooks() } catch { /* report unavailable trust below */ }
   if (listed && managedListing(listed).ok) {
-    return [{ status: 'ok', message: `${HOOKS_CHECK_PREFIX}: Codex загрузил управляемые хуки для всех ${PACK_EVENTS.length} событий.` }]
+    return [{ status: 'ok', message: `${HOOKS_CHECK_PREFIX}: Codex загрузил управляемые хуки для всех ${PACK_EVENTS.length} событий.` },
+      brainCheck(managedListingForEvents(listed, ETC_CODEX, BRAIN_EVENTS).ok)]
   }
 
   const hooksFile = join(paths.codexHome, 'hooks.json')
@@ -152,16 +165,18 @@ export async function checkHooksPack(paths: PackPaths, listHooks: () => Promise<
       .some(hook => typeof hook.command === 'string' && hook.command.includes(MARK) && hook.command.includes(paths.main))))
   } catch { /* missing or broken: reported below */ }
   if (registered.length !== PACK_EVENTS.length || !existsSync(paths.main)) {
-    return [{ status: 'error', message: `${HOOKS_CHECK_PREFIX} не установлены или устарели в ${hooksFile}. Запустите ./install.sh --hooks.` }]
+    return [{ status: 'error', message: `${HOOKS_CHECK_PREFIX} не установлены или устарели в ${hooksFile}. Запустите ./install.sh --hooks.` }, brainCheck(false)]
   }
   const present: Check = { status: 'ok', message: `${HOOKS_CHECK_PREFIX} зарегистрированы для ${PACK_EVENTS.length} событий.` }
   if (!listed) {
-    return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: не удалось проверить доверие к ним через Codex App Server. Запустите codex и подтвердите хуки, затем повторите /doctor.` }]
+    return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: не удалось проверить доверие к ним через Codex App Server. Запустите codex и подтвердите хуки, затем повторите /doctor.` }, brainCheck(false)]
   }
-  if (ourTrust(listed.filter(hook => hook.sourcePath === hooksFile), hooks, paths)) {
-    return [present, { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: Codex им доверяет, они выполняются.` }]
+  const userHooks = listed.filter(hook => hook.sourcePath === hooksFile)
+  const brain = brainCheck(ourTrust(userHooks, hooks, paths, BRAIN_EVENTS))
+  if (ourTrust(userHooks, hooks, paths)) {
+    return [present, { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: Codex им доверяет, они выполняются.` }, brain]
   }
-  return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: Codex ещё не доверяет им, поэтому они не выполняются. Откройте codex в терминале под пользователем моста, подтвердите доверие к хукам и повторите /doctor.` }]
+  return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: Codex ещё не доверяет им, поэтому они не выполняются. Откройте codex в терминале под пользователем моста, подтвердите доверие к хукам и повторите /doctor.` }, brain]
 }
 
 // Collects every object with a sourcePath from an app-server hooks/list response, whatever its nesting.
@@ -260,10 +275,15 @@ const SELF_TEST_TIMEOUT_MS = 15_000
 const managedCommand = (managedDir: string, event: HookEvent) => `${quote(`${managedDir}/${LAUNCHER}`)} ${event}`
 
 export function managedToml(managedDir: string): string {
+  return formatManagedToml(managedDir, INSTALL_EVENTS, true)
+}
+
+function formatManagedToml(managedDir: string, events: readonly HookEvent[], sessionLimit: boolean): string {
   const lines = [MANAGED_MARK, '', '[hooks]', `managed_dir = ${tomlString(managedDir)}`]
-  for (const event of PACK_EVENTS) {
+  for (const event of events) {
     lines.push('', `[[hooks.${event}]]`, `[[hooks.${event}.hooks]]`, 'type = "command"',
       `command = ${tomlString(managedCommand(managedDir, event))}`, `timeout = ${HOOK_TIMEOUT_S}`)
+    if (event === 'SessionStart' && sessionLimit) lines.push(`additionalContextLimit = ${SESSION_CONTEXT_LIMIT}`)
   }
   return lines.join('\n') + '\n'
 }
@@ -564,9 +584,8 @@ export function bridgeScope(managedDir: string, trust: OwnerTrust = rootOnly,
   return { ok: true, why: 'ok' }
 }
 
-// The managed guards are active when requirements.toml is byte for byte the file the installer
-// generates (managedToml: our launcher command and timeout = 30 on every handler, nothing else
-// that could redefine them); it, the launcher, the bun copy, its bunfig, the bundle and their directories
+// The managed guards are active when requirements.toml matches an exact pack template, including
+// the pre-Brain template for existing installs. It, the launcher, the bun copy, its bunfig, the bundle and their directories
 // are owned by root and not writable by anyone else; bridge-uid is trusted and names the calling
 // uid (otherwise the managed pack is safety-only or a no-op for this user); and the live self-test passes.
 export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean = rootOwned,
@@ -577,7 +596,8 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
   try { content = readFileSync(toml, 'utf8') } catch { return { active: false, why: `нет ${toml}` } }
   // Not a substring test: a file can carry our handler text as data and another real handler.
   // The launcher's deadlines are sized for the handler timeout in it (LAUNCHER_BUDGET_S < it).
-  if (content !== managedToml(managedDir)) {
+  if (content !== managedToml(managedDir) && content !== formatManagedToml(managedDir, PACK_EVENTS, false)
+    && content !== formatManagedToml(managedDir, PACK_EVENTS, true)) {
     return { active: false, why: `${toml} отличается от файла управляемых хуков пакета (нужны только обработчики пакета с timeout = ${HOOK_TIMEOUT_S}) – перезапусти установщик и строку sudo` }
   }
   for (const file of [toml, ...[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${managedDir}/${name}`), managedDir, etc]) {
@@ -615,8 +635,12 @@ export function managedSourcePath(sourcePath: unknown, etc = ETC_CODEX): boolean
 // with isManaged === true, enabled === true, trustStatus "managed" and a managed source. Any field
 // missing or different fails closed.
 export function managedListing(listed: ListedHook[], etc = ETC_CODEX): SelfTest {
+  return managedListingForEvents(listed, etc, PACK_EVENTS)
+}
+
+function managedListingForEvents(listed: ListedHook[], etc: string, events: readonly HookEvent[]): SelfTest {
   const toml = `${etc}/requirements.toml`
-  for (const event of PACK_EVENTS) {
+  for (const event of events) {
     const command = managedCommand(`${etc}/hooks`, event)
     const ours = listed.filter(hook => eventKey(hook.eventName) === eventKey(event) && managedSourcePath(hook.sourcePath, etc)
       && hook.handlerType === 'command' && hook.command === command)
@@ -736,6 +760,19 @@ export async function installHookPack(paths: PackPaths, listHooks: () => Promise
       writeAtomic(source, content)
       return [installManagedFile(mode, source, target)]
     })
+    const requirements = join(etc, 'requirements.toml')
+    const content = Buffer.from(managedToml(managedDir))
+    if (!managedFileMatches(requirements, content)) {
+      const source = join(staging, 'requirements.toml')
+      writeAtomic(source, content)
+      const command = installManagedFile('0644', source, requirements)
+      if (!commands.length) {
+        report('Чтобы включить Brain PreCompact, выполните одну команду от root:')
+        report(command)
+        return guards
+      }
+      commands.push(command)
+    }
     if (!commands.length) return guards
     const stale = `управляемый пакет в ${etc} отличается от текущей версии`
     report(`Обновите защиту от root одной командой: ${stale}.`)

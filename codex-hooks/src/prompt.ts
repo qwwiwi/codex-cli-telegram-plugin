@@ -28,14 +28,21 @@ export function recallQuery(ctx: Pick<HookContext, 'secrets'>, message: string):
 
 const CORRECTION = /не\s+надо|так\s+не\s+работает|неправильно|я\s+же\s+просил[аи]?/i
 
-export function correctionHook(ctx: HookContext): HookResult {
+export const hasMemoryCue = (message: string): boolean => CORRECTION.test(message)
+  || /(?<!\p{L})(?:remember|запомни(?:те)?)(?!\p{L})/iu.test(message)
+
+export function correctionHook(ctx: HookContext, brainCorrection = false): HookResult {
   const message = prompt(ctx)
+  const quote = scrub(ctx, message).slice(0, 200)
+  if (brainCorrection) {
+    if (!hasMemoryCue(message)) return {}
+    return { context: `Запрос на сохранение или поправка: «${quote}». Учти её в работе и сохрани правило командой \`brain remember\` до конца хода.` }
+  }
   if (!CORRECTION.test(message)) return {}
   // learning/ belongs to the agent's own workspace, never to whatever repository the session is in.
   const dir = ctx.workspace ? join(ctx.workspace, 'learning') : undefined
   if (dir) mkdirSync(dir, { recursive: true, mode: 0o700 })
   const where = dir ? `learning/ (${dir})` : 'learning/ своей рабочей папки (не в репозитории проекта)'
-  const quote = scrub(ctx, message).slice(0, 200)
   return { context: `Владелец поправил тебя: «${quote}». Исправь работу и до конца хода запиши урок в ${where}: файл learning/<дата>-<тема>.md с тем, что было не так, правилом на будущее и одной строкой «почему».` }
 }
 

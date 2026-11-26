@@ -168,7 +168,7 @@ test('[fail-closed] a PreToolUse hook that overruns the entry deadline is denied
 test('[fail-closed] the managed TOML carries no onFailure field (Codex 0.172 has none) and keeps the timeouts', () => {
   const toml = managedToml('/etc/codex/hooks')
   expect(toml).not.toContain('onFailure')
-  expect(toml.match(/timeout = 30/g)).toHaveLength(5)
+  expect(toml.match(/timeout = 30/g)).toHaveLength(6)
 })
 
 test('[fail-closed] doctor accepts the managed TOML without onFailure and never claims it', () => {

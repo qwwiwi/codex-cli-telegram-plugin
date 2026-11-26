@@ -5,7 +5,7 @@ every shell command, a git gate, gbrain memory at session start and on each owne
 checks at the end of a turn. Bun scripts, no dependencies beyond the bridge's own checkout.
 
 Install: `./install.sh --hooks` (on by default for a fresh install in mode `never`; `--no-hooks`
-skips it), or directly `bun codex-hooks/src/install.ts`. The installer writes the five event
+skips it), or directly `bun codex-hooks/src/install.ts`. The installer writes the six event
 entries into `$CODEX_HOME/hooks.json` (keeping hooks of other tools), creates the switchboard
 `~/.config/krotov-plugin/codex-hooks.json` if it is missing and sets `KROT_CODEX_HOOKS=1` in
 `plugin/.env`, so `bun run doctor` checks the pack.
@@ -30,14 +30,14 @@ process. For the bridge user nothing changes: every hook below runs, with that u
 state and gbrain configuration (without gbrain configuration the gbrain hooks skip).
 
 Every other user that a trusted `bridge-uid` proves is not the bridge user (for example
-`codex exec "Reply with OK"` as another Linux user) gets nothing from the pack: all five events,
+`codex exec "Reply with OK"` as another Linux user) gets nothing from the pack: all six events,
 PreToolUse included, print nothing and exit 0. No context, no session check, no safety rule, no
 gbrain or Telegram call, no network, no log and no files in their home (no `~/.trash`). The pack
 is the bridge's guard; other users keep whatever Codex itself enforces for them.
 
 When `bridge-uid` is missing, unreadable, malformed, a symlink or FIFO, or writable by others, the
 pack cannot tell who the bridge user is and fails closed for everyone, the bridge user included:
-- SessionStart, UserPromptSubmit, PostToolUse and Stop print nothing and exit 0.
+- SessionStart, PreCompact, UserPromptSubmit, PostToolUse and Stop print nothing and exit 0.
 - PreToolUse runs only the safety rule (destructive commands, secret files, the snapshot to
   `~/.trash` before a deletion), fail-closed, with the default switchboard. Its deny reasons are
   neutral. The bridge workflow guards (git gate, editing on main, the repository baseline) and the
@@ -116,7 +116,7 @@ and a raw control character, so the line it passes is always valid JSON.
 How the pieces fit:
 - the hook gives up after 18 seconds and denies; the deadline starts before stdin is read and
   the scope is resolved; a crash inside the hook does the same. Only PreToolUse has this deadline:
-  SessionStart, UserPromptSubmit, PostToolUse and Stop run to the end within the 30-second Codex
+  SessionStart, PreCompact, UserPromptSubmit, PostToolUse and Stop run within the 30-second Codex
   timeout and fail open;
 - an envelope the guard cannot judge (no or blank `tool_name`, a `tool_input` that is not an
   object, apply_patch without a readable nonblank patch, a shell tool without a command) is denied;
@@ -181,11 +181,10 @@ the failing operation when available, with recognized secrets redacted.
 
 Codex runs system-layer hooks without a trust step and the agent cannot edit them. The installer
 prints one `sudo install …` line for the owner. For an existing managed installation it stages any
-changed bundle, launcher or `bridge-uid` and prints the replacement command. The guards (and so
-full access, at install and at bridge start-up) count as active only when the installed launcher
-is byte-identical to the current one and `/etc/codex/requirements.toml` is byte-identical to the
-generated file (the pack's five handlers with `timeout = 30` and nothing else: a file that only
-contains that text somewhere does not count); otherwise the installer stages the whole pack again. Run
+changed bundle, launcher, `bridge-uid` or `requirements.toml` and prints the replacement command.
+The guards count as active only when the installed launcher is byte-identical to the current one
+and `/etc/codex/requirements.toml` exactly matches a generated pack template. The five-event
+template from before Brain also qualifies. A file containing extra handlers triggers a full restage. Run
 `./install.sh --hooks` again after the sudo line: it then drops the user-level copy from
 `hooks.json` and, in mode `never`, writes `KROT_CODEX_SANDBOX=danger-full-access` to
 `plugin/.env`. Full access is written only when every managed file and its directory is
@@ -195,7 +194,7 @@ stderr, nothing on stdout), allow `ls` and load nothing from that directory (a t
 executable, another exit code or a deny left as JSON on stdout fails). While the guards are
 not active, a `danger-full-access` line left by an earlier install is removed. The self-test does
 not prove that Codex loads `requirements.toml`, so full access also needs Codex's own App Server
-`hooks/list` to show the managed handler of every event from `/etc/codex/requirements.toml`
+`hooks/list` to show the five core managed handlers from `/etc/codex/requirements.toml`
 (`handlerType` `command` with exactly the launcher command, `isManaged: true`, `enabled: true`,
 `trustStatus` `managed`, a managed `source`; any field missing fails closed); a Codex that does not answer `hooks/list` gets no full access, and the user-level hooks
 stay. The bridge repeats the same check at startup: a `danger-full-access` setting without live
@@ -216,7 +215,7 @@ closed: if they crash, the tool call is denied.
 | 13 | `session-sanity` | SessionStart | `model` set, `approval_policy` not other than `never`, `multi_agent(_v2) = true`, every gbrain server answers, `~/.codex/AGENTS.md` exists; problems + a request to the owner: «запусти /doctor» in the chat |
 | 11 | `active-briefs` | SessionStart, first prompt | repos under `~/workspace`, `~/projects` with `brief/BRIEF.md` + `brief/CHECKLIST.md`: «repo – N строк – следующая открытая: R..», cached by mtime |
 | 2 | `recall` | UserPromptSubmit | gbrain recall on the owner message, top 5 lines |
-| 3 | `correction` | UserPromptSubmit | «не надо», «так не работает», «неправильно», «я же просил»: create `learning/` in the session cwd and ask to record the lesson there |
+| 3 | `correction` | UserPromptSubmit | asks a Brain session to save a correction or explicit memory request with `brain remember`. Uses the legacy workspace `learning/` lesson when Brain is unavailable for that session |
 | 12 | `subagent-nudge` | UserPromptSubmit | research or multi-part ask («параллельно», «изучи», «сравни», 3+ list items or questions): split into subagents |
 | 4 | `safety` | PreToolUse | denies writes to the invoking user's `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md` (`$CODEX_HOME` defaults to `~/.codex`), including patch changes, redirects and permission changes; denies `rm -r` on `/`, `~`, a top-level directory or a variable path; force push, remote branch delete, `filter-branch`/`filter-repo`, `reset --hard`/`rebase` on main; DROP/TRUNCATE against a non-local database; `sudo`; `curl \| sh`; printing `.env`, `*.key`, `*.pem`, `~/.secrets/*`, `gbrain.env`, bare `printenv` |
 | 5 | `git-gate` | PreToolUse | allows only `git push [-u] <remote> <branch>` to a non-main branch; merges are gated by the GitHub ruleset and the `codex-hooks/check` status, not by receipts |
@@ -230,6 +229,29 @@ closed: if they crash, the tool call is denied.
 
 Stop returns at most once per turn and never while `stop_hook_active` is set, so a hook cannot
 loop the agent.
+
+### Codex Brain
+
+Brain uses `$CODEX_HOME/brain` and defaults to enabled. Set `{"enabled": false}` in its
+`config.json` to turn off all Brain steps. Brain runs in full hook scope for registered owner
+sessions and sessions registered as `terminal` in the `local` scope. SessionStart can also claim
+a live bridge intent. An unknown session without an intent, a guest or a side session receives
+no Brain context and contributes no terminal journal entries.
+
+- **SessionStart** puts HOT first. Startup and clear append a short recent tail. Compaction
+  appends the current session's handoff once. Resume emits stored HOT only with
+  `"resume_reemit": true`. The handler uses `additionalContextLimit = 6000`.
+- **PreCompact** flushes the journal and writes the handoff. The response is always `{}`.
+- **UserPromptSubmit** emits unseen owner edits once and captures a redacted prompt for a
+  terminal turn with no bridge permit.
+- **Stop** can ask once for a missed owner-direct save, sharing the pack's single continuation.
+  A terminal turn with no bridge permit is journaled when the reply is final.
+
+Brain steps use file I/O and have a two-second deadline. A Brain failure answers `{}` and logs
+one line. Doctor reports PreCompact separately from the five handlers required for full access.
+For a managed upgrade, rerun `./install.sh --hooks` and use its printed root command to install the
+staged bundle and `requirements.toml` as needed. A user-level upgrade requires trusting the changed
+SessionStart and new PreCompact handlers in Codex.
 
 **Strict reader.** The guards read only plain commands: literal words joined by `&&`, `||`, `;`,
 `|` and literal redirects. Keywords (`if`, `for`, …), subshells and groups, `$(...)`/backticks,
