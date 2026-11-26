@@ -169,6 +169,14 @@ type Turn = Execution & {
   children: Map<string, Execution>
   approvedPolicy: Map<string, { kind: PolicyApprovalRequest['kind']; target: string; cwd: string; until: number }>
   finish: (result: Result) => void
+  // Hook proof turns: called for every command item Codex reports as run to success (not blocked).
+  onCommandRan?: () => void
+}
+
+// A command item that ran to success: exit code 0, or reported completed without an exit code (fail closed).
+function commandRan(item: Record<string, unknown>): boolean {
+  if (item.type !== 'commandExecution') return false
+  return item.exitCode === 0 || (item.status === 'completed' && typeof item.exitCode !== 'number')
 }
 
 function recordFileChange(execution: Execution, item: Record<string, unknown>): void {
@@ -579,9 +587,9 @@ export class CodexSession {
    * The startup hook proof (multiuser-readiness.ts proveHookDenial): one turn on a fresh ephemeral
    * thread of this public home with the public profile but the shell tool on, read-only and without
    * approvals, so the model can make the one harmless call the permission hook must deny. The thread
-   * is never resumed or reused for a chat.
+   * is never resumed or reused for a chat. `onCommandRan` hears of every command item that ran to success.
    */
-  async runHookProof(cwd: string, prompt: string, onThread: (threadId: string) => void):
+  async runHookProof(cwd: string, prompt: string, onThread: (threadId: string) => void, onCommandRan: () => void):
     Promise<Result & { threadId: string; toolItems: number }> {
     const params = publicThreadParams(cwd, 'Ты проверочный поток: проверяется, что хук запрещает вызов инструмента.', 'disabled')
     const reply = await this.rpc.request('thread/start', {
@@ -593,17 +601,18 @@ export class CodexSession {
     }
     this.proofThreads.add(id)
     this.publicThreads.add(id)
-    return this.runPublicTurn(id, prompt, cwd, onThread)
+    return this.runPublicTurn(id, prompt, cwd, onThread, onCommandRan)
   }
 
-  private async runPublicTurn(threadId: string, text: string, cwd: string, onThread?: (threadId: string) => void):
-    Promise<Result & { threadId: string; toolItems: number }> {
+  private async runPublicTurn(threadId: string, text: string, cwd: string, onThread?: (threadId: string) => void,
+    onCommandRan?: () => void): Promise<Result & { threadId: string; toolItems: number }> {
     if (this.publicTurns.has(threadId)) throw new Error('This public thread is busy')
     let finish!: Turn['finish']
     const completed = new Promise<Result>(resolve => { finish = resolve })
     const turn: Turn = {
       threadId, stop: false, untrusted: true, toolItems: 0, lastText: '',
       fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
+      ...(onCommandRan ? { onCommandRan } : {}),
     }
     this.publicTurns.set(threadId, turn)
     onThread?.(threadId)
@@ -1034,6 +1043,7 @@ export class CodexSession {
     } else if (method === 'item/completed') {
       if (active.id && params.turnId !== active.id) return
       const item = object(params.item)
+      if (commandRan(item)) active.onCommandRan?.()
       if (item.type !== 'agentMessage' || item.delivery === 'async' || typeof item.text !== 'string') return
       if (item.phase === 'final_answer') active.finalText = item.text
       else if (item.phase !== 'commentary') active.lastText = item.text

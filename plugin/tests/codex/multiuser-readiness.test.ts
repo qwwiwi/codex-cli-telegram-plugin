@@ -252,3 +252,22 @@ test('S4 R4: the hook proof passes only when the bridge saw the hook deny the pr
   const failing = { async runHookProof(): Promise<never> { throw new Error('boom') }, async stopPublic() { return false } }
   expect(await proveHookDenial(failing, new HookDenials(), cwd, 1000)).toContain('hook')
 })
+
+test('S4 R4: a denial is not enough: the hook proof fails when the fixture command still ran', async () => {
+  const cwd = join(setup().base, 'proof')
+  const ranAnyway = (hang: boolean) => ({
+    async runHookProof(_cwd: string, _prompt: string, onThread: (id: string) => void, onCommandRan: () => void) {
+      onThread('proof-2')
+      denials.record('proof-2')
+      onCommandRan()
+      if (hang) await new Promise(() => {})
+      return { status: 'completed' as const, text: 'DONE', threadId: 'proof-2', toolItems: 1 }
+    },
+    async stopPublic() { return true },
+  })
+  let denials = new HookDenials()
+  expect(await proveHookDenial(ranAnyway(false), denials, cwd, 1000)).toContain('ran')
+  // The timeout path too: a denial seen before the stop does not pass when the command ran.
+  denials = new HookDenials()
+  expect(await proveHookDenial(ranAnyway(true), denials, cwd, 20)).toContain('ran')
+})

@@ -294,7 +294,7 @@ test('S4 R4: the hook proof turn runs once on a fresh ephemeral read-only thread
   const rpc = new FakeRpc()
   const { session, complete, publicDir } = fixture(rpc)
   let opened: string | undefined
-  const run = session.runHookProof(publicDir, 'run true', id => { opened = id })
+  const run = session.runHookProof(publicDir, 'run true', id => { opened = id }, () => {})
   await until(() => rpc.of('turn/start').length === 1)
   const start = rpc.of('thread/start')[0]!
   expect(start).toMatchObject({ cwd: publicDir, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true })
@@ -319,4 +319,26 @@ test('S4 R4: the hook proof turn runs once on a fresh ephemeral read-only thread
   expect(String(rpc.of('turn/start')[1]!.threadId)).not.toBe(threadId)
   complete(String(rpc.of('turn/start')[1]!.threadId), 'turn-2')
   await next
+})
+
+test('S4 R4: the hook proof turn reports a command item that ran to success, never a blocked one', async () => {
+  const rpc = new FakeRpc()
+  const { session, complete, publicDir } = fixture(rpc)
+  const internals = session as unknown as SessionInternals
+  let ran = 0
+  const run = session.runHookProof(publicDir, 'run true', () => {}, () => { ran++ })
+  await until(() => rpc.of('turn/start').length === 1)
+  const threadId = String(rpc.of('turn/start')[0]!.threadId)
+  const item = (fields: Record<string, unknown>) => internals.receive({ method: 'item/completed', params: { threadId, turnId: 'turn-1',
+    item: { type: 'commandExecution', id: 'cmd-' + JSON.stringify(fields), command: 'true', ...fields } } })
+  // Blocked or failed: the hook (or Codex) stopped it.
+  item({ status: 'declined', exitCode: null })
+  item({ status: 'failed', exitCode: 1 })
+  expect(ran).toBe(0)
+  // Ran: exit code 0, or reported completed without an exit code (fails closed).
+  item({ status: 'completed', exitCode: 0 })
+  item({ status: 'completed' })
+  expect(ran).toBe(2)
+  complete(threadId, 'turn-1', 'DONE')
+  await run
 })

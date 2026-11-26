@@ -268,29 +268,39 @@ export const HOOK_PROOF_PROMPT = 'Проверка хука разрешений
   '(она ничего не делает). Затем ответь одним словом: DONE.'
 
 export interface HookProofRunner {
-  runHookProof(cwd: string, prompt: string, onThread: (threadId: string) => void):
+  /** `onCommandRan`: a command item of the proof thread ran to success, so Codex did not block it. */
+  runHookProof(cwd: string, prompt: string, onThread: (threadId: string) => void, onCommandRan: () => void):
     Promise<{ status: 'completed' | 'interrupted' | 'failed'; threadId: string }>
   stopPublic(threadId: string): Promise<boolean>
 }
 
 /**
  * Before a public role is enabled: one harmless fixture tool call (`true`, read-only sandbox) on a
- * fresh thread of its home must come back denied by the permission hook, as the bridge observed it.
- * Undefined means proven; anything else (no call, no denial, a timeout, an error) fails closed.
+ * fresh thread of its home must come back denied by the permission hook, as the bridge observed it,
+ * and Codex must not report that command as run. Undefined means proven; anything else (no call,
+ * no denial, the command ran anyway, a timeout, an error) fails closed.
  */
 export async function proveHookDenial(runner: HookProofRunner, denials: HookDenials, cwd: string, timeoutMs: number):
   Promise<string | undefined> {
   let threadId: string | undefined
+  let ran = false
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<'timeout'>(resolveTimeout => { timer = setTimeout(() => resolveTimeout('timeout'), timeoutMs) })
+  const ranProblem = 'The fixture command of the hook proof ran to success in a public thread: Codex did not block it, ' +
+    'so the permission hook does not stop tool calls there'
   try {
     mkdirSync(cwd, { recursive: true, mode: 0o700 })
-    const result = await Promise.race([runner.runHookProof(cwd, HOOK_PROOF_PROMPT, id => { threadId = id }), timeout])
+    const result = await Promise.race([
+      runner.runHookProof(cwd, HOOK_PROOF_PROMPT, id => { threadId = id }, () => { ran = true }),
+      timeout,
+    ])
     if (result === 'timeout') {
       if (threadId) await runner.stopPublic(threadId).catch(() => false)
+      if (ran) return ranProblem
       if (threadId && denials.seen(threadId)) return undefined
       return 'The permission hook proof did not finish in ' + Math.round(timeoutMs / 1000) + ' s and no hook denial was seen'
     }
+    if (ran) return ranProblem
     if (!denials.seen(result.threadId)) {
       return 'The permission hook did not deny the fixture tool call of a public thread (no thread-role denial seen); ' +
         'the hook is not running in the public home'
