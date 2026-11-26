@@ -1,7 +1,8 @@
 // Stop hooks: 8 hanging PRs, 9 done without evidence, 14b uncommitted or unpushed work, 10 turn
 // summary. dispatch.ts returns at most one block per turn and none while stop_hook_active is set.
-import { redactSecrets } from '../../plugin/src/safety/redact.js'
+import { sha256 } from './pre.js'
 import { gitOut } from './repo.js'
+import { scrub } from './secrets.js'
 import { readState, readTurn, writeState } from './state.js'
 import { record, text, type HookContext, type HookResult } from './types.js'
 
@@ -33,9 +34,12 @@ export function doneEvidenceHook(ctx: HookContext): HookResult {
 
 export function dirtyRepoHook(ctx: HookContext): HookResult {
   const notes: string[] = []
-  for (const repo of readTurn(ctx).repos) {
-    // Untracked files (build output, local symlinks) are not unfinished work.
-    if (gitOut(ctx, repo, ['status', '--porcelain', '--untracked-files=no'])) { notes.push(`${repo}: незакоммиченные изменения`); continue }
+  const turn = readTurn(ctx)
+  for (const repo of turn.repos) {
+    // Untracked files (build output, local symlinks) are not unfinished work; changes that were
+    // already there, unchanged, when the turn first touched the repo are not this turn's work.
+    const status = gitOut(ctx, repo, ['status', '--porcelain', '--untracked-files=no'])
+    if (status && turn.baseline[repo] !== sha256(status)) { notes.push(`${repo}: незакоммиченные изменения`); continue }
     // A branch that was never pushed has no upstream: compare with the remote default branch.
     const ahead = Number(gitOut(ctx, repo, ['rev-list', '--count', '@{u}..HEAD'])
       ?? gitOut(ctx, repo, ['rev-list', '--count', 'origin/HEAD..HEAD']) ?? '0')
@@ -48,7 +52,7 @@ export function dirtyRepoHook(ctx: HookContext): HookResult {
 export async function turnSummaryHook(ctx: HookContext): Promise<HookResult> {
   if (!ctx.gbrain) throw new Error('turn-summary: gbrain is not configured')
   const turn = readTurn(ctx)
-  const message = redactSecrets(text(ctx.input.last_assistant_message)).slice(0, 500)
+  const message = scrub(ctx, text(ctx.input.last_assistant_message)).slice(0, 500)
   const spec = ctx.config.gbrain.tools.turnSummary
   // agent_heartbeat carries free text only in its optional `note`.
   await ctx.gbrain.call(spec.server, spec.name, { ...spec.arguments, note: `${message}\n(инструментов за ход: ${turn.tools})` })

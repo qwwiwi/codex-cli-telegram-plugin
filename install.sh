@@ -30,8 +30,10 @@ usage() {
 --approval-mode never (по умолчанию для новой установки): агент работает автономно, без карточек подтверждения.
 --approval-mode standard включает карточки Codex для действий за пределами песочницы.
 --approval-mode risky пропускает обычную диагностику и оставляет карточки для действий с риском.
---hooks ставит пакет хуков Codex: защита от опасных команд, git-гейт, память gbrain, контроль хода.
-  Для новой автономной установки (never) включено по умолчанию; --no-hooks отключает.
+--hooks ставит пакет хуков Codex: защита от опасных команд, удаление только с бэкапом, git-гейт,
+  память gbrain, контроль хода. Ставится по умолчанию при любой установке; --no-hooks отключает.
+Новая установка в режиме never получает полный доступ (KROT_CODEX_SANDBOX=danger-full-access):
+  агент работает автономно, а защиту дают хуки. Запускай мост под отдельным пользователем без sudo.
 --start включает пользовательскую службу и автозапуск. Нужен вход в Codex через ChatGPT.
 HELP
 }
@@ -77,7 +79,7 @@ if (( dry_run )); then
   if [[ -n $approval_mode ]]; then printf 'Режим подтверждений: %s\n' "$approval_mode"
   else printf '%s\n' 'Режим подтверждений новой установки: never.'; fi
   if [[ $hooks == 1 ]]; then printf '%s\n' 'Хуки Codex будут установлены.'
-  elif [[ -z $hooks ]]; then printf '%s\n' 'Хуки Codex ставятся по умолчанию для новой установки в режиме never.'; fi
+  elif [[ -z $hooks ]]; then printf '%s\n' 'Хуки Codex ставятся по умолчанию (--no-hooks отключает).'; fi
   if (( start )); then printf '%s\n' 'После успешного doctor служба будет включена.'; fi
   exit 0
 fi
@@ -191,6 +193,8 @@ else
     # An autonomous agent by default: no approval cards. KROT_CODEX_APPROVALS=1 stays,
     # so switching to standard or risky is one line.
     printf 'KROT_CODEX_APPROVALS=1\nKROT_CODEX_APPROVAL_MODE=%s\n' "${approval_mode:-never}"
+    # Autonomy by default: never + full access; the hooks pack carries the protection.
+    if [[ ${approval_mode:-never} == never ]]; then printf 'KROT_CODEX_SANDBOX=danger-full-access\n'; fi
     # The working bubble streams the agent's redacted reasoning summaries; 0 turns it off.
     printf 'TELEGRAM_STATUS_THOUGHTS=1\n'
     # No automatic 👀 on every message: the agent reacts itself, rarely, from KROT_REACTION_PALETTE.
@@ -220,11 +224,9 @@ fi
 cd "$plugin_dir"
 setup_install_deps
 
-# Codex hooks pack: on by default for a fresh autonomous (never) install, otherwise only with --hooks.
-if [[ -z $hooks ]]; then
-  hooks=0
-  if (( fresh )) && [[ ${approval_mode:-never} == never ]]; then hooks=1; fi
-fi
+# Codex hooks pack: on by default for every install (the guards protect the autonomous agent);
+# --no-hooks skips it.
+if [[ -z $hooks ]]; then hooks=1; fi
 if [[ $hooks == 1 ]]; then
   printf '%s\n' 'Устанавливаю хуки Codex.'
   "$setup_bun" --no-env-file run "$setup_repo/codex-hooks/src/install.ts" ||

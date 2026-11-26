@@ -34,12 +34,22 @@ function parseBody(body: string, contentType: string, id: number): Json {
   throw new Error('no MCP response')
 }
 
+export function bearerTransportOk(url: string): boolean {
+  let parsed: URL
+  try { parsed = new URL(url) } catch { return false }
+  if (parsed.protocol === 'https:') return true
+  return parsed.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)
+}
+
 export function createGbrain(url: string, token: string | undefined, timeoutMs: number): McpClient {
   let session: string | undefined
   let nextId = 1
   let ready: Promise<void> | undefined
 
   async function post(payload: Json): Promise<Response> {
+    // The key travels only over https; plain http is allowed to a loopback address alone, where
+    // it never leaves the machine. The caller logs the error.
+    if (token && !bearerTransportOk(url)) throw new Error(`refusing to send the gbrain key over plain http to ${new URL(url).host}: use https`)
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',

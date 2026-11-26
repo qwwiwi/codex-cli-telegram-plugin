@@ -2,9 +2,10 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { redactSecrets } from '../../plugin/src/safety/redact.js'
+import { maskKnown } from './secrets.js'
 import type { HookContext, HookResult } from './types.js'
 
-const clip = (value: string) => redactSecrets(value.trim()).slice(0, 1500)
+const clip = (value: string, secrets: string[] = []) => redactSecrets(maskKnown(value.trim(), secrets)).slice(0, 1500)
 
 export async function gbrainInboxHook(ctx: HookContext): Promise<HookResult> {
   if (!ctx.gbrain) throw new Error('gbrain-inbox: gbrain is not configured')
@@ -12,7 +13,7 @@ export async function gbrainInboxHook(ctx: HookContext): Promise<HookResult> {
   const parts: string[] = []
   for (const [label, spec] of [['Входящие gbrain', inbox], ['Твои задачи', tasks], ['', heartbeat]] as const) {
     try {
-      const answer = clip(await ctx.gbrain.call(spec.server, spec.name, spec.arguments))
+      const answer = clip(await ctx.gbrain.call(spec.server, spec.name, spec.arguments), ctx.secrets)
       if (label && answer) parts.push(`${label}:\n${answer}`)
     } catch (error) {
       ctx.log(`gbrain-inbox: ${spec.name} failed: ${(error as Error).message}`)

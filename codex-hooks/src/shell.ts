@@ -22,8 +22,19 @@ export interface SimpleCommand {
   stdoutToFile: boolean
   // The program of the previous command when this one reads it through a pipe.
   pipedFrom: string | undefined
+  // The argv of the previous command when this one reads it through a pipe.
+  pipedFromArgv: string[] | undefined
+  // Files the command writes through `>` (append false) or `>>` (append true).
+  writes: Array<{ word: Word; append: boolean }>
+  // Files the command reads through `<`.
+  reads: Word[]
+  // True for a placeholder that stands for a script nested deeper than the reader follows.
+  tooDeep?: boolean
   raw: string
 }
+
+// How deep the reader follows `bash -c '...'`, $(...) and backticks inside each other.
+export const MAX_DEPTH = 3
 
 interface Token { kind: 'word'; word: Word; raw: string }
 interface Operator { kind: 'op'; op: string }
@@ -123,14 +134,15 @@ export function resolveDir(target: string, base: string, home: string): string {
   return dir.startsWith('/') ? dir : `${base.replace(/\/$/, '')}/${dir}`
 }
 
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh'])
+export const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish'])
 
 export function basename(program: string): string {
   return program.slice(program.lastIndexOf('/') + 1)
 }
 
 // Programs that run the rest of their arguments as a command, and their options that take a value.
-const WRAPPERS = new Set(['env', 'command', 'exec', 'builtin', 'nohup', 'time', 'nice', 'ionice', 'timeout', 'stdbuf', 'xargs', 'setsid'])
+// busybox runs its first argument as an applet, so the guards see the applet as the program.
+const WRAPPERS = new Set(['env', 'command', 'exec', 'builtin', 'nohup', 'time', 'nice', 'ionice', 'timeout', 'stdbuf', 'xargs', 'setsid', 'busybox'])
 const VALUE_OPTIONS = new Set(['-n', '-s', '-k', '-u', '-c', '-C', '-I', '-P', '-d', '-L', '-a', '-E', '-i', '-o', '-e'])
 
 // The argv with leading VAR=value assignments and wrapper programs (env, timeout 10, nohup,
@@ -191,43 +203,65 @@ export function parseCommand(input: string, cwd: string, home = '', depth = 0): 
   let stdoutToFile = false
   let pendingRedirect = ''
   let dir = cwd
-  let previousProgram: string | undefined
+  let previousArgv: string[] | undefined
+  let writes: SimpleCommand['writes'] = []
+  let reads: Word[] = []
+  const tooDeep = (raw: string): SimpleCommand => ({
+    words: [], argv: [], joinedBy: '', cwd: dir, stdoutToFile: false, pipedFrom: undefined, pipedFromArgv: undefined,
+    writes: [], reads: [], tooDeep: true, raw,
+  })
   const flush = (next: string) => {
     if (words.length) {
       const argv = words.map(word => word.text)
+      const piped = joinedBy === '|' || joinedBy === '|&'
       const command: SimpleCommand = {
-        words, argv, joinedBy, cwd: dir, stdoutToFile, raw: raws.join(' '),
-        pipedFrom: joinedBy === '|' || joinedBy === '|&' ? previousProgram : undefined,
+        words, argv, joinedBy, cwd: dir, stdoutToFile, raw: raws.join(' '), writes, reads,
+        pipedFrom: piped && previousArgv?.[0] ? basename(previousArgv[0]) : undefined,
+        pipedFromArgv: piped ? previousArgv : undefined,
       }
       commands.push(command)
       const [name, target] = program(argv)
       if (name === 'cd' && target) dir = resolveDir(target, dir, home)
-      previousProgram = name ? basename(name) : undefined
+      previousArgv = program(argv)
       // bash -c "script": read the script as commands of their own.
       const args = program(argv)
-      if (depth < 3 && SHELLS.has(basename(args[0] ?? ''))) {
+      if (SHELLS.has(basename(args[0] ?? ''))) {
         const flag = args.findIndex(arg => /^-[a-z]*c[a-z]*$/.test(arg))
         const script = flag >= 0 ? args[flag + 1] : undefined
-        if (script) commands.push(...parseCommand(script, dir, home, depth + 1))
+        if (script) commands.push(...(depth < MAX_DEPTH ? parseCommand(script, dir, home, depth + 1) : [tooDeep(script)]))
       }
     }
-    words = []; raws = []; joinedBy = next; stdoutToFile = false; pendingRedirect = ''
+    words = []; raws = []; joinedBy = next; stdoutToFile = false; pendingRedirect = ''; writes = []; reads = []
   }
   for (const token of lex(line)) {
     if (token.kind === 'op') { flush(token.op); continue }
-    if (token.kind === 'redirect') { pendingRedirect = token.op; continue }
+    // `2>&1`, `>&2`: a descriptor copy, not a file.
+    if (token.kind === 'redirect') { pendingRedirect = /&\d*-?$/.test(token.op) && /\d|-$/.test(token.op.slice(token.op.indexOf('&'))) ? '' : token.op; continue }
     if (pendingRedirect) {
       const target = token.word.text
       const toStdout = /^(?:1?>>?|&>>?)$/.test(pendingRedirect)
       if (toStdout && !['/dev/stdout', '/dev/stderr', '/dev/tty'].includes(target)) stdoutToFile = true
+      if (pendingRedirect.includes('<')) reads.push(token.word)
+      else writes.push({ word: token.word, append: pendingRedirect.endsWith('>>') })
       pendingRedirect = ''
       continue
     }
     words.push(token.word); raws.push(token.raw)
   }
   flush('')
-  if (depth < 3) for (const script of nestedScripts(line)) commands.push(...parseCommand(script, cwd, home, depth + 1))
+  for (const script of nestedScripts(line)) commands.push(...(depth < MAX_DEPTH ? parseCommand(script, cwd, home, depth + 1) : [tooDeep(script)]))
   return commands
+}
+
+// An absolute path with `.` and `..` segments resolved and no trailing slash ('/' stays '/').
+export function normalizePath(path: string): string {
+  const parts: string[] = []
+  for (const part of path.split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') parts.pop()
+    else parts.push(part)
+  }
+  return `/${parts.join('/')}`
 }
 
 // The shell text of a tool call, or undefined for a tool that runs no shell command.

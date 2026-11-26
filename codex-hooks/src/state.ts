@@ -34,6 +34,8 @@ export interface Turn {
   tools: number
   stopReturned: boolean
   editReminded: string[]
+  // Repository -> sha256 of its uncommitted changes when the turn first touched it ('' unknown).
+  baseline: Record<string, string>
 }
 
 export function turnKey(ctx: HookContext): string {
@@ -51,6 +53,7 @@ export function readTurn(ctx: HookContext): Turn {
     tools: typeof turn.tools === 'number' ? turn.tools : 0,
     stopReturned: turn.stopReturned === true,
     editReminded: strings(turn.editReminded),
+    baseline: Object.fromEntries(Object.entries(record(turn.baseline)).filter((entry): entry is [string, string] => typeof entry[1] === 'string')),
   }
 }
 

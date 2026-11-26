@@ -1,9 +1,10 @@
-// Installs the pack into Codex and checks it for doctor.
-//   bun codex-hooks/src/install.ts          register the hooks in $CODEX_HOME/hooks.json
+// Installs the pack into Codex, removes it, and checks it for doctor.
+//   bun codex-hooks/src/install.ts               register the hooks in $CODEX_HOME/hooks.json
+//   bun codex-hooks/src/install.ts --uninstall   remove exactly our handlers and KROT_CODEX_HOOKS from plugin/.env
 // Codex runs a new or changed hook only after its trust is persisted (config.toml
 // hooks.state."<key>".trusted_hash, written when the user trusts the hook in Codex). The installer
 // does not forge that hash: doctor reports untrusted hooks and how to trust them.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DEFAULT_CONFIG } from './config.js'
@@ -13,13 +14,16 @@ export const PACK_EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSub
 const MARK = '/codex-hooks/src/main.ts'
 // Every doctor line about the pack starts with this, so /doctor can show the pack's state.
 export const HOOKS_CHECK_PREFIX = 'Хуки Codex'
+const ENV_FLAG = /^[ \t]*(?:export[ \t]+)?KROT_CODEX_HOOKS[ \t]*=.*(?:\n|$)/gm
 
 export interface PackPaths { codexHome: string; configFile: string; bun: string; main: string }
 export interface Check { status: 'ok' | 'warning' | 'error'; message: string }
-// One hook as Codex lists it (app-server hooks/list): only the fields the doctor reads.
-export interface ListedHook { eventName?: unknown; sourcePath?: unknown; trustStatus?: unknown }
+// One hook as Codex lists it (app-server hooks/list): only the fields the doctor reads. `command`
+// is used when the listing carries it; otherwise our handler is found by its position in the event.
+export interface ListedHook { eventName?: unknown; sourcePath?: unknown; trustStatus?: unknown; command?: unknown }
 
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
+export const packCommand = (paths: PackPaths, event: HookEvent) => `${quote(paths.bun)} ${quote(paths.main)} ${event}`
 
 function writeAtomic(file: string, content: string): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
@@ -32,31 +36,94 @@ function groups(value: unknown): Json[] {
   return Array.isArray(value) ? value.map(record) : []
 }
 
-function isPackGroup(group: Json): boolean {
-  return groups(group.hooks).some(hook => typeof hook.command === 'string' && hook.command.includes(MARK))
+const isOurs = (hook: Json) => typeof hook.command === 'string' && hook.command.includes(MARK)
+
+// The event's groups without our handlers; a group left with no handler is dropped, a mixed group
+// keeps its other handlers (and its matcher).
+function withoutOurs(value: unknown): Json[] {
+  return groups(value).flatMap(group => {
+    const handlers = groups(group.hooks)
+    if (!handlers.some(isOurs)) return [group]
+    const kept = handlers.filter(hook => !isOurs(hook))
+    return kept.length ? [{ ...group, hooks: kept }] : []
+  })
 }
 
-export function installHooks(paths: PackPaths): { hooksFile: string; configWritten: boolean } {
+const stamp = (now: Date) => now.toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')
+
+// Writes hooks.json only when it changes, after copying the previous file to hooks.json.bak.<time>.
+function writeHooks(hooksFile: string, file: Json, hooks: Json, now: Date): void {
+  const next = JSON.stringify({ ...file, hooks }, null, 2) + '\n'
+  if (existsSync(hooksFile)) {
+    if (readFileSync(hooksFile, 'utf8') === next) return
+    copyFileSync(hooksFile, `${hooksFile}.bak.${stamp(now)}`)
+  }
+  writeAtomic(hooksFile, next)
+}
+
+function readHooksFile(hooksFile: string): Json {
+  return existsSync(hooksFile) ? record(JSON.parse(readFileSync(hooksFile, 'utf8'))) : {}
+}
+
+export function installHooks(paths: PackPaths, now = new Date()): { hooksFile: string; configWritten: boolean } {
   const hooksFile = join(paths.codexHome, 'hooks.json')
-  let file: Json = {}
-  if (existsSync(hooksFile)) file = record(JSON.parse(readFileSync(hooksFile, 'utf8')))
+  const file = readHooksFile(hooksFile)
   const hooks = { ...record(file.hooks) }
   for (const event of PACK_EVENTS) {
-    const kept = groups(hooks[event]).filter(group => !isPackGroup(group))
-    kept.push({ hooks: [{ type: 'command', command: `${quote(paths.bun)} ${quote(paths.main)} ${event}` }] })
-    hooks[event] = kept
+    hooks[event] = [...withoutOurs(hooks[event]), { hooks: [{ type: 'command', command: packCommand(paths, event) }] }]
   }
-  writeAtomic(hooksFile, JSON.stringify({ ...file, hooks }, null, 2) + '\n')
+  writeHooks(hooksFile, file, hooks, now)
   const configWritten = !existsSync(paths.configFile)
   if (configWritten) writeAtomic(paths.configFile, JSON.stringify({ enabled: DEFAULT_CONFIG.enabled }, null, 2) + '\n')
   return { hooksFile, configWritten }
 }
 
+// Removes our handlers from every event (other handlers stay) and the KROT_CODEX_HOOKS line from
+// the bridge env file. The switchboard file stays: it holds the owner's choices.
+export function uninstallHooks(paths: PackPaths, envFile: string | undefined, now = new Date()): { hooksFile: string; envChanged: boolean } {
+  const hooksFile = join(paths.codexHome, 'hooks.json')
+  if (existsSync(hooksFile)) {
+    const file = readHooksFile(hooksFile)
+    const hooks: Json = {}
+    for (const [event, value] of Object.entries(record(file.hooks))) {
+      const kept = withoutOurs(value)
+      if (kept.length || !PACK_EVENTS.includes(event as HookEvent)) hooks[event] = kept
+    }
+    writeHooks(hooksFile, file, hooks, now)
+  }
+  let envChanged = false
+  if (envFile && existsSync(envFile)) {
+    const content = readFileSync(envFile, 'utf8')
+    const next = content.replace(ENV_FLAG, '')
+    if (next !== content) { writeAtomic(envFile, next); envChanged = true }
+  }
+  return { hooksFile, envChanged }
+}
+
+const eventKey = (value: unknown) => typeof value === 'string' ? value.toLowerCase().replace(/[^a-z]/g, '') : ''
+
+// For each event, whether Codex trusts OUR handler. Our handler is the listed hook with our exact
+// command; without commands in the listing, the one at our handler's position among the event's
+// handlers in hooks.json (Codex lists a file's handlers in file order).
+function ourTrust(listed: ListedHook[], hooks: Json, paths: PackPaths): boolean {
+  return PACK_EVENTS.every(event => {
+    const forEvent = listed.filter(hook => eventKey(hook.eventName) === eventKey(event))
+    const command = packCommand(paths, event)
+    if (forEvent.some(hook => typeof hook.command === 'string')) {
+      return forEvent.some(hook => hook.command === command && hook.trustStatus === 'trusted')
+    }
+    const handlers = groups(hooks[event]).flatMap(group => groups(group.hooks))
+    const position = handlers.findIndex(hook => hook.command === command)
+    return position >= 0 && forEvent.length === handlers.length && forEvent[position]?.trustStatus === 'trusted'
+  })
+}
+
 export async function checkHooksPack(paths: PackPaths, listHooks: () => Promise<ListedHook[]>): Promise<Check[]> {
   const hooksFile = join(paths.codexHome, 'hooks.json')
   let registered: string[] = []
+  let hooks: Json = {}
   try {
-    const hooks = record(record(JSON.parse(readFileSync(hooksFile, 'utf8'))).hooks)
+    hooks = record(record(JSON.parse(readFileSync(hooksFile, 'utf8'))).hooks)
     registered = PACK_EVENTS.filter(event => groups(hooks[event]).some(group => groups(group.hooks)
       .some(hook => typeof hook.command === 'string' && hook.command.includes(MARK) && hook.command.includes(paths.main))))
   } catch { /* missing or broken: reported below */ }
@@ -70,8 +137,7 @@ export async function checkHooksPack(paths: PackPaths, listHooks: () => Promise<
   } catch {
     return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: не удалось проверить доверие к ним через Codex App Server. Запустите codex и подтвердите хуки, затем повторите /doctor.` }]
   }
-  const trusted = listed.filter(hook => hook.trustStatus === 'trusted')
-  if (listed.length >= PACK_EVENTS.length && trusted.length === listed.length) {
+  if (ourTrust(listed, hooks, paths)) {
     return [present, { status: 'ok', message: `${HOOKS_CHECK_PREFIX}: Codex им доверяет, они выполняются.` }]
   }
   return [present, { status: 'warning', message: `${HOOKS_CHECK_PREFIX}: Codex ещё не доверяет им, поэтому они не выполняются. Откройте codex в терминале под пользователем моста, подтвердите доверие к хукам и повторите /doctor.` }]
@@ -97,8 +163,15 @@ export function defaultPaths(env: Record<string, string | undefined>): PackPaths
 
 if (import.meta.main) {
   const paths = defaultPaths(process.env)
-  const result = installHooks(paths)
-  console.log(`Хуки Codex записаны в ${result.hooksFile}.`)
-  if (result.configWritten) console.log(`Создан файл переключателей хуков ${paths.configFile} (все включены). Хуки gbrain заработают, когда вы впишете туда agent и адреса серверов gbrain.`)
-  console.log('Codex выполнит хуки только после подтверждения доверия: откройте codex в терминале и подтвердите хуки.')
+  if (process.argv.includes('--uninstall')) {
+    const envFile = join(import.meta.dir, '..', '..', 'plugin', '.env')
+    const result = uninstallHooks(paths, envFile)
+    console.log(`Хуки Codex удалены из ${result.hooksFile}; остальные хуки на месте.`)
+    if (result.envChanged) console.log(`KROT_CODEX_HOOKS убран из ${envFile}. Перезапустите мост, чтобы /doctor перестал проверять хуки.`)
+  } else {
+    const result = installHooks(paths)
+    console.log(`Хуки Codex записаны в ${result.hooksFile}.`)
+    if (result.configWritten) console.log(`Создан файл переключателей хуков ${paths.configFile} (все включены). Хуки gbrain заработают, когда вы впишете туда agent и адреса серверов gbrain.`)
+    console.log('Codex выполнит хуки только после подтверждения доверия: откройте codex в терминале и подтвердите хуки.')
+  }
 }

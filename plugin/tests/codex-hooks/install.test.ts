@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { checkHooksPack, defaultPaths, installHooks, PACK_EVENTS } from '../../../codex-hooks/src/install.js'
+import { checkHooksPack, defaultPaths, installHooks, PACK_EVENTS, uninstallHooks } from '../../../codex-hooks/src/install.js'
 
 let root = ''
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-hooks-install-')) })
@@ -60,4 +60,52 @@ test('[R17] doctor passes only when every pack hook is trusted', async () => {
   expect(untrusted[1]?.message).toMatch(/довер/)
   const unknown = await checkHooksPack(paths(), async () => { throw new Error('no app-server') })
   expect(unknown[1]?.status).toBe('warning')
+})
+
+const ours = (event: string) => `'/usr/local/bin/bun' '${paths().main.replace(/'/g, `'\\''`)}' ${event}`
+const readHooks = () => JSON.parse(readFileSync(join(root, '.codex', 'hooks.json'), 'utf8')) as
+  { hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>> }
+
+test('[R17] the installer keeps foreign handlers that share a group with ours and backs hooks.json up once', () => {
+  mkdirSync(join(root, '.codex'))
+  const original = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: ours('Stop') }, { type: 'command', command: '/opt/sibling.sh' }] }] } })
+  writeFileSync(join(root, '.codex', 'hooks.json'), original)
+  installHooks(paths())
+  installHooks(paths())
+  const stop = readHooks().hooks.Stop?.flatMap(group => group.hooks.map(hook => hook.command)) ?? []
+  expect(stop).toContain('/opt/sibling.sh')
+  expect(stop.filter(command => command.includes('main.ts'))).toHaveLength(1)
+  const backups = readdirSync(join(root, '.codex')).filter(name => /^hooks\.json\.bak\.\d{8}-\d{6}/.test(name))
+  expect(backups).toHaveLength(1)
+  expect(readFileSync(join(root, '.codex', backups[0] ?? ''), 'utf8')).toBe(original)
+})
+
+test('[R17] --uninstall removes exactly our handlers and the env flag', () => {
+  mkdirSync(join(root, '.codex'))
+  writeFileSync(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: '/opt/other-hook.sh' }] }] } }))
+  installHooks(paths())
+  const envFile = join(root, 'plugin.env')
+  writeFileSync(envFile, 'TELEGRAM_BOT_TOKEN=x\nKROT_CODEX_HOOKS=1\nKROT_ACK_REACTION=off\n')
+  uninstallHooks(paths(), envFile)
+  const file = readHooks()
+  expect(JSON.stringify(file)).not.toContain('main.ts')
+  expect(JSON.stringify(file.hooks.PreToolUse)).toContain('/opt/other-hook.sh')
+  expect(readFileSync(envFile, 'utf8')).toBe('TELEGRAM_BOT_TOKEN=x\nKROT_ACK_REACTION=off\n')
+})
+
+test('[R17] doctor trust looks only at our handler of each event', async () => {
+  mkdirSync(join(root, '.codex'))
+  writeFileSync(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command: '/opt/other-hook.sh' }] }] } }))
+  installHooks(paths())
+  const hooksFile = join(root, '.codex', 'hooks.json')
+  const listed = (ourStatus: string, otherStatus: string, withCommand: boolean) => [
+    { eventName: 'PreToolUse', sourcePath: hooksFile, trustStatus: otherStatus, ...(withCommand ? { command: '/opt/other-hook.sh' } : {}) },
+    ...PACK_EVENTS.map(eventName => ({ eventName, sourcePath: hooksFile, trustStatus: ourStatus, ...(withCommand ? { command: ours(eventName) } : {}) })),
+  ]
+  for (const withCommand of [true, false]) {
+    expect((await checkHooksPack(paths(), async () => listed('trusted', 'untrusted', withCommand)))[1]?.status).toBe('ok')
+    expect((await checkHooksPack(paths(), async () => listed('untrusted', 'trusted', withCommand)))[1]?.status).toBe('warning')
+  }
+  // One of ours missing from the list is not trusted.
+  expect((await checkHooksPack(paths(), async () => listed('trusted', 'trusted', true).slice(0, -1)))[1]?.status).toBe('warning')
 })

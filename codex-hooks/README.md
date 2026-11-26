@@ -40,9 +40,22 @@ closed: if they crash, the tool call is denied.
 | 10 | `turn-summary` | Stop | heartbeat `online` to gbrain with the turn summary (redacted) as its note |
 
 Stop returns at most once per turn and never while `stop_hook_active` is set, so a hook cannot
-loop the agent. The check receipt is written by PostToolUse when a command running `check.sh`
-finishes with exit code 0: the HEAD commit of that repo is recorded in
-`~/.local/state/krotov-plugin/codex-hooks/checks.json`.
+loop the agent. The check receipt is written only when the command is exactly the repo's
+`scripts/check.sh` (optionally `bash scripts/check.sh`, after `cd DIR &&`), the exit code 0 is
+known, and HEAD and a clean tree (`git status --porcelain` empty) are the same before
+(PreToolUse) and after (PostToolUse): the pre-run commit is recorded in
+`~/.local/state/krotov-plugin/codex-hooks/checks.json` (0600, outside the repo). A push needs a
+receipt for the sha of every pushed source ref; `gh pr merge` needs `--match-head-commit <literal sha>`.
+
+**Deletion needs a backup.** `rm`, `rmdir`, `unlink`, `shred`, `truncate`, `find -delete`,
+`git clean -f`, `git branch -D`, `> existing-file`, a local `DROP`/`TRUNCATE`, and
+`git reset --hard` / `checkout -- .` / `restore .` on a dirty tree are denied unless every target
+is scratch (temp dirs, `~/.cache`, `~/.trash`, `node_modules`, `dist`, `build`, `.next`, `target`,
+`__pycache__`, `.venv`, git-ignored paths) or a backup receipt younger than 60 minutes covers it.
+Receipts come from a successful `tar c…f ~/backups/…`, `cp -a … ~/backups/…`, `rsync -a … ~/backups/…`,
+`mv … ~/.trash/…`, `pg_dump`/`mysqldump` into `~/backups/` (`db:<name>`), `git stash` or
+`git branch backup/…` (the repository). `bun codex-hooks/src/install.ts --uninstall` removes exactly
+the pack's handlers and `KROT_CODEX_HOOKS` from `plugin/.env`.
 
 ### gbrain
 

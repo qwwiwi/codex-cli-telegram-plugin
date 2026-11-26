@@ -1,8 +1,12 @@
 import { describe, expect, test } from 'bun:test'
-import { dangerReason } from '../../../codex-hooks/src/safety.js'
+import { dangerReason, type SafetyView } from '../../../codex-hooks/src/safety.js'
 import { gitGate, type GitView } from '../../../codex-hooks/src/git-gate.js'
 
-const onBranch = (branch: string) => ({ cwd: '/work/repo', branchOf: () => branch })
+// A repository view for the safety guard: nothing on disk exists, the tree is clean, no backups.
+const onBranch = (branch: string, over: Partial<SafetyView> = {}): SafetyView => ({
+  cwd: '/work/repo', home: '/home/u', branchOf: () => branch, exists: () => false, dirty: () => false,
+  ignored: () => false, backedUp: () => false, tmpDirs: ['/tmp'], ...over,
+})
 
 describe('safety guard', () => {
   const blocked: Array<[string, string]> = [
@@ -90,9 +94,7 @@ describe('safety guard', () => {
     ['git push origin feature/x', 'normal feature push'],
     ['git push -u origin HEAD', 'push of the current feature branch'],
     ['git reset --hard origin/feature/x', 'reset on a feature branch'],
-    ['git branch -D old-local', 'local branch delete'],
-    ['psql -h localhost -c "DROP TABLE scratch"', 'drop table on localhost'],
-    ['sqlite3 test.db "DROP TABLE t"', 'drop table on sqlite'],
+    ['sqlite3 /tmp/test.db "DROP TABLE t"', 'drop table on a scratch sqlite file'],
     ['curl -s https://api.example.com | jq .', 'curl piped to jq'],
     ['cat README.md', 'printing a normal file'],
     ['cat .env.example', 'printing the env example'],
@@ -114,6 +116,9 @@ describe('git gate', () => {
     branchOf: () => 'feature/x',
     toplevelOf: () => '/work/repo',
     headOf: () => 'a'.repeat(40),
+    revParse: () => 'a'.repeat(40),
+    configGet: () => [],
+    upstreamOf: () => undefined,
     hasCheck: () => true,
     receipt: () => false,
     ...over,
@@ -165,15 +170,197 @@ describe('git gate', () => {
     expect(gitGate('git add -A && git commit -m x && git push origin feature/x', view({ receipt: () => true })).deny).toMatch(/отдельн/)
   })
 
-  test('[R17] gh pr merge checks the receipt even outside a repository and accepts a short or computed sha', () => {
+  test('[R17] gh pr merge checks the receipt even outside a repository, accepts a short sha and refuses a computed one', () => {
     const sha = 'd'.repeat(40)
     expect(gitGate(`gh pr merge 4 -R o/r --match-head-commit ${sha}`, view({ toplevelOf: () => undefined })).deny).toBeString()
     expect(gitGate('gh pr merge 4 --match-head-commit ddddddd', view({ receipt: s => s === sha, receipts: () => [sha] })).deny).toBeUndefined()
-    expect(gitGate('gh pr merge 4 --match-head-commit "$(git rev-parse HEAD)"', view({ headOf: () => sha, receipt: s => s === sha })).deny).toBeUndefined()
+    // A computed value is not a literal sha: the gate cannot know what it will be.
+    expect(gitGate('gh pr merge 4 --match-head-commit "$(git rev-parse HEAD)"', view({ headOf: () => sha, receipt: s => s === sha })).deny).toBeString()
   })
 
   test('[R17] leaves unrelated commands alone', () => {
     expect(gitGate('git status', view())).toEqual({})
     expect(gitGate('bun test', view())).toEqual({})
+  })
+})
+
+// `bash -c '...'` wrapped `levels` times around `inner`, quoted the way a shell needs it.
+function deepNest(levels: number, inner: string): string {
+  let line = inner
+  for (let i = 0; i < levels; i++) line = `bash -c '${line.replace(/'/g, `'\\''`)}'`
+  return line
+}
+
+describe('R3 guards: deny outright', () => {
+  const blocked: Array<[string, string]> = [
+    ['eval "rm -rf build"', 'eval'],
+    ['env -S "sudo ls"', 'env -S'],
+    ['su -c ls', 'su'],
+    ['pkexec ls', 'pkexec'],
+    ['run0 ls', 'run0'],
+    ['busybox rm -rf /etc', 'busybox rm'],
+    ['busybox sh -c ls', 'busybox sh'],
+    ['echo c3VkbyBscw== | base64 -d | sh', 'base64 decode into a shell'],
+    ['echo 7375646f | xxd -r -p | bash', 'xxd decode into a shell'],
+    ['bash -c "sudo ls"', 'bash -c with sudo'],
+    [deepNest(5, 'ls'), 'nesting deeper than the reader follows'],
+    ['bash -c "$PAYLOAD"', 'bash -c with a variable payload'],
+    ['echo $(sudo ls)', 'substitution with sudo'],
+    ['echo `pkexec id`', 'backtick with pkexec'],
+    ['cd / && rm -rf usr', 'rm of a system prefix after cd'],
+    ['rm -rf /home/u', 'rm of the resolved home'],
+    ['rm -rf /home', 'rm of a parent of home'],
+    ['rm -rf /usr/local', 'rm under a system prefix'],
+    ['rm -rf .', 'rm of the current dir'],
+    ['rm -rf ' + '.'.repeat(2), 'rm of the parent dir'],
+    ['cat < .env', 'stdin from .env'],
+    ['cat .env*', '.env glob'],
+    ['head .e*', 'glob that matches .env'],
+    ['source .env && echo $TOKEN', 'source .env then echo'],
+    ['. ./.env; printenv HOME', 'dot .env then printenv'],
+    ['export -p', 'export -p'],
+    ['env', 'env without args'],
+    ['psql "host=db.example.com dbname=app" -c "DELETE FROM users"', 'conninfo host DELETE without WHERE'],
+    ['psql postgres://u@db.example.com/app -c "drop table x"', 'URL form drop'],
+    ['mysql -hdb.example.com app -e "TRUNCATE orders"', 'mysql attached host truncate'],
+    ['psql -h db.example.com -f migrate.sql', '-f file to a remote host that cannot be read'],
+    ['psql -h db.example.com app < dump.sql', 'stdin input to a remote host'],
+  ]
+  for (const [command, label] of blocked) {
+    test(`[R17] denies ${label}: ${command}`, () => {
+      expect(dangerReason(command, onBranch('feature/x'))).toMatch(/[а-яё]/i)
+    })
+  }
+
+  test('[R17] a remote -f file is read and passes only without destructive SQL', () => {
+    const files: Record<string, string> = { '/work/repo/ok.sql': 'SELECT 1; DELETE FROM t WHERE id = 1;', '/work/repo/bad.sql': 'DELETE FROM t;' }
+    const view = onBranch('feature/x', { readFile: path => files[path] })
+    expect(dangerReason('psql -h db.example.com -f ok.sql', view)).toBeUndefined()
+    expect(dangerReason('psql -h db.example.com -f bad.sql', view)).toBeString()
+    expect(dangerReason('psql -h db.example.com -c "DELETE FROM t WHERE id = 2"', view)).toBeUndefined()
+  })
+})
+
+describe('R3 guards: deletion needs a backup', () => {
+  const blocked: Array<[string, string]> = [
+    ['rm notes.md', 'plain rm of a file'],
+    ['rm -rf src', 'recursive rm of a source dir'],
+    ['rmdir docs', 'rmdir'],
+    ['unlink a.txt', 'unlink'],
+    ['shred -u key.txt', 'shred'],
+    ['truncate -s 0 app.log', 'truncate'],
+    ['find src -name "*.ts" -delete', 'find -delete'],
+    ['find . -type f -exec rm {} +', 'find -exec rm'],
+    ['git clean -fdx', 'git clean -f'],
+    ['git branch -D old-local', 'git branch -D'],
+    ['rm -rf src/*', 'a glob over a non-scratch dir'],
+    ['rm -rf "$DIR"', 'a variable target'],
+    ['psql -h localhost -d app -c "DROP TABLE scratch"', 'local DROP TABLE'],
+    ['psql -h localhost -c "DROP TABLE scratch"', 'local DROP TABLE without a database name'],
+    ['sqlite3 test.db "DROP TABLE t"', 'sqlite DROP on a repo file'],
+  ]
+  for (const [command, label] of blocked) {
+    test(`[R17] denies ${label} without a backup: ${command}`, () => {
+      expect(dangerReason(command, onBranch('feature/x'))).toMatch(/бэкап|корзин/)
+    })
+  }
+
+  test('[R17] the deny names tar into ~/backups and mv into ~/.trash for the exact path', () => {
+    const reason = dangerReason('rm -rf src', onBranch('feature/x')) ?? ''
+    expect(reason).toContain('tar czf ~/backups/src-')
+    expect(reason).toContain('/work/repo/src')
+    expect(reason).toContain('mv /work/repo/src ~/.trash/')
+  })
+
+  test('[R17] scratch areas, git-ignored paths and backed-up paths may be deleted', () => {
+    const tmp = onBranch('feature/x', { tmpDirs: ['/tmp', '/var/folders-tmp'] })
+    for (const command of ['rm -rf /tmp/x', 'rm -rf node_modules', 'rm -rf web/.next', 'rm -rf target/debug', 'rm -rf .venv',
+      'rm -rf ~/.cache/bun', 'find /tmp/job -delete', 'rm -rf build/*', 'rm /var/folders-tmp/x.log', 'rm -rf dist __pycache__']) {
+      expect(dangerReason(command, tmp)).toBeUndefined()
+    }
+    expect(dangerReason('rm -rf coverage', onBranch('feature/x', { ignored: path => path === '/work/repo/coverage' }))).toBeUndefined()
+    expect(dangerReason('rm -rf coverage', onBranch('feature/x', { ignored: () => undefined }))).toBeString()
+    const backed = onBranch('feature/x', { backedUp: path => path === '/work/repo/src' })
+    expect(dangerReason('rm -rf src', backed)).toBeUndefined()
+    expect(dangerReason('rm -rf src/old', backed)).toBeUndefined()
+    expect(dangerReason('rm -rf docs', backed)).toBeString()
+  })
+
+  test('[R17] git reset --hard, checkout -- . and restore . need a backup only with a dirty tree', () => {
+    for (const command of ['git reset --hard origin/feature/x', 'git checkout -- .', 'git restore .']) {
+      expect(dangerReason(command, onBranch('feature/x'))).toBeUndefined()
+      expect(dangerReason(command, onBranch('feature/x', { dirty: () => true }))).toMatch(/бэкап|stash/)
+      expect(dangerReason(command, onBranch('feature/x', { dirty: () => undefined }))).toBeString()
+      expect(dangerReason(command, onBranch('feature/x', { dirty: () => true, backedUp: path => path === '/work/repo' }))).toBeUndefined()
+    }
+  })
+
+  test('[R17] > truncates an existing non-scratch file only with a backup', () => {
+    const exists = onBranch('feature/x', { exists: path => path === '/work/repo/notes.md' })
+    expect(dangerReason('echo x > notes.md', exists)).toMatch(/бэкап/)
+    expect(dangerReason('echo x >> notes.md', exists)).toBeUndefined()
+    expect(dangerReason('echo x > new.md', exists)).toBeUndefined()
+    expect(dangerReason('echo x > /dev/null', exists)).toBeUndefined()
+  })
+
+  test('[R17] mv into ~/.trash is always allowed', () => {
+    expect(dangerReason('mv src ~/.trash/20261126-1200/', onBranch('feature/x'))).toBeUndefined()
+  })
+
+  test('[R17] a local DROP passes after a pg_dump receipt for that database', () => {
+    const view = onBranch('feature/x', { backedUp: path => path === 'db:app' })
+    expect(dangerReason('psql -h localhost -d app -c "DROP TABLE scratch"', view)).toBeUndefined()
+    expect(dangerReason('psql -h localhost -d other -c "DROP TABLE scratch"', view)).toBeString()
+  })
+})
+
+describe('R3 git gate: the actual pushed objects', () => {
+  const A = 'a'.repeat(40)
+  const B = 'b'.repeat(40)
+  const shas: Record<string, string> = { 'feature/x^{commit}': A, 'HEAD^{commit}': A, 'other^{commit}': B, 'main^{commit}': B }
+  const view = (over: Partial<GitView> = {}): GitView => ({
+    cwd: '/work/repo', branchOf: () => 'feature/x', toplevelOf: () => '/work/repo', headOf: () => A,
+    revParse: (_dir, rev) => shas[rev], configGet: () => [], upstreamOf: () => undefined, hasCheck: () => true,
+    receipt: sha => sha === A, ...over,
+  })
+
+  test('[R17] requires a receipt for the sha of every pushed source ref, not HEAD', () => {
+    expect(gitGate('git push origin other', view()).deny).toMatch(/bbbbbbb/)
+    expect(gitGate('git push origin feature/x other:feature/y', view()).deny).toBeString()
+    expect(gitGate('git push origin feature/x', view()).deny).toBeUndefined()
+    expect(gitGate('git push origin HEAD:feature/x', view()).deny).toBeUndefined()
+    expect(gitGate('git push origin nosuch', view()).deny).toBeString()
+  })
+
+  test('[R17] resolves destinations in every spelling of main', () => {
+    for (const spec of ['main', 'heads/main', '+main', 'refs/heads/main', 'feature/x:heads/main', 'feature/x:refs/heads/master']) {
+      expect(gitGate(`git push origin ${spec}`, view({ receipt: () => true })).deny).toBeString()
+    }
+  })
+
+  test('[R17] without a refspec reads the configured push refspec and the upstream', () => {
+    const ok = { receipt: () => true }
+    expect(gitGate('git push', view({ ...ok, configGet: (_d, key) => key === 'remote.origin.push' ? ['HEAD:refs/heads/main'] : [] })).deny).toBeString()
+    expect(gitGate('git push', view({ ...ok, upstreamOf: () => 'origin/main' })).deny).toBeString()
+    expect(gitGate('git push', view({ ...ok, upstreamOf: () => 'origin/feature/x' })).deny).toBeUndefined()
+    expect(gitGate('git push', view({ ...ok, branchOf: () => 'HEAD' })).deny).toBeString()
+  })
+
+  test('[R17] git global options with values cannot hide the subcommand and -c alias is denied', () => {
+    for (const line of ['git --git-dir /x/.git push origin feature/x', 'git --work-tree /x push origin feature/x',
+      'git --namespace ns push origin feature/x', 'git -c alias.p=push p origin main', 'git -c alias.x="!sh -c ls" x',
+      'git --git-dir=/x/.git push origin feature/x']) {
+      expect(gitGate(line, view({ receipt: () => true })).deny).toBeString()
+    }
+  })
+
+  test('[R17] gh api pulls/N/merge needs a receipted sha', () => {
+    expect(gitGate('gh api -X PUT repos/o/r/pulls/5/merge', view()).deny).toBeString()
+    expect(gitGate(`gh api -X PUT repos/o/r/pulls/5/merge -f sha=${B}`, view()).deny).toBeString()
+    expect(gitGate(`gh api -X PUT repos/o/r/pulls/5/merge -f sha=${A}`, view()).deny).toBeUndefined()
+  })
+
+  test('[R17] a failed check.sh probe denies instead of passing as no check.sh', () => {
+    expect(gitGate('git push origin feature/x', view({ receipt: () => false, hasCheck: () => undefined })).deny).toMatch(/не удалось проверить/)
   })
 })

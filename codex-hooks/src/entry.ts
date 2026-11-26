@@ -1,10 +1,12 @@
 // Everything main.ts does except owning the process runner: resolve paths and config, build the
 // gbrain client, parse stdin, dispatch, render. Separate so tests can drive it with a fake runner.
 import { appendFileSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AGENT_ENV, loadConfig, URL_ENV_PREFIX, type HooksConfig } from './config.js'
 import { dispatch } from './dispatch.js'
 import { createGbrain, mcpUrlFromToml, tokenFromEnvFile } from './mcp.js'
+import { knownSecrets } from './secrets.js'
 import { record, type Gbrain, type HookContext, type HookEvent, type McpClient, type Runner } from './types.js'
 
 export const EVENTS: readonly HookEvent[] = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop']
@@ -77,10 +79,28 @@ export async function runHook(eventName: string | undefined, stdin: string,
   const config = loadConfig(configFile, log, env)
   const codexHome = env.CODEX_HOME ?? join(home, '.codex')
   const brain = gbrainFrom(env, home, codexHome, config, configFile)
+  const gbrainKey = env.GBRAIN_BEARER ?? env.GBRAIN_API_KEY ?? tokenFromEnvFile(readText(expandHome(config.gbrain.envFile, home)) ?? '')
   const ctx: HookContext = {
     event, input, config, home, codexHome, stateDir, run, log,
     now: () => Date.now(),
+    secrets: knownSecrets(env, [gbrainKey]),
+    tmpDirs: [tmpdir(), ...(env.TMPDIR ? [env.TMPDIR] : [])],
+    ...(env.TELEGRAM_WORKSPACE_ROOT ? { workspace: env.TELEGRAM_WORKSPACE_ROOT } : {}),
     ...('gbrain' in brain ? { gbrain: brain.gbrain } : { gbrain: undefined, gbrainOff: brain.off }),
   }
   return JSON.stringify(await dispatch(ctx))
+}
+
+const CRASH_DENY = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+  permissionDecisionReason: 'Заблокировано: хук безопасности упал, поэтому действие остановлено. Повтори команду проще или спроси владельца.' } })
+
+// The whole hook process behind one try/catch: a crash denies a PreToolUse call (stdout deny JSON,
+// exit 2) and lets every other event through (empty object, exit 0).
+export async function runMain(eventName: string | undefined, stdin: string, env: Record<string, string | undefined>,
+  home: string, run: Runner, hook: typeof runHook = runHook): Promise<{ stdout: string; code: number }> {
+  try {
+    return { stdout: await hook(eventName, stdin, env, home, run), code: 0 }
+  } catch {
+    return eventName === 'PreToolUse' ? { stdout: CRASH_DENY, code: 2 } : { stdout: '{}', code: 0 }
+  }
 }

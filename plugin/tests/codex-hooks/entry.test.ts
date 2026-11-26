@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { runHook } from '../../../codex-hooks/src/entry.js'
+import { runHook, runMain } from '../../../codex-hooks/src/entry.js'
+import { createGbrain } from '../../../codex-hooks/src/mcp.js'
 import type { Runner } from '../../../codex-hooks/src/types.js'
 
 let home = ''
@@ -131,4 +132,19 @@ test('[R17] without any gbrain URL the gbrain hooks skip with one log line', asy
   expect(lines).toHaveLength(1)
   expect(lines[0]).toContain('gbrain hooks skipped')
   expect(lines[0]).toContain('mcp_servers')
+})
+
+test('[R17] a crash anywhere in the hook process denies PreToolUse with exit 2 and fails open elsewhere', async () => {
+  const crash = async () => { throw new Error('boom') }
+  const pre = await runMain('PreToolUse', '{}', {}, home, noProcess, crash)
+  expect(pre.code).toBe(2)
+  expect(JSON.parse(pre.stdout).hookSpecificOutput.permissionDecision).toBe('deny')
+  const stop = await runMain('Stop', '{}', {}, home, noProcess, crash)
+  expect(stop).toEqual({ stdout: '{}', code: 0 })
+  expect(await runMain('Stop', '{}', {}, home, noProcess)).toEqual({ stdout: '{}', code: 0 })
+})
+
+test('[R17] the bearer is never sent over plain http to a non-loopback host', async () => {
+  const client = createGbrain('http://gbrain.example.com/mcp', 'secret-key', 500)
+  await expect(client.call('recall', {})).rejects.toThrow(/https/)
 })

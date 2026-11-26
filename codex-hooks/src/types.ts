@@ -37,6 +37,13 @@ export interface HookContext {
   gbrain: Gbrain | undefined
   gbrainOff?: string
   log: (message: string) => void
+  // Exact values of configured secrets (gbrain key, tokens from the environment): masked before
+  // anything is stored or sent.
+  secrets?: string[]
+  // The agent's own workspace root (learning/ lives there), when known.
+  workspace?: string
+  // System temp directories that count as scratch for the deletion rule (default os.tmpdir()).
+  tmpDirs?: string[]
 }
 
 // What one hook asks for. dispatch.ts merges the results of all hooks of an event into the

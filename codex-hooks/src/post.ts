@@ -1,11 +1,14 @@
 // PostToolUse: the turn record (always on; Stop hooks read it), the check receipt for the git gate,
-// 6 secret warning and 7 activity log.
+// backup receipts for the deletion rule, 6 secret warning and 7 activity log. Commands are stored
+// only scrubbed (known secret values and token shapes masked).
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { findSecretKinds, redactSecrets } from '../../plugin/src/safety/redact.js'
-import { cwdOf, gitOut, toplevelOf } from './repo.js'
-import { shellCommand } from './pre.js'
-import { basename, parseCommand, program } from './shell.js'
+import { findSecretKinds } from '../../plugin/src/safety/redact.js'
+import { callKey, checkScript, shellCommand } from './pre.js'
+import { cleanTree, cwdOf, gitOut, toplevelOf } from './repo.js'
+import { gitArgs } from './safety.js'
+import { scrub } from './secrets.js'
+import { basename, normalizePath, parseCommand, program, resolveDir, type SimpleCommand, type Word } from './shell.js'
 import { prune, readState, updateTurn, writeState } from './state.js'
 import { record, type HookContext, type HookResult } from './types.js'
 
@@ -34,37 +37,132 @@ export function recordTurn(ctx: HookContext): HookResult {
   const top = toplevelOf(ctx, dir)
   updateTurn(ctx, turn => {
     turn.tools += 1
-    if (turn.commands.length < 100) turn.commands.push((command ?? `tool:${tool}`).slice(0, 300))
+    if (turn.commands.length < 100) turn.commands.push(scrub(ctx, command ?? `tool:${tool}`).slice(0, 300))
     if (top && !turn.repos.includes(top)) turn.repos.push(top)
   })
   return {}
 }
 
-// Programs that may run check.sh so that its exit code is the command's exit code.
-const CHECK_RUNNERS = new Set(['check.sh', 'bash', 'sh', 'zsh', 'agent-jobs'])
-
-// True when the line ends by running check.sh itself: not reading it, not piping its output into
-// another program and not hiding its failure behind `|| ...`.
-export function runsCheck(command: string, cwd: string): boolean {
-  const commands = parseCommand(command, cwd)
-  const last = commands.filter(item => item.joinedBy !== '||').at(-1)
-  if (!last || commands.at(-1) !== last) return false
-  const args = program(last.argv)
-  return CHECK_RUNNERS.has(basename(args[0] ?? '')) && args.some(arg => basename(arg) === 'check.sh')
-}
-
+// A check receipt needs the pre-run state from PreToolUse (same call), a known exit 0, the same
+// HEAD and a clean tree before and after; it names the commit that was checked.
 export function recordCheck(ctx: HookContext): HookResult {
   const command = shellCommand(ctx)
-  if (!command || !runsCheck(command, cwdOf(ctx))) return {}
+  if (!command || !checkScript(command, cwdOf(ctx), ctx.home)) return {}
+  const pending = readState(ctx, 'pending-checks')
+  const key = callKey(ctx, command)
+  const before = record(pending[key])
+  if (key in pending) {
+    delete pending[key]
+    writeState(ctx, 'pending-checks', pending)
+  }
   const code = exitCode(ctx.input.tool_response)
-  if (code === undefined) ctx.log('git-gate: check.sh ran, but tool_response carries no exit code; no receipt recorded')
-  if (code !== 0) return {}
-  const top = toplevelOf(ctx, commandDir(ctx, command))
-  const head = top ? gitOut(ctx, top, ['rev-parse', 'HEAD']) : undefined
-  if (!top || !head) return {}
+  const top = typeof before.top === 'string' ? before.top : undefined
+  const sha = typeof before.sha === 'string' ? before.sha : undefined
+  const why = !top || !sha ? 'no pre-run state from PreToolUse'
+    : code === undefined ? 'tool_response carries no exit code'
+      : code !== 0 ? undefined
+        : before.clean !== true ? 'the tree was dirty before the run'
+          : gitOut(ctx, top, ['rev-parse', 'HEAD']) !== sha ? 'HEAD moved during the run'
+            : cleanTree(ctx, top) !== true ? 'the tree is dirty after the run' : 'ok'
+  if (why !== 'ok') {
+    if (why) ctx.log(`git-gate: check.sh ran, no receipt recorded: ${why}`)
+    return {}
+  }
   const checks = readState(ctx, 'checks')
-  checks[head] = { at: ctx.now(), repo: top }
+  checks[sha as string] = { at: ctx.now(), repo: top }
   writeState(ctx, 'checks', prune(checks, 200))
+  return {}
+}
+
+const word = (text: string): Word => ({ text, variable: false, tilde: false })
+
+function resolved(item: Word, cwd: string, home: string): string | undefined {
+  return item.variable || /[*?[]/.test(item.text) ? undefined : normalizePath(resolveDir(item.text, cwd, home))
+}
+
+const inside = (path: string | undefined, root: string) => Boolean(path && path.startsWith(`${root}/`))
+
+// Paths (or db:<name>) a successful command backed up, by the command's shape.
+function backedUpBy(ctx: HookContext, command: SimpleCommand): string[] {
+  const args = program(command.argv)
+  const words = command.words.slice(command.argv.length - args.length)
+  const name = basename(args[0] ?? '')
+  const home = normalizePath(ctx.home)
+  const backups = `${home}/backups`
+  let cwd = command.cwd
+  const at = (item: Word | undefined) => item ? resolved(item, cwd, ctx.home) : undefined
+  const operandsOf = () => words.slice(1).filter(item => !item.text.startsWith('-'))
+  if (name === 'tar') {
+    let create = false
+    let dest: string | undefined
+    const sources: string[] = []
+    for (let i = 1; i < words.length; i++) {
+      const text = words[i]?.text ?? ''
+      if (text === '-C' || text === '--directory') { cwd = resolveDir(words[i + 1]?.text ?? '.', cwd, ctx.home); i++; continue }
+      if (text === '--create') { create = true; continue }
+      if (text === '--file' || text.startsWith('--file=')) { dest = text.startsWith('--file=') ? at(word(text.slice(7))) : at(words[++i]); continue }
+      if (text.startsWith('--')) continue
+      if (i === 1 || text.startsWith('-')) {
+        const letters = text.replace(/^-/, '')
+        if (letters.includes('c')) create = true
+        if (letters.includes('f')) dest = at(words[++i])
+        continue
+      }
+      const source = at(words[i])
+      if (source) sources.push(source)
+    }
+    return create && inside(dest, backups) ? sources : []
+  }
+  if (name === 'cp' || name === 'rsync') {
+    const options = words.slice(1).filter(item => item.text.startsWith('-')).map(item => item.text)
+    if (!options.some(option => option === '--archive' || /^-[a-zA-Z]*a/.test(option))) return []
+    const operands = operandsOf()
+    const dest = at(operands.at(-1))
+    return inside(dest, backups) || dest === backups ? operands.slice(0, -1).map(at).filter((path): path is string => Boolean(path)) : []
+  }
+  if (name === 'mv') {
+    const operands = operandsOf()
+    const dest = at(operands.at(-1))
+    return inside(dest, `${home}/.trash`) ? operands.slice(0, -1).map(at).filter((path): path is string => Boolean(path)) : []
+  }
+  if (name === 'pg_dump' || name === 'mysqldump') {
+    let dest = command.writes.filter(write => !write.append).map(write => at(write.word)).at(-1)
+    let database: string | undefined
+    for (let i = 1; i < words.length; i++) {
+      const text = words[i]?.text ?? ''
+      if (text === '-f' || text === '--file' || text === '--result-file' || text === '-r') { dest = at(words[++i]); continue }
+      if (/^--(?:file|result-file)=/.test(text)) { dest = at(word(text.slice(text.indexOf('=') + 1))); continue }
+      if (/^-f./.test(text)) { dest = at(word(text.slice(2))); continue }
+      if (text === '-d' || text === '--dbname') { database = words[++i]?.text; continue }
+      if (text.startsWith('--dbname=')) { database = text.slice(9); continue }
+      if (/^-[hUpPW]$|^--(?:host|port|user|username)$/.test(text)) { i++; continue }
+      if (text.startsWith('-')) continue
+      database ??= text
+    }
+    return database && inside(dest, backups) ? [`db:${database}`] : []
+  }
+  if (name === 'git') {
+    const { sub, rest, dir } = gitArgs(args, command.cwd, ctx.home)
+    const stash = sub === 'stash' && (rest.length === 0 || ['push', 'save'].includes(rest[0] ?? '') || (rest[0] ?? '').startsWith('-'))
+    const branch = sub === 'branch' && (rest.find(arg => !arg.startsWith('-')) ?? '').startsWith('backup/')
+    const top = stash || branch ? toplevelOf(ctx, dir) : undefined
+    return top ? [normalizePath(top)] : []
+  }
+  return []
+}
+
+// After a successful backup command: a receipt per covered path, valid for BACKUP_WINDOW_MS.
+export function recordBackup(ctx: HookContext): HookResult {
+  const command = shellCommand(ctx)
+  if (!command || exitCode(ctx.input.tool_response) !== 0) return {}
+  const commands = parseCommand(command, cwdOf(ctx), ctx.home)
+  // Only a plain `a && b` chain: exit 0 then means every step succeeded.
+  if (commands.some((item, index) => item.tooDeep || (index === 0 ? item.joinedBy !== '' : item.joinedBy !== '&&'))) return {}
+  const paths = commands.flatMap(item => backedUpBy(ctx, item))
+  if (!paths.length) return {}
+  const backups = readState(ctx, 'backups')
+  for (const path of paths) backups[path] = { at: ctx.now() }
+  writeState(ctx, 'backups', prune(backups, 500))
   return {}
 }
 
@@ -84,7 +182,7 @@ export function activityLogHook(ctx: HookContext): HookResult {
     turn: ctx.input.turn_id,
     tool: ctx.input.tool_name,
     cwd: ctx.input.cwd,
-    ...(command ? { command: redactSecrets(command).slice(0, 300) } : { input: Object.keys(input) }),
+    ...(command ? { command: scrub(ctx, command).slice(0, 300) } : { input: Object.keys(input) }),
     exit: exitCode(ctx.input.tool_response),
   }
   const line = JSON.stringify(entry) + '\n'

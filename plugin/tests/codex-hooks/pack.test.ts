@@ -28,6 +28,8 @@ function fake(event: string, input: Json, options: {
   gbrainOff?: string
   config?: Partial<HooksConfig>
   now?: number
+  secrets?: string[]
+  workspace?: string
 } = {}): Fake {
   const logs: string[] = []
   const calls: Array<[string, string, Json]> = []
@@ -64,16 +66,22 @@ function fake(event: string, input: Json, options: {
     gbrain: options.gbrainOff === undefined ? gbrain : undefined,
     ...(options.gbrainOff === undefined ? {} : { gbrainOff: options.gbrainOff }),
     log: message => logs.push(message),
+    secrets: options.secrets ?? [],
+    // The test root lives under the system temp dir: count no temp dir as scratch here.
+    tmpDirs: [],
+    ...(options.workspace ? { workspace: options.workspace } : {}),
   }
   return { ctx, logs, calls, pings, argvs }
 }
 
-function repoRun(branch: string, extra: Record<string, { code: number; stdout: string }> = {}) {
+function repoRun(branch: string, extra: Record<string, { code: number; stdout: string }> = {}, repo = join(root, 'repo')) {
   return {
     ...extra,
-    [`git -C ${join(root, 'repo')} rev-parse --abbrev-ref HEAD`]: { code: 0, stdout: `${branch}\n` },
-    [`git -C ${join(root, 'repo')} rev-parse --show-toplevel`]: { code: 0, stdout: `${join(root, 'repo')}\n` },
-    [`git -C ${join(root, 'repo')} rev-parse HEAD`]: { code: 0, stdout: `${SHA}\n` },
+    [`git -C ${repo} rev-parse --abbrev-ref HEAD`]: { code: 0, stdout: `${branch}\n` },
+    [`git -C ${repo} rev-parse --show-toplevel`]: { code: 0, stdout: `${repo}\n` },
+    [`git -C ${repo} rev-parse HEAD`]: { code: 0, stdout: `${SHA}\n` },
+    [`git -C ${repo} rev-parse --verify --quiet`]: { code: 0, stdout: `${SHA}\n` },
+    [`git -C ${repo} status --porcelain`]: { code: 0, stdout: '' },
   }
 }
 
@@ -103,27 +111,55 @@ describe('PreToolUse', () => {
     const push = { tool_name: 'exec_command', tool_input: { cmd: 'git push origin feature/x' } }
     const before = await dispatch(fake('PreToolUse', push, { run }).ctx)
     expect(JSON.stringify(before)).toContain('check.sh')
-    await dispatch(fake('PostToolUse', { tool_name: 'exec_command', tool_input: { cmd: 'scripts/check.sh' },
-      tool_response: 'Process exited with code 0\nall green' }, { run }).ctx)
+    await checkRun('scripts/check.sh', 'Process exited with code 0\nall green', run)
     expect(await dispatch(fake('PreToolUse', push, { run }).ctx)).toEqual({})
   })
 
-  test('[R17] reading check.sh or piping its output away records no receipt', async () => {
+  // PreToolUse then PostToolUse of one shell call, as Codex sends them (same tool_use_id).
+  async function checkRun(cmd: string, response: unknown, run: Record<string, { code: number; stdout: string }>,
+    after = run, id = 'u1') {
+    const input = { tool_name: 'exec_command', tool_use_id: id, tool_input: { cmd } }
+    await dispatch(fake('PreToolUse', input, { run }).ctx)
+    await dispatch(fake('PostToolUse', { ...input, tool_response: response }, { run: after }).ctx)
+  }
+  const pushDenied = async (run: Record<string, { code: number; stdout: string }>) => JSON.stringify(await dispatch(fake('PreToolUse',
+    { tool_name: 'exec_command', tool_input: { cmd: 'git push origin feature/x' } }, { run }).ctx)).includes('deny')
+
+  test('[R17] reading check.sh, piping its output away or wrapping it records no receipt', async () => {
     const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
-    for (const cmd of ['cat scripts/check.sh', 'scripts/check.sh 2>&1 | tail -40', 'scripts/check.sh || true']) {
-      await dispatch(fake('PostToolUse', { tool_name: 'exec_command', tool_input: { cmd }, tool_response: 'Process exited with code 0' }, { run }).ctx)
+    for (const cmd of ['cat scripts/check.sh', 'scripts/check.sh 2>&1 | tail -40', 'scripts/check.sh || true', 'bash -n scripts/check.sh',
+      'agent-jobs gate run --head HEAD --repo . -- bash scripts/check.sh', 'other/scripts/check.sh', 'scripts/check.sh --fast',
+      'FOO=1 scripts/check.sh', 'sh scripts/check.sh']) {
+      await checkRun(cmd, 'Process exited with code 0', run)
     }
-    const push = { tool_name: 'exec_command', tool_input: { cmd: 'git push origin feature/x' } }
-    expect(JSON.stringify(await dispatch(fake('PreToolUse', push, { run }).ctx))).toContain('deny')
-    await dispatch(fake('PostToolUse', { tool_name: 'exec_command', tool_input: { cmd: 'agent-jobs gate run --head HEAD --repo . -- bash scripts/check.sh' },
+    expect(await pushDenied(run)).toBe(true)
+    await checkRun(`bash ${join(root, 'repo')}/scripts/check.sh`, { exit_code: 0 }, run)
+    expect(await pushDenied(run)).toBe(false)
+  })
+
+  test('[R17] a receipt needs a known exit 0, a clean tree and the same HEAD before and after, and binds the pre-run sha', async () => {
+    const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
+    const dirty = { ...run, [`git -C ${join(root, 'repo')} status --porcelain`]: { code: 0, stdout: '?? new.txt\n' } }
+    const moved = { ...run, [`git -C ${join(root, 'repo')} rev-parse HEAD`]: { code: 0, stdout: `${'e'.repeat(40)}\n` } }
+    await checkRun('scripts/check.sh', 'all green', run)
+    await checkRun('scripts/check.sh', { exit_code: 0 }, dirty)
+    await checkRun('scripts/check.sh', { exit_code: 0 }, run, dirty)
+    await checkRun('scripts/check.sh', { exit_code: 0 }, run, moved)
+    // PostToolUse without its PreToolUse: nothing known about the state before the run.
+    await dispatch(fake('PostToolUse', { tool_name: 'exec_command', tool_use_id: 'u9', tool_input: { cmd: 'scripts/check.sh' },
       tool_response: { exit_code: 0 } }, { run }).ctx)
-    expect(await dispatch(fake('PreToolUse', push, { run }).ctx)).toEqual({})
+    expect(await pushDenied(run)).toBe(true)
+    expect(existsSync(join(root, 'state', 'checks.json'))).toBe(false)
+    await checkRun('scripts/check.sh', { exit_code: 0 }, run)
+    expect(await pushDenied(run)).toBe(false)
+    const file = join(root, 'state', 'checks.json')
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')))).toEqual([SHA])
   })
 
   test('[R17] a failing check does not count as a receipt', async () => {
     const run = repoRun('feature/x', { [`test -x ${join(root, 'repo')}/scripts/check.sh`]: { code: 0, stdout: '' } })
-    await dispatch(fake('PostToolUse', { tool_name: 'Bash', tool_input: { command: './scripts/check.sh' },
-      tool_response: { exit_code: 1, output: 'FAIL' } }, { run }).ctx)
+    await checkRun('./scripts/check.sh', { exit_code: 1, output: 'FAIL' }, run)
     const out = await dispatch(fake('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'git push origin feature/x' } }, { run }).ctx)
     expect(JSON.stringify(out)).toContain('deny')
   })
@@ -192,10 +228,64 @@ describe('UserPromptSubmit', () => {
   })
 
   test('[R17] a correction asks to record the lesson in learning/', async () => {
-    const { ctx } = fake('UserPromptSubmit', { prompt: 'Нет, так не работает, я же просил отдельную ветку' })
+    const workspace = join(root, 'ws')
+    const { ctx } = fake('UserPromptSubmit', { prompt: 'Нет, так не работает, я же просил отдельную ветку' }, { workspace })
     const out = JSON.stringify(await dispatch(ctx))
     expect(out).toContain('learning/')
-    expect(existsSync(join(root, 'repo', 'learning'))).toBe(true)
+    // The lesson folder lives in the agent's own workspace, never inside the repository it was working in.
+    expect(existsSync(join(workspace, 'learning'))).toBe(true)
+    expect(existsSync(join(root, 'repo', 'learning'))).toBe(false)
+    const { ctx: bare } = fake('UserPromptSubmit', { prompt: 'Нет, так не работает' })
+    await dispatch(bare)
+    expect(existsSync(join(root, 'repo', 'learning'))).toBe(false)
+  })
+
+  test('[R17] prompts and commands are never stored raw: known secret values and token shapes are masked', async () => {
+    const known = 'plain-known-secret-value-42'
+    const { ctx, calls } = fake('UserPromptSubmit', { prompt: `Как настроить ключ ${known} и ${GITHUB_TOKEN}?` },
+      { gbrain: async () => 'факт', secrets: [known] })
+    await dispatch(ctx)
+    expect(JSON.stringify(calls)).not.toContain(known)
+    expect(JSON.stringify(calls)).not.toContain(GITHUB_TOKEN)
+    await dispatch(fake('PostToolUse', { tool_name: 'Bash', tool_input: { command: `curl -H "x: ${known}" -d ${GITHUB_TOKEN} x` },
+      tool_response: 'ok' }, { secrets: [known] }).ctx)
+    for (const name of ['turns.json', 'activity.jsonl']) {
+      const stored = readFileSync(join(root, 'state', name), 'utf8')
+      expect(stored).not.toContain(known)
+      expect(stored).not.toContain(GITHUB_TOKEN)
+    }
+  })
+
+  test('[R17] a successful backup records a receipt that lets the same path be deleted', async () => {
+    // A repository outside the system temp dir, so nothing in it counts as scratch.
+    const run = repoRun('feature/x', {}, '/work/repo')
+    const at = (event: string, input: Json, options: Parameters<typeof fake>[2] = {}) => fake(event, { cwd: '/work/repo', ...input }, options)
+    const rm = { tool_name: 'Bash', tool_input: { command: 'rm -rf src' } }
+    expect(JSON.stringify(await dispatch(at('PreToolUse', rm, { run }).ctx))).toMatch(/бэкап/)
+    await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'tar czf ~/backups/src-1.tgz src' },
+      tool_response: { exit_code: 1 } }, { run }).ctx)
+    expect(JSON.stringify(await dispatch(at('PreToolUse', rm, { run }).ctx))).toMatch(/бэкап/)
+    await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'tar czf /tmp/src.tgz src' },
+      tool_response: { exit_code: 0 } }, { run }).ctx)
+    expect(JSON.stringify(await dispatch(at('PreToolUse', rm, { run }).ctx))).toMatch(/бэкап/)
+    await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'tar czf ~/backups/src-1.tgz src' },
+      tool_response: { exit_code: 0 } }, { run }).ctx)
+    expect(await dispatch(at('PreToolUse', rm, { run }).ctx)).toEqual({})
+    // 61 minutes later the receipt is stale.
+    const later = Date.parse('2026-11-26T13:01:00Z')
+    expect(JSON.stringify(await dispatch(at('PreToolUse', rm, { run, now: later }).ctx))).toMatch(/бэкап/)
+    for (const command of ['cp -a docs ~/backups/docs-1', 'rsync -a lib/ ~/backups/lib-1/', 'mv old ~/.trash/1/']) {
+      await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command }, tool_response: { exit_code: 0 } }, { run }).ctx)
+    }
+    for (const target of ['docs', 'lib', 'old']) {
+      expect(await dispatch(at('PreToolUse', { tool_name: 'Bash', tool_input: { command: `rm -rf ${target}` } }, { run }).ctx)).toEqual({})
+    }
+    await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'pg_dump -f ~/backups/app.sql app' },
+      tool_response: { exit_code: 0 } }, { run }).ctx)
+    expect(await dispatch(at('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'psql -d app -c "DROP TABLE t"' } }, { run }).ctx)).toEqual({})
+    await dispatch(at('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'git stash push -u -m backup' },
+      tool_response: { exit_code: 0 } }, { run }).ctx)
+    expect(await dispatch(at('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'git clean -fd' } }, { run }).ctx)).toEqual({})
   })
 
   test('[R17] a multi-part research ask nudges toward subagents', async () => {
@@ -309,6 +399,17 @@ describe('Stop', () => {
   test('[R17] stop_hook_active never blocks again', async () => {
     await turnWith('ls')
     expect(await dispatch(fake('Stop', { last_assistant_message: 'Готово.', stop_hook_active: true }).ctx)).toEqual({})
+  })
+
+  test('[R17] dirt that was already there when the turn first touched the repo does not block', async () => {
+    const dirty = repoRun('feature/x', { [`git -C ${join(root, 'repo')} status --porcelain --untracked-files=no`]: { code: 0, stdout: ' M old.ts\n' } })
+    const input = { tool_name: 'Bash', tool_input: { command: 'ls' } }
+    await dispatch(fake('PreToolUse', input, { run: dirty }).ctx)
+    await dispatch(fake('PostToolUse', { ...input, tool_response: 'ok' }, { run: dirty }).ctx)
+    expect(await dispatch(fake('Stop', { last_assistant_message: 'Посмотрела.', stop_hook_active: false }, { run: dirty }).ctx)).toEqual({})
+    const more = repoRun('feature/x', { [`git -C ${join(root, 'repo')} status --porcelain --untracked-files=no`]: { code: 0, stdout: ' M old.ts\n M new.ts\n' } })
+    const out = await dispatch(fake('Stop', { last_assistant_message: 'Посмотрела.', stop_hook_active: false }, { run: more }).ctx) as Json
+    expect(out.decision).toBe('block')
   })
 
   test('[R17] uncommitted changes in a touched repo are returned with commit, push, PR', async () => {
