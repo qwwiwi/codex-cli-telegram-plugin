@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { GrammyError } from 'grammy'
 
-import { EXIT, exitCodeFor, recordFatal } from '../../src/codex/exit-codes.js'
+import { EXIT, exitCodeFor, fatalReason, recordFatal } from '../../src/codex/exit-codes.js'
+import { RuntimeEnvSchema } from '../../src/config.js'
 import { PollerFatalError } from '../../src/telegram/poller.js'
 
 const temporary: string[] = []
@@ -71,4 +72,24 @@ test('recordFatal survives a failed send and a missing state directory', async (
   const dir = join(tmpdir(), 'krotov-fatal-missing-' + process.pid, 'nested')
   await recordFatal({ stateDir: dir, reason: 'x', send: async () => undefined })
   expect(existsSync(join(dir, 'fatal.json'))).toBe(false)
+})
+
+test('[S1] an invalid environment and a malformed token exit 78, not a restart loop', () => {
+  const env = RuntimeEnvSchema.safeParse({ TELEGRAM_BOT_TOKEN: '' })
+  expect(env.success).toBe(false)
+  if (!env.success) expect(exitCodeFor(env.error)).toBe(78)
+  const notFound = new GrammyError('Call to getMe failed', { ok: false, error_code: 404, description: 'Not Found' }, 'getMe', {})
+  expect(exitCodeFor(notFound)).toBe(78)
+  // A 404 from another method is not a token problem.
+  const other = new GrammyError('Call to sendMessage failed', { ok: false, error_code: 404, description: 'Not Found' }, 'sendMessage', {})
+  expect(exitCodeFor(other)).toBe(1)
+})
+
+test('[S1] the fatal reason names the bad .env fields without their values', () => {
+  const env = RuntimeEnvSchema.safeParse({ TELEGRAM_BOT_TOKEN: '' })
+  if (env.success) throw new Error('expected a validation error')
+  expect(fatalReason(env.error)).toContain('TELEGRAM_BOT_TOKEN')
+  expect(fatalReason(new PollerFatalError('unauthorized', '401', 3))).toContain('401')
+  expect(fatalReason(new GrammyError('x', { ok: false, error_code: 404, description: 'Not Found' }, 'getMe', {}))).toContain('BotFather')
+  expect(fatalReason(new Error('The Codex workspace must be a directory'))).toBe('The Codex workspace must be a directory')
 })

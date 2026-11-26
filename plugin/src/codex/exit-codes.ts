@@ -4,6 +4,7 @@
 import { existsSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { GrammyError } from 'grammy'
+import { ZodError } from 'zod'
 
 import { PollerFatalError } from '../telegram/poller.js'
 
@@ -22,12 +23,31 @@ export function isKnownStartupError(error: unknown): error is Error {
 /** Maps an error that ended main() to the process exit code. */
 export function exitCodeFor(error: unknown): number {
   if (error instanceof PollerFatalError) return error.kind === 'conflict' ? EXIT.restart : EXIT.fatalConfig
-  // A rejected token (getMe at startup) is never fixed by restarting.
-  if (error instanceof GrammyError && error.error_code === 401) return EXIT.fatalConfig
+  // A rejected token is never fixed by restarting; a malformed one gets 404 from getMe at startup.
+  if (error instanceof GrammyError &&
+      (error.error_code === 401 || (error.error_code === 404 && error.method === 'getMe'))) return EXIT.fatalConfig
+  // plugin/.env failed validation (missing or empty token, bad values).
+  if (error instanceof ZodError) return EXIT.fatalConfig
   if (!(error instanceof Error)) return EXIT.crash
   if (fatalConfig.test(error.message)) return EXIT.fatalConfig
   if (ownedElsewhere.test(error.message)) return EXIT.restart
   return EXIT.crash
+}
+
+/** A reason for fatal.json and the owner message that never carries a secret or a config value. */
+export function fatalReason(error: unknown): string {
+  if (error instanceof ZodError) {
+    const fields = [...new Set(error.issues.map(issue => issue.path.join('.')).filter(Boolean))]
+    return 'plugin/.env failed validation' + (fields.length ? ': ' + fields.join(', ') : '')
+  }
+  if (error instanceof GrammyError && error.error_code === 404) {
+    return 'Telegram did not recognise the bot token (404 Not Found); copy it from BotFather again'
+  }
+  if (error instanceof PollerFatalError || error instanceof GrammyError) {
+    return 'Telegram rejected the bot token (401 Unauthorized)'
+  }
+  if (isKnownStartupError(error)) return error.message
+  return 'Krot Codex pilot could not start'
 }
 
 export interface FatalRecord {

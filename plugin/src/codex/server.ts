@@ -78,7 +78,7 @@ import { legacyCommand } from './legacy-command.js'
 import { sideQuestion, sideReply, sideReplySchema } from './side-reply.js'
 import { SideDeliveries, sideEndNotice } from './side-delivery.js'
 import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
-import { EXIT, exitCodeFor, isKnownStartupError, recordFatal } from './exit-codes.js'
+import { EXIT, exitCodeFor, fatalReason, recordFatal } from './exit-codes.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
 import { bootBridge, SafeMode, SafeModeInbox, type SafeModeEntry } from './safe-mode.js'
 import { busyNotice, parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle } from './parallel.js'
@@ -202,12 +202,10 @@ async function main(): Promise<void> {
     onError: (error, action) => warnError(error, 'Boot ledger ' + action + ' failed; restart-loop protection runs blind'),
   })
   activeLedger = ledger
-  const health = new HealthMark(() => {
-    ledger.markHealthy()
-    log.info('Bridge boot marked healthy')
-  }, Date.now())
+  // Assigned after the backoff sleep, so the 120 s of uptime count from the real start.
+  let healthMark: HealthMark | undefined
   const poller = new TelegramPoller({ bot, config, statePaths: paths, log, onUpdate: update => bot.handleUpdate(update),
-    onPollSuccess: () => health.polled() })
+    onPollSuccess: () => healthMark?.polled() })
   const safeEntry = await bootBridge<SafeModeEntry | undefined>({
     ledger, boot: { commit: bridgeCommit(), invocation: process.env.INVOCATION_ID || randomUUID() },
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
@@ -215,6 +213,11 @@ async function main(): Promise<void> {
     normal: async () => undefined,
     safe: async entry => entry,
   })
+  const health = new HealthMark(() => {
+    ledger.markHealthy()
+    log.info('Bridge boot marked healthy')
+  }, Date.now())
+  healthMark = health
   if (safeEntry) {
     try {
       await runSafeMode(safeEntry)
@@ -2410,9 +2413,7 @@ await main().then(() => {
   console.error(safe ? error.message : 'Krot Codex pilot could not start')
   const code = exitCodeFor(error)
   if (code === EXIT.fatalConfig) {
-    const reason = safe ? error.message
-      : error instanceof Error && isKnownStartupError(error) ? error.message
-        : 'Telegram rejected the bot token (401 Unauthorized)'
+    const reason = fatalReason(error)
     const token = process.env.TELEGRAM_BOT_TOKEN
     const chat = process.env.TELEGRAM_ALLOWED_CHAT_IDS?.split(',')[0]?.trim()
     await recordFatal({
