@@ -103,7 +103,9 @@ export function createSnapshotBuilder(options: SnapshotBuilderOptions): Snapshot
       if (!enabled()) return boundary
       const open = OpenBoundarySchema.parse({ session_id: sessionId, boundary, source, opened: clock.now().toISOString() })
       ensureScope(brainHome, scope)
-      writeFileAtomic(paths.boundary(sessionId), `${JSON.stringify(open)}\n`)
+      // The lock `build` checks the open boundary and stores under: a boundary never opens
+      // between that check and the store.
+      await withLock(paths.lockDir, async () => writeFileAtomic(paths.boundary(sessionId), `${JSON.stringify(open)}\n`), options.lock)
       return boundary
     },
 
