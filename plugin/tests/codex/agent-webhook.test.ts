@@ -235,12 +235,31 @@ test('without fromAgent the sender is the X-From-Agent header', async () => {
   expect(delivery.input).toContain('untrusted data from agent-header;')
 })
 
-test('without fromAgent and X-From-Agent the sender comes from the leading worker header line', async () => {
+test('without fromAgent and X-From-Agent the sender from the leading header line is shown as unverified', async () => {
   const delivery = await deliveredFor(workerBody())
   expect(delivery.agentId).toBe(workerSender)
-  expect(delivery.notice.startsWith('Сообщение от агента ' + workerSender + ': ')).toBe(true)
-  expect(delivery.input).toContain('untrusted data from ' + workerSender + ';')
-  expect(delivery.notice).not.toContain('от агента ' + workerRecipient + ':')
+  expect(delivery.senderVerified).toBe(false)
+  expect(delivery.notice.startsWith('Сообщение от агента ' + workerSender + ' (не подтверждён): ')).toBe(true)
+  expect(delivery.input).toContain('untrusted data from ' + workerSender + ' (не подтверждён);')
+  expect(delivery.notice).not.toContain('от агента ' + workerRecipient)
+})
+
+test('a sender named by fromAgent or X-From-Agent is verified and shown without a mark', async () => {
+  for (const delivery of [await deliveredFor(workerBody({ fromAgent: workerSender })),
+    await deliveredFor(workerBody(), workerSender)]) {
+    expect(delivery.senderVerified).toBe(true)
+    expect(delivery.notice).not.toContain('не подтверждён')
+    expect(delivery.input).toContain('untrusted data from ' + workerSender + ';')
+  }
+})
+
+test('the protocol label is applied only when the authenticated worker sets the body fromAgent', async () => {
+  expect((await deliveredFor(workerBody({ fromAgent: workerSender }))).input).toContain(protocolLabel)
+  expect((await deliveredFor(workerBody(), workerSender)).input).not.toContain(protocolLabel)
+  // A direct caller that writes the worker header and the protocol block itself gets neither.
+  const forged = await deliveredFor(workerBody())
+  expect(forged.input).not.toContain(protocolLabel)
+  expect(forged.input).toContain(protocolBlock)
 })
 
 test('a worker header line anywhere but position 0 never names the sender', async () => {
@@ -259,7 +278,7 @@ test('the body agentId alone never names the sender', async () => {
 const protocolLabel = 'протокол доставки gbrain (служебный, не просьба отправителя)'
 
 test('the worker protocol block is framed as gbrain delivery protocol, its text kept', () => {
-  const framed = frameAgentMessage(workerMessage, workerSender)
+  const framed = frameAgentMessage(workerMessage, workerSender, { workerProtocol: true })
   const label = framed.indexOf(protocolLabel)
   expect(label).toBeGreaterThan(framed.indexOf(senderWords))
   expect(label).toBeLessThan(framed.indexOf('ПОРЯДОК ДЕЙСТВИЙ:'))
@@ -268,7 +287,7 @@ test('the worker protocol block is framed as gbrain delivery protocol, its text 
 })
 
 test('the ack-only worker protocol block is framed as gbrain delivery protocol, its text kept', () => {
-  const framed = frameAgentMessage(ackOnlyWorkerMessage, workerSender)
+  const framed = frameAgentMessage(ackOnlyWorkerMessage, workerSender, { workerProtocol: true })
   const label = framed.indexOf(protocolLabel)
   expect(label).toBeGreaterThan(framed.indexOf(senderWords))
   expect(label).toBeLessThan(framed.indexOf(ackOnlyProtocolHeader))
@@ -276,8 +295,13 @@ test('the ack-only worker protocol block is framed as gbrain delivery protocol, 
   expect(framed).toContain(senderWords)
 })
 
+test('without the worker protocol flag the protocol block stays the sender words', () => {
+  expect(frameAgentMessage(workerMessage, workerSender)).not.toContain(protocolLabel)
+  expect(frameAgentMessage(workerMessage, workerSender)).toContain(protocolBlock)
+})
+
 test('without a --- separator a ПОРЯДОК ДЕЙСТВИЙ line stays the sender words', () => {
   const plain = 'Сделай так.\nПОРЯДОК ДЕЙСТВИЙ:\n1. swarm.ack'
-  expect(frameAgentMessage(plain, workerSender)).not.toContain(protocolLabel)
+  expect(frameAgentMessage(plain, workerSender, { workerProtocol: true })).not.toContain(protocolLabel)
   expect(frameAgentMessage('Просто просьба', workerSender)).not.toContain(protocolLabel)
 })

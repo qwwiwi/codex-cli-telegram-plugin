@@ -40,6 +40,8 @@ export interface AgentDelivery {
   notice: string
   /** Display-safe name of the sender (see agentSender), not the body agentId. */
   agentId: string
+  /** The sender came from fromAgent or X-From-Agent, not only from the message text. */
+  senderVerified: boolean
   deliveryId?: string
 }
 
@@ -101,18 +103,34 @@ export interface SenderSource {
   message: string
 }
 
+export interface AgentSender {
+  /** Display-safe name, 'unknown' when nothing names the sender. */
+  name: string
+  /** True only for a name from fromAgent or X-From-Agent, which the authenticated worker sets. */
+  verified: boolean
+}
+
 /**
- * The display-safe sender of a delivery: fromAgent, else X-From-Agent, else the
- * worker header line at position 0, else 'unknown'. The body agentId names the
- * recipient and is never used.
+ * The display-safe sender of a delivery: fromAgent, else X-From-Agent (both
+ * verified), else the worker header line at position 0 (a claim in the text
+ * any authenticated caller can write: unverified), else 'unknown'. The body
+ * agentId names the recipient and is never used.
  */
-export function agentSender(source: SenderSource): string {
-  const candidates = [source.fromAgent, source.fromHeader, workerHeaderPattern.exec(source.message)?.[1]]
-  for (const candidate of candidates) {
+export function agentSender(source: SenderSource): AgentSender {
+  for (const candidate of [source.fromAgent, source.fromHeader]) {
     const name = safeAgentName(candidate)
-    if (name) return name
+    if (name) return { name, verified: true }
   }
-  return 'unknown'
+  const claimed = safeAgentName(workerHeaderPattern.exec(source.message)?.[1])
+  return { name: claimed || 'unknown', verified: false }
+}
+
+const unverifiedMark = ' (не подтверждён)'
+
+// How the sender is shown to the owner and to Codex: a name only the message text claims carries a mark.
+function senderLabel(name: string | undefined, verified: boolean): string {
+  const safe = agentName(name)
+  return verified || safe === 'unknown' ? safe : safe + unverifiedMark
 }
 
 // The worker appends its delivery steps after a --- separator; the last such
@@ -128,14 +146,25 @@ function labelDeliveryProtocol(message: string): string {
   return start === undefined ? message : message.slice(0, start) + protocolLabel + message.slice(start)
 }
 
-/** Frames an agent message as untrusted data for Codex; sender is the resolved sender name. */
-export function frameAgentMessage(message: string, sender?: string): string {
-  return agentFramePrefix + agentName(sender) +
-    '; the owner did not write this]\n\n' + labelDeliveryProtocol(message)
+export interface FrameOptions {
+  /** The sender name came from fromAgent or X-From-Agent; otherwise it is shown as unverified. Default true. */
+  verified?: boolean
+  /** The body carries fromAgent, so the trailing protocol block is the worker's. Default false. */
+  workerProtocol?: boolean
 }
 
-function ownerNotice(message: string, sender: string): string {
-  return 'Сообщение от агента ' + agentName(sender) + ': ' + Array.from(message.trim()).slice(0, noticeChars).join('')
+/**
+ * Frames an agent message as untrusted data for Codex; sender is the resolved sender name. The gbrain protocol
+ * label is applied only for a delivery of the authenticated worker: any other caller can write that block itself.
+ */
+export function frameAgentMessage(message: string, sender?: string, options: FrameOptions = {}): string {
+  return agentFramePrefix + senderLabel(sender, options.verified ?? true) +
+    '; the owner did not write this]\n\n' + (options.workerProtocol === true ? labelDeliveryProtocol(message) : message)
+}
+
+function ownerNotice(message: string, sender: AgentSender): string {
+  return 'Сообщение от агента ' + senderLabel(sender.name, sender.verified) + ': ' +
+    Array.from(message.trim()).slice(0, noticeChars).join('')
 }
 
 /**
@@ -233,10 +262,14 @@ export function startAgentWebhook(settings: AgentWebhookSettings,
         pending.add(deliveryId)
       }
       const { message, fromAgent } = parsed.data
-      const name = agentSender({ fromAgent, fromHeader: request.headers.get('x-from-agent'), message })
+      const sender = agentSender({ fromAgent, fromHeader: request.headers.get('x-from-agent'), message })
+      const name = sender.name
+      // fromAgent is set by the worker from the authenticated outbox row: only then is the protocol block its own.
+      const workerProtocol = safeAgentName(fromAgent) !== ''
       try {
         const outcome = await deliver({
-          input: frameAgentMessage(message, name), notice: ownerNotice(message, name), agentId: name,
+          input: frameAgentMessage(message, name, { verified: sender.verified, workerProtocol }),
+          notice: ownerNotice(message, sender), agentId: name, senderVerified: sender.verified,
           ...(deliveryId !== undefined ? { deliveryId } : {}),
         })
         if (outcome === 'full' || outcome === 'stopping') {
