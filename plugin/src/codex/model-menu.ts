@@ -55,7 +55,7 @@ export interface ModelMenuOptions {
   ownerId: number
   chat: string
   telegram: MenuTelegram
-  controls: Pick<ControlState, 'model' | 'effort' | 'selectModel' | 'selectEffort'>
+  controls: Pick<ControlState, 'model' | 'effort' | 'selectEffort' | 'selectModelAndEffort'>
   models: () => Promise<CodexModel[]>
   // false behind the root relay: it refuses `effort` on turn/start, so no effort row is offered.
   efforts: boolean
@@ -139,11 +139,11 @@ export class ModelMenu {
     return 'Усилие: ' + effortLabel(effort)
   }
 
-  // Sets the model; an effort the new model does not support falls back to the model default.
+  // Sets the model; an effort the new model does not support falls back to the model default. One write for both.
   private select(name: string, models: readonly CodexModel[]): void {
     const { controls } = this.options
-    controls.selectModel(name)
     const efforts = models.find(x => x.name === name)?.efforts ?? []
-    if (controls.effort && !efforts.includes(controls.effort)) controls.selectEffort(undefined)
+    const effort = controls.effort && efforts.includes(controls.effort) ? controls.effort : undefined
+    controls.selectModelAndEffort(name, effort)
   }
 }

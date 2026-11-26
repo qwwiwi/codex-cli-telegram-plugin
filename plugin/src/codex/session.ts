@@ -435,7 +435,10 @@ export class CodexSession {
     if (reuse !== undefined && (!this.sideThreads.has(reuse) || this.sides.has(reuse))) {
       throw new Error('This side thread is not available')
     }
+    // Model and effort are read together before the thread opens: a switch meanwhile never pairs one model with
+    // another model's effort; it applies from the next turn.
     const model = this.settings.selectedModel?.() ?? this.settings.model
+    const effort = this.settings.selectedEffort?.()
     // Registered before thread/start so a stop during start-up is never missed.
     const starting = { stop: false }
     this.startingSides.add(starting)
@@ -455,7 +458,6 @@ export class CodexSession {
     this.sides.set(threadId, turn)
     try {
       const sendModel = !!model && model !== this.sideThreads.get(threadId)
-      const effort = this.settings.selectedEffort?.()
       const response = await this.rpc.request('turn/start', {
         threadId,
         ...(sendModel ? { model } : {}),

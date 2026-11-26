@@ -14,7 +14,7 @@ const sessions: CodexSession[] = []
 
 type Logged = { method: string; params: Record<string, unknown> }
 
-function fixture(options: { noFork?: boolean; model?: () => string | undefined } = {}) {
+function fixture(options: { noFork?: boolean; model?: () => string | undefined; effort?: () => string | undefined } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-fork-'))
   dirs.push(cwd)
   const log = join(cwd, 'requests.jsonl')
@@ -24,6 +24,7 @@ function fixture(options: { noFork?: boolean; model?: () => string | undefined }
     env: { ...process.env, KROT_FAKE_LOG: log, ...(options.noFork ? { KROT_FAKE_NO_FORK: '1' } : {}) },
     command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
     ...(options.model ? { selectedModel: options.model } : {}),
+    ...(options.effort ? { selectedEffort: options.effort } : {}),
     onWarning: message => { warnings.push(message) },
   }, () => {})
   sessions.push(session)
@@ -156,4 +157,25 @@ test('[R14] the HUD shows the cache share of the last main request and omits it 
   await session.run('usage:plain')
   expect(session.status.usage).toEqual({ usedTokens: 5000, windowTokens: 100000 })
   expect(renderHud(session.status.usage ?? null, 100000).text).toBe('🧠 <b>Контекст</b>: ▰▱▱▱▱▱▱▱▱▱ 5% (5k / 100k)')
+})
+
+test('[R93] a side turn keeps the model and effort pair it started with when the owner switches both while the thread opens', async () => {
+  const controls = { model: 'gpt-a', effort: 'low' }
+  const { session, requests } = fixture({ model: () => controls.model, effort: () => controls.effort })
+  await session.initialize()
+  // The owner picks another model and its effort while the side thread is being opened.
+  const rpc = (session as unknown as { rpc: { request: (method: string, params: unknown) => Promise<unknown> } }).rpc
+  const request = rpc.request.bind(rpc)
+  rpc.request = async (method, params) => {
+    const reply = await request(method, params)
+    if (method === 'thread/start') Object.assign(controls, { model: 'gpt-b', effort: 'xhigh' })
+    return reply
+  }
+  const side = await session.runSide('Verify the summary.', [], undefined, undefined, { untrusted: true })
+  expect(side.status).toBe('completed')
+  expect(controls).toEqual({ model: 'gpt-b', effort: 'xhigh' })
+  expect(requests('thread/start').at(-1)?.params.model).toBe('gpt-a')
+  const turn = requests('turn/start').at(-1)?.params ?? {}
+  expect(turn.model ?? 'gpt-a').toBe('gpt-a')
+  expect(turn.effort).toBe('low')
 })
