@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 
-import { PublicLane, type PublicItem, type PublicRunner } from '../../src/codex/public-lane.js'
+import { PublicLane, PublicUnavailableError, type PublicItem, type PublicRunner } from '../../src/codex/public-lane.js'
 import type { PublicTurnProfile } from '../../src/codex/session.js'
 import { frameUserMessage, publicRoleInstructions, turnIntent, userProvenance } from '../../src/codex/provenance.js'
 import { userTurnOrigin } from '../../src/codex/turn-origin.js'
@@ -184,4 +184,26 @@ test('S3 lane: an unsafe chat key never becomes a folder', () => {
   const { lane: publicLane, root } = lane()
   expect(publicLane.receive(item('../etc'))).toBe('refused')
   expect(existsSync(join(root, '..', 'etc', 'krot'))).toBe(false)
+})
+
+test('S4 lane: the turn carries its role, so the router picks that role\'s app-server', async () => {
+  const { lane: publicLane, runner } = lane()
+  publicLane.receive(item('555', { role: 'guest' }))
+  await until(() => runner.calls.length === 1)
+  expect(runner.calls[0]!.profile.role).toBe('guest')
+  runner.calls[0]!.finish('ok')
+})
+
+test('S4 lane: a public app-server that is down gets a polite «временно недоступно», nothing else runs', async () => {
+  const root = temp('krot-public-root-')
+  const stateDir = temp('krot-public-state-')
+  const sent: string[] = []
+  const down = new PublicLane({
+    root, stateDir, maxParallel: 3, secrets: [],
+    runner: { runPublic: async () => { throw new PublicUnavailableError() }, stopPublic: async () => false },
+    send: async (_chat, text) => { sent.push(text) },
+  })
+  down.receive(item('555'))
+  await until(() => sent.length === 1)
+  expect(sent[0]).toContain('временно недоступно')
 })

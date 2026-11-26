@@ -32,6 +32,41 @@ export interface PublicRunner {
   stopPublic(threadId: string): Promise<boolean>
 }
 
+/** The public app-server of this role is not running: the lane answers «временно недоступно». */
+export class PublicUnavailableError extends Error {
+  constructor() {
+    super('The public Codex app-server is not running')
+    this.name = 'PublicUnavailableError'
+  }
+}
+
+export interface PublicBackend {
+  runner: PublicRunner
+  /** False once this app-server has exited; it is never replaced by the owner's. */
+  alive: () => boolean
+}
+
+/**
+ * Sends each public turn to the app-server of its role. A missing or dead
+ * backend is unavailable: there is no fallback to another role or the owner.
+ */
+export class PublicRouter implements PublicRunner {
+  constructor(private readonly backends: Readonly<Partial<Record<'member' | 'guest', PublicBackend>>>) {}
+
+  runPublic(text: string, profile: PublicTurnProfile): ReturnType<PublicRunner['runPublic']> {
+    const backend = profile.role ? this.backends[profile.role] : undefined
+    if (!backend || !backend.alive()) return Promise.reject(new PublicUnavailableError())
+    return backend.runner.runPublic(text, profile)
+  }
+
+  async stopPublic(threadId: string): Promise<boolean> {
+    for (const backend of Object.values(this.backends)) {
+      if (backend.alive() && await backend.runner.stopPublic(threadId).catch(() => false)) return true
+    }
+    return false
+  }
+}
+
 export interface PublicLaneOptions {
   /** KROT_PUBLIC_WORKSPACE_ROOT: absolute, outside the owner workspace and the state directory. */
   root: string
@@ -58,6 +93,7 @@ const CHAT_KEY = /^-?\d{1,20}(?:__t\d{1,12})?$/u
 const DEFAULT_TIMEOUTS = { member: 10 * 60_000, guest: 120_000 }
 const APOLOGY_TIMEOUT = 'Не успела ответить вовремя. Попробуй спросить короче.'
 const APOLOGY_FAILED = 'Не получилось ответить. Попробуй ещё раз позже.'
+const APOLOGY_UNAVAILABLE = 'Извини, сейчас это временно недоступно. Попробуй позже.'
 
 function readThreads(path: string, warn?: (message: string) => void): Map<string, SavedThread> {
   try {
@@ -165,7 +201,7 @@ export class PublicLane {
     let answer: string
     try {
       const result = await Promise.race([this.options.runner.runPublic(text, {
-        cwd, instructions: publicRoleInstructions(item.role),
+        cwd, instructions: publicRoleInstructions(item.role), role: item.role,
         // A thread of another role is never continued: a role change starts fresh.
         ...(saved && saved.role === item.role ? { threadId: saved.thread_id } : {}),
         onThread: id => { threadId = id; if (timedOut) void this.options.runner.stopPublic(id).catch(() => undefined) },
@@ -177,8 +213,8 @@ export class PublicLane {
       this.remember(item, result.threadId, cwd)
       answer = timedOut ? APOLOGY_TIMEOUT
         : result.status === 'completed' && result.text.trim() ? result.text : APOLOGY_FAILED
-    } catch {
-      answer = timedOut ? APOLOGY_TIMEOUT : APOLOGY_FAILED
+    } catch (error) {
+      answer = timedOut ? APOLOGY_TIMEOUT : error instanceof PublicUnavailableError ? APOLOGY_UNAVAILABLE : APOLOGY_FAILED
     } finally {
       clearTimeout(grace)
     }

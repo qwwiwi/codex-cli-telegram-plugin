@@ -29,6 +29,9 @@ class FakeRpc {
     if (method === 'thread/start') return Promise.resolve({ thread: { id: 'thread-' + this.calls.length }, model: 'gpt-test' })
     if (method === 'thread/resume') return Promise.resolve({ thread: { id: (params as { threadId: string }).threadId } })
     if (method === 'turn/start') return Promise.resolve({ turn: { id: 'turn-' + ++this.turns } })
+    if (method === 'mcpServerStatus/list') return Promise.resolve({ data: [{ name: 'probe', runtimeStatus: 'disabled' }], nextCursor: null })
+    if (method === 'skills/list') return Promise.resolve({ data: [] })
+    if (method === 'app/list') return Promise.reject(new Error('Codex rejected the request'))
     return Promise.resolve({})
   }
   of(method: string): Record<string, unknown>[] {
@@ -86,7 +89,8 @@ test('S3: a public thread starts with the no-shell read-only profile in its own 
   const config = start.config as Record<string, unknown>
   expect(config['features.shell_tool']).toBe(false)
   expect(config['features.unified_exec']).toBe(false)
-  expect(config.mcp_servers).toEqual({})
+  // An empty mcp_servers merges into config.toml (live 0.172): isolation is the public CODEX_HOME.
+  expect(config.mcp_servers).toBeUndefined()
   // The owner's developer instructions are replaced by the role block.
   expect(config.developer_instructions).toBe('role block')
   expect(config).toEqual(expect.objectContaining(PUBLIC_THREAD_CONFIG))
@@ -151,16 +155,27 @@ test('S3: a saved public thread is resumed with the same profile; a lost one sta
   expect((await second).threadId).toBe(threadId)
 })
 
-test('S4: the startup probe opens one ephemeral public thread and returns what Codex applied', async () => {
+test('S4: the startup probe opens one ephemeral public thread and reads what it can reach', async () => {
   const rpc = new FakeRpc()
   const { session, publicDir } = fixture(rpc)
-  const reply = await session.probePublicProfile(publicDir)
-  expect(reply.thread).toBeDefined()
+  const probe = await session.probePublicProfile(publicDir)
+  expect(probe.reply.thread).toBeDefined()
   const start = rpc.of('thread/start')[0]!
   expect(start).toMatchObject({ cwd: publicDir, sandbox: 'read-only', approvalPolicy: 'never', ephemeral: true })
   expect(start.config).toEqual(expect.objectContaining(PUBLIC_THREAD_CONFIG))
   expect(rpc.of('turn/start')).toEqual([])
-  expect(session.threadRole(String((reply.thread as { id: string }).id))).toBe('public')
+  const threadId = String((probe.reply.thread as { id: string }).id)
+  expect(session.threadRole(threadId)).toBe('public')
+  expect(rpc.of('mcpServerStatus/list')).toEqual([{ threadId }])
+  expect(rpc.of('skills/list')).toEqual([{ cwds: [publicDir] }])
+  expect(probe.mcp).toEqual({ data: [{ name: 'probe', runtimeStatus: 'disabled' }], nextCursor: null })
+  expect(probe.skills).toEqual({ data: [] })
+  // apps/list is refused by this fake: the probe says so instead of failing.
+  expect(probe.apps).toBeUndefined()
+})
+
+test('S4: the public profile config no longer pretends an empty mcp_servers keeps servers out', () => {
+  expect('mcp_servers' in PUBLIC_THREAD_CONFIG).toBe(false)
 })
 
 test('S4: thread roles: main is owner, public is public, an unseen thread is unknown', async () => {

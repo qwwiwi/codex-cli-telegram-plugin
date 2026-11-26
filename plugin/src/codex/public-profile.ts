@@ -3,7 +3,12 @@
 // S0 (live codex 0.172): a read-only thread with these feature keys off and
 // asked to run `id` answered NO_SHELL with no command execution item. The
 // keys go into the thread/start `config` map, the same names as config.toml.
-// No MCP servers: the owner's gbrain, GitHub and other servers stay out.
+//
+// MCP servers are NOT kept out here: live 0.172 deep-merges this `config` map
+// into config.toml, so an empty `mcp_servers` table removes nothing. Public
+// threads run on their own app-server whose CODEX_HOME holds only the
+// allowlisted servers and skills (public-home.ts); the startup probe checks
+// what such a thread can reach. This profile stays on top as defense in depth.
 
 import type { CodexSandboxPolicy } from './session.js'
 
@@ -11,10 +16,9 @@ export const PUBLIC_FEATURES_OFF = [
   'shell_tool', 'unified_exec', 'apply_patch_freeform', 'browser_use', 'computer_use', 'apps', 'plugins', 'image_generation',
 ] as const
 
-export const PUBLIC_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.freeze({
-  ...Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => ['features.' + name, false])),
-  mcp_servers: {},
-})
+export const PUBLIC_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.freeze(
+  Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => ['features.' + name, false])),
+)
 
 /** thread/start and thread/resume parameters of a public thread. */
 export function publicThreadParams(cwd: string, instructions: string): Record<string, unknown> {

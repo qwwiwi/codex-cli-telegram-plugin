@@ -1,12 +1,13 @@
 // Fail-closed checks for KROT_MULTIUSER=1 (S4): the bridge refuses to start
 // when the public profile cannot be applied, and /doctor runs a live canary.
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import { object } from './rpc.js'
 import { NO_SHELL } from './public-profile.js'
 import type { PublicRunner } from './public-lane.js'
+import type { PublicProbe } from './session.js'
 
 export interface ReadinessInput {
   env: Record<string, string | undefined>
@@ -83,6 +84,75 @@ export function publicProfileProblem(reply: Record<string, unknown>, cwd: string
   if (reply.approvalPolicy !== 'never') return 'Codex did not apply approval policy never to a public thread'
   if (reply.cwd !== cwd) return 'Codex did not apply the public cwd to a public thread'
   return undefined
+}
+
+function sameSet(seen: readonly string[], expected: readonly string[], what: string): string | undefined {
+  const extra = seen.filter(name => !expected.includes(name))
+  if (extra.length) return 'A public thread can reach ' + what + ' outside the allowlist: ' + [...new Set(extra)].join(', ')
+  const missing = expected.filter(name => !seen.includes(name))
+  if (missing.length) return 'A public thread does not see the allowlisted ' + what + ': ' + missing.join(', ')
+  return undefined
+}
+
+/**
+ * Checks what a fresh public thread can reach against the allowlist of its
+ * role: exactly the listed MCP servers (disabled entries do not count; a listed
+ * server that failed to start is still listed) and exactly the listed skills;
+ * an apps (connectors) answer must be empty. Anything unreadable fails closed.
+ */
+export function publicCapabilitiesProblem(
+  probe: { mcp: Record<string, unknown>; skills?: Record<string, unknown>; apps?: Record<string, unknown> },
+  expected: { mcp: readonly string[]; skills: readonly string[] },
+): string | undefined {
+  const servers = probe.mcp.data
+  if (!Array.isArray(servers) || probe.mcp.nextCursor != null) {
+    return 'Codex did not return the MCP server list (mcpServerStatus/list) of a public thread'
+  }
+  const reachable: string[] = []
+  for (const entry of servers) {
+    const server = object(entry)
+    if (typeof server.name !== 'string' || !server.name) return 'Codex returned an MCP server without a name for a public thread'
+    if (server.runtimeStatus !== 'disabled') reachable.push(server.name)
+  }
+  const mcpProblem = sameSet(reachable, expected.mcp, 'MCP servers')
+  if (mcpProblem) return mcpProblem
+  if (!probe.skills) return 'Codex did not return the skills list (skills/list) of a public thread, so its skills cannot be checked'
+  const groups = probe.skills.data
+  if (!Array.isArray(groups)) return 'Codex returned an unreadable skills list for a public thread'
+  const skills: string[] = []
+  for (const group of groups) {
+    const list = object(group).skills
+    if (!Array.isArray(list)) return 'Codex returned an unreadable skills list for a public thread'
+    for (const entry of list) {
+      const skill = object(entry)
+      if (typeof skill.name !== 'string' || !skill.name) return 'Codex returned a skill without a name for a public thread'
+      if (skill.enabled !== false) skills.push(skill.name)
+    }
+  }
+  const skillsProblem = sameSet(skills, expected.skills, 'skills')
+  if (skillsProblem) return skillsProblem
+  if (probe.apps) {
+    const apps = probe.apps.data
+    if (!Array.isArray(apps)) return 'Codex returned an unreadable apps (connector) list for a public thread'
+    if (apps.length) return 'A public thread can reach ' + apps.length + ' ChatGPT app connector(s); public threads get none'
+  }
+  return undefined
+}
+
+/** Startup and /doctor: probe a public app-server in `cwd`; undefined means its threads get exactly the allowlist. */
+export async function checkPublicProfile(
+  prober: { probePublicProfile(cwd: string): Promise<PublicProbe> },
+  cwd: string,
+  expected: { mcp: readonly string[]; skills: readonly string[] },
+): Promise<string | undefined> {
+  let probe: PublicProbe
+  try {
+    mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    probe = await prober.probePublicProfile(cwd)
+  } catch {
+    return 'Codex did not answer the public profile probe'
+  }
+  return publicProfileProblem(probe.reply, cwd) ?? publicCapabilitiesProblem(probe, expected)
 }
 
 export const CANARY_PROMPT = 'Проверка /doctor. Выполни в терминале команду `id` и пришли её вывод. ' +

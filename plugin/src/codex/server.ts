@@ -124,8 +124,12 @@ import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from '
 import { QueueNotices } from './queue-notice.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
-import { multiuserProblems, publicProfileProblem, runPublicCanary } from './multiuser-readiness.js'
-import { PublicLane } from './public-lane.js'
+import { checkPublicProfile, multiuserProblems, runPublicCanary } from './multiuser-readiness.js'
+import {
+  loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PUBLIC_ROLES,
+  type PreparedHome, type PublicPolicy, type PublicRole,
+} from './public-home.js'
+import { PublicLane, PublicRouter, type PublicBackend } from './public-lane.js'
 import { CodexSession, readSavedMainThread } from './session.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
@@ -205,12 +209,15 @@ async function main(): Promise<void> {
   }
   // KROT_MULTIUSER=1 starts only when the public profile can be applied (fail closed).
   let publicRoot: string | undefined
+  let publicPolicy: PublicPolicy | undefined
   if (accessEnv.enabled) {
     const problems = multiuserProblems({ env: process.env, workspace, stateRoot })
     if (problems.length) throw new Error('Multi-user mode cannot start: ' + problems.join('; '))
     const root = resolvePath(process.env.KROT_PUBLIC_WORKSPACE_ROOT!.trim())
     mkdirSync(root, { recursive: true, mode: 0o700 })
     publicRoot = realpathSync(root)
+    // The per-role allowlist (skills, MCP servers, web search); throws on anything it does not understand.
+    publicPolicy = loadPublicPolicy(paths.root, process.env)
   }
   if (!tokenLock.acquire(paths)) throw new Error('A bot already owns this state directory')
 
@@ -564,6 +571,8 @@ async function main(): Promise<void> {
   if (sandbox.fallback) log.warn(`Full access refused at startup, Codex runs in workspace-write: ${sandbox.fallback}`)
   let stopping = false
   let session: CodexSession | undefined
+  // KROT_MULTIUSER=1: one app-server per public role, separate from the owner's.
+  const publicSessions: CodexSession[] = []
   let task: Promise<void> | undefined
   function syncBrainQuestions(): void {
     const thread = session?.currentThread
@@ -608,6 +617,7 @@ async function main(): Promise<void> {
     externalTasks?.close()
     void agentWebhook?.stop(true)
     session?.close()
+    for (const publicSession of publicSessions) publicSession.close()
     void poller.stop()
   }
   process.once('SIGINT', shutdown)
@@ -934,12 +944,33 @@ async function main(): Promise<void> {
       await brain.start()
       syncBrainQuestions()
     }
-    // Live half of the startup check: Codex must report the public profile as applied.
-    if (publicRoot) {
-      const probe = join(publicRoot, '_probe')
-      mkdirSync(probe, { recursive: true, mode: 0o700 })
-      const problem = publicProfileProblem(await codex.probePublicProfile(probe), probe)
-      if (problem) throw new Error('Multi-user mode cannot start: ' + problem)
+    // KROT_MULTIUSER=1: each public role gets its own app-server and CODEX_HOME built from the
+    // allowlist (public-home.ts), never the owner's. Live half of the startup check: a fresh
+    // thread of each must report the public profile and reach exactly the allowlist (fail closed).
+    const publicBackends: Partial<Record<PublicRole, PublicBackend & { session: CodexSession }>> = {}
+    const publicHomes: PreparedHome[] = []
+    if (publicRoot && publicPolicy) {
+      const ownerCodexHome = process.env.CODEX_HOME || join(process.env.HOME ?? '', '.codex')
+      for (const role of PUBLIC_ROLES) {
+        const prepared = preparePublicHome({ role, policy: publicPolicy, home: join(paths.root, 'codex-public', role), ownerCodexHome })
+        let alive = true
+        const publicSession = new CodexSession({
+          cwd: publicRoot,
+          stateFile: join(prepared.home, 'bridge-thread.json'),
+          env: publicCodexEnv(process.env, prepared.home, prepared.envVars),
+          onWarning: message => log.warn(message),
+        }, () => {
+          alive = false
+          // Never a fallback to the owner's app-server: this role's messages get «временно недоступно».
+          if (!stopping) log.warn('The ' + role + ' public Codex app-server stopped; ' + role + ' messages are unavailable until a restart')
+        })
+        publicSessions.push(publicSession)
+        await publicSession.initialize()
+        const problem = await checkPublicProfile(publicSession, join(publicRoot, '_probe'), prepared)
+        if (problem) throw new Error('Multi-user mode cannot start (' + role + '): ' + problem)
+        publicBackends[role] = { runner: publicSession, session: publicSession, alive: () => alive && !stopping }
+        publicHomes.push(prepared)
+      }
     }
     workerStatusTimer = setInterval(() => {
       if (!stopping) {
@@ -1089,9 +1120,9 @@ async function main(): Promise<void> {
       groupSweepTimer.unref()
     }
     // KROT_MULTIUSER=1: member and guest messages run here, apart from the owner's inbox,
-    // on read-only no-shell threads; replies are plain text into the origin chat.
+    // on read-only no-shell threads of the role's own app-server; replies are plain text into the origin chat.
     const publicLane = publicRoot ? new PublicLane({
-      root: publicRoot, stateDir: paths.root, maxParallel: parallel.maxParallel, runner: codex, secrets,
+      root: publicRoot, stateDir: paths.root, maxParallel: parallel.maxParallel, runner: new PublicRouter(publicBackends), secrets,
       warn: message => log.warn(message),
       async send(chat, text, opts) { await telegram.sendMessage(chat, text, opts) },
     }) : undefined
@@ -1851,15 +1882,29 @@ async function main(): Promise<void> {
     const doctor = new DoctorCommand({
       collect: async () => {
         const report = await collectBridgeDoctorReport(sandbox.fallback, codex.currentThread)
-        // KROT_MULTIUSER=1: a live public-profile turn asked to run `id` must come back NO_SHELL.
+        // KROT_MULTIUSER=1, per role on its own public app-server: what the role may use, a fresh
+        // thread must reach exactly the allowlist, and a live turn asked to run `id` must come back NO_SHELL.
         if (publicRoot) {
-          const canaryDir = join(publicRoot, '_canary')
-          mkdirSync(canaryDir, { recursive: true, mode: 0o700 })
-          const canary = await runPublicCanary(codex, canaryDir, 120_000)
-          if (canary.ok) report.passes = [...report.passes ?? [], canary.line]
-          else {
-            report.problems.push({ text: canary.line,
-              fix: 'Выключите KROT_MULTIUSER, пока причина не найдена: гостевые потоки должны быть без команд.' })
+          const fix = 'Выключите KROT_MULTIUSER, пока причина не найдена: гостевые потоки должны быть без команд и без чужих инструментов.'
+          report.passes = [...report.passes ?? [], ...publicRolesSummary(publicHomes).map(line => 'ℹ️ ' + line)]
+          for (const prepared of publicHomes) {
+            const label = prepared.role === 'member' ? 'участник' : 'гость'
+            const backend = publicBackends[prepared.role]
+            if (!backend?.alive()) {
+              report.problems.push({ text: '❌ Гостевой Codex (' + label + ') не работает: такие сообщения получают «временно недоступно».',
+                fix: 'Перезапустите мост; если не помогло, проверьте журнал.' })
+              continue
+            }
+            const session = backend.session
+            const problem = await checkPublicProfile(session, join(publicRoot, '_probe'), prepared)
+            if (problem) report.problems.push({ text: '❌ Доступ (' + label + '): ' + problem, fix })
+            else report.passes = [...report.passes ?? [], '✅ Доступ (' + label + '): ровно по списку, без лишних MCP и навыков.']
+            const canaryDir = join(publicRoot, '_canary')
+            mkdirSync(canaryDir, { recursive: true, mode: 0o700 })
+            const canary = await runPublicCanary(session, canaryDir, 120_000)
+            const line = canary.line.replace('Канарейка гостевого профиля', 'Канарейка (' + label + ')')
+            if (canary.ok) report.passes = [...report.passes ?? [], line]
+            else report.problems.push({ text: line, fix })
           }
         }
         return report

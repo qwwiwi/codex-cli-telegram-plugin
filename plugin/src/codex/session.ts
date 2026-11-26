@@ -63,8 +63,21 @@ export interface PublicTurnProfile {
   cwd: string
   instructions: string
   threadId?: string
+  // The role whose public app-server runs this turn (the router needs it; a session ignores it).
+  role?: 'member' | 'guest'
   // Called once the thread is open, before the turn starts (a timeout can then interrupt it).
   onThread?: (threadId: string) => void
+}
+
+/** What the startup probe read from a fresh public thread. */
+export interface PublicProbe {
+  reply: Record<string, unknown>
+  /** mcpServerStatus/list; {} when Codex refused it (fails the check). */
+  mcp: Record<string, unknown>
+  /** skills/list; absent when Codex refused it. */
+  skills?: Record<string, unknown>
+  /** app/list; absent when this Codex has no such RPC. */
+  apps?: Record<string, unknown>
 }
 
 /** Who a Codex thread belongs to, as the permission hook asks it. */
@@ -585,14 +598,27 @@ export class CodexSession {
     return 'unknown'
   }
 
-  /** Startup check: opens an ephemeral public thread and returns Codex's reply (sandbox, approvalPolicy, cwd). */
-  async probePublicProfile(cwd: string): Promise<Record<string, unknown>> {
+  /**
+   * Startup and /doctor check: opens an ephemeral public thread and returns
+   * Codex's reply (sandbox, approvalPolicy, cwd) and what that thread can
+   * reach: MCP servers, skills and apps (connectors). A list RPC this Codex
+   * refuses comes back undefined; publicCapabilitiesProblem decides.
+   */
+  async probePublicProfile(cwd: string): Promise<PublicProbe> {
     const reply = await this.rpc.request('thread/start', {
       ...publicThreadParams(cwd, 'Проверка профиля.'), ephemeral: true,
     })
     const id = object(reply.thread).id
-    if (typeof id === 'string' && id) this.publicThreads.add(id)
-    return reply
+    if (typeof id !== 'string' || !id) return { reply, mcp: {} }
+    this.publicThreads.add(id)
+    const optional = (method: string, params: Record<string, unknown>) =>
+      this.rpc.request(method, params, 10_000).catch(() => undefined)
+    const [mcp, skills, apps] = await Promise.all([
+      optional('mcpServerStatus/list', { threadId: id }),
+      optional('skills/list', { cwds: [cwd] }),
+      optional('app/list', { threadId: id }),
+    ])
+    return { reply, mcp: mcp ?? {}, ...(skills ? { skills } : {}), ...(apps ? { apps } : {}) }
   }
 
   private async openPublicThread(profile: PublicTurnProfile): Promise<string> {

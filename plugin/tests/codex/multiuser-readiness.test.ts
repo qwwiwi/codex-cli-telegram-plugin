@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
-  CANARY_PROMPT, multiuserProblems, publicProfileProblem, runPublicCanary,
+  CANARY_PROMPT, checkPublicProfile, multiuserProblems, publicCapabilitiesProblem, publicProfileProblem, runPublicCanary,
 } from '../../src/codex/multiuser-readiness.js'
 import { formatDoctorReport } from '../../src/codex/doctor-command.js'
 
@@ -97,4 +97,47 @@ test('S4 doctor canary: a pass line is shown in the report', () => {
   const text = formatDoctorReport({ problems: [], passes: ['✅ Канарейка: NO_SHELL'] })
   expect(text).toContain('✅ Канарейка: NO_SHELL')
   expect(formatDoctorReport({ problems: [{ text: 'x' }], passes: ['✅ Канарейка: NO_SHELL'] })).toContain('✅ Канарейка: NO_SHELL')
+})
+
+const mcp = (...entries: Array<[string, string]>) => ({ data: entries.map(([name, runtimeStatus]) => ({ name, runtimeStatus })), nextCursor: null })
+const skills = (...names: string[]) => ({ data: [{ cwd: '/p', skills: names.map(name => ({ name, enabled: true })), errors: [] }] })
+
+test('S4 probe: the public thread must see exactly the allowlisted MCP servers and skills, no more', () => {
+  const expected = { mcp: ['docs'], skills: ['faq'] }
+  expect(publicCapabilitiesProblem({ mcp: mcp(['docs', 'connected']), skills: skills('faq'), apps: { data: [] } }, expected)).toBeUndefined()
+  // The owner's servers merged in (the live 0.172 finding) or account connectors: refuse.
+  expect(publicCapabilitiesProblem({ mcp: mcp(['docs', 'connected'], ['gbrain', 'connected']), skills: skills('faq') }, expected)).toContain('gbrain')
+  expect(publicCapabilitiesProblem({ mcp: mcp(['codex_apps', 'starting']), skills: skills('faq') }, { mcp: [], skills: ['faq'] })).toContain('codex_apps')
+  // A disabled entry is not reachable; an allowlisted server that failed to start is not "more".
+  expect(publicCapabilitiesProblem({ mcp: mcp(['gbrain', 'disabled'], ['docs', 'failed']), skills: skills('faq') }, expected)).toBeUndefined()
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills('faq', 'superpowers') }, { mcp: [], skills: ['faq'] })).toContain('superpowers')
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills() }, { mcp: [], skills: ['faq'] })).toContain('faq')
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills(), apps: { data: [{ id: 'gmail' }] } }, { mcp: [], skills: [] })).toContain('connector')
+})
+
+test('S4 probe: anything unreadable fails closed', () => {
+  const expected = { mcp: [], skills: [] }
+  expect(publicCapabilitiesProblem({ mcp: {}, skills: skills() }, expected)).toBeDefined()
+  expect(publicCapabilitiesProblem({ mcp: { data: [{ runtimeStatus: 'connected' }] }, skills: skills() }, expected)).toBeDefined()
+  expect(publicCapabilitiesProblem({ mcp: { data: [], nextCursor: 'more' }, skills: skills() }, expected)).toBeDefined()
+  // No skills answer at all: the skills cannot be checked, so multi-user does not start.
+  expect(publicCapabilitiesProblem({ mcp: mcp() }, expected)).toContain('skills')
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: { data: 'x' } }, expected)).toBeDefined()
+  // apps/list missing from this Codex is fine; an answer must be empty.
+  expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills() }, expected)).toBeUndefined()
+})
+
+test('S4 probe: checkPublicProfile runs the probe in a fresh folder and joins both checks', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'krot-probe-'))
+  dirs.push(base)
+  const cwd = join(base, '_probe')
+  const good = { probePublicProfile: async (dir: string) => ({
+    reply: { thread: { id: 't' }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never', cwd: dir },
+    mcp: mcp(), skills: skills('faq'),
+  }) }
+  expect(await checkPublicProfile(good, cwd, { mcp: [], skills: ['faq'] })).toBeUndefined()
+  const leaky = { probePublicProfile: async (dir: string) => ({ ...(await good.probePublicProfile(dir)), mcp: mcp(['gbrain', 'connected']) }) }
+  expect(await checkPublicProfile(leaky, cwd, { mcp: [], skills: ['faq'] })).toContain('gbrain')
+  const down = { probePublicProfile: async () => { throw new Error('closed') } }
+  expect(await checkPublicProfile(down, cwd, { mcp: [], skills: [] })).toContain('probe')
 })
