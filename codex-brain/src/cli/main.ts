@@ -19,6 +19,7 @@ import { findSecretText } from '../facts/secrets.js'
 import { FactStore } from '../facts/store.js'
 import { FileJournalReader } from '../journal/fold.js'
 import { auditFactWrites } from '../permit/audit.js'
+import { decideWriteRight } from '../permit/gate.js'
 import { FilePermitStore } from '../permit/permits.js'
 import { FileProposalStore } from '../permit/proposals.js'
 import { FileReceiptStore } from '../permit/receipts.js'
@@ -264,6 +265,14 @@ async function note(ctx: Context): Promise<Reply> {
   const secret = findSecretText([value])
   if (secret !== null) return reply(EXIT_FAILED, { ok: false, error: 'secret', message: `the note contains a secret (${secret})` }, `brain: the note contains a secret (${secret}); not stored\n`)
   const candidate: Note = { text: value, updated: ctx.clock.now().toISOString() }
+  // Bind the note to the turn that wrote it: the session and origin of the single live permit.
+  // With none (or several), it is bound to no session and no handoff shows it.
+  const right = decideWriteRight(await stores(ctx).permits.live(ctx.clock.now()), ctx.scope, ctx.clock.now())
+  const permit = right.permit
+  if (permit !== undefined) {
+    candidate.session_id = permit.session_id
+    candidate.origin = permit.origin
+  }
   if (ctx.values.task !== undefined) {
     const task = await stores(ctx).facts.get(ctx.values.task)
     if (task?.kind !== 'task' || task.status !== 'open') return reply(EXIT_FAILED, { ok: false, error: 'not-found', message: `no open task ${ctx.values.task}` }, `brain: no open task ${ctx.values.task}\n`)

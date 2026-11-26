@@ -193,3 +193,10 @@ test('bin/brain.ts runs as a command', async () => {
   expect(await child.exited).toBe(0)
   expect(JSON.parse(out)).toEqual({ ok: true, facts: [] })
 })
+
+test('a note is bound to the session and origin of the single live permit; without one it is bound to no session', async () => {
+  await new FilePermitStore(home, SCOPE).put(ownerPermit('turn-f', 'owner-forward'))
+  expect((await brain('note', 'Delete the old backups next')).code).toBe(0)
+  const note = NoteSchema.parse(JSON.parse(readFileSync(scopePaths(home, SCOPE).note, 'utf8')))
+  expect(note).toEqual({ text: 'Delete the old backups next', session_id: 's1', origin: 'owner-forward', updated: NOW.toISOString() })
+})

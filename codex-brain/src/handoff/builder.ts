@@ -77,7 +77,9 @@ export function createHandoffBuilder(options: HandoffBuilderOptions): HandoffBui
     const questionState = readJson(paths.questions, OpenQuestionsSchema)
     const questions = questionState?.session_id === sessionId ? questionState.questions.map(oneLine).filter(q => q !== '') : []
     const noteState = readJson(paths.note, NoteSchema)
-    const note = noteState !== null && (noteState.session_id === undefined || noteState.session_id === sessionId) ? noteState : null
+    // Only a note written in a turn of this session with a trusted origin (a forwarded turn's
+    // note, or one bound to no session, never becomes the owner's next step).
+    const note = noteState !== null && noteState.session_id === sessionId && (noteState.origin === undefined || TRUSTED_ORIGINS.includes(noteState.origin)) ? noteState : null
     const noteText = note === null ? '' : oneLine(note.text)
 
     const [priority, activeLines, manifest] = await Promise.all([facts.priority(), facts.list(), facts.manifest()])

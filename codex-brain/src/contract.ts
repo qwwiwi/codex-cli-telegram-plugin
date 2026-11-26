@@ -456,7 +456,10 @@ export type OpenQuestions = z.infer<typeof OpenQuestionsSchema>
 export const NoteSchema = z.object({
   text: singleLine(NOTE_MAX),
   task: FactIdSchema.optional(),
+  /** Session of the turn that wrote it; a note without one is shown in no handoff. */
   session_id: z.string().min(1).optional(),
+  /** Origin of that turn (its permit); only a trusted origin's note becomes the handoff's next step. */
+  origin: BrainOriginSchema.optional(),
   updated: TimestampSchema,
 }).strict()
 export type Note = z.infer<typeof NoteSchema>
