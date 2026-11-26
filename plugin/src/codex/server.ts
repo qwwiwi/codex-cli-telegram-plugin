@@ -1149,7 +1149,7 @@ async function main(): Promise<void> {
     const bridgeRepo = join(import.meta.dir, '..', '..', '..')
     const doctor = new DoctorCommand({
       collect: () => collectDoctorReport({
-        repo: bridgeRepo, env: process.env,
+        repo: bridgeRepo, env: process.env, secrets,
         doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), process.env),
       }),
       send, repo: bridgeRepo, selfRestart: selfRestartEnabled, secrets,

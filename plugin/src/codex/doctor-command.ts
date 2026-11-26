@@ -128,7 +128,7 @@ export function dependencyDrift(plugin: string): DoctorProblem | undefined {
   return { text: `Установленные зависимости не совпадают с plugin/bun.lock: ${names}.`, fix }
 }
 
-function localEdits(porcelain: string): DoctorProblem | undefined {
+function localEdits(porcelain: string, secrets: readonly string[]): DoctorProblem | undefined {
   const entries = porcelain.split('\0')
   const names: string[] = []
   let hidden = 0
@@ -139,7 +139,9 @@ function localEdits(porcelain: string): DoctorProblem | undefined {
     const path = entry.slice(3)
     if (path.split('/').filter(Boolean).some(segment => secretSegment.test(segment))) hidden++
     // Quoted as data: a file name may carry newlines or text that reads like an instruction.
-    else names.push(JSON.stringify(path))
+    // Redacted before quoting: JSON escapes a quote or backslash inside a secret, and the escaped
+    // form no longer matches the exact value the report redactor looks for.
+    else names.push(JSON.stringify(redactSecrets(path, secrets)))
   }
   if (!names.length && !hidden) return undefined
   const shown = names.slice(0, listedFiles)
@@ -160,9 +162,12 @@ export interface DoctorOptions {
   doctor: () => Promise<DoctorCheck[]>
   codexVersion?: () => Promise<string | undefined>
   minimumCodexVersion?: string
+  /** Configured secret values, masked in local file names before the names are quoted. */
+  secrets?: readonly string[]
 }
 
-async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report: DoctorReport): Promise<void> {
+async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report: DoctorReport,
+  secrets: readonly string[]): Promise<void> {
   const gitEnv = safeEnv({ GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' })
   const git = (args: string[], timeout = 15_000) => run(['git', ...args], repo, timeout, gitEnv)
   const head = await git(['rev-parse', '--short', 'HEAD'])
@@ -177,7 +182,7 @@ async function compareWithGitHub(repo: string, env: DoctorOptions['env'], report
   await compareRemote(git, env, report)
   // Local edits are checked even when the remote cannot be reached or is misconfigured.
   const status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal'])
-  const edits = status.code === 0 ? localEdits(status.stdout) : undefined
+  const edits = status.code === 0 ? localEdits(status.stdout, secrets) : undefined
   if (edits) report.problems.push(edits)
 }
 
@@ -231,7 +236,7 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
     else if (check.message.startsWith(HOOKS_CHECK_PREFIX)) hooks.push(check.message)
   }
   if (hooks.length) report.hooks = hooks.join(' ')
-  await compareWithGitHub(options.repo, options.env, report)
+  await compareWithGitHub(options.repo, options.env, report, options.secrets ?? [])
   const drift = dependencyDrift(join(options.repo, 'plugin'))
   if (drift) report.problems.push(drift)
   const version = await (options.codexVersion ?? localCodexVersion)().catch(() => undefined)

@@ -230,6 +230,27 @@ test('[R21] /doctor fix redacts a configured secret in a local file name and han
   }
 })
 
+test('[R21] a configured secret with a double quote in a local file name stays masked after the name is JSON-quoted', async () => {
+  const { repo } = fixture()
+  const secret = 'MARK"7secret'
+  writeFileSync(join(repo, `notes-${secret}.txt`), 'draft\n')
+  const sent: string[] = []
+  const turns: string[] = []
+  const command = new DoctorCommand({
+    collect: () => collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion, secrets: [secret] }),
+    send: async text => { sent.push(text) }, repo: '/srv/bridge', selfRestart: false, secrets: [secret],
+  })
+  await command.handle('fix', async text => { turns.push(text) })
+  expect(turns).toHaveLength(1)
+  for (const text of [sent.join('\n'), turns[0]!]) {
+    // Decoding the quoted name, as a reader or the model would, must not give the secret back.
+    const quoted = /"notes-(?:[^"\\]|\\.)*"/.exec(text)?.[0]
+    expect(quoted).toBeDefined()
+    expect(JSON.parse(quoted!)).toBe('notes-[REDACTED].txt')
+    expect(text).not.toContain('7secret')
+  }
+})
+
 test('[R21] doctor still lists local edits when the fetch from GitHub fails', async () => {
   const { repo } = fixture()
   writeFileSync(join(repo, 'notes.txt'), 'draft\n')
