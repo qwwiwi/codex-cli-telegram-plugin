@@ -1,45 +1,67 @@
 // Self-update from Telegram (docs/design/self-update-spec.md, S9): /update, /update check, /update rollback.
 //
 // The bridge updates its own checkout in-process: fetch, fast-forward only, `bun install
-// --frozen-lockfile`, a type check, then exit 75 so systemd starts the new version. Every step
-// before the exit runs as a child of the bridge and finishes before the bridge exits, and the
-// bridge never calls `systemctl restart` on its own unit, so nothing has to survive the unit's
+// --frozen-lockfile --ignore-scripts`, a type check, then exit 75 so systemd starts the new version.
+// Every step before the exit runs as a child of the bridge and finishes before the bridge exits, and
+// the bridge never calls `systemctl restart` on its own unit, so nothing has to survive the unit's
 // cgroup being stopped. That is why there is no `systemd-run --scope` escape here (Hermes needs
 // one because its updater outlives the gateway it restarts).
 //
 // The trial boot of the new commit must reach the health mark. The record of the trial lives in
-// the git directory (<git-dir>/krotov-update-pending, key=value lines) so the bash boot guard
-// (plugin/scripts/boot-guard.sh, ExecStartPre of the unit) can read it without running any of the
-// new TypeScript: a version that crashes at import time is still rolled back on the next start.
-import { execFile } from 'node:child_process'
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+// the git directory (<git-dir>/krotov-update-pending, key=value lines) so the bash boot guard can
+// read it without running any of the new TypeScript: a version that crashes at import time is still
+// rolled back. The unit runs a copy of the guard kept outside the checkout (<state>/boot-guard.sh),
+// refreshed only when an update reached its health mark, so the new commit cannot delete or break it.
+// Each trial boot writes how it ended (outcome=…) into the record; the guard decides from that (S9.5).
+import { execFile, spawnSync } from 'node:child_process'
+import { copyFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { codexEnvironment } from './environment.js'
+import { updateEnvironment } from './environment.js'
 
 export interface RunResult { code: number; stdout: string; stderr: string }
 export type Runner = (command: string, args: readonly string[], options: { cwd: string; timeoutMs?: number }) => Promise<RunResult>
 
+/** The environment of every child /update runs: no bot token, no GBRAIN_BEARER, no other credential. */
+export function updateChildEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter((pair): pair is [string, string] =>
+    pair[1] !== undefined && updateEnvironment.test(pair[0])))
+}
+
 /**
  * Runs a command without a shell; a missing binary or a timeout is a non-zero code, never a throw.
- * The child gets only the allowlisted environment Codex gets: dependency install scripts never see the bot token.
+ * The child gets only updateChildEnv(). bun still reads plugin/.env by itself, which is why every
+ * install runs with --ignore-scripts (INSTALL_ARGS): no dependency script runs to see that file's token.
  */
 export const runCommand: Runner = (command, args, { cwd, timeoutMs = 300_000 }) => new Promise(resolve => {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => codexEnvironment.test(name)))
-  execFile(command, [...args], { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env },
+  execFile(command, [...args], { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: updateChildEnv() },
     (error, stdout, stderr) => {
       const code = error ? (typeof error.code === 'number' ? error.code : 1) : 0
       resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error && code !== 0 ? error.message : '') })
     })
 })
 
+/** bun install as /update, the boot guard, install.sh and update.sh run it: locked versions, no dependency scripts. */
+export const INSTALL_ARGS: readonly string[] = ['install', '--frozen-lockfile', '--ignore-scripts']
+/** The type check; --no-env-file keeps plugin/.env out of the tsc process. */
+export const TSC_ARGS: readonly string[] = ['--no-env-file', 'node_modules/typescript/bin/tsc', '--noEmit', '-p', '.']
+
 export const PENDING_FILE = 'krotov-update-pending'
 export const LAST_FILE = 'krotov-update-last'
+/** The copy of plugin/scripts/boot-guard.sh in the state directory that the unit's ExecStartPre runs. */
+export const GUARD_FILE = 'boot-guard.sh'
 const sha = /^[0-9a-f]{40}$/
 const maxCommits = 20
 
 export type UpdatePhase = 'applying' | 'trial' | 'rolled_back' | 'rollback_failed'
-export interface PendingUpdate { phase: UpdatePhase; from: string; to: string; boots: number; at: number }
+/** How a trial boot ended: stop = exit 0, crash = exit 1 (and 78 during a trial), watchdog = startup limit, planned = other exit 75. */
+export type TrialOutcome = 'stop' | 'crash' | 'watchdog' | 'planned'
+export interface PendingUpdate {
+  phase: UpdatePhase; from: string; to: string; boots: number; at: number
+  /** Trial boots that failed without a verdict (killed, exit 75); the second one rolls back. */
+  fails?: number
+  outcome?: TrialOutcome
+}
 
 export type UpdateCheck =
   | { kind: 'plan'; from: string; to: string; commits: string[]; total: number }
@@ -64,6 +86,8 @@ export interface SelfUpdateOptions {
   branch?: string
   /** True when the service unit runs plugin/scripts/boot-guard.sh before each start. */
   guardInstalled: () => Promise<boolean>
+  /** The bridge state directory: <state>/boot-guard.sh is refreshed there after a healthy trial. */
+  stateDir?: string
   now?: () => number
 }
 
@@ -79,13 +103,70 @@ export function parsePending(text: string): PendingUpdate | undefined {
   const to = fields.get('to') ?? ''
   const boots = Number(fields.get('boots'))
   const at = Number(fields.get('at'))
+  const fails = Number(fields.get('fails') ?? 0)
+  const outcome = fields.get('outcome')
   if (fields.get('v') !== '1' || !sha.test(from) || !sha.test(to) || !Number.isInteger(boots) || !Number.isFinite(at)) return
+  if (!Number.isInteger(fails)) return
   if (phase !== 'applying' && phase !== 'trial' && phase !== 'rolled_back' && phase !== 'rollback_failed') return
-  return { phase, from, to, boots, at }
+  const record: PendingUpdate = { phase, from, to, boots, at }
+  if (fails > 0) record.fails = fails
+  if (outcome === 'stop' || outcome === 'crash' || outcome === 'watchdog' || outcome === 'planned') record.outcome = outcome
+  return record
 }
 
-function formatPending(pending: PendingUpdate): string {
-  return `v=1\nphase=${pending.phase}\nfrom=${pending.from}\nto=${pending.to}\nboots=${pending.boots}\nat=${pending.at}\n`
+/** The same key=value lines plugin/scripts/boot-guard.sh reads and writes. */
+export function formatPending(pending: PendingUpdate): string {
+  return `v=1\nphase=${pending.phase}\nfrom=${pending.from}\nto=${pending.to}\nboots=${pending.boots}\nat=${pending.at}\n` +
+    `fails=${pending.fails ?? 0}\n` + (pending.outcome ? `outcome=${pending.outcome}\n` : '')
+}
+
+function writeFileAtomic(path: string, text: string): void {
+  writeFileSync(path + '.tmp', text, { mode: 0o600 })
+  renameSync(path + '.tmp', path)
+}
+
+function gitSync(repo: string, ...args: string[]): string | undefined {
+  const result = spawnSync('git', args, { cwd: repo, encoding: 'utf8', timeout: 10_000, env: updateChildEnv() })
+  return result.status === 0 ? result.stdout.trim() : undefined
+}
+
+/**
+ * At the end of the process: when this boot is the trial of an /update (phase=trial for HEAD), writes
+ * how it ended into the record for the boot guard and returns true. Synchronous and never throws, so it
+ * also runs on a startup error before anything else was set up. A missing outcome (killed, power loss)
+ * is counted by the guard as one failed trial boot.
+ */
+export function recordTrialOutcome(repo: string, outcome: TrialOutcome): boolean {
+  try {
+    const gitDir = gitSync(repo, 'rev-parse', '--path-format=absolute', '--git-dir')
+    const head = gitSync(repo, 'rev-parse', 'HEAD')
+    if (!gitDir || !head) return false
+    const path = join(gitDir, PENDING_FILE)
+    const pending = parsePending(readFileSync(path, 'utf8'))
+    if (pending?.phase !== 'trial' || pending.to !== head) return false
+    writeFileAtomic(path, formatPending({ ...pending, outcome }))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** The trial outcome for an exit code; `watchdog` when the startup watchdog asked for the exit. */
+export function trialOutcomeFor(code: number, watchdog: boolean): TrialOutcome {
+  if (watchdog) return 'watchdog'
+  if (code === 0) return 'stop'
+  if (code === 75) return 'planned'
+  return 'crash'
+}
+
+/**
+ * Copies plugin/scripts/boot-guard.sh of the running (healthy) checkout to <state>/boot-guard.sh, the
+ * file the unit runs. Called only once an update reached its health mark, and by install.sh.
+ */
+export function refreshGuardCopy(repo: string, stateDir: string): void {
+  const target = join(stateDir, GUARD_FILE)
+  copyFileSync(join(repo, 'plugin', 'scripts', 'boot-guard.sh'), target + '.tmp')
+  renameSync(target + '.tmp', target)
 }
 
 export class SelfUpdate {
@@ -126,9 +207,7 @@ export class SelfUpdate {
   }
 
   private async writeRecord(name: string, record: PendingUpdate): Promise<void> {
-    const path = await this.statePath(name)
-    writeFileSync(path + '.tmp', formatPending(record), { mode: 0o600 })
-    renameSync(path + '.tmp', path)
+    writeFileAtomic(await this.statePath(name), formatPending(record))
   }
 
   private async removeRecord(name: string): Promise<void> {
@@ -160,10 +239,13 @@ export class SelfUpdate {
     if (files.length > 0) return { kind: 'refused', reason: 'dirty', text: this.dirtyText(files) }
     const pending = await this.readRecord(PENDING_FILE)
     if (pending?.phase === 'trial' || pending?.phase === 'applying') {
-      // HEAD moved by hand since that update: the record no longer describes this checkout.
+      // Only a live trial of HEAD blocks a new update. Anything else is left over: HEAD moved by hand,
+      // a rollback the guard could not finish (HEAD back on `from`), or an apply that died (this
+      // process is running, so the guard has already had its start). The new apply reinstalls anyway.
       const head = await this.gitText('rev-parse', 'HEAD')
-      if (head === pending.to || head === pending.from) {
-        return { kind: 'refused', reason: 'pending', text: 'Предыдущее обновление ещё проверяется. Подожди пару минут.' }
+      if (pending.phase === 'trial' && head === pending.to) {
+        return { kind: 'refused', reason: 'pending', text: 'Предыдущее обновление ещё проверяется. Подожди пару минут ' +
+          'или верни прежнюю версию командой /update rollback.' }
       }
       await this.removeRecord(PENDING_FILE)
     }
@@ -201,7 +283,7 @@ export class SelfUpdate {
   }
 
   private install(): Promise<RunResult> {
-    return this.options.run(this.options.bun, ['install', '--frozen-lockfile'], { cwd: this.plugin, timeoutMs: 600_000 })
+    return this.options.run(this.options.bun, INSTALL_ARGS, { cwd: this.plugin, timeoutMs: 600_000 })
   }
 
   /**
@@ -218,14 +300,15 @@ export class SelfUpdate {
       }
       const record: PendingUpdate = { phase: 'applying', from: plan.from, to: plan.to, boots: 0, at: this.now() }
       await this.writeRecord(PENDING_FILE, record)
-      const merge = await this.git('merge', '--ff-only', plan.to)
+      // --no-overwrite-ignore: an ignored local file (plugin/.env) that the target starts tracking stops the merge.
+      const merge = await this.git('merge', '--ff-only', '--no-overwrite-ignore', plan.to)
       if (merge.code !== 0) {
         await this.removeRecord(PENDING_FILE)
         return { ok: false, stage: 'merge', detail: tail(merge.stderr), restored: await this.gitText('rev-parse', 'HEAD') === plan.from }
       }
       const install = await this.install()
       const tsc = install.code === 0
-        ? await this.options.run(this.options.bun, ['node_modules/typescript/bin/tsc', '--noEmit', '-p', '.'], { cwd: this.plugin, timeoutMs: 600_000 })
+        ? await this.options.run(this.options.bun, TSC_ARGS, { cwd: this.plugin, timeoutMs: 600_000 })
         : undefined
       if (install.code !== 0 || (tsc && tsc.code !== 0)) {
         const restored = await this.restore(plan.from)
@@ -254,11 +337,20 @@ export class SelfUpdate {
   }
 
   /** Called at the health mark: a trial of this commit becomes the last good update. */
-  async markHealthy(commit: string): Promise<{ from: string; to: string } | undefined> {
+  async markHealthy(commit: string): Promise<{ from: string; to: string; guardError?: string } | undefined> {
     const pending = await this.readRecord(PENDING_FILE)
     if (pending?.phase !== 'trial' || pending.to !== commit) return
-    await this.writeRecord(LAST_FILE, { ...pending, at: this.now() })
+    const { fails: _fails, outcome: _outcome, ...last } = pending
+    await this.writeRecord(LAST_FILE, { ...last, at: this.now() })
     await this.removeRecord(PENDING_FILE)
+    // The new version proved itself: its guard becomes the one the unit runs.
+    if (this.options.stateDir) {
+      try {
+        refreshGuardCopy(this.options.repo, this.options.stateDir)
+      } catch (error) {
+        return { from: pending.from, to: pending.to, guardError: error instanceof Error ? error.message : String(error) }
+      }
+    }
     return { from: pending.from, to: pending.to }
   }
 
@@ -267,11 +359,22 @@ export class SelfUpdate {
     if (this.busy) return { ok: false, reason: 'failed', text: 'Обновление уже идёт.' }
     this.busy = true
     try {
-      const last = await this.readRecord(LAST_FILE)
+      const head = await this.gitText('rev-parse', 'HEAD')
+      // A live trial of HEAD (the boot after /update, before its health mark) is rolled back from its own record.
+      const pending = await this.readRecord(PENDING_FILE)
+      const trial = pending?.phase === 'trial' && pending.to === head ? pending : undefined
+      const last = trial ?? await this.readRecord(LAST_FILE)
       if (!last) return { ok: false, reason: 'nothing', text: 'Нечего откатывать: после последнего /update не сохранилось записи о предыдущей версии.' }
       const files = await this.dirtyFiles()
       if (!files || files.length > 0) return { ok: false, reason: 'dirty', text: this.dirtyText(files ?? []) }
-      const head = await this.gitText('rev-parse', 'HEAD')
+      if (trial) {
+        if (!await this.restore(trial.from)) {
+          await this.writeRecord(PENDING_FILE, { ...trial, phase: 'rollback_failed' })
+          return { ok: false, reason: 'failed', text: 'Откат не завершился. Проверь на сервере git status и зависимости (bun install).' }
+        }
+        await this.removeRecord(PENDING_FILE)
+        return { ok: true, from: trial.to, to: trial.from }
+      }
       if (head !== last.to) {
         return { ok: false, reason: 'moved', text: 'Не откатываю: текущая версия ' + (head ?? '?').slice(0, 12) +
           ' не та, что поставил последний /update (' + last.to.slice(0, 12) + '). Откати вручную на сервере.' }

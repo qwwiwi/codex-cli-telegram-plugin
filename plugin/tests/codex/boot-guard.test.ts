@@ -33,8 +33,8 @@ function checkout(installCode = 0) {
   const calls = join(root, 'calls')
   writeFileSync(join(bin, 'bun'), `#!/usr/bin/env bash\nprintf '%s %s\\n' "$PWD" "$*" >> "${calls}"\nexit ${installCode}\n`, { mode: 0o700 })
   const pending = join(repo, '.git', 'krotov-update-pending')
-  const write = (phase: string, boots: number) =>
-    writeFileSync(pending, `v=1\nphase=${phase}\nfrom=${from}\nto=${to}\nboots=${boots}\nat=1\n`)
+  const write = (phase: string, boots: number, extra = '') =>
+    writeFileSync(pending, `v=1\nphase=${phase}\nfrom=${from}\nto=${to}\nboots=${boots}\nat=1\n${extra}`)
   const run = () => Bun.spawnSync(['bash', script], { cwd: join(repo, 'plugin'),
     env: { PATH: bin + ':/usr/bin:/bin', HOME: root }, stdout: 'pipe', stderr: 'pipe' })
   const read = () => existsSync(pending) ? readFileSync(pending, 'utf8') : ''
@@ -42,7 +42,7 @@ function checkout(installCode = 0) {
   return { repo, from, to, write, run, read, callLog }
 }
 
-test('[S9] boot guard: the trial boot passes once, the next boot of the same commit rolls back to the recorded sha', () => {
+test('[S9] boot guard: a trial boot that died without recording its exit gets a second try, the second such boot rolls back', () => {
   const box = checkout()
   box.write('trial', 0)
   const first = box.run()
@@ -52,10 +52,62 @@ test('[S9] boot guard: the trial boot passes once, the next boot of the same com
   expect(box.callLog()).toBe('')
   const second = box.run()
   expect(second.exitCode, second.stderr.toString()).toBe(0)
+  expect(git(box.repo, 'rev-parse', 'HEAD')).toBe(box.to)
+  expect(box.read()).toContain('phase=trial')
+  expect(box.read()).toContain('fails=1')
+  const third = box.run()
+  expect(third.exitCode, third.stderr.toString()).toBe(0)
   expect(git(box.repo, 'rev-parse', 'HEAD')).toBe(box.from)
   expect(readFileSync(join(box.repo, 'plugin', 'v.txt'), 'utf8')).toBe('old\n')
   expect(box.read()).toContain('phase=rolled_back')
-  expect(box.callLog()).toBe(join(box.repo, 'plugin') + ' install --frozen-lockfile\n')
+  expect(box.callLog()).toBe(join(box.repo, 'plugin') + ' install --frozen-lockfile --ignore-scripts\n')
+})
+
+test('[S9.5] boot guard: an operator stop of the trial boot (exit 0) is not a failure, the trial goes on', () => {
+  const box = checkout()
+  box.write('trial', 1, 'fails=1\noutcome=stop\n')
+  expect(box.run().exitCode).toBe(0)
+  expect(git(box.repo, 'rev-parse', 'HEAD')).toBe(box.to)
+  expect(box.read()).toContain('phase=trial')
+  expect(box.read()).toContain('fails=1')
+  expect(box.read()).not.toContain('outcome=stop')
+  expect(box.callLog()).toBe('')
+})
+
+test('[S9.5] boot guard: a trial boot that crashed (exit 1) or hit the startup watchdog is rolled back at once', () => {
+  for (const outcome of ['crash', 'watchdog']) {
+    const box = checkout()
+    box.write('trial', 1, `outcome=${outcome}\n`)
+    expect(box.run().exitCode).toBe(0)
+    expect(git(box.repo, 'rev-parse', 'HEAD')).toBe(box.from)
+    expect(box.read()).toContain('phase=rolled_back')
+  }
+})
+
+test('[S9.5] boot guard: a planned exit (409, lock conflict) of the trial counts as one failure, not a rollback', () => {
+  const box = checkout()
+  box.write('trial', 1, 'outcome=planned\n')
+  expect(box.run().exitCode).toBe(0)
+  expect(git(box.repo, 'rev-parse', 'HEAD')).toBe(box.to)
+  expect(box.read()).toContain('fails=1')
+})
+
+test('[S9] boot guard: a rollback killed after the reset is finished on the next start (install again, record for the notice)', () => {
+  const box = checkout()
+  box.write('trial', 2, 'fails=2\n')
+  git(box.repo, 'reset', '-q', '--keep', box.from)
+  expect(box.run().exitCode).toBe(0)
+  expect(git(box.repo, 'rev-parse', 'HEAD')).toBe(box.from)
+  expect(box.read()).toContain('phase=rolled_back')
+  expect(box.callLog()).toBe(join(box.repo, 'plugin') + ' install --frozen-lockfile --ignore-scripts\n')
+})
+
+test('[S9] boot guard: an unfinished rollback whose reinstall fails again ends as rollback_failed', () => {
+  const box = checkout(1)
+  box.write('trial', 2, 'fails=2\n')
+  git(box.repo, 'reset', '-q', '--keep', box.from)
+  expect(box.run().exitCode).toBe(0)
+  expect(box.read()).toContain('phase=rollback_failed')
 })
 
 test('[S9] boot guard: an update interrupted while applying is rolled back at the next start', () => {
@@ -68,7 +120,7 @@ test('[S9] boot guard: an update interrupted while applying is rolled back at th
 
 test('[S9] boot guard: a failed reinstall is recorded as rollback_failed and the start still goes on', () => {
   const box = checkout(1)
-  box.write('trial', 1)
+  box.write('trial', 1, 'outcome=crash\n')
   expect(box.run().exitCode).toBe(0)
   expect(box.read()).toContain('phase=rollback_failed')
 })
@@ -80,7 +132,8 @@ test('[S9] boot guard: no record, a malformed record or a HEAD moved by hand cha
   expect(box.run().exitCode).toBe(0)
   expect(git(box.repo, 'rev-parse', 'HEAD')).toBe(box.to)
   box.write('trial', 1)
-  git(box.repo, 'reset', '-q', '--hard', box.from)
+  writeFileSync(join(box.repo, 'plugin', 'v.txt'), 'third\n')
+  git(box.repo, 'commit', '-q', '-am', 'third')
   expect(box.run().exitCode).toBe(0)
   expect(box.read()).toContain('phase=trial')
   expect(box.callLog()).toBe('')
