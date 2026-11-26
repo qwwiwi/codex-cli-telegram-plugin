@@ -4,12 +4,11 @@ import { dirname, isAbsolute, join, relative } from 'node:path'
 import { Bot } from 'grammy'
 import type { Message } from 'grammy/types'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
-import { carriesExpandableBlockquote, createTelegramApi, type TelegramApi } from '../channel/tools.js'
+import { createTelegramApi, type TelegramApi } from '../channel/tools.js'
 import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
 import { splitMessage } from '../format/chunk.js'
 import { splitLongBlock } from '../format/paragraphs.js'
 import { isTelegramHtmlParseError, markdownToTelegramHtml } from '../format/html.js'
-import { contentFitsRichLimits } from '../format/rich.js'
 import { createLogger } from '../log.js'
 import { MemoryWriter } from '../memory/writer.js'
 import { Outbox, type OutboxOptions } from '../safety/outbox.js'
@@ -59,7 +58,7 @@ import { agentBody, agentProvenance, agentTurnInstructions, ownerProvenance, tur
   type Provenance } from './provenance.js'
 import { recoverInterruptedWork } from './side-recovery.js'
 import { deliverGoalFiles, savedGoalAnswer, savedTurnAnswer, shouldRecoverGoal } from './goal-delivery.js'
-import { deliverReplyPart, plannedTextParts, type PartStatus } from './reply-delivery.js'
+import { deliverReplyPart, plannedTextParts, sendsAsRich, type PartStatus } from './reply-delivery.js'
 import {
   BridgeRestart, bridgeRestartDirectInstructions, bridgeRestartInstructions, bridgeRestartReply,
   bridgeRestartVerificationInstructions, ownerRequestedBridgeRestart, restartOwnerText,
@@ -651,9 +650,7 @@ async function main(): Promise<void> {
         else if (questionStore.get(ownerChat)?.code !== 'AQ_CARD') questionStore.clear(ownerChat)
       }
       if (messageId !== undefined) {
-        const richEligible = config.richMessages.enabled && !containsFiles &&
-          !config.richMessages.perChatOptOut.includes(ownerChat) && contentFitsRichLimits(text) &&
-          !carriesExpandableBlockquote(text)
+        const richEligible = sendsAsRich(text, ownerChat, config.richMessages, containsFiles)
         const richState = inbox.replyPart(messageId, 'rich')
         if (richEligible || richState) {
           const result = await deliverReplyPart(richState, state => inbox.setReplyPart(messageId, 'rich', state),
@@ -689,8 +686,7 @@ async function main(): Promise<void> {
       let rich
       let retryAfter: number | undefined
       try {
-        if (config.richMessages.enabled && !containsFiles && !config.richMessages.perChatOptOut.includes(ownerChat) &&
-            contentFitsRichLimits(text) && !carriesExpandableBlockquote(text)) {
+        if (sendsAsRich(text, ownerChat, config.richMessages, containsFiles)) {
           rich = await telegram.sendRichMessage(ownerChat, text, quote)
         }
       } catch (error) {
@@ -750,8 +746,7 @@ async function main(): Promise<void> {
       sendFile: (path, target) => sendAttachment(telegram, ownerChat, workspace, path, target),
       sendReply: (text, target) => withoutDeletedQuote(async id => {
         const quote = id === undefined ? {} : { reply_to_message_id: id }
-        if (config.richMessages.enabled && !config.richMessages.perChatOptOut.includes(ownerChat) &&
-            contentFitsRichLimits(text) && !carriesExpandableBlockquote(text)) {
+        if (sendsAsRich(text, ownerChat, config.richMessages)) {
           const result = await telegram.sendRichMessage(ownerChat, text, quote)
           if ('message_id' in result) return { messageId: result.message_id, rich: true as const }
         }
