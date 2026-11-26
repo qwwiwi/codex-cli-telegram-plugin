@@ -447,6 +447,24 @@ test('[R12][R13] a widget fallback whose text an interim reply of the same turn 
   expect(chat.texts()).toEqual([same, 'Другое', same])
 })
 
+test('[R12][R13] an interim reply edited to other text is not reused for a widget fallback that matches its original text', async () => {
+  const chat = fakeTelegramChat()
+  const components = new AgentComponents({ ...chat.raw, async sendWidget() { throw refusal(TELEGRAM_CODE) } }, OWNER)
+  const actions = new AgentChatActions({ ...chat.raw, pinChatMessage: unexpected, unpinChatMessage: unexpected }, OWNER, { components })
+  const data = { title: 'Демо', label: 'Выполнено задач', value: 75 }
+  const same = componentFallbackText('progress', data, undefined, text => redactSecrets(text))
+  const reply = await actions.call(JSON.stringify(['thread', 'turn-1', 'reply-1']), { action: 'reply', text: same }, () => true)
+  const replyId = (parsed(reply).message_ids as number[])[0]!
+  const edit = await actions.call(JSON.stringify(['thread', 'turn-1', 'edit-1']),
+    { action: 'edit', target: replyId, text: 'Сейчас покажу прогресс.' }, () => true)
+  expect(parsed(edit)).toMatchObject({ ok: true })
+  const widget = await actions.component(JSON.stringify(['thread', 'turn-1', 'call-1']), 'send_component', { component: 'progress', data }, () => true)
+  // The edited message no longer shows the fallback text: the fallback goes out as its own message.
+  expect(parsed(widget)).toMatchObject({ ok: true, delivery: 'text' })
+  expect(parsed(widget).message_ids).not.toEqual([replyId])
+  expect(chat.texts()).toEqual(['Сейчас покажу прогресс.', same])
+})
+
 test('[R12][R13] after a text fallback a distinct short final, such as a rollback result, still reaches the owner', async () => {
   const chat = fakeTelegramChat()
   const components = new AgentComponents({ ...chat.raw, async sendWidget() { throw refusal(TELEGRAM_CODE) } }, OWNER)
