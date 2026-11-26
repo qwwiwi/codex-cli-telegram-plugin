@@ -27,7 +27,7 @@ test('doctor verifies ChatGPT login through the configured App Server connection
   expect((await probeProxy(import.meta.dir, process.env, [...command, 'apiKey'])).status).toBe('error')
 })
 
-async function checkInstallation(options: { botId?: number; webhook?: string; omitOwner?: boolean; networkError?: boolean; env?: Record<string, string>; instructionsProtected?: boolean } = {}) {
+async function checkInstallation(options: { botId?: number; webhook?: string; omitOwner?: boolean; networkError?: boolean; env?: Record<string, string>; instructionsProtected?: boolean; mutableOverride?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'krotov-doctor-'))
   try {
     mkdirSync(join(root, 'workspace'))
@@ -35,8 +35,12 @@ async function checkInstallation(options: { botId?: number; webhook?: string; om
     const codexHome = join(root, 'codex')
     mkdirSync(codexHome)
     writeFileSync(join(codexHome, 'AGENTS.md'), '')
-    const flags = options.instructionsProtected === false ? '--------------e-------' : '----i---------e-------'
-    const lockCheck = mock((home: string) => ownerInstructionChecks(home, path => `${flags} ${path}\n`))
+    const override = join(codexHome, 'AGENTS.override.md')
+    if (options.mutableOverride) writeFileSync(override, '')
+    const lockCheck = mock((home: string) => ownerInstructionChecks(home, path => {
+      const flags = options.instructionsProtected === false || path === override ? '--------------e-------' : '----i---------e-------'
+      return `${flags} ${path}\n`
+    }))
     const calls: string[] = []
     const checks = await runDoctor({
       TELEGRAM_BOT_TOKEN: token,
@@ -82,6 +86,26 @@ test('doctor warns with the chattr hint when the owner instructions are not prot
     message: expect.stringContaining(`${path}: NOT protected.`),
   }])
   expect(lockLines[0]?.message).toContain('sudo chattr +i ')
+})
+
+test('doctor reports a mutable AGENTS.override.md as an error even when AGENTS.md is protected', async () => {
+  const { checks, codexHome } = await checkInstallation({ mutableOverride: true })
+  const lockLines = checks.filter(check => check.message.startsWith(OWNER_INSTRUCTIONS_CHECK_PREFIX))
+  expect(lockLines).toHaveLength(2)
+  expect(lockLines[0]).toMatchObject({ status: 'ok', message: expect.stringContaining('AGENTS.md: protected') })
+  expect(lockLines[1]?.status).toBe('error')
+  expect(lockLines[1]?.message).toContain('AGENTS.override.md exists and is not owner-locked – Codex reads it instead of AGENTS.md')
+  expect(lockLines[1]?.message).toContain(`sudo chattr +i ${join(codexHome, 'AGENTS.override.md')}`)
+})
+
+test('doctor reports the lock check as informational in proxy mode without probing the bridge home', async () => {
+  const { checks, lockCheck } = await checkInstallation({
+    mutableOverride: true, env: { KROT_CODEX_PROXY: process.execPath, KROT_CODEX_APPROVALS: '1' },
+  })
+  expect(lockCheck).not.toHaveBeenCalled()
+  expect(checks.filter(check => check.message.startsWith(OWNER_INSTRUCTIONS_CHECK_PREFIX))).toEqual([{
+    status: 'info', message: `${OWNER_INSTRUCTIONS_CHECK_PREFIX}lock check does not apply in proxy mode`,
+  }])
 })
 
 test('doctor flags an unexpected bot and a webhook that blocks polling', async () => {

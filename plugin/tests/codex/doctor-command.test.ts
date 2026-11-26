@@ -175,6 +175,21 @@ test('[R21] the doctor script runs as a child and its lines become checks', asyn
   expect(missing[0]?.status).toBe('error')
 })
 
+test('the Telegram doctor report displays a proxy lock info line without counting it as a problem', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'krot-doctor-proxy-'))
+  roots.push(repo)
+  const script = join(repo, 'doctor.ts')
+  const message = 'Защита инструкций Codex: lock check does not apply in proxy mode'
+  writeFileSync(script, `console.log(${JSON.stringify(`[ИНФО] ${message}`)})\n`)
+  const report = await collectDoctorReport({
+    repo, env: {}, codexVersion, doctor: () => runDoctorScript(script, { PATH: process.env.PATH }),
+  })
+  expect(report.ownerInstructions).toEqual([message])
+  expect(report.problems.some(problem => problem.text.includes(message))).toBe(false)
+  expect(formatDoctorReport(report)).toContain(message)
+  expect(formatDoctorReport(report)).not.toContain('protected')
+})
+
 const broken: DoctorReport = {
   problems: [{ text: 'Мост отстаёт от GitHub на 2 коммита.', fix: 'Выполните ./update.sh.' }],
   commit: 'abc1234', upstream: 'public/main',

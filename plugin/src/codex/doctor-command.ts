@@ -15,13 +15,13 @@ import { OWNER_INSTRUCTIONS_CHECK_PREFIX } from './owner-instructions-lock.js'
 // bridge with its GitHub repository and the recent entries of the bridge's error journal. Read-only:
 // it never edits files, it only fetches the remote.
 
-export interface DoctorCheck { status: 'ok' | 'warning' | 'error'; message: string }
+export interface DoctorCheck { status: 'ok' | 'info' | 'warning' | 'error'; message: string }
 export interface DoctorProblem { text: string; fix?: string }
 export interface DoctorReport {
   problems: DoctorProblem[]; commit?: string; upstream?: string; codexVersion?: string
   /** The passed checks of the Codex hooks pack (installed, trusted), shown as a fact line. */
   hooks?: string
-  /** Passed immutable-flag checks, shown one per instruction file. */
+  /** Owner instruction lock facts, including when the check does not apply. */
   ownerInstructions?: string[]
   /** A fact line with the error journal's counts when none of its entries counts as a problem. */
   errorJournal?: string
@@ -93,7 +93,7 @@ export function errorJournalProblem(summary: ErrorSummary): DoctorProblem {
 // so the default compares nothing; a caller passes one once the docs name it.
 const documentedMinimumCodexVersion: string | undefined = undefined
 
-const doctorLabels: Record<string, DoctorCheck['status']> = { OK: 'ok', 'ВНИМАНИЕ': 'warning', 'ОШИБКА': 'error' }
+const doctorLabels: Record<string, DoctorCheck['status']> = { OK: 'ok', 'ИНФО': 'info', 'ВНИМАНИЕ': 'warning', 'ОШИБКА': 'error' }
 const refName = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/
 const secretSegment = /^(?:\.?secrets?|\.env.*|.*\.env|.*\.(?:key|pem|p12|pfx)|credentials.*|id_(?:rsa|ed25519|ecdsa|dsa).*)$/i
 const listedFiles = 10
@@ -340,7 +340,7 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   const report: DoctorReport = { problems: [] }
   const hooks: string[] = []
   for (const check of await options.doctor()) {
-    if (check.status !== 'ok') report.problems.push({ text: check.message })
+    if (check.status === 'warning' || check.status === 'error') report.problems.push({ text: check.message })
     else if (check.message.startsWith(HOOKS_CHECK_PREFIX)) hooks.push(check.message)
     else if (check.message.startsWith(OWNER_INSTRUCTIONS_CHECK_PREFIX)) (report.ownerInstructions ??= []).push(check.message)
   }

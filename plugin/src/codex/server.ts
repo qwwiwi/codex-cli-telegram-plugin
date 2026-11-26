@@ -250,8 +250,11 @@ async function main(): Promise<void> {
   })
   const bridgeRepo = join(import.meta.dir, '..', '..', '..')
   const sendOwner = (text: string) => reliableTelegram.sendMessage(String(ownerId), redactSecrets(text, secrets), {})
-  void reportOwnerInstructionsAtStartup(ownerInstructionsHome(process.env, workspace), text => log.warn(text), sendOwner)
-    .catch((error: unknown) => warnError(error, 'Could not send the owner instructions protection notice'))
+  const proxy = process.env.KROT_CODEX_PROXY
+  if (!proxy) {
+    void reportOwnerInstructionsAtStartup(ownerInstructionsHome(process.env, workspace), text => log.warn(text), sendOwner)
+      .catch((error: unknown) => warnError(error, 'Could not send the owner instructions protection notice'))
+  }
   restartNotices = new RestartNotices({
     stateDir: paths.root,
     send: ownerNoticeSender(reliableTelegram, String(ownerId), secrets),
@@ -481,7 +484,6 @@ async function main(): Promise<void> {
   const questionTimer = questionConfig.enabled && questionConfig.after_ms > 0
     ? setInterval(() => { void questionTick(Date.now()) }, 60_000) : undefined
   questionTimer?.unref()
-  const proxy = process.env.KROT_CODEX_PROXY
   if (proxy && (!approvals || !isAbsolute(proxy))) {
     tokenLock.release(paths)
     throw new Error('A Codex proxy requires an absolute path and Telegram approval handling')

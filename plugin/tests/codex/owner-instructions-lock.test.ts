@@ -2,7 +2,6 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { runDoctor } from '../../scripts/doctor.js'
 import { ownerInstructionsHome } from '../../src/codex/owner-instructions-lock.js'
 
 let root: string
@@ -22,20 +21,6 @@ function create(name: string): string {
 
 test('an empty CODEX_HOME uses the default directory under HOME', () => {
   expect(ownerInstructionsHome({ HOME: root, CODEX_HOME: '' }, codexHome)).toBe(join(root, '.codex'))
-})
-
-test('/doctor reports the configured mutable instruction files with owner commands', async () => {
-  const main = create('AGENTS.md')
-  const override = create('AGENTS.override.md')
-  const checks = await runDoctor({ HOME: root, CODEX_HOME: codexHome }, {
-    checkCodex: () => ({ status: 'ok', message: 'Codex CLI ready' }),
-    telegram: async () => null,
-  })
-  for (const path of [main, override]) {
-    const check = checks.find(check => check.message.includes(`${path}: NOT protected`))
-    expect(check?.status).toBe('warning')
-    expect(check?.message).toContain(`sudo chattr +i '${path}'`)
-  }
 })
 
 test('the Telegram doctor report shows protected files as facts and unprotected files as problems', async () => {
@@ -63,9 +48,33 @@ test('the immutable probe uses the flag field and omits an absent override', asy
     status: 'ok', message: expect.stringContaining(`${main}: protected`),
   }])
   const override = create('AGENTS.override.md')
-  expect(ownerInstructionChecks(codexHome, path => `--------------e------- ${path}\n`)[1]).toMatchObject({
-    status: 'warning', message: expect.stringContaining(`${override}: NOT protected`),
+  expect(ownerInstructionChecks(codexHome, probe)[1]).toEqual({
+    status: 'ok', message: expect.stringContaining(`${override}: protected`),
   })
+})
+
+test('the lock check marks a mutable override as an error with the precedence and chattr hint', async () => {
+  const { ownerInstructionChecks } = await import('../../src/codex/owner-instructions-lock.js')
+  const override = create('AGENTS.override.md')
+  const checks = ownerInstructionChecks(codexHome, path => `--------------e------- ${path}\n`)
+  expect(checks[1]?.status).toBe('error')
+  expect(checks[1]?.message).toContain('AGENTS.override.md exists and is not owner-locked – Codex reads it instead of AGENTS.md')
+  expect(checks[1]?.message).toContain(`sudo chattr +i '${override}'`)
+})
+
+test('bridge startup sends one notice for a mutable override even when AGENTS.md is protected', async () => {
+  const { reportOwnerInstructionsAtStartup } = await import('../../src/codex/owner-instructions-lock.js')
+  const main = create('AGENTS.md')
+  const override = create('AGENTS.override.md')
+  const warnings: string[] = []
+  const notices: string[] = []
+  await reportOwnerInstructionsAtStartup(codexHome, text => { warnings.push(text) }, async text => { notices.push(text) }, path =>
+    `${path === main ? '----i---------e-------' : '--------------e-------'} ${path}\n`)
+
+  expect(warnings).toEqual(notices)
+  expect(notices).toHaveLength(1)
+  expect(notices[0]).toContain('AGENTS.override.md exists and is not owner-locked – Codex reads it instead of AGENTS.md')
+  expect(notices[0]).toContain(`sudo chattr +i '${override}'`)
 })
 
 test('bridge startup groups unprotected files in a single owner notice and tolerates missing lsattr', async () => {
@@ -98,4 +107,10 @@ test('the bridge wires the lock check once to its owner sender before normal and
   expect(checked).toHaveLength(1)
   expect(server.indexOf(checked![0]!)).toBeLessThan(server.indexOf('if (safeEntry)'))
   expect(server).toContain('const sendOwner = (text: string) => reliableTelegram.sendMessage(String(ownerId)')
+})
+
+test('the bridge startup guards the owner lock probe with the proxy setting', () => {
+  const server = readFileSync(join(import.meta.dir, '..', '..', 'src', 'codex', 'server.ts'), 'utf8')
+  expect(server).toContain('const proxy = process.env.KROT_CODEX_PROXY')
+  expect(/if \(!proxy\) \{\s*void reportOwnerInstructionsAtStartup\(/.test(server)).toBe(true)
 })

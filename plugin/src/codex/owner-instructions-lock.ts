@@ -46,11 +46,19 @@ const reasons = {
 }
 
 function checkFiles(codexHome: string, read: typeof readAttributes, startup: boolean) {
-  const checks: { status: 'ok' | 'warning'; message: string }[] = []
+  const checks: { status: 'ok' | 'warning' | 'error'; message: string }[] = []
   for (const name of instructionFiles) {
     const path = join(codexHome, name)
     const protection = fileProtection(path, read)
     if (protection === 'missing' && (startup || name === 'AGENTS.override.md')) continue
+    if (name === 'AGENTS.override.md' && protection === 'mutable') {
+      checks.push({
+        status: 'error',
+        message: `${OWNER_INSTRUCTIONS_CHECK_PREFIX}AGENTS.override.md exists and is not owner-locked – Codex reads it instead of AGENTS.md. ` +
+          `Команда для владельца: ${ownerCommand(path)}`,
+      })
+      continue
+    }
     const label = OWNER_INSTRUCTIONS_CHECK_PREFIX + path
     checks.push(protection === 'protected'
       ? { status: 'ok', message: `${label}: protected` }
@@ -65,9 +73,8 @@ export function ownerInstructionChecks(codexHome: string, read = readAttributes)
 
 export async function reportOwnerInstructionsAtStartup(codexHome: string, warn: (text: string) => void,
   sendOwner: (text: string) => Promise<unknown>, read = readAttributes): Promise<void> {
-  const warnings = checkFiles(codexHome, read, true).filter(check => check.status === 'warning')
-  if (warnings.length === 0) return
-  const messages = warnings.map(check => check.message)
+  const messages = checkFiles(codexHome, read, true).filter(check => check.status !== 'ok').map(check => check.message)
+  if (messages.length === 0) return
   warn(messages.join(' | '))
   await sendOwner(messages.join('\n'))
 }

@@ -3,7 +3,7 @@ import { isAbsolute, join, relative, sep } from 'node:path'
 import { loadConfig, type RuntimeEnv, RuntimeEnvSchema } from '../src/config.js'
 import { type ApprovalSetup, resolveApprovalSetup } from '../src/codex/approval-mode.js'
 import { ackReactionMode, parseReactionPalette } from '../src/codex/reactions.js'
-import { ownerInstructionChecks, ownerInstructionsHome } from '../src/codex/owner-instructions-lock.js'
+import { OWNER_INSTRUCTIONS_CHECK_PREFIX, ownerInstructionChecks, ownerInstructionsHome } from '../src/codex/owner-instructions-lock.js'
 import { CodexRpc, object } from '../src/codex/rpc.js'
 import { unitDrift } from '../src/codex/unit-contract.js'
 import { checkHooksPack, defaultPaths, listedHooks, managedCheck, rulesetCheck, type ListedHook } from '../../codex-hooks/src/install.js'
@@ -19,7 +19,7 @@ const spawnRun: Runner = (argv, options) => {
   }
 }
 
-type Check = { status: 'ok' | 'warning' | 'error'; message: string }
+type Check = { status: 'ok' | 'info' | 'warning' | 'error'; message: string }
 type TelegramMethod = 'getMe' | 'getWebhookInfo'
 type Probes = {
   checkCodex: (env: NodeJS.ProcessEnv, workspace?: string) => Check | Promise<Check>
@@ -213,8 +213,12 @@ export async function runDoctor(
     'Укажите один и тот же числовой ID владельца в TELEGRAM_ALLOWED_USER_IDS и TELEGRAM_ALLOWED_CHAT_IDS.')
 
   const workspace = directory(config?.workspace_root, !env.KROT_CODEX_PROXY)
-  const codexHome = ownerInstructionsHome(env, workspace)
-  checks.push(...(probes.ownerInstructionChecks ?? ownerInstructionChecks)(codexHome))
+  if (env.KROT_CODEX_PROXY) {
+    checks.push({ status: 'info', message: `${OWNER_INSTRUCTIONS_CHECK_PREFIX}lock check does not apply in proxy mode` })
+  } else {
+    const codexHome = ownerInstructionsHome(env, workspace)
+    checks.push(...(probes.ownerInstructionChecks ?? ownerInstructionChecks)(codexHome))
+  }
   const state = directory(env.TELEGRAM_STATE_DIR)
   report(Boolean(workspace), env.KROT_CODEX_PROXY ? 'Рабочая папка доступна мосту на чтение.' : 'Рабочая папка доступна на запись.',
     'Создайте рабочую папку по абсолютному пути TELEGRAM_WORKSPACE_ROOT и проверьте права.')
@@ -273,7 +277,7 @@ export async function runDoctor(
 }
 
 if (import.meta.main) {
-  const labels = { ok: 'OK', warning: 'ВНИМАНИЕ', error: 'ОШИБКА' }
+  const labels = { ok: 'OK', info: 'ИНФО', warning: 'ВНИМАНИЕ', error: 'ОШИБКА' }
   const checks = await runDoctor(process.env)
   for (const check of checks) console.log(`[${labels[check.status]}] ${check.message}`)
   const errors = checks.filter(check => check.status === 'error').length
