@@ -201,6 +201,15 @@ export interface RateLimitOptions {
    */
   perChatTypingMaxPerMinute?: number
   /**
+   * Slots of the per-chat minute budget (`perChatMaxPerMinute`) that edits
+   * may never take, so they are always there for new messages. The status
+   * bubble edits every ~1.1s and used to burn the whole budget in ~20s; every
+   * send (a side turn's card, an answer, the HUD card) then waited up to ~45s
+   * for a slot to age out. Default 6 (edits get at most 12 of 18). Ignored
+   * when the minute budget is off.
+   */
+  perChatSendReserve?: number
+  /**
    * JSONL file recording every outbound call (method, chat, wait, verdict,
    * retry_after). The structured logger writes to stderr, which on these
    * channels lands in a tmux pane and is lost — so every past flood-ban
@@ -291,8 +300,15 @@ export function createRateLimitedTelegramApi(
     perChatMaxPerMinute: opts.perChatMaxPerMinute ?? 18,
     perChatEditsMaxPerMinute: opts.perChatEditsMaxPerMinute ?? 0,
     perChatTypingMaxPerMinute: opts.perChatTypingMaxPerMinute ?? 20,
+    perChatSendReserve: opts.perChatSendReserve ?? 6,
     sendLogPath: opts.sendLogPath,
   }
+  // The share of the minute budget an edit may fill (see perChatSendReserve);
+  // 0 = no minute budget at all.
+  const editMinuteLimit =
+    cfg.perChatMaxPerMinute > 0
+      ? Math.max(1, cfg.perChatMaxPerMinute - Math.max(0, cfg.perChatSendReserve))
+      : 0
   const now = opts.now ?? ((): number => Date.now())
   const sleep =
     opts.sleep ??
@@ -384,7 +400,12 @@ export function createRateLimitedTelegramApi(
       const t = now()
       const chatWait = waitMs(state.bucket, t)
       const globalWait = waitMs(globalBucket, t)
-      const minuteWait = windowWaitMs(state.windowTimes, cfg.perChatMaxPerMinute, t)
+      // Edits stop short of the full budget: the reserved slots stay free for sends.
+      const minuteWait = windowWaitMs(
+        state.windowTimes,
+        kind === 'edit' ? editMinuteLimit : cfg.perChatMaxPerMinute,
+        t,
+      )
       const editWait =
         kind === 'edit'
           ? windowWaitMs(state.editWindowTimes, cfg.perChatEditsMaxPerMinute, t)
@@ -501,6 +522,7 @@ export function createRateLimitedTelegramApi(
     label = 'send',
     minRetryWaitMs = 0,
     signal?: AbortSignal,
+    releaseInFlight = false,
   ): Promise<T> {
     const state = getChatState(chatId)
     const prev = state.tail.catch(() => {})
@@ -521,6 +543,9 @@ export function createRateLimitedTelegramApi(
         throw new SendCancelledError()
       }
       signal?.addEventListener('abort', release, { once: true })
+      // On the wire now: the order against the ops ahead is kept, and the
+      // next op no longer waits for Telegram's answer to this one.
+      if (releaseInFlight) release()
       try {
         return await withRetry(label, op, minRetryWaitMs, chatId, waited, signal)
       } finally {
@@ -574,6 +599,7 @@ export function createRateLimitedTelegramApi(
     messageId: number,
     text: string,
     editOpts: EditOpts,
+    signal?: AbortSignal,
   ): Promise<void> {
     const key = editKey(chatId, messageId)
     if (deletedMessages.has(key)) {
@@ -600,8 +626,21 @@ export function createRateLimitedTelegramApi(
       release = r
     })
     try {
-      await prev.catch(() => {})
-      const waited = await waitForCapacity(state, 'edit')
+      let waited: number
+      try {
+        await unlessCancelled(prev.catch(() => {}), signal)
+        waited = await waitForCapacity(state, 'edit', signal)
+        if (signal?.aborted === true) {
+          // Cancelled between taking the slot and the call: hand the slot back.
+          refundCapacity(state, 'edit')
+          throw new SendCancelledError()
+        }
+      } catch (err) {
+        // Cancelled before it left the process: edits coalesced into this one
+        // get the same verdict (see the catch around the call below).
+        for (const w of pending.waiters) w.reject(err)
+        throw err
+      }
       // Stop coalescing into this entry: from here the text is committed and
       // a newer edit must start its own wait rather than mutate one in flight.
       pendingEdits.delete(key)
@@ -735,8 +774,9 @@ export function createRateLimitedTelegramApi(
       sendOpts: SendMessageOpts,
     ): Promise<{ message_id: number }> {
       // The signal is this layer's business (see enqueueSend); it never travels on.
-      const { signal, ...rest } = sendOpts
-      return enqueueSend(chatId, () => raw.sendMessage(chatId, text, rest), 'sendMessage', 0, signal)
+      const { signal, releaseQueueInFlight, ...rest } = sendOpts
+      return enqueueSend(chatId, () => raw.sendMessage(chatId, text, rest), 'sendMessage', 0, signal,
+        releaseQueueInFlight === true)
     },
 
     async sendRichMessage(
@@ -768,7 +808,9 @@ export function createRateLimitedTelegramApi(
       // Edits count toward the same per-chat flood limit as fresh sends, but
       // run on their own FIFO with their own sub-budget and coalescing —
       // see enqueueEdit. A status bubble must never park a reply behind it.
-      return enqueueEdit(chatId, messageId, text, editOpts)
+      // The signal is this layer's business; it never travels on.
+      const { signal, ...rest } = editOpts
+      return enqueueEdit(chatId, messageId, text, rest, signal)
     },
 
     async setMessageReaction(
