@@ -6,7 +6,8 @@
 // and a list stays one contiguous block; both get a blank line around them. A paragraph ends only
 // after a finished sentence unless it would grow past PARAGRAPH_MAX. Only whitespace
 // between two sentences or lines changes (to a blank line); no word is added, removed or moved. Code
-// fences, <pre> blocks, list items, headings, quotes and tables stay as written, and no split lands
+// fences, multi-line <pre> and <blockquote> elements, list items, headings, quotes and tables (outer pipes or
+// not) stay as written, and no split lands
 // inside inline code, a link, a URL, an HTML element or tag or a bold/italic/strike/spoiler span.
 
 import { BLOCK_START_RE } from './format-check.js'
@@ -24,19 +25,37 @@ const PROTECTED_RE = new RegExp([
   '~~[^~\\n]+~~', '\\|\\|[^|\\n]+\\|\\|', '<([a-z][a-z0-9]*)\\b[^>\\n]*>[^\\n]*?</\\1\\s*>', '<[^>\\n]+>', 'https?://\\S+',
 ].join('|'), 'giu')
 
-// A multi-line <pre> block: its lines stay as written, like a code fence.
-const PRE_OPEN_RE = /<pre\b[^>]*>/giu
-const PRE_CLOSE_RE = /<\/pre\s*>/giu
+// A multi-line <pre> or <blockquote> element: its lines stay as written, like a code fence.
+const BLOCK_ELEMENTS: ReadonlyArray<{ open: RegExp; close: RegExp }> = [
+  { open: /<pre\b[^>]*>/giu, close: /<\/pre\s*>/giu },
+  { open: /<blockquote\b[^>]*>/giu, close: /<\/blockquote\s*>/giu },
+]
 
-function preProtectedLines(lines: readonly string[]): boolean[] {
-  let open = false
+function elementProtectedLines(lines: readonly string[], open: RegExp, close: RegExp): boolean[] {
+  let depth = 0
   return lines.map(line => {
-    const wasOpen = open
-    const opens = line.match(PRE_OPEN_RE)?.length ?? 0
-    const closes = line.match(PRE_CLOSE_RE)?.length ?? 0
-    open = opens > closes || (open && closes === 0)
-    return wasOpen || open
+    const wasOpen = depth > 0
+    depth = Math.max(0, depth + (line.match(open)?.length ?? 0) - (line.match(close)?.length ?? 0))
+    return wasOpen || depth > 0
   })
+}
+
+// A GFM table delimiter row, with or without outer pipes: `--- | :---:` or `| --- | --- |`.
+const TABLE_DELIMITER_RE = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/u
+
+/** Marks GFM tables (header row, delimiter row and the body rows that carry a pipe), outer pipes or not. */
+function tableProtectedLines(lines: readonly string[]): boolean[] {
+  const table = lines.map(() => false)
+  for (const [index, line] of lines.entries()) {
+    const header = lines[index - 1]
+    if (!TABLE_DELIMITER_RE.test(line) || header === undefined || !header.includes('|')) continue
+    table[index - 1] = true
+    table[index] = true
+    for (let row = index + 1; row < lines.length && (lines[row] ?? '').includes('|') && (lines[row] ?? '').trim(); row++) {
+      table[row] = true
+    }
+  }
+  return table
 }
 
 // Sentence end: terminal punctuation and closing marks, whitespace, then an upper-case letter or a
@@ -145,8 +164,11 @@ export function splitLongBlock(text: string): string {
   // Trailing line breaks are kept as they are and do not count as a blank line.
   const content = text.replace(/\s+$/u, '')
   const lines = content.split('\n')
-  const pre = preProtectedLines(lines)
-  const fence = fenceProtectedLines(lines).map((inFence, index) => inFence || pre[index] === true)
+  const elements = BLOCK_ELEMENTS.map(({ open, close }) => elementProtectedLines(lines, open, close))
+  const table = tableProtectedLines(lines)
+  // Fences, multi-line <pre>/<blockquote> elements and tables are kept as written: never a blank line inside.
+  const fence = fenceProtectedLines(lines).map((inFence, index) =>
+    inFence || table[index] === true || elements.some(element => element[index] === true))
   if (lines.some((line, index) => !fence[index] && line.trim() === '')) return text
   const runs: Array<{ kind: LineKind; lines: string[] }> = []
   for (const [index, line] of lines.entries()) {
