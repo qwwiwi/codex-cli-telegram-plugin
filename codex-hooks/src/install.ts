@@ -6,7 +6,7 @@
 // does not forge that hash: doctor reports untrusted hooks and how to trust them.
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, posix } from 'node:path'
 import { DEFAULT_CONFIG } from './config.js'
 import { invokingHome } from './home.js'
 import { BRIDGE_UID_FILE, bridgeUidContent, MANAGED_DIR_ENV, readBridgeUid, rootOnly, rootOwned, type OwnerTrust } from './scope.js'
@@ -372,18 +372,28 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
 const MANAGED_SOURCES: ReadonlySet<string> = new Set(['system', 'mdm', 'cloudRequirements', 'cloudManagedConfig',
   'legacyManagedConfigFile', 'legacyManagedConfigMdm'])
 
+// The sourcePath values Codex gives a hook loaded from the managed pack: `<etc>/requirements.toml`
+// or, as Codex 0.172 reports it, the [hooks].managed_dir `<etc>/hooks`. Exact match after
+// normalisation (duplicate and trailing slashes, dot segments); anything else is not ours.
+const normalPath = (path: string) => { const out = posix.normalize(path); return out.length > 1 ? out.replace(/\/+$/, '') : out }
+export function managedSourcePath(sourcePath: unknown, etc = ETC_CODEX): boolean {
+  if (typeof sourcePath !== 'string' || !sourcePath.startsWith('/')) return false
+  const actual = normalPath(sourcePath)
+  return actual === normalPath(`${etc}/requirements.toml`) || actual === normalPath(`${etc}/hooks`)
+}
+
 // Whether Codex's own listing (app-server hooks/list) shows that it loaded the managed handler for
-// every pack event from `<etc>/requirements.toml` and runs it. Our handler is the one hook of the
-// event from that file with handlerType "command" and exactly our launcher command; it counts only
+// every pack event from the managed pack (managedSourcePath) and runs it. Our handler is the one hook
+// of the event from there with handlerType "command" and exactly our launcher command; it counts only
 // with isManaged === true, enabled === true, trustStatus "managed" and a managed source. Any field
 // missing or different fails closed.
 export function managedListing(listed: ListedHook[], etc = ETC_CODEX): SelfTest {
   const toml = `${etc}/requirements.toml`
   for (const event of PACK_EVENTS) {
     const command = managedCommand(`${etc}/hooks`, event)
-    const ours = listed.filter(hook => eventKey(hook.eventName) === eventKey(event) && hook.sourcePath === toml
+    const ours = listed.filter(hook => eventKey(hook.eventName) === eventKey(event) && managedSourcePath(hook.sourcePath, etc)
       && hook.handlerType === 'command' && hook.command === command)
-    if (ours.length !== 1) return { ok: false, why: `Codex (hooks/list) не показывает управляемый хук ${event} из ${toml}` }
+    if (ours.length !== 1) return { ok: false, why: `Codex (hooks/list) не показывает управляемый хук ${event} из ${toml} или ${etc}/hooks` }
     const hook = ours[0]!
     if (hook.isManaged !== true || hook.enabled !== true || hook.trustStatus !== 'managed'
       || typeof hook.source !== 'string' || !MANAGED_SOURCES.has(hook.source)) {
