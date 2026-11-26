@@ -8,7 +8,7 @@ import { dispatch } from './dispatch.js'
 import { invokingHome } from './home.js'
 import { createGbrain, mcpUrlFromToml, tokenFromEnvFile } from './mcp.js'
 import { patchText } from './pre.js'
-import { CONTEXT_PREFIX, CONTEXT_SUFFIX, DENY_EXIT, hookScope, type Scope } from './scope.js'
+import { ALLOW_TOKEN, CONTEXT_PREFIX, CONTEXT_SUFFIX, DENY_EXIT, hookScope, type Scope } from './scope.js'
 import { knownSecrets, scrub } from './secrets.js'
 import { commandOf, SHELL_TOOLS } from './shell.js'
 import { record, type Gbrain, type HookContext, type HookEvent, type McpClient, type Runner } from './types.js'
@@ -140,11 +140,13 @@ function contextText(context: string): string {
 }
 
 // A PreToolUse result of runMain as the managed launcher takes it (the contract in scope.ts).
-// Only what is known to be an allow leaves with exit 0: nothing, `{}`, or context alone. A deny,
-// a failed run and every answer of another shape leave with DENY_EXIT and a reason.
+// Only what is known to be an allow leaves with exit 0, and always behind the ALLOW_TOKEN line:
+// nothing (another user's no-op), `{}`, or context alone. A deny, a failed run and every answer
+// of another shape leave with DENY_EXIT and a reason.
 export function launcherVerdict(result: MainResult): MainResult {
   const deny = (reason: string): MainResult => ({ stdout: reason, code: DENY_EXIT })
-  if (result.code === 0 && (result.stdout === '' || result.stdout === '{}')) return { stdout: result.stdout, code: 0 }
+  const allow = (line: string): MainResult => ({ stdout: line ? `${ALLOW_TOKEN}\n${line}` : ALLOW_TOKEN, code: 0 })
+  if (result.code === 0 && (result.stdout === '' || result.stdout === '{}')) return allow(result.stdout)
   let parsed: unknown
   try { parsed = JSON.parse(result.stdout) } catch { return deny('Заблокировано: ответ хука не разобран.') }
   const output = plainObject(parsed) && Object.keys(parsed).length === 1 ? parsed.hookSpecificOutput : undefined
@@ -154,7 +156,7 @@ export function launcherVerdict(result: MainResult): MainResult {
   if (result.code !== 0) return deny(`Заблокировано: хук завершился с кодом ${result.code}.`)
   if (plainObject(output) && Object.keys(output).length === 2 && output.hookEventName === 'PreToolUse'
     && typeof output.additionalContext === 'string') {
-    return { stdout: `${CONTEXT_PREFIX}${contextText(output.additionalContext)}${CONTEXT_SUFFIX}`, code: 0 }
+    return allow(`${CONTEXT_PREFIX}${contextText(output.additionalContext)}${CONTEXT_SUFFIX}`)
   }
   return deny('Заблокировано: ответ хука не в известной форме.')
 }

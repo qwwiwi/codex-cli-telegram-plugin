@@ -4,7 +4,8 @@
 // or deadline overrun of a PreToolUse run prints a deny, the reason on stderr and exits 2; every
 // other event fails open (exit 0).
 // The managed launcher runs `<bundle> PreToolUse launcher-verdict` instead: a deny is then exit 3
-// with the bare reason on stdout and no JSON (the contract in scope.ts); the launcher answers Codex.
+// with the bare reason on stdout and no JSON, an allow is exit 0 with the line ALLOW first (the
+// contract in scope.ts); the launcher answers Codex.
 // The process runner lives only here, so the tests (which drive entry.ts) never spawn programs.
 import { launcherVerdict, runMain } from './entry.js'
 import { VERDICT_ARG } from './scope.js'

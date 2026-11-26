@@ -1,8 +1,9 @@
 // Git and file lookups through the context runner. A runner that cannot start throws: the
 // fail-closed guards rely on that, so these helpers never swallow exceptions.
-import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import type { SafetyView } from './safety.js'
+import { pathExists } from './snapshot.js'
 import type { HookContext } from './types.js'
 
 // The trimmed stdout of a git call that exited 0 ('' for empty output), or undefined on any failure.
@@ -72,7 +73,8 @@ export function safetyView(ctx: HookContext): SafetyView {
     codexHome: ctx.codexHome,
     branchOf: dir => branchOf(ctx, dir),
     toplevelOf: dir => toplevelOf(ctx, dir),
-    exists: path => { try { lstatSync(path); return true } catch { return false } },
+    // Throws on an lstat error other than "no such file": the safety step then denies.
+    exists: path => pathExists(path, ctx.lstat),
     isDir: path => { try { return statSync(path).isDirectory() } catch { return false } },
     realpath: (path, keepLast) => resolveReal(path, keepLast),
     dirty: dir => { const clean = gitRaw(ctx, dir, ['status', '--porcelain', '--untracked-files=no']); return clean === undefined ? undefined : clean !== '' },

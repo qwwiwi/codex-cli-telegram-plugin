@@ -22,13 +22,15 @@ export const BRIDGE_UID_FILE = 'bridge-uid'
 // The contract between the bundle and the managed launcher for a PreToolUse run. The launcher
 // starts the bundle with VERDICT_ARG after the event; the bundle then answers
 // - a deny: exit DENY_EXIT (a code nothing else in the run uses), the bare reason on stdout;
-// - an allow: exit 0 with an empty stdout or exactly `{}`;
-// - an allow with context: exit 0 with one line, CONTEXT_PREFIX + text + CONTEXT_SUFFIX, where
-//   the text holds no `"`, no line break and no backslash except as `\uXXXX`, so a shell can see
-//   that the line has no other key.
+// - an allow: exit 0 and the line ALLOW_TOKEN first, always (a no-op for another user too): an
+//   exit 0 without it is no verdict and the launcher blocks. After it comes nothing, or one more
+//   line: exactly `{}`, or the context line CONTEXT_PREFIX + text + CONTEXT_SUFFIX, where the text
+//   holds no `"`, no line break and no backslash except as `\uXXXX`, so a shell can see that the
+//   line has no other key. Every line ends with one line break.
 // The launcher never forwards a deny as JSON: it answers exit 2 with its own stderr line.
 export const VERDICT_ARG = 'launcher-verdict'
 export const DENY_EXIT = 3
+export const ALLOW_TOKEN = 'ALLOW'
 export const CONTEXT_PREFIX = '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"'
 export const CONTEXT_SUFFIX = '"}}'
 

@@ -96,8 +96,11 @@ test('[fail-closed] the launcher answers a bundle deny (exit 3) itself and passe
   const denied = '#!/bin/sh\necho "rm -rf / запрещён"\necho noise >&2\nexit 3\n'
   expect(launch(fixture(denied, myUid), 'PreToolUse'))
     .toEqual({ code: 2, signal: null, stdout: '', stderr: `${BLOCK_PREFIX}rm -rf / запрещён\n` })
-  expect(launch(fixture('#!/bin/sh\necho "{}"\necho noise >&2\n', myUid), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: '{}\n', stderr: '' })
-  expect(launch(fixture('#!/bin/sh\nexit 0\n', myUid), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: '', stderr: '' })
+  expect(launch(fixture('#!/bin/sh\necho ALLOW\necho "{}"\necho noise >&2\n', myUid), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: '{}\n', stderr: '' })
+  expect(launch(fixture('#!/bin/sh\necho ALLOW\n', myUid), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: '', stderr: '' })
+  // An exit 0 that does not say ALLOW is no verdict.
+  expectBlocked(launch(fixture('#!/bin/sh\nexit 0\n', myUid), 'PreToolUse'))
+  expectBlocked(launch(fixture('#!/bin/sh\necho "{}"\n', myUid), 'PreToolUse'))
   // Other events are not judged: bun's exit code and streams pass as they are.
   expect(launch(fixture('#!/bin/sh\necho "{}"\n', myUid), 'Stop')).toMatchObject({ code: 0, stdout: '{}\n' })
   expect(launch(fixture('#!/bin/sh\necho x\nexit 3\n', myUid), 'Stop')).toMatchObject({ code: 3, stdout: 'x\n' })
@@ -201,15 +204,18 @@ test('[fail-closed] no JSON that is or could be a deny passes at exit 0: the lau
     // The context shape with a quote, a non-\u escape or a second line in its text is not the known allow shape.
     CONTEXT_JSON.replace('main', 'main","permissionDecision":"deny","permissionDecisionReason":"x'), CONTEXT_JSON.replace('main', 'ma\\"in'),
     CONTEXT_JSON.replace('main', 'ma\\\\in'), CONTEXT_JSON.replace('правок', 'правок\\'), `${CONTEXT_JSON}\n${CONTEXT_JSON}`, CONTEXT_JSON.replace('main', 'ma\nin')]) {
-    const result = launch(answers(out), 'PreToolUse')
-    expect({ out, code: result.code, stdout: result.stdout }).toEqual({ out, code: 2, stdout: '' })
-    expectBlocked(result)
-    expect(result.stderr).not.toContain('permissionDecision')
+    // Bare, and as the second line behind the ALLOW line (with and without its line break).
+    for (const answer of [out, `ALLOW\n${out}`, `ALLOW\n${out}\n`]) {
+      const result = launch(answers(answer), 'PreToolUse')
+      expect({ answer, code: result.code, stdout: result.stdout }).toEqual({ answer, code: 2, stdout: '' })
+      expectBlocked(result)
+      expect(result.stderr).not.toContain('permissionDecision')
+    }
   }
 })
 
 test('[fail-closed] the launcher passes the context line only in its known allow shape', () => {
-  expect(launch(answers(`${CONTEXT_JSON}\n`), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${CONTEXT_JSON}\n`, stderr: '' })
+  expect(launch(answers(`ALLOW\n${CONTEXT_JSON}\n`), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${CONTEXT_JSON}\n`, stderr: '' })
   expect(JSON.parse(CONTEXT_JSON).hookSpecificOutput.additionalContext).toBe('ветка main\nне для правок')
 })
 
@@ -248,8 +254,8 @@ test('[fail-closed] an oversized answer or reason is never read whole: the launc
 test('[fail-closed] everything after the uid lookup runs under one watchdog inside the Codex timeout', () => {
   const script = launcherScript(managedDir)
   // The judge (bun, the capped read of its answer, the verdict) is this launcher run again under timeout.
-  expect(script).toContain(`"$T" -k 1 22 '${managedDir}/run' PreToolUse judge`)
-  expect(script.indexOf(`'${managedDir}/run' PreToolUse judge`)).toBeLessThan(script.indexOf('mktemp /tmp/codex-hooks-answer.'))
+  expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' PreToolUse judge "$$"`)
+  expect(script.indexOf(`'${managedDir}/run' PreToolUse judge`)).toBeLessThan(script.indexOf('mktemp -d "/tmp/codex-hooks.'))
   // The bundle's output is never read through an unbounded command substitution.
   expect(script).not.toMatch(/\$\(hook\b|\$\(cat "\$(?:out|errors)"/)
   expect(LAUNCHER_BUDGET_S).toBe(29)
@@ -273,8 +279,8 @@ test('[fail-closed] the bundle in verdict mode answers a deny with exit 3 and th
   expect(launcherVerdict({ stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'x', additionalContext: 'c' } }), code: 0 }))
     .toEqual({ stdout: 'x', code: 3 })
   expect(launcherVerdict({ stdout: deny(''), code: 0 }).code).toBe(3)
-  expect(launcherVerdict({ stdout: '{}', code: 0 })).toEqual({ stdout: '{}', code: 0 })
-  expect(launcherVerdict({ stdout: '', code: 0 })).toEqual({ stdout: '', code: 0 })
+  expect(launcherVerdict({ stdout: '{}', code: 0 })).toEqual({ stdout: 'ALLOW\n{}', code: 0 })
+  expect(launcherVerdict({ stdout: '', code: 0 })).toEqual({ stdout: 'ALLOW', code: 0 })
   // Anything the bundle does not know as an allow is a deny: it never guesses.
   for (const stdout of ['not json', 'null', '[]', '{"decision":"block","reason":"x"}', '{"hookSpecificOutput":{"permissionDecision":"allow"}}',
     '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":7}}', '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"c"},"continue":false}']) {
@@ -287,10 +293,12 @@ test('[fail-closed] the bundle in verdict mode renders context as the one line t
   const context = 'ветка "main"\nпуть C:\\x\t\u007f конец\\'
   const line = launcherVerdict({ stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } }), code: 0 })
   expect(line.code).toBe(0)
-  expect(JSON.parse(line.stdout)).toEqual({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } })
-  const text = line.stdout.slice('{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"'.length, -'"}}'.length)
+  expect(line.stdout).toStartWith('ALLOW\n')
+  const json = line.stdout.slice('ALLOW\n'.length)
+  expect(JSON.parse(json)).toEqual({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } })
+  const text = json.slice('{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"'.length, -'"}}'.length)
   expect(text).not.toMatch(/["\n]|\\(?!u[0-9a-f]{4})/)
-  expect(launch(answers(`${line.stdout}\n`), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${line.stdout}\n`, stderr: '' })
+  expect(launch(answers(`${line.stdout}\n`), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${json}\n`, stderr: '' })
 })
 
 test('[fail-closed] requirements.toml counts only when it is exactly the generated file', () => {
@@ -327,7 +335,7 @@ test('[fail-closed] the launcher bounds its uid lookup and stays inside the Code
   const script = launcherScript(managedDir)
   expect(script).toMatch(/"\$T" -k 1 2 \/bin\/sh -c '[^']*find[^']*cat[^']*id -ru/)
   expect(script).toContain('[ -x /usr/bin/timeout ] && T=/usr/bin/timeout')
-  // lookup (2 s + 1 s kill), the stdin drain (2 s + 1 s kill) and the judge (22 s + 1 s kill, bun's 20 s + 1 s inside it) stay below the 30 s Codex timeout.
+  // lookup (2 s + 1 s kill) and the judge (25 s + 1 s kill; the stdin drain 2 s + 1 s and bun's 20 s + 1 s inside it) stay below the 30 s Codex timeout.
   expect(LAUNCHER_BUDGET_S).toBeLessThan(30)
 })
 
@@ -453,7 +461,7 @@ test('[fail-closed] bun reads the drained envelope byte for byte from its stdin'
 test('[fail-closed] an envelope above the cap blocks without starting bun and without holding the writer', () => {
   const marker = join(root, 'bun-started')
   // A bun that would allow, and that never reads its stdin.
-  const launcher = fixture(`#!/bin/sh\ntouch '${marker}'\nsleep 4\necho "{}"\n`, myUid)
+  const launcher = fixture(`#!/bin/sh\ntouch '${marker}'\nsleep 4\necho ALLOW\necho "{}"\n`, myUid)
   const over = pipeInto(launcher, 4 * 1024 * 1024 + 1)
   expectBlocked(over.result)
   expect(over.result.stderr).toContain('4194304')
@@ -475,20 +483,25 @@ test('[fail-closed] a writer that never closes stdin is cut off by the drain tim
   expect(existsSync(marker)).toBe(false)
 }, 30_000)
 
-test('[fail-closed] the drained envelope file is removed, stdin is closed before the judge and the budget stays under 30 s', () => {
-  const before = readdirSync('/tmp').filter(name => name.startsWith('codex-hooks-call.'))
-  expect(launch(fixture('#!/bin/sh\necho "{}"\n', myUid), 'PreToolUse').code).toBe(0)
+test('[fail-closed] the drained envelope is removed, stdin is closed before bun and the budget stays under 30 s', async () => {
+  const leftovers = () => readdirSync('/tmp').filter(name => name.startsWith('codex-hooks.')).sort()
+  const before = leftovers()
+  expect(launch(fixture('#!/bin/sh\necho ALLOW\necho "{}"\n', myUid), 'PreToolUse').code).toBe(0)
   expectBlocked(launch(fixture(CRASH, myUid), 'PreToolUse'))
-  expect(readdirSync('/tmp').filter(name => name.startsWith('codex-hooks-call.'))).toEqual(before)
+  // The removal is detached from the launcher: it is done a moment after the answer.
+  for (let attempt = 0; attempt < 50 && leftovers().join() !== before.join(); attempt++) await Bun.sleep(100)
+  expect(leftovers()).toEqual(before)
   const script = launcherScript(managedDir)
+  const judge = script.indexOf(`'${managedDir}/run' PreToolUse judge "$$"`)
   const drain = script.indexOf('head -c 4194305')
   const closed = script.indexOf('exec 0</dev/null')
-  const judge = script.indexOf(`'${managedDir}/run' PreToolUse judge <"$call"`)
-  expect(drain).toBeGreaterThan(0)
+  const bun = script.indexOf('hook launcher-verdict <"$call" >"$out"')
+  expect(judge).toBeGreaterThan(0)
+  expect(drain).toBeGreaterThan(judge)
   expect(closed).toBeGreaterThan(drain)
-  expect(judge).toBeGreaterThan(closed)
-  // lookup 2+1, drain 2+1, judge 22+1 (bun 20+1 inside it, the entry deadline of 18 s inside that).
-  expect(script).toContain(`"$T" -k 1 22 '${managedDir}/run' PreToolUse judge`)
+  expect(bun).toBeGreaterThan(closed)
+  // lookup 2+1, judge 25+1 (drain 2+1 and bun 20+1 inside it, the entry deadline of 18 s inside that).
+  expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' PreToolUse judge "$$"`)
   expect(script).toContain('"$T" -k 1 20 ./bun')
   expect(HOOK_DEADLINE_MS).toBe(18_000)
   expect(LAUNCHER_BUDGET_S).toBe(29)
@@ -499,11 +512,11 @@ test('[fail-closed] a context line with a malformed escape or a raw control char
     CONTEXT_JSON.replace('правок', 'правок\\u000'), CONTEXT_JSON.replace('main', 'ma\\u000Ain'), CONTEXT_JSON.replace('main', 'ma\\\\u0041u0041in'),
     CONTEXT_JSON.replace('main', 'ma\tin'), CONTEXT_JSON.replace('main', 'ma\rin'), CONTEXT_JSON.replace('main', 'ma\u0001in'),
     CONTEXT_JSON.replace('main', 'ma\u001fin'), CONTEXT_JSON.replace('main', 'ma\u007fin')]) {
-    const result = launch(answers(out), 'PreToolUse')
+    const result = launch(answers(`ALLOW\n${out}\n`), 'PreToolUse')
     expect({ out, code: result.code, stdout: result.stdout }).toEqual({ out, code: 2, stdout: '' })
     expectBlocked(result)
   }
   // Every escape the bundle writes still passes.
   const good = CONTEXT_JSON.replace('main', 'ma\\u0022\\u005c\\u0009\\u007f\\u001fin')
-  expect(launch(answers(`${good}\n`), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${good}\n`, stderr: '' })
+  expect(launch(answers(`ALLOW\n${good}\n`), 'PreToolUse')).toEqual({ code: 0, signal: null, stdout: `${good}\n`, stderr: '' })
 })
