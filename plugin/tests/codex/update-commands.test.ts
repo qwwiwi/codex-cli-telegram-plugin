@@ -1,6 +1,13 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
+import { RestartNotices } from '../../src/codex/restart-notice.js'
 import { isCodexUpdateRequest, UpdateCommands, type UpdateCommandDeps } from '../../src/codex/update-commands.js'
+
+const temporary: string[] = []
+afterEach(() => { for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 const plan = { kind: 'plan' as const, from: 'a'.repeat(40), to: 'b'.repeat(40), total: 2, commits: ['bbbbbbb Second', 'ccccccc First'] }
 const codexPlan = { kind: 'newer' as const, installed: '0.47.0', latest: '0.48.0', changelog: '## 0.48.0\n- gpt-next', prefix: '/h/.npm' }
@@ -29,11 +36,28 @@ function harness(overrides: Partial<UpdateCommandDeps> = {}) {
   return { commands: new UpdateCommands(deps), sent, events }
 }
 
-test('[S6] /restart replies first, then restarts with the owner message as the intent', async () => {
+test('[S6] /restart restarts with the owner message as the intent and sends no fixed time guess', async () => {
   const h = harness()
   expect(await h.commands.handle('restart', '', 42)).toBe(true)
-  expect(h.events).toEqual(['send', 'restart:restart:42'])
-  expect(h.sent[0]).toContain('Перезапускаюсь')
+  expect(h.events).toEqual(['restart:restart:42'])
+  expect(h.sent).toEqual([])
+})
+
+test('[S6] /restart sends exactly one owner message: the measured stop notice of the planned restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'krotov-update-restart-'))
+  temporary.push(dir)
+  writeFileSync(join(dir, 'restart-timings.json'), JSON.stringify({ v: 1, durations: [12_000] }))
+  const owner: string[] = []
+  const notices = new RestartNotices({ stateDir: dir, send: async text => { owner.push(text) } })
+  notices.boot({ crashed: false, safe: false })
+  const h = harness({
+    send: async text => { owner.push(text) },
+    // As server.ts plannedRestart: an admitted restart sends the stop notice.
+    restart: () => { void notices.stopping('restart'); return { ok: true } },
+  })
+  await h.commands.handle('restart', '', 42)
+  await notices.stopping('restart')
+  expect(owner).toEqual(['Перезапускаю мост. Обычно это занимает около 12 секунд'])
 })
 
 test('[S6] a refused restart is explained and nothing restarts', async () => {
@@ -154,18 +178,12 @@ test('[S9] /update holds one maintenance reservation from its check on: no owner
   expect(h.commands.maintenance()).toBe(true)
 })
 
-test('[S9] an /update waiting for the /restart acknowledgement cannot start; the /restart goes ahead alone', async () => {
-  let release: () => void = () => undefined
-  const h = harness({ send: text => new Promise(resolve => {
-    if (text.startsWith('Перезапускаюсь')) release = () => resolve(undefined)
-    else resolve(undefined)
-  }) })
-  const restarting = h.commands.handle('restart', '', 10)
-  await tick()
+test('[S9] an /update after an admitted /restart cannot start; the /restart goes ahead alone', async () => {
+  const h = harness()
+  await h.commands.handle('restart', '', 10)
   await h.commands.handle('update', '', 11)
-  release()
-  await restarting
-  expect(h.events).toEqual(['restart:restart:10'])
+  expect(h.events).toEqual(['restart:restart:10', 'send'])
+  expect(h.sent).toEqual(['Уже перезапускаюсь.'])
 })
 
 test('[S9] the restart after an update waits for a turn that is still running, then restarts', async () => {

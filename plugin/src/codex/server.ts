@@ -584,19 +584,18 @@ async function main(): Promise<void> {
       }
       log.info('Restarting bridge', { kind })
       process.exitCode = EXIT.restart
-      if (!stopping) stopNotice ??= notices.stopping()
+      if (!stopping) stopNotice ??= notices.stopping(kind)
       shutdown()
       return admitted
     }
     const bridgeRestart = new BridgeRestart({
       // An update or /restart in progress holds the reservation: the agent's restart waits for it.
       idle: () => bridgeIdle() && !maintenanceActive(),
-      notify: () => telegram.sendMessage(ownerChat, 'Перезапускаюсь. Итоговый ответ доставлен.', {}),
+      // No separate notice: the stop notice of plannedRestart('agent') says the final answer was delivered.
       restart: () => {
         const admitted = plannedRestart('agent', agentRestartOwnerId)
         if (!admitted.ok) void send(refusedRestartText(admitted.reason)).catch(() => undefined)
       },
-      onNotifyError: () => log.warn('Could not notify owner about requested restart'),
     })
     const announced = new Set<string>()
     function setGoalActive(active: boolean): void {

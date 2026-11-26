@@ -6,6 +6,8 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 
+import type { RestartIntent } from './restart-intent.js'
+
 /** Measured restarts kept for the median. */
 export const RESTART_HISTORY = 10
 /** The longest wait for Telegram before the process may exit. */
@@ -82,11 +84,12 @@ export class RestartNotices {
   }
 
   /**
-   * Before a planned stop: records the stop time, then tells the owner. Resolves once Telegram
-   * answered or after the bounded wait; never rejects. Sends once per process.
+   * Before a planned stop: records the stop time, then tells the owner in one message. Resolves once
+   * Telegram answered or after the bounded wait; never rejects. Sends once per process. An agent-requested
+   * restart opens the message with «Итоговый ответ доставлен.»: the bridge sends no separate notice for it.
    */
-  stopping(): Promise<void> {
-    this.stopNotice ??= this.sendStop()
+  stopping(kind?: RestartIntent['kind']): Promise<void> {
+    this.stopNotice ??= this.sendStop(kind === 'agent' ? 'Итоговый ответ доставлен. ' : '')
     return this.stopNotice
   }
 
@@ -109,14 +112,14 @@ export class RestartNotices {
     await this.deps.send(text, new AbortController().signal).catch((error: unknown) => this.onError(error, 'send'))
   }
 
-  private async sendStop(): Promise<void> {
+  private async sendStop(lead: string): Promise<void> {
     const file = this.read()
     file.stoppedAt = this.now()
     this.write(file)
-    let text = 'Перезапускаю мост.'
+    let text = lead + 'Перезапускаю мост.'
     if (file.durations.length > 0) {
       const seconds = toSeconds(median(file.durations))
-      text = `Перезапускаю мост. Обычно это занимает около ${seconds} ${secondsGenitive(seconds)}`
+      text = `${lead}Перезапускаю мост. Обычно это занимает около ${seconds} ${secondsGenitive(seconds)}`
     }
     const abort = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined

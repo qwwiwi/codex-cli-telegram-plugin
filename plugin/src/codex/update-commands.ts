@@ -86,8 +86,8 @@ export class UpdateCommands {
     let restarting = false
     try {
       if (name === 'restart') {
-        // The owner asked for it: no wait for idle (a /restart often ends a stuck turn).
-        await this.notify('Перезапускаюсь. Вернусь через 10–20 секунд.')
+        // The owner asked for it: no wait for idle (a /restart often ends a stuck turn). The planned
+        // restart's own stop notice («Перезапускаю мост…», with the measured time) is the only message.
         restarting = await this.restart('restart', messageId, undefined, false)
       } else if ((words[0] === 'codex' || words[0] === 'кодекс') && words[1] === 'rollback') restarting = await this.codexRollback(messageId)
       else if (words[0] === 'codex' || words[0] === 'кодекс') restarting = await this.codex(words[1] === 'check', messageId)

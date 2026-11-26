@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { BootLedger } from '../../src/codex/boot-ledger.js'
+import { BridgeRestart } from '../../src/codex/restart-bridge.js'
 import { RESTART_HISTORY, RestartNotices } from '../../src/codex/restart-notice.js'
 
 const temporary: string[] = []
@@ -63,6 +64,28 @@ test('only the last measured restarts count and they persist in the state dir', 
   h.sent.length = 0
   await h.process().stopping()
   expect(h.sent).toEqual(['Перезапускаю мост. Обычно это занимает около 21 секунды'])
+})
+
+// The agent's own restart marker: the bridge delivers the final answer, then restarts with no separate notice.
+async function agentRestart(notices: RestartNotices): Promise<void> {
+  const bridge = new BridgeRestart({ idle: () => true, restart: () => { void notices.stopping('agent') } })
+  bridge.request()
+  await bridge.check()
+  await notices.stopping('agent')
+}
+
+test('an agent-requested restart sends one owner message: the delivered line folded into the stop notice', async () => {
+  const h = harness()
+  await restartCycle(h, 12_000)
+  h.sent.length = 0
+  await agentRestart(h.process())
+  expect(h.sent).toEqual(['Итоговый ответ доставлен. Перезапускаю мост. Обычно это занимает около 12 секунд'])
+})
+
+test('an agent-requested restart without restart history still sends one owner message', async () => {
+  const h = harness()
+  await agentRestart(h.process())
+  expect(h.sent).toEqual(['Итоговый ответ доставлен. Перезапускаю мост.'])
 })
 
 test('after a planned stop the next boot reports the measured restart time once', async () => {
