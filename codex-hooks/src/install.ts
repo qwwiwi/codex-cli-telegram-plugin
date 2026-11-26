@@ -1,6 +1,6 @@
 // Installs the pack into Codex, removes it, and checks it for doctor.
 //   bun codex-hooks/src/install.ts               register the hooks in $CODEX_HOME/hooks.json
-//   bun codex-hooks/src/install.ts --uninstall   remove exactly our handlers and KROT_CODEX_HOOKS from plugin/.env
+//   bun codex-hooks/src/install.ts --uninstall   remove exactly our handlers, KROT_CODEX_HOOKS and full access from plugin/.env
 // Codex runs a new or changed hook only after its trust is persisted (config.toml
 // hooks.state."<key>".trusted_hash, written when the user trusts the hook in Codex). The installer
 // does not forge that hash: doctor reports untrusted hooks and how to trust them.
@@ -20,7 +20,7 @@ export interface PackPaths { codexHome: string; configFile: string; bun: string;
 export interface Check { status: 'ok' | 'warning' | 'error'; message: string }
 // One hook as Codex lists it (app-server hooks/list): only the fields the doctor reads. `command`
 // is used when the listing carries it; otherwise our handler is found by its position in the event.
-export interface ListedHook { eventName?: unknown; sourcePath?: unknown; trustStatus?: unknown; command?: unknown }
+export interface ListedHook { eventName?: unknown; sourcePath?: unknown; trustStatus?: unknown; command?: unknown; enabled?: unknown }
 
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
 export const packCommand = (paths: PackPaths, event: HookEvent) => `${quote(paths.bun)} ${quote(paths.main)} ${event}`
@@ -89,8 +89,8 @@ export function installHooks(paths: PackPaths, now = new Date()): { hooksFile: s
   return { hooksFile, configWritten }
 }
 
-// Removes our handlers from every event (other handlers stay) and the KROT_CODEX_HOOKS line from
-// the bridge env file. The switchboard file stays: it holds the owner's choices.
+// Removes our handlers from every event (other handlers stay) and the KROT_CODEX_HOOKS and
+// KROT_CODEX_SANDBOX=danger-full-access lines from the bridge env file. The switchboard file stays: it holds the owner's choices.
 export function uninstallHooks(paths: PackPaths, envFile: string | undefined, now = new Date()): { hooksFile: string; envChanged: boolean } {
   const hooksFile = join(paths.codexHome, 'hooks.json')
   if (existsSync(hooksFile)) {
@@ -105,7 +105,8 @@ export function uninstallHooks(paths: PackPaths, envFile: string | undefined, no
   let envChanged = false
   if (envFile && existsSync(envFile)) {
     const content = readFileSync(envFile, 'utf8')
-    const next = content.replace(ENV_FLAG, '')
+    // Full access never outlives the guards: the sandbox setting goes back to the default too.
+    const next = content.replace(ENV_FLAG, '').replace(FULL_ACCESS_FLAG, '')
     if (next !== content) { writeAtomic(envFile, next); envChanged = true }
   }
   return { hooksFile, envChanged }
@@ -329,7 +330,46 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
   return test.ok ? { active: true, why: 'ok' } : { active: false, why: test.why }
 }
 
-const SANDBOX_FLAG = /^[ \t]*(?:export[ \t]+)?KROT_CODEX_SANDBOX[ \t]*=.*(?:\n|$)/gm
+// Whether Codex's own listing (app-server hooks/list) shows that it loaded the managed handler for
+// every pack event from `<etc>/requirements.toml` and runs it. Fails closed: an event without a
+// hook from that file, another command, two handlers with no command to tell them apart, or a hook
+// the listing marks as not enabled (`enabled: false`, a trust status other than trusted/managed).
+export function managedListing(listed: ListedHook[], etc = ETC_CODEX): SelfTest {
+  const toml = `${etc}/requirements.toml`
+  for (const event of PACK_EVENTS) {
+    const forEvent = listed.filter(hook => eventKey(hook.eventName) === eventKey(event) && hook.sourcePath === toml)
+    const command = managedCommand(`${etc}/hooks`, event)
+    const ours = forEvent.some(hook => typeof hook.command === 'string')
+      ? forEvent.filter(hook => hook.command === command)
+      : forEvent.length === 1 ? forEvent : []
+    if (ours.length !== 1) return { ok: false, why: `Codex (hooks/list) не показывает управляемый хук ${event} из ${toml}` }
+    const hook = ours[0]!
+    const trust = hook.trustStatus
+    if (hook.enabled === false || (trust !== undefined && trust !== 'trusted' && trust !== 'managed')) {
+      return { ok: false, why: `Codex (hooks/list) показывает управляемый хук ${event} выключенным` }
+    }
+  }
+  return { ok: true, why: 'ok' }
+}
+
+// The gate for full access: the live managed guards (guardsActive: root-owned files and the
+// self-test) and Codex's own listing of the managed handlers. A Codex whose app-server does not
+// answer hooks/list cannot prove it loaded them: no full access.
+export async function fullAccessGuards(etc: string, listHooks: () => Promise<ListedHook[]>,
+  guards: (etc: string) => { active: boolean; why: string } = guardsActive): Promise<{ active: boolean; why: string }> {
+  const live = guards(etc)
+  if (!live.active) return live
+  let listed: ListedHook[]
+  try {
+    listed = await listHooks()
+  } catch {
+    return { active: false, why: 'Codex App Server не ответил на hooks/list, загрузку управляемых хуков нельзя проверить' }
+  }
+  const shown = managedListing(listed, etc)
+  return shown.ok ? { active: true, why: 'ok' } : { active: false, why: shown.why }
+}
+
+const SANDBOX_FLAG =/^[ \t]*(?:export[ \t]+)?KROT_CODEX_SANDBOX[ \t]*=.*(?:\n|$)/gm
 const FULL_ACCESS_FLAG = /^[ \t]*(?:export[ \t]+)?KROT_CODEX_SANDBOX[ \t]*=[ \t]*['"]?danger-full-access['"]?[ \t]*(?:\n|$)/gm
 
 // Full access only behind active guards: writes KROT_CODEX_SANDBOX=danger-full-access to the bridge
@@ -371,14 +411,22 @@ if (import.meta.main) {
   if (process.argv.includes('--uninstall')) {
     const result = uninstallHooks(paths, envFile)
     console.log(`Хуки Codex удалены из ${result.hooksFile}; остальные хуки на месте.`)
-    if (result.envChanged) console.log(`KROT_CODEX_HOOKS убран из ${envFile}. Перезапустите мост, чтобы /doctor перестал проверять хуки.`)
+    if (result.envChanged) console.log(`KROT_CODEX_HOOKS и полный доступ убраны из ${envFile}. Перезапустите мост: он перестанет проверять хуки и будет работать в песочнице workspace-write.`)
     if (existsSync(`${ETC_CODEX}/requirements.toml`)) console.log(`Управляемые хуки в ${ETC_CODEX} удаляет владелец: sudo rm ${[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${ETC_CODEX}/hooks/${name}`).join(' ')} и наш блок в ${ETC_CODEX}/requirements.toml.`)
   } else {
-    const guards = guardsActive()
+    const live = guardsActive()
+    // Codex's own listing proves it loaded the managed handlers; the bridge's app-server client
+    // asks it (loaded lazily: plugin/scripts/doctor.ts imports this module too).
+    const codexHooks = async () => (await import('../../plugin/scripts/doctor.js')).listHooksViaAppServer(process.env, process.env.HOME ?? homedir())
+    const guards = live.active ? await fullAccessGuards(ETC_CODEX, codexHooks, () => live) : live
     if (guards.active) {
       // The managed copy runs: a user-level copy would run every hook twice.
       uninstallHooks(paths, undefined)
       console.log(`Защита работает как управляемые хуки в ${ETC_CODEX}; пользовательские хуки пакета убраны из hooks.json.`)
+    } else if (live.active) {
+      // Installed root-owned, but Codex does not show it: the user-level hooks keep guarding.
+      const result = installHooks(paths)
+      console.log(`Управляемые хуки в ${ETC_CODEX} установлены, но ${guards.why}. Хуки Codex остаются в ${result.hooksFile}. Проверьте версию Codex и повторите ./install.sh --hooks.`)
     } else {
       const result = installHooks(paths)
       console.log(`Хуки Codex записаны в ${result.hooksFile}.`)

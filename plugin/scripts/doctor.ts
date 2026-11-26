@@ -193,6 +193,10 @@ export async function runDoctor(
       'TELEGRAM_STATE_DIR должен находиться за пределами TELEGRAM_WORKSPACE_ROOT.')
   }
   checks.push(await probes.checkCodex(env, workspace))
+  // Set by the bridge when it refused danger-full-access at startup (plugin/src/codex/full-access.ts).
+  if (env.KROT_CODEX_SANDBOX_FALLBACK) {
+    checks.push({ status: 'error', message: `Полный доступ (KROT_CODEX_SANDBOX=danger-full-access) отключён при запуске моста: ${env.KROT_CODEX_SANDBOX_FALLBACK}. Агент работает в песочнице workspace-write. Запустите ./install.sh --hooks --full-access и перезапустите мост.` })
+  }
   if (env.KROT_CODEX_HOOKS === '1') {
     const list = probes.listHooks ?? listHooksViaAppServer
     checks.push(...await checkHooksPack(defaultPaths(env),

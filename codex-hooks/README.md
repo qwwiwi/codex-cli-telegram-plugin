@@ -28,7 +28,11 @@ root-owned and a live self-test passes: the exact PreToolUse command, started fr
 working directory, must deny `rm -rf /`, allow `ls` and load nothing from that directory (a
 timeout, a missing executable, another exit code or malformed output fails). While the guards are
 not active, a `danger-full-access` line left by an earlier install is removed. The self-test does
-not prove that Codex loads `requirements.toml`; check `hooks/list` once on the host. `safety` and
+not prove that Codex loads `requirements.toml`, so full access also needs Codex's own App Server
+`hooks/list` to show the managed handler of every event from `/etc/codex/requirements.toml`, not
+disabled; a Codex that does not answer `hooks/list` gets no full access, and the user-level hooks
+stay. The bridge repeats the same check at startup: a `danger-full-access` setting without live
+guards falls back to `workspace-write`, with a log warning and an error line in `/doctor`. `safety` and
 `git-gate` cannot be switched off in the switchboard. Until then the user-level hooks need the
 trust step: open `codex` as the bridge user and trust them.
 
@@ -92,7 +96,8 @@ other. Nothing inside `~/.trash` may be deleted, overwritten or moved out. A sna
 exceeds the caps (50 000 files, 256 MB copied, another filesystem) denies with an `mv … ~/.trash/`
 hint. Local Postgres/MySQL `DROP`/`TRUNCATE` is denied in v0.4. Deletions inside scripts and
 interpreters are invisible to any hook. `bun codex-hooks/src/install.ts --uninstall` removes
-exactly the pack's handlers and `KROT_CODEX_HOOKS` from `plugin/.env`.
+exactly the pack's handlers, `KROT_CODEX_HOOKS` and `KROT_CODEX_SANDBOX=danger-full-access` from
+`plugin/.env`.
 
 ### gbrain
 
