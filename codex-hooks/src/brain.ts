@@ -1,23 +1,22 @@
 // File-only Brain steps for the full-scope hook dispatcher.
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import { readBrainConfig } from '../../codex-brain/src/config.js'
 import {
   CompactTriggerSchema, estimateTokens, HANDOFF_MAX_TOKENS, HOOK_STEP_BUDGET_MS, HOT_MAX_TOKENS, OpenBoundarySchema,
-  PERSONAL_MEMORY_ROLES, PromptCaptureSchema, SessionEntrySchema, SessionIntentSchema, SessionSourceSchema, Sha256Schema,
-  type SessionEntry, type SessionSource,
+  PERSONAL_MEMORY_ROLES, PromptCaptureSchema, SessionSourceSchema, Sha256Schema, type SessionSource,
 } from '../../codex-brain/src/contract.js'
 import { FactStore } from '../../codex-brain/src/facts/store.js'
 import { createHandoffBuilder } from '../../codex-brain/src/handoff/index.js'
 import { openJournal } from '../../codex-brain/src/journal/index.js'
-import { readJsonDir } from '../../codex-brain/src/permit/files.js'
 import { FilePermitStore } from '../../codex-brain/src/permit/permits.js'
 import { FileReceiptStore } from '../../codex-brain/src/permit/receipts.js'
 import { FileSessionRegistry } from '../../codex-brain/src/permit/sessions.js'
 import { createSnapshotBuilder, FileSummaryReader, readJson, readStoredSnapshot } from '../../codex-brain/src/snapshot/index.js'
 import { writeFileAtomic } from '../../codex-brain/src/store/atomic.js'
 import { withLock } from '../../codex-brain/src/store/lock.js'
-import { ensureScope, homePaths, LOCAL_SCOPE, resolveBrainHome } from '../../codex-brain/src/store/paths.js'
+import { ensureScope, LOCAL_SCOPE, resolveBrainHome, safeSegment } from '../../codex-brain/src/store/paths.js'
 import { scrub } from './secrets.js'
 import { readTurn, updateTurn } from './state.js'
 import { text, type HookContext, type HookResult } from './types.js'
@@ -26,38 +25,13 @@ const BoundaryContextSchema = OpenBoundarySchema.pick({ boundary: true }).extend
   clearTurn: Sha256Schema.optional(),
   tail: PromptCaptureSchema.shape.prompt,
 }).strict()
+// Written by the bridge when it put first-turn HOT into the turn itself (plugin/src/codex/brain-bridge.ts).
+const BridgeSentSchema = OpenBoundarySchema.pick({ boundary: true })
 
 export interface BrainHookResult extends HookResult { brainCorrection?: boolean }
 
 function writeJson(file: string, value: unknown): void {
   writeFileAtomic(file, JSON.stringify(value) + '\n')
-}
-
-// The registry's default claim treats an intent-less session as terminal. Hook input alone cannot
-// distinguish such a terminal from an unregistered guest. Claim only with a live bridge intent,
-// using the registry's home lock so a concurrent claim or bridge registration cannot win twice.
-async function claimIntent(brainHome: string, sessions: FileSessionRegistry, sessionId: string, now: Date,
-  signal: AbortSignal): Promise<SessionEntry | null> {
-  const home = homePaths(brainHome)
-  const live = () => readJsonDir(home.intentsDir, SessionIntentSchema)
-    .filter(intent => Date.parse(intent.expires) > now.getTime())
-    .sort((a, b) => a.created.localeCompare(b.created) || a.id.localeCompare(b.id))
-  if (!live().length) return null
-  return withLock(home.lockDir, async () => {
-    signal.throwIfAborted()
-    const registered = await sessions.resolve(sessionId)
-    if (registered) return registered
-    const intents = live()
-    const oldest = intents[0]
-    if (!oldest) return null
-    const match = intents.every(intent => intent.scope === oldest.scope && intent.role === oldest.role)
-    const entry = SessionEntrySchema.parse({
-      session_id: sessionId, scope: oldest.scope, role: match ? oldest.role : 'guest', registered: now.toISOString(),
-    })
-    writeJson(home.session(sessionId), entry)
-    if (match) rmSync(home.intent(oldest.id), { force: true })
-    return entry
-  })
 }
 
 async function withBudget<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -100,10 +74,10 @@ export function runBrainStep(ctx: HookContext, phase: 'before' | 'final' = 'befo
 
     const clock = { now: () => new Date(ctx.now()) }
     const sessions = new FileSessionRegistry(brainHome)
-    let entry = await sessions.resolve(sessionId)
-    if (!entry && ctx.event === 'SessionStart' && (source.data === 'startup' || source.data === 'clear' || source.data === 'compact')) {
-      entry = await claimIntent(brainHome, sessions, sessionId, clock.now(), signal)
-    }
+    // Only a registered session gets memory. A live bridge intent is not proof that this session is the
+    // bridge thread (any session starting in the window could claim it); the bridge registers its own
+    // threads and injects first-turn HOT itself when the hook gave nothing.
+    const entry = await sessions.resolve(sessionId)
     if (!entry || !PERSONAL_MEMORY_ROLES.includes(entry.role) || (entry.role === 'terminal') !== (entry.scope === LOCAL_SCOPE)) return {}
 
     const { scope, role } = entry
@@ -118,6 +92,7 @@ export function runBrainStep(ctx: HookContext, phase: 'before' | 'final' = 'befo
     const terminal = role === 'terminal'
     const boundaryContextFile = paths.boundary(sessionId) + '.context'
     const lockDir = paths.boundary(sessionId) + '.lock'
+    const bridgeSentFile = join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.json')
 
     // The builders take the scope lock internally. This separate session lock serializes full
     // steps across processes, including the boundary decision and terminal read/append/remove.
@@ -140,6 +115,8 @@ export function runBrainStep(ctx: HookContext, phase: 'before' | 'final' = 'befo
         // Startup identifies the session itself. Clear can carry the turn that requested it.
         const clearTurn = source === 'clear' && turnId ? createHash('sha256').update(turnId).digest('hex') : undefined
         const reuse = open?.source === source && (source !== 'clear' || cached?.boundary !== open.boundary || cached.clearTurn === clearTurn)
+        // The bridge already put this boundary's HOT into the first turn: emitting it again would duplicate it.
+        if (reuse && readJson(bridgeSentFile, BridgeSentSchema)?.boundary === open.boundary) return {}
         const boundary = reuse ? open.boundary : await snapshot.beginBoundary(sessionId, source)
         signal.throwIfAborted()
         const hot = await snapshot.build({ sessionId, source, boundary })

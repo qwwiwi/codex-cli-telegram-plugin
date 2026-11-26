@@ -372,8 +372,11 @@ export function createBrainBridge(options: BrainOptions) {
       if (!config().enabled) return ''
       try {
         return await contextLock.run(async () => {
-          if (!await isOwner(sessionId) || !degraded()) return ''
+          if (!await isOwner(sessionId)) return ''
           let open = await snapshot.openBoundary(sessionId)
+          // Working hooks own an open boundary. No boundary means the SessionStart hook gave nothing
+          // (the thread was not registered yet when it started), so the bridge injects first-turn HOT.
+          if (open && !degraded()) return ''
           const sentFile = join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.json')
           if (!open) {
             await snapshot.beginBoundary(sessionId, 'startup')
@@ -441,10 +444,22 @@ export function createBrainBridge(options: BrainOptions) {
   })
 
   async function request(send: RpcRequest, method: string, params: Json, timeout?: number): Promise<Json> {
-    if (!['thread/start', 'thread/fork', 'thread/compact/start', 'turn/start'].includes(method) || !config().enabled) {
+    if (!['thread/start', 'thread/resume', 'thread/fork', 'thread/compact/start', 'turn/start'].includes(method)
+      || !config().enabled) {
       return send(method, params, timeout)
     }
     const execution = executions.getStore()
+    if (method === 'thread/resume') {
+      // A pre-M5 owner thread was never registered: the owner execution resuming its own stored
+      // thread is the evidence, so it is upgraded to an owner session before Codex resumes it.
+      const sessionId = params.threadId
+      if (execution?.role === 'owner' && typeof sessionId === 'string') {
+        try {
+          if (!await sessions.resolve(sessionId)) await port.sessionStarted(sessionId, 'owner')
+        } catch { reportFailure('Brain could not register the resumed owner thread') }
+      }
+      return send(method, params, timeout)
+    }
     if (method === 'thread/start') {
       return startupLock.run(async () => {
         const role = execution?.role ?? 'guest'

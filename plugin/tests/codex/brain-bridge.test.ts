@@ -155,6 +155,28 @@ test('with hooks absent, first owner turn gets HOT and status explains degraded 
   expect((await bridge.memoryCommand(cmd(''))).text).toContain('degraded: no handoff inside a turn')
 })
 
+test('with working hooks, an owner thread the hook skipped gets first-turn HOT from the bridge once', async () => {
+  const { bridge } = await fixture()
+  bridge.setHooks({ hooks: 'managed', precompact: 'installed' })
+  await bridge.sessionStarted('main', 'owner')
+  await bridge.facts.writer({ turnId: 'fixture' }).put({ ...fact, source: 'tg-command' })
+  expect(await bridge.firstTurnContext('main')).toContain('Friday reports')
+  expect(await bridge.firstTurnContext('main')).toBe('')
+})
+
+test('resuming an unregistered thread upgrades it to an owner session only for the owner execution', async () => {
+  const { bridge } = await fixture()
+  await bridge.execution('owner', direct()).run(() => bridge.request(async (method, params) => {
+    expect(method).toBe('thread/resume')
+    expect(params.threadId).toBe('legacy')
+    expect(await bridge.sessions.resolve('legacy')).toMatchObject({ role: 'owner', scope: 'test' })
+    return { thread: { id: 'legacy' } }
+  }, 'thread/resume', { threadId: 'legacy' }))
+  await bridge.execution('guest', { ...direct(2), origin: 'agent' }).run(() =>
+    bridge.request(async () => ({ thread: { id: 'other' } }), 'thread/resume', { threadId: 'other' }))
+  expect(await bridge.sessions.resolve('other')).toBeNull()
+})
+
 test('ten owner turns add identical empty memory bytes after the boundary', async () => {
   const { bridge } = await fixture()
   await bridge.sessionStarted('main', 'owner')

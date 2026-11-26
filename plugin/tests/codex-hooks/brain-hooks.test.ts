@@ -225,7 +225,7 @@ test('the terminal journals one redacted exchange on final Stop, even with concu
   expect(lines.map(line => JSON.parse(line).status)).toEqual(['bound', 'answered', 'delivered'])
 })
 
-test('only personal sessions receive memory or capture and a bridge intent can be claimed', async () => {
+test('only personal sessions receive memory or capture and a registered bridge thread gets memory', async () => {
   await register('guest-session', 'guest', ownerScope)
   await register('side-session', 'side', ownerScope)
   for (const session_id of ['guest-session', 'side-session', 'unknown-session']) {
@@ -238,9 +238,24 @@ test('only personal sessions receive memory or capture and a bridge intent can b
   }
   expect(existsSync(paths().handoffCurrent)).toBe(false)
   expect(existsSync(paths('local').promptsDir)).toBe(false)
-  await sessions().intend({ role: 'owner', scope: ownerScope }, clock.now())
-  expect(context(await start('startup', { session_id: 'claimed-session' }))).toContain('memory')
-  expect(await sessions().resolve('claimed-session')).toMatchObject({ role: 'owner', scope: ownerScope })
+  await register('bridge-thread', 'owner', ownerScope)
+  expect(context(await start('startup', { session_id: 'bridge-thread' }))).toContain('memory')
+})
+
+test('a live bridge intent gives no memory or owner role to an unrelated session', async () => {
+  const intent = await sessions().intend({ role: 'owner', scope: ownerScope }, clock.now())
+  for (const source of ['startup', 'clear', 'compact']) {
+    expect(await start(source, { session_id: 'unrelated-session' })).toEqual({ stdout: '{}', code: 0 })
+  }
+  expect(await sessions().resolve('unrelated-session')).toBeNull()
+  expect(existsSync(join(brainHome, 'intents', `${intent.id}.json`))).toBe(true)
+})
+
+test('SessionStart stays quiet when the bridge already injected the boundary HOT', async () => {
+  expect(context(await start('startup'))).toContain('memory')
+  const boundary = JSON.parse(readFileSync(paths().boundary(input.session_id), 'utf8')).boundary
+  writeFileSync(join(paths().snapshotDir, `${input.session_id}.bridge.json`), JSON.stringify({ boundary }) + '\n')
+  expect(await start('startup')).toEqual({ stdout: '{}', code: 0 })
 })
 
 test('a late bridge permit discards the terminal capture before Stop can be retried', async () => {

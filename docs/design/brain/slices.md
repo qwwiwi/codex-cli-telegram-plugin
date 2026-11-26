@@ -229,7 +229,7 @@ Integration branch [I]: `tyrande/m5-brain`, cut from `tyrande/v04-managed-scope-
 **Owns.** `codex-hooks/src/brain.ts` (new: all Brain steps), `codex-hooks/src/dispatch.ts`, `codex-hooks/src/entry.ts`, `codex-hooks/src/types.ts`, `codex-hooks/src/install.ts`, `codex-hooks/src/prompt.ts`, `codex-hooks/src/config.ts`, `codex-hooks/README.md`, `plugin/tests/codex-hooks/brain-*.test.ts`. May adjust existing tests under `plugin/tests/codex-hooks/` only where the event list or the generated TOML changes.
 
 **Work.**
-- `SessionStart`: Brain step first in the plan; `startup|clear` → HOT + recent tail; `compact` → new HOT + handoff, HOT first; `resume` → nothing (or stored bytes with `resume_reemit`); `fork` / unknown session → nothing.
+- `SessionStart`: Brain step first in the plan; `startup|clear` → HOT + recent tail; `compact` → new HOT + handoff, HOT first; `resume` → nothing (or stored bytes with `resume_reemit`); `fork` / unknown session → nothing. The hook never claims a bridge intent: a session that is not registered gets nothing even while an intent is live (any session starting in that window could take it). It stays quiet when the bridge already injected this boundary's HOT (`snapshot/<session>.bridge.json`).
 - `PreCompact` (new event, `BRAIN_EVENTS`, K4): journal flush, write `handoff/current.md`, always answer `{}` with exit 0.
 - `UserPromptSubmit`: delta line; capture the prompt for terminal mode; `correction` step points to `brain remember` when Brain is on (K7).
 - `Stop`: reminder as one more step of the existing single-block logic (`stopReturned`, `stop_hook_active`); terminal-mode journal pair when no bridge permit exists for the turn.
@@ -260,7 +260,7 @@ Integration branch [I]: `tyrande/m5-brain`, cut from `tyrande/v04-managed-scope-
 - Permit written when a turn starts; session registered before `thread/start`.
 - Export `turn/plan/updated` and the open-question store to Brain state.
 - "💾 Сохранено: … [Забыть]" notice when a turn has receipts; "не сохранено" when the store is unavailable.
-- Compaction: replace `memory?.snapshotBoundary('compact')`; record `hook/completed` for `SessionStart` after a `contextCompaction` item; degraded path when hooks are absent (bridge writes the handoff and prepends HOT + handoff to the next owner turn; first turn of a new thread gets HOT the same way).
+- Compaction: replace `memory?.snapshotBoundary('compact')`; record `hook/completed` for `SessionStart` after a `contextCompaction` item; degraded path when hooks are absent (bridge writes the handoff and prepends HOT + handoff to the next owner turn; first turn of a new thread gets HOT the same way). With working hooks the bridge also injects first-turn HOT when the thread has no open boundary (the hook gave nothing because the thread was registered only after it started). Resuming an unregistered thread from the owner execution registers it as an owner session (pre-M5 owner thread upgrade).
 - `/memory` commands of §10 plus `pin`, `tasks`, `done` (A1); owner's private chat only; stale revision → "этот факт изменился, откройте заново".
 - Remove the per-turn `learning?.context(...)` insert and the legacy handoff insert; migrate old entries once, idempotently; old `/memory pending|approve|reject|forget` keep answering.
 - Start the S4 jobs (rolling summary batch, day sealing) from the bridge, off the turn path.
