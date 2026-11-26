@@ -58,7 +58,7 @@ test('the first write creates the scope; the fact, manifest, index and a receipt
   expect(manifest.facts['report-day']?.revision).toBe(1)
   const receipt = ReceiptSchema.parse(JSON.parse(read(paths.receipt('turn-1'))))
   expect(receipt).toMatchObject({ turn_id: 'turn-1', journal_ref: 'j:2026-11-26#3' })
-  expect(receipt.writes).toEqual([{ id: 'report-day', kind: 'correction', description: 'Weekly report is due on Fridays', revision: 1, action: 'put', at: '2026-11-26T10:00:00.000Z' }])
+  expect(receipt.writes).toEqual([{ id: 'report-day', kind: 'correction', description: 'Weekly report is due on Fridays', revision: 1, action: 'put', at: '2026-11-26T10:00:00.000Z', sha256: manifest.facts['report-day']?.sha256 }])
 })
 
 test('same id updates with revision + 1 and one index line; a stale or missing expected revision is a conflict and leaves the file', async () => {
@@ -107,6 +107,7 @@ test('a kill between the fact replace and the index update is repaired by reinde
   await store.writer(TURN).put(fact('one', 'user', 'First'))
   kill = true
   await expect(store.writer(TURN).put(fact('two', 'user', 'Second'))).rejects.toThrow('killed')
+  kill = false // the process that recovers is not the one that was killed
   const paths = scopePaths(home, SCOPE)
   expect(read(paths.index)).toBe('- one · user · First\n')
   expect(await store.integrity()).toEqual([])
@@ -209,4 +210,41 @@ test('a write never touches a stored snapshot', async () => {
   await store.reindex()
   const after = readdirSync(paths.snapshotDir).map(name => [name, read(join(paths.snapshotDir, name)), statSync(join(paths.snapshotDir, name)).mtimeMs])
   expect(after).toEqual(before)
+})
+
+// ---------------------------------------------------------------- review fixes: commit and revisions
+
+test('a write killed after the manifest leaves no hidden fact: the next read rolls the commit forward with its receipt', async () => {
+  let kill = false
+  const store = new FactStore(home, SCOPE, {
+    clock: fixedClock('2026-11-26T10:00:00Z'),
+    faults: { afterManifest: () => { if (kill) throw new Error('killed') } },
+  })
+  await store.writer(TURN).put(fact('one', 'user', 'First'))
+  kill = true
+  await expect(store.writer({ turnId: 'turn-2' }).put(fact('one', 'user', 'Second'), 1)).rejects.toThrow('killed')
+  const paths = scopePaths(home, SCOPE)
+  // No receipt for a write that was not committed yet.
+  const early = existsSync(paths.receipt('turn-2')) ? ReceiptSchema.parse(JSON.parse(read(paths.receipt('turn-2')))).writes : []
+  expect(early).toEqual([])
+  kill = false
+  const got = await store.get('one')
+  expect(got?.revision).toBe(2)
+  expect(got?.description).toBe('Second')
+  expect(await store.integrity()).toEqual([])
+  const receipt = ReceiptSchema.parse(JSON.parse(read(paths.receipt('turn-2'))))
+  expect(receipt.writes.map(w => [w.id, w.revision, w.action])).toEqual([['one', 2, 'put']])
+  expect(receipt.writes[0]?.sha256).toBe((await store.manifest()).facts.one?.sha256)
+  expect(read(paths.index)).toBe('- one · user · Second\n')
+})
+
+test('revisions stay monotonic across delete and recreate: an old Forget cannot delete the replacement', async () => {
+  const store = new FactStore(home, SCOPE, { clock: fixedClock('2026-11-26T10:00:00Z') })
+  const writer = store.writer({ turnId: 'turn-9' })
+  await writer.put(fact('gone', 'user', 'Wrong fact'))
+  expect(await writer.remove('gone', 1)).toEqual({ ok: true, id: 'gone', revision: 1 })
+  const again = await store.writer({ turnId: 'turn-10' }).put(fact('gone', 'user', 'Replacement'))
+  expect(again).toMatchObject({ ok: true, fact: { revision: 2 } })
+  expect(await writer.remove('gone', 1)).toMatchObject({ ok: false, error: 'conflict', current: 2 })
+  expect((await store.get('gone'))?.description).toBe('Replacement')
 })

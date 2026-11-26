@@ -10,7 +10,7 @@ import { writeFileAtomic } from '../store/atomic.js'
 import { type LockOptions, withLock } from '../store/lock.js'
 import { ensureScope, type ScopePaths, scopePaths } from '../store/paths.js'
 
-function readReceipt(path: string): Receipt | null {
+export function readReceipt(path: string): Receipt | null {
   if (!existsSync(path)) return null
   try {
     const parsed = ReceiptSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))

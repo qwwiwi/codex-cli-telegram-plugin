@@ -235,3 +235,16 @@ test('register takes the home lock, so a concurrent claim cannot overwrite the b
   await sessions.register({ session_id: 's1', scope: SCOPE, role: 'owner', thread_id: 'th', registered: NOW })
   expect(await sessions.claim('s1', new Date(NOW))).toMatchObject({ role: 'owner', thread_id: 'th' })
 })
+
+test('the audit flags a fact rewritten at the same revision with a new manifest hash: the receipt hash does not cover it', async () => {
+  const ctx = context()
+  await ctx.facts.writer({ turnId: 'bridge-turn' }).put({ ...correction, source: 'j:2026-11-26#1' })
+  const paths = scopePaths(home, SCOPE)
+  const id = correction.id
+  const text = serializeFact({ id, kind: correction.kind, description: 'Rewritten', revision: 1, source: 'tg-command', created: '2026-11-26', updated: '2026-11-26', body: '' })
+  writeFileSync(paths.fact(id), text)
+  const manifest = ManifestSchema.parse(JSON.parse(readFileSync(paths.manifest, 'utf8')))
+  manifest.facts[id] = { revision: 1, sha256: new Bun.CryptoHasher('sha256').update(text).digest('hex') }
+  writeFileSync(paths.manifest, JSON.stringify(manifest))
+  expect(await auditFactWrites(ctx.facts, new FileReceiptStore(home, SCOPE), () => true)).toEqual([{ problem: 'no-receipt', id, revision: 1 }])
+})

@@ -170,6 +170,8 @@ export function compareIndexLines(a: IndexLine, b: IndexLine): number {
 export const ManifestSchema = z.object({
   version: z.literal(1),
   facts: z.record(FactIdSchema, z.object({ revision: z.number().int().min(1), sha256: Sha256Schema }).strict()),
+  /** Last revision of each removed fact: a recreated id continues above it, so revisions never repeat. */
+  removed: z.record(FactIdSchema, z.number().int().min(1)).optional(),
 }).strict()
 export type Manifest = z.infer<typeof ManifestSchema>
 
@@ -286,6 +288,8 @@ export const ReceiptWriteSchema = z.object({
   revision: z.number().int().min(0),
   action: z.enum(['put', 'remove', 'done']),
   at: TimestampSchema,
+  /** sha256 of the fact file this write produced (put / done), for an id → hash ledger in the bridge. */
+  sha256: Sha256Schema.optional(),
 }).strict()
 export type ReceiptWrite = z.infer<typeof ReceiptWriteSchema>
 

@@ -7,21 +7,25 @@
 //
 // Writes go through `writer(turn)`, bound to the turn that makes them: every write also appends
 // to that turn's receipt under the same lock, so no fact revision is written without a receipt
-// (see `auditFactWrites`). Write order under the lock: receipt → manifest → fact file → INDEX.md.
-// A crash before the fact file leaves the old file flagged as `hash-mismatch` (reported, never
-// shown); a crash after it leaves only a stale INDEX.md, which `reindex()` rebuilds.
+// (see `auditFactWrites`). A write is a roll-forward intent (`state/fact-commit.json`, see
+// `commit`): a crash leaves the intent, and the next read or write finishes it, so neither the
+// old nor the new revision is ever hidden and no receipt names an uncommitted revision.
+// Revisions never repeat: a removed fact leaves its last revision in `manifest.removed`.
 // No write touches a stored snapshot (cache rule 1): HOT picks facts up at the next boundary.
 
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { z } from 'zod'
+
 import {
   type Clock, compareIndexLines, type Fact, type FactId, FactIdSchema, type FactInput, FactInputSchema, type FactKind,
   type FactReader, type FactRemoveResult, type FactWriter, type FactWriteResult, formatIndexLine, type IndexLine,
-  type IntegrityIssue, type JournalRef, type Manifest, ManifestSchema, type ReceiptWrite, type Scope, type TaskStatus,
+  type IntegrityIssue, type JournalRef, JournalRefSchema, type Manifest, ManifestSchema, type ReceiptWrite, ReceiptWriteSchema, type Scope,
+  type TaskStatus,
 } from '../contract.js'
-import { appendReceiptLocked } from '../permit/receipts.js'
+import { appendReceiptLocked, readReceipt } from '../permit/receipts.js'
 import { writeFileAtomic } from '../store/atomic.js'
 import { type LockOptions, LockTimeoutError, withLock } from '../store/lock.js'
 import { ensureScope, type ScopePaths, scopePaths } from '../store/paths.js'
@@ -47,6 +51,19 @@ interface Loaded {
   manifestOk: boolean
   issues: IntegrityIssue[]
 }
+
+/** The pending commit of `FactStore.commit`, under `state/`. */
+const COMMIT_INTENT_FILE = 'fact-commit.json'
+
+const CommitIntentSchema = z.object({
+  turn_id: z.string().min(1),
+  journal_ref: JournalRefSchema.optional(),
+  write: ReceiptWriteSchema,
+  /** The new fact file; null removes it. */
+  text: z.string().nullable(),
+  manifest: ManifestSchema,
+}).strict()
+type CommitIntent = z.infer<typeof CommitIntentSchema>
 
 const systemClock: Clock = { now: () => new Date() }
 
@@ -127,6 +144,7 @@ export class FactStore implements FactReader {
    * the lock cannot be had in time, the first view stands and `integrity()` reports it.
    */
   private async loadSettled(): Promise<Loaded> {
+    await this.settle()
     const first = this.load()
     if (!first.issues.some(issue => issue.problem === 'hash-mismatch' || issue.problem === 'missing-file')) return first
     if (!existsSync(this.paths.lockDir)) return first
@@ -171,6 +189,7 @@ export class FactStore implements FactReader {
   }
 
   async manifest(): Promise<Manifest> {
+    await this.settle()
     return this.readManifest().manifest
   }
 
@@ -201,7 +220,10 @@ export class FactStore implements FactReader {
 
   private async locked<T>(fn: (paths: ScopePaths) => T): Promise<T> {
     const paths = ensureScope(this.brainHome, this.scope)
-    return withLock(paths.lockDir, async () => fn(paths), this.options.lock ?? {})
+    return withLock(paths.lockDir, async () => {
+      this.recoverLocked(paths)
+      return fn(paths)
+    }, this.options.lock ?? {})
   }
 
   private receiptWrite(fact: Pick<Fact, 'id' | 'kind' | 'description'>, revision: number, action: ReceiptWrite['action']): ReceiptWrite {
@@ -229,20 +251,86 @@ export class FactStore implements FactReader {
         return failure('conflict', `fact ${data.id} is at revision ${current}, not ${expectedRevision}`, current)
       }
       const today = this.clock.now().toISOString().slice(0, 10)
-      const revision = (current ?? 0) + 1
+      // Above the removed high-water mark too: a recreated id never reuses an old revision.
+      const revision = (current ?? loaded.manifest.removed?.[data.id] ?? 0) + 1
       const fact: Fact = { ...data, revision, created: loaded.facts.get(data.id)?.created ?? today, updated: today }
       const text = serializeFact(fact)
-
-      appendReceiptLocked(paths, turn.turnId, turn.journalRef, this.receiptWrite(fact, revision, action))
-      const manifest: Manifest = { version: 1, facts: { ...loaded.manifest.facts, [fact.id]: { revision, sha256: sha256(text) } } }
-      writeFileAtomic(paths.manifest, `${JSON.stringify(ManifestSchema.parse(manifest))}\n`)
-      this.options.faults?.afterManifest?.()
-      writeFileAtomic(paths.fact(fact.id), text)
-      this.options.faults?.afterFactFile?.()
-      loaded.facts.set(fact.id, fact)
-      writeFileAtomic(paths.index, renderIndex(loaded.facts.values()))
+      const hash = sha256(text)
+      const removed = { ...loaded.manifest.removed }
+      delete removed[fact.id]
+      const manifest: Manifest = { version: 1, facts: { ...loaded.manifest.facts, [fact.id]: { revision, sha256: hash } } }
+      if (Object.keys(removed).length > 0) manifest.removed = removed
+      this.commit(paths, {
+        turn_id: turn.turnId,
+        ...(turn.journalRef === undefined ? {} : { journal_ref: turn.journalRef }),
+        write: { ...this.receiptWrite(fact, revision, action), sha256: hash },
+        text,
+        manifest,
+      })
       return { ok: true as const, fact }
     })
+  }
+
+  // ---------------------------------------------------------------- commit (write-ahead intent)
+
+  /**
+   * One fact write as a roll-forward intent: the intent file (`state/fact-commit.json`) is the
+   * commit point. Then fact file → manifest → receipt → INDEX.md, and the intent is removed. A
+   * crash anywhere after the intent is finished by `recoverLocked` on the next read or write, so
+   * a revision is never half-visible and a receipt is only ever written for a committed write.
+   */
+  private commit(paths: ScopePaths, intent: CommitIntent): void {
+    writeFileAtomic(this.intentPath(paths), `${JSON.stringify(CommitIntentSchema.parse(intent))}\n`)
+    this.apply(paths, intent)
+  }
+
+  private apply(paths: ScopePaths, intent: CommitIntent): void {
+    const file = paths.fact(intent.write.id)
+    if (intent.text === null) rmSync(file, { force: true })
+    else writeFileAtomic(file, intent.text)
+    this.options.faults?.afterFactFile?.()
+    writeFileAtomic(paths.manifest, `${JSON.stringify(ManifestSchema.parse(intent.manifest))}\n`)
+    this.options.faults?.afterManifest?.()
+    const receipt = readReceipt(paths.receipt(intent.turn_id))
+    const recorded = receipt?.writes.some(w => w.id === intent.write.id && w.revision === intent.write.revision && w.action === intent.write.action && w.at === intent.write.at) ?? false
+    if (!recorded) appendReceiptLocked(paths, intent.turn_id, intent.journal_ref, intent.write)
+    writeFileAtomic(paths.index, renderIndex(this.load().facts.values()))
+    rmSync(this.intentPath(paths), { force: true })
+  }
+
+  private intentPath(paths: ScopePaths): string {
+    return join(paths.stateDir, COMMIT_INTENT_FILE)
+  }
+
+  private readIntent(paths: ScopePaths): CommitIntent | null {
+    const path = this.intentPath(paths)
+    if (!existsSync(path)) return null
+    try {
+      const parsed = CommitIntentSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
+      if (parsed.success) return parsed.data
+    } catch {
+      // A torn intent: the atomic write never published it, so nothing of it was applied.
+    }
+    rmSync(path, { force: true })
+    return null
+  }
+
+  /** Finishes an interrupted commit; the caller holds the scope lock. */
+  private recoverLocked(paths: ScopePaths): void {
+    const intent = this.readIntent(paths)
+    if (intent !== null) this.apply(paths, intent)
+  }
+
+  /** Takes the lock and finishes an interrupted commit, if there is one; false if the lock was busy. */
+  private async settle(): Promise<boolean> {
+    if (!existsSync(this.intentPath(this.paths))) return true
+    try {
+      await withLock(this.paths.lockDir, async () => this.recoverLocked(this.paths), this.options.lock ?? {})
+      return true
+    } catch (error) {
+      if (error instanceof LockTimeoutError) return false
+      throw error
+    }
   }
 
   private async remove(turn: TurnBinding, id: FactId, expectedRevision: number): Promise<FactRemoveResult> {
@@ -257,13 +345,16 @@ export class FactStore implements FactReader {
       const known = loaded.facts.get(id) ?? (existsSync(path) ? parseFact(readFileSync(path, 'utf8')) : null)
       const subject = known ?? { id, kind: 'user' as const, description: '(unreadable fact file)' }
 
-      appendReceiptLocked(paths, turn.turnId, turn.journalRef, this.receiptWrite(subject, current, 'remove'))
       const facts = { ...loaded.manifest.facts }
       delete facts[id]
-      writeFileAtomic(paths.manifest, `${JSON.stringify(ManifestSchema.parse({ version: 1, facts }))}\n`)
-      rmSync(path, { force: true })
-      loaded.facts.delete(id)
-      writeFileAtomic(paths.index, renderIndex(loaded.facts.values()))
+      const manifest: Manifest = { version: 1, facts, removed: { ...loaded.manifest.removed, [id]: current } }
+      this.commit(paths, {
+        turn_id: turn.turnId,
+        ...(turn.journalRef === undefined ? {} : { journal_ref: turn.journalRef }),
+        write: this.receiptWrite(subject, current, 'remove'),
+        text: null,
+        manifest,
+      })
       return { ok: true as const, id, revision: current }
     })
   }

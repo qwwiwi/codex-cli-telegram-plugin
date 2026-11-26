@@ -10,8 +10,9 @@
 // for turns the bridge itself started with a trusted origin (`TRUSTED_ORIGINS`) and for the turn
 // ids it uses for its own `/memory` edits. The CLI's `doctor` cannot know them and passes
 // `() => true`, so it reports only `no-receipt`.
-// Limit: a fact rewritten at the same revision together with its manifest hash is not visible
-// here, because receipts carry no content hash; catching it needs hashes the bridge keeps itself.
+// A receipt write that carries `sha256` covers only that content: a fact rewritten at the same
+// revision together with its manifest hash is `no-receipt`. Older receipts without a hash cover
+// the revision alone.
 
 import type { FactId, ReceiptWrite } from '../contract.js'
 import type { FactStore } from '../facts/store.js'
@@ -24,17 +25,23 @@ export type WriteAuditIssue =
 export async function auditFactWrites(facts: FactStore, receipts: FileReceiptStore, isOwnerTurn: (turnId: string) => boolean): Promise<WriteAuditIssue[]> {
   const issues: WriteAuditIssue[] = []
   const covered = new Set<string>()
+  const hashes = new Map<string, Set<string>>()
   for (const receipt of await receipts.all()) {
     const issued = isOwnerTurn(receipt.turn_id)
     for (const write of receipt.writes) {
-      if (write.action !== 'remove') covered.add(`${write.id}#${write.revision}`)
+      if (write.action !== 'remove') {
+        const key = `${write.id}#${write.revision}`
+        if (write.sha256 === undefined) covered.add(key)
+        else hashes.set(key, (hashes.get(key) ?? new Set<string>()).add(write.sha256))
+      }
       if (!issued) issues.push({ problem: 'unknown-turn', id: write.id, revision: write.revision, action: write.action, turn_id: receipt.turn_id })
     }
   }
   const manifest = await facts.manifest()
   for (const id of Object.keys(manifest.facts).sort()) {
     const entry = manifest.facts[id]
-    if (entry !== undefined && !covered.has(`${id}#${entry.revision}`)) issues.push({ problem: 'no-receipt', id, revision: entry.revision })
+    const key = `${id}#${entry?.revision ?? 0}`
+    if (entry !== undefined && !covered.has(key) && !(hashes.get(key)?.has(entry.sha256) ?? false)) issues.push({ problem: 'no-receipt', id, revision: entry.revision })
   }
   return issues
 }
