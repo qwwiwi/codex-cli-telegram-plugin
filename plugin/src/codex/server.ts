@@ -704,6 +704,7 @@ async function main(): Promise<void> {
       components: new AgentComponents(telegram, ownerChat, {
         beforeSend: (): Promise<void> => hudAnchor.settled(),
         redact: (text: string): string => redactSecrets(text, secrets),
+        log, secrets,
       }),
       reactionPalette,
       replyPolicy: text => leases.replyPolicy(redactSecrets(text, secrets), resolveAskGuardMode(config, log)),
