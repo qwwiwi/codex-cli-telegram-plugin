@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative } from 'node:path'
 import { Bot } from 'grammy'
 import type { Message } from 'grammy/types'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
-import { createTelegramApi, type TelegramApi } from '../channel/tools.js'
+import type { TelegramApi } from '../channel/tools.js'
 import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
 import { plainTextWithLinks, splitMessage } from '../format/chunk.js'
 import { splitLongBlock } from '../format/paragraphs.js'
@@ -14,11 +14,10 @@ import { MemoryWriter } from '../memory/writer.js'
 import { Outbox, type OutboxOptions } from '../safety/outbox.js'
 import { detectOpenQuestion } from '../safety/open-question.js'
 import { createOpenQuestionTick } from '../safety/open-question-sweep.js'
-import { createRateLimitedTelegramApi, parse429 } from '../safety/rate-limited-telegram-api.js'
-import { classifySendError, createReliableTelegramApi } from '../safety/reliable-telegram-api.js'
+import { parse429 } from '../safety/rate-limited-telegram-api.js'
+import { classifySendError } from '../safety/reliable-telegram-api.js'
 import { redactSecrets } from '../safety/redact.js'
-import { createSafeTelegramApi, redactOutboundText } from '../safety/safe-telegram-api.js'
-import { createRichLatch } from '../safety/rich-latch.js'
+import { redactOutboundText } from '../safety/safe-telegram-api.js'
 import { ensureStateDirs, writeDeadLetter } from '../state/store.js'
 import { OpenQuestionStore } from '../state/open-question-store.js'
 import { CodexLimitsCache } from '../status/codex-limits.js'
@@ -84,6 +83,7 @@ import { BootLedger, HealthMark } from './boot-ledger.js'
 import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, type SafeModeEntry } from './safe-mode.js'
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
 import { RestartNotices } from './restart-notice.js'
+import { createTelegramStack, ownerNoticeSender } from './telegram-stack.js'
 import { GUARD_FILE, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
 import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodexRecord, recoverCodexUpdate, stagedCodexProbe } from './codex-update.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
@@ -182,13 +182,8 @@ async function main(): Promise<void> {
     log.warn(message, { ...context, error: errorDetail(error, secrets) })
   const bot = new Bot(env.TELEGRAM_BOT_TOKEN)
   bot.use(richInboundMiddleware(undefined, () => log.warn('Could not normalize Telegram rich content')))
-  const safeTelegram = createSafeTelegramApi(
-    createRateLimitedTelegramApi(createTelegramApi(bot, env.TELEGRAM_BOT_TOKEN), log),
-    log,
-    secrets,
-    createRichLatch(),
-  )
-  const reliableTelegram = createReliableTelegramApi(safeTelegram, log, {
+  const { safeTelegram, reliableTelegram } = createTelegramStack({
+    bot, token: env.TELEGRAM_BOT_TOKEN, log, secrets,
     deadLetter: record => writeDeadLetter(paths, 'outbound', { ...record, error: redactSecrets(record.error, secrets) }),
   })
   let onDeferredDelivery: OutboxOptions['onDelivered']
@@ -239,7 +234,7 @@ async function main(): Promise<void> {
   const sendOwner = (text: string) => reliableTelegram.sendMessage(String(ownerId), redactSecrets(text, secrets), {})
   restartNotices = new RestartNotices({
     stateDir: paths.root,
-    send: (text, signal) => reliableTelegram.sendMessage(String(ownerId), redactSecrets(text, secrets), { signal }),
+    send: ownerNoticeSender(reliableTelegram, String(ownerId), secrets),
     onError: (error, action) => warnError(error, 'Restart notice ' + action + ' failed'),
   })
   restartNotices.boot({ crashed: ledger.previousCrashed(), safe: safeEntry !== undefined })
