@@ -78,6 +78,7 @@ import { legacyCommand } from './legacy-command.js'
 import { sideQuestion, sideReply, sideReplySchema } from './side-reply.js'
 import { SideDeliveries, sideEndNotice } from './side-delivery.js'
 import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
+import { EXIT, exitCodeFor, isKnownStartupError, recordFatal } from './exit-codes.js'
 import { busyNotice, parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle } from './parallel.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
@@ -2322,9 +2323,28 @@ async function main(): Promise<void> {
   }
 }
 
-await main().catch(error => {
+await main().catch(async (error: unknown) => {
   // Avoid printing validation payloads or dependency errors containing secrets.
   const safe = error instanceof Error && /^(Run the Codex pilot|The pilot requires|Set absolute|The Codex workspace|Telegram state must|A bot already|This private pilot|A Codex proxy requires|Configured Telegram token)/.test(error.message)
   console.error(safe ? error.message : 'Krot Codex pilot could not start')
-  process.exitCode = 1
+  const code = exitCodeFor(error)
+  if (code === EXIT.fatalConfig) {
+    const reason = safe ? error.message
+      : error instanceof Error && isKnownStartupError(error) ? error.message
+        : 'Telegram rejected the bot token (401 Unauthorized)'
+    const token = process.env.TELEGRAM_BOT_TOKEN
+    const chat = process.env.TELEGRAM_ALLOWED_CHAT_IDS?.split(',')[0]?.trim()
+    await recordFatal({
+      stateDir: process.env.TELEGRAM_STATE_DIR, reason,
+      send: async text => {
+        if (!token || !chat) return
+        const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, redirect: 'error',
+          body: JSON.stringify({ chat_id: chat, text }), signal: AbortSignal.timeout(10_000),
+        })
+        if (!response.ok) throw new Error('Telegram answered ' + response.status)
+      },
+    })
+  }
+  process.exitCode = code
 })
