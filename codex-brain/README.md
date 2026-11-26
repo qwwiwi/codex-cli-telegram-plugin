@@ -6,8 +6,9 @@ CLI all use it through the interfaces in `src/contract.ts`.
 
 Design: `docs/design/codex-brain-spec.md`. Slice plan: `docs/design/brain/slices.md`.
 
-Status: slice S0 only – the shared contract, the file store primitives and the config reader.
-Journal, facts, snapshot, handoff, summarizer, hook steps and bridge wiring arrive in S1-S6.
+Status: slices S0-S4 – the shared contract, the file store and config, the journal and recent
+(S1), facts, permits and the `brain` CLI (S2), HOT snapshot and handoff (S3), rolling summary,
+daily digest and archive (S4). Hook steps and bridge wiring arrive in S5-S6.
 
 ## On by default
 

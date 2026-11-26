@@ -27,6 +27,8 @@ const DAY_MS = 24 * 60 * 60 * 1000
 export interface JournalWriterOptions {
   /** Byte budget of `recent.md`; defaults to `RECENT_MAX_BYTES`. */
   recentMaxBytes?: number
+  /** Scope-lock wait of one append; defaults to the hook budget `LOCK_TIMEOUT_MS`. */
+  lockTimeoutMs?: number
 }
 
 const dayOf = (timestamp: string): Day => new Date(timestamp).toISOString().slice(0, 10)
@@ -36,11 +38,13 @@ const redactError = (error: string): string => redactSecrets(error).slice(0, ERR
 export class FileJournalWriter implements JournalWriter {
   private readonly mutex: Mutex
   private readonly recentMaxBytes: number
+  private readonly lockTimeoutMs: number | undefined
   private ready = false
 
   constructor(private readonly paths: ScopePaths, private readonly clock: Clock, options: JournalWriterOptions = {}) {
     this.mutex = lockFor(paths.lockDir)
     this.recentMaxBytes = options.recentMaxBytes ?? RECENT_MAX_BYTES
+    this.lockTimeoutMs = options.lockTimeoutMs
   }
 
   // Queues `fn` behind earlier calls of this process, then runs it and the recent refresh under
@@ -55,7 +59,7 @@ export class FileJournalWriter implements JournalWriter {
         const result = fn()
         refreshRecentLocked(this.paths, this.clock.now(), this.recentMaxBytes)
         return result
-      })
+      }, this.lockTimeoutMs === undefined ? {} : { timeoutMs: this.lockTimeoutMs })
     })
   }
 

@@ -151,7 +151,8 @@ test('two concurrent writers, in one process and in two processes, never interle
 
   const script = (tag: string) => `
     const { openJournal } = await import(${JSON.stringify(JOURNAL_INDEX)})
-    const { writer } = openJournal(${JSON.stringify(home)}, 'local', { now: () => new Date('${DAY}T12:30:00Z') })
+    // A long lock wait: under a loaded box the other child may hold the lock past the 1 s hook budget.
+    const { writer } = openJournal(${JSON.stringify(home)}, 'local', { now: () => new Date('${DAY}T12:30:00Z') }, { lockTimeoutMs: 30000 })
     for (let i = 0; i < 25; i++) {
       const ref = await writer.bind({ key: '${tag}:' + i, origin: 'owner-direct', input_kind: 'text', input: '${tag} '.repeat(400) })
       await writer.answered(ref, 'r'.repeat(2000))
