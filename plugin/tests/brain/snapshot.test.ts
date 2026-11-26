@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 import {
   type BrainConfig, DEFAULT_SUMMARIZER, type Digest, estimateTokens, type Exchange, type FactInput, HOT_MAX_TOKENS,
-  RECENT_TAIL_MAX_TOKENS, renderRecentTail, type SessionRole, SnapshotMetaSchema, type SnapshotBuilder,
+  type FactReader, RECENT_TAIL_MAX_TOKENS, renderRecentTail, type SessionRole, SnapshotMetaSchema, type SnapshotBuilder,
 } from '../../../codex-brain/src/contract.js'
 import { MEMORY_RULE, createSnapshotBuilder } from '../../../codex-brain/src/snapshot/index.js'
 import { appendLine } from '../../../codex-brain/src/store/atomic.js'
@@ -335,4 +335,25 @@ test('an out-of-band owner edit gives exactly one delta line, once; a new bounda
   appendLine(paths.delta, JSON.stringify({ seq: 3, id: 'fact-000', action: 'changed', revision: 2, at: '2026-11-26T10:07:00Z' }))
   await startup(builder, 'clear')
   expect(await builder.delta(SID)).toBe('')
+})
+
+test('a pinned fact that fails the integrity check (not in the index) stays out of HOT', async () => {
+  const clock = fixedClock('2026-11-26T10:00:00Z')
+  const facts = new FakeFacts(clock)
+  await seedPriority(facts)
+  // The real store drops a fact file that does not match the manifest from `list()`.
+  const tampered: FactReader = {
+    get: id => facts.get(id),
+    list: async kind => (await facts.list(kind)).filter(line => line.id !== 'pin-b'),
+    priority: () => facts.priority(),
+    indexText: () => facts.indexText(),
+    manifest: () => facts.manifest(),
+    integrity: async () => [{ file: 'facts/pin-b.md', problem: 'hash-mismatch' }],
+  }
+  const sessions = new FakeSessions()
+  await sessions.register({ session_id: SID, scope: SCOPE, role: 'owner', registered: clock.now().toISOString() })
+  const builder = createSnapshotBuilder({ brainHome: dir, scope: SCOPE, facts: tampered, recent: new FakeRecent(), summaries: new FakeSummaries(), sessions, clock })
+  const hot = await startup(builder)
+  expect(hot).toContain('- pin-a · pinned · ')
+  expect(hot).not.toContain('pin-b')
 })
