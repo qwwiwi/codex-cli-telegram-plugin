@@ -113,7 +113,7 @@ test('[R17] a rerun stages an active older managed bundle and accepts the instal
   const installed = join(etc, 'hooks', bundle)
   const releaseBytes = readFileSync(installed)
   writeFileSync(installed, Buffer.concat([releaseBytes, Buffer.from('\n// Simulated older revision\n')]))
-  const inspectGuards = (dir: string) => guardsActive(dir, () => true)
+  const inspectGuards = (dir?: string) => guardsActive(dir, () => true)
   expect(inspectGuards(etc).active).toBe(true)
   const listed = PACK_EVENTS.map(eventName => ({
     eventName, sourcePath: `${etc}/requirements.toml`, command: `'${etc}/hooks/run' ${eventName}`,
