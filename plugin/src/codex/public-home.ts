@@ -26,10 +26,11 @@
 //   mcp = []
 
 import {
-  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync,
+  accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync,
+  rmSync, statSync, writeFileSync,
 } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 
 import { PUBLIC_FEATURES_OFF } from './public-profile.js'
@@ -262,28 +263,54 @@ function ownerHookCommand(ownerCodexHome: string, ownerConfig: Record<string, un
   return ours[0]!
 }
 
-/** What the permission hook of a public home runs on; both are part of the home hash. */
+/** What the permission hook of a public home runs on; `bun` and `codexBuild` are part of the home hash. */
 export interface HookRuntime {
   /** Absolute path of the bun running the bridge (process.execPath): the only executable a public hook runs. */
   bun: string
-  /** `codex --version` of the Codex that runs the public app-servers (codexBuildIdentity). */
+  /** Absolute real path of the one Codex executable: probed for its build and launched for every public app-server. */
+  codex: string
+  /** `codex --version` of exactly that executable. */
   codexBuild: string
 }
 
+// The first executable `codex` on an absolute PATH entry, symlinks followed. Relative or empty entries
+// are skipped: they resolve against the cwd of whoever spawns them, so the probe and the launch could differ.
+function resolveCodexExecutable(env: Record<string, string | undefined>): string {
+  for (const dir of (env.PATH ?? '').split(':')) {
+    if (!isAbsolute(dir)) continue
+    const candidate = join(dir, 'codex')
+    try {
+      if (!statSync(candidate).isFile()) continue
+      accessSync(candidate, constants.X_OK)
+      return realpathSync(candidate)
+    } catch {
+      continue
+    }
+  }
+  throw new PublicHomeError('No executable codex on an absolute PATH entry; the public app-servers need one pinned Codex executable')
+}
+
 /**
- * `codex --version` of the `codex` the public app-servers start (found on env.PATH, as CodexRpc spawns it).
- * Throws when it cannot be read: the home hash, and so the cached hook proof, must name the Codex build.
+ * Startup: resolves ONE absolute Codex executable and reads its `codex --version`; the public app-servers
+ * launch that same file (publicAppServerCommand). Throws when either fails: the home hash, and so the
+ * cached hook proof, must name the Codex build that actually runs.
  */
-export function codexBuildIdentity(env: Record<string, string | undefined>): string {
+export function publicCodexRuntime(env: Record<string, string | undefined>, bun: string): HookRuntime {
+  const codex = resolveCodexExecutable(env)
   let output = ''
   try {
-    const run = Bun.spawnSync(['codex', '--version'], { env: { PATH: env.PATH ?? '' }, stdout: 'pipe', stderr: 'ignore' })
+    const run = Bun.spawnSync([codex, '--version'], { env: { PATH: env.PATH ?? '' }, stdout: 'pipe', stderr: 'ignore' })
     if (run.exitCode === 0) output = run.stdout.toString().trim()
   } catch {
     output = ''
   }
   if (!output) throw new PublicHomeError('Cannot read `codex --version`; the hook proof of the public homes must name the Codex build')
-  return output
+  return { bun, codex, codexBuild: output }
+}
+
+/** The command a public app-server starts with: the pinned Codex executable, never a PATH lookup. */
+export function publicAppServerCommand(runtime: HookRuntime): [string, ...string[]] {
+  return [runtime.codex, 'app-server', '--listen', 'stdio://']
 }
 
 /**

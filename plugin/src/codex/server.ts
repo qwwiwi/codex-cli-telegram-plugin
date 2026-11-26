@@ -127,7 +127,7 @@ import { CodexMirror } from './mirror.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
 import { startupErrorMessage } from './startup-error.js'
 import {
-  codexBuildIdentity, loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PUBLIC_ROLES,
+  loadPublicPolicy, preparePublicHome, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary, PUBLIC_ROLES,
   type HookRuntime, type PublicPolicy,
 } from './public-home.js'
 import { PublicLane, PublicRouter } from './public-lane.js'
@@ -222,7 +222,8 @@ async function main(): Promise<void> {
     // The per-role allowlist (skills, MCP servers, web search); throws on anything it does not understand.
     publicPolicy = loadPublicPolicy(paths.root, process.env)
     // The public hooks run on this bridge's own bun; the Codex build and that bun are part of each home hash.
-    publicRuntime = { bun: process.execPath, codexBuild: codexBuildIdentity(process.env) }
+    // One absolute Codex executable, resolved here, is both probed for that build and launched for every public app-server.
+    publicRuntime = publicCodexRuntime(process.env, process.execPath)
   }
   if (!tokenLock.acquire(paths)) throw new Error('A bot already owns this state directory')
 
@@ -972,6 +973,8 @@ async function main(): Promise<void> {
             cwd: publicRoot,
             stateFile: join(prepared.home, 'bridge-thread.json'),
             env: publicCodexEnv(process.env, prepared.home, prepared.envVars),
+            // The executable whose --version is in the home hash, never a PATH lookup from this cwd.
+            command: publicAppServerCommand(runtime),
             onWarning: message => log.warn(message),
             // Per thread too (thread/start config), not only the home's config.toml; guests are never live.
             publicWebSearch: prepared.webSearch ? 'live' : 'disabled',

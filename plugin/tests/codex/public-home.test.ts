@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 
 import {
-  codexBuildIdentity, loadPublicPolicy, preparePublicHome, publicCodexEnv, publicRolesSummary, PublicHomeError,
+  loadPublicPolicy, preparePublicHome, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary, PublicHomeError,
   type HookRuntime, type PublicPolicy,
 } from '../../src/codex/public-home.js'
 
@@ -37,7 +37,7 @@ const OWNER_CONFIG = [
 ].join('\n')
 
 // The bridge's own bun and the Codex build of the public app-servers (server.ts passes the real ones).
-const RUNTIME: HookRuntime = { bun: '/opt/krot/bun', codexBuild: 'codex-cli 0.172.0' }
+const RUNTIME: HookRuntime = { bun: '/opt/krot/bun', codex: '/opt/krot/codex', codexBuild: 'codex-cli 0.172.0' }
 
 const OWNER_HOOK ='[[hooks.PreToolUse]]\nmatcher = "*"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\n' +
   'command = "/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role"\n' +
@@ -389,15 +389,22 @@ test('S4 R4: the public hook runs on the bridge\'s own bun, never on the executa
     .toThrow(PublicHomeError)
 })
 
-test('S4 R4: the Codex build identity is the codex --version output; no codex or a failing one fails closed', () => {
+test('S4 R4: one absolute Codex executable is resolved at startup; its --version names the build and it launches the app-servers', () => {
   const { base } = setup()
   const fake = (name: string, body: string) => {
     mkdirSync(join(base, name))
     writeFileSync(join(base, name, 'codex'), '#!/bin/sh\n' + body + '\n', { mode: 0o755 })
     return join(base, name)
   }
-  expect(codexBuildIdentity({ PATH: fake('ok', 'echo "codex-cli 9.9.9"') })).toBe('codex-cli 9.9.9')
-  expect(() => codexBuildIdentity({ PATH: fake('broken', 'exit 3') })).toThrow(PublicHomeError)
-  expect(() => codexBuildIdentity({ PATH: fake('silent', 'true') })).toThrow(PublicHomeError)
-  expect(() => codexBuildIdentity({ PATH: join(base, 'none') })).toThrow(PublicHomeError)
+  // A relative PATH entry resolves against whatever cwd spawns it, so it is never used.
+  const relativeDir = relative(process.cwd(), fake('relative', 'echo "codex-cli 6.6.6"'))
+  const absoluteDir = fake('ok', 'echo "codex-cli 9.9.9"')
+  const runtime = publicCodexRuntime({ PATH: relativeDir + ':' + absoluteDir }, '/opt/krot/bun')
+  expect(runtime).toEqual({ bun: '/opt/krot/bun', codex: realpathSync(join(absoluteDir, 'codex')), codexBuild: 'codex-cli 9.9.9' })
+  // The launch command of every public app-server is that same file, not a PATH lookup.
+  expect(publicAppServerCommand(runtime)).toEqual([runtime.codex, 'app-server', '--listen', 'stdio://'])
+  expect(() => publicCodexRuntime({ PATH: relativeDir }, '/opt/krot/bun')).toThrow(PublicHomeError)
+  expect(() => publicCodexRuntime({ PATH: fake('broken', 'exit 3') }, '/opt/krot/bun')).toThrow(PublicHomeError)
+  expect(() => publicCodexRuntime({ PATH: fake('silent', 'true') }, '/opt/krot/bun')).toThrow(PublicHomeError)
+  expect(() => publicCodexRuntime({ PATH: join(base, 'none') }, '/opt/krot/bun')).toThrow(PublicHomeError)
 })
