@@ -1,0 +1,192 @@
+// The public lane (KROT_MULTIUSER=1): member and guest messages, separate from
+// the owner's inbox, steer, goals and leases. One Codex thread, one FIFO queue
+// and one empty folder per chat key; at most maxParallel − 1 public turns at
+// once, so one slot always stays the owner's. A public message never steers.
+
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+
+import { redactSecrets } from '../safety/redact.js'
+import { frameUserMessage, publicRoleInstructions, userProvenance } from './provenance.js'
+import type { PublicTurnProfile } from './session.js'
+
+export interface PublicItem {
+  chatKey: string
+  chatId: number
+  chatType: string
+  chatTitle?: string
+  /** The message to reply to. */
+  replyTo: number
+  /** Forum topic (message_thread_id). */
+  threadId?: number
+  role: 'member' | 'guest'
+  userId: string
+  senderName?: string
+  text: string
+}
+
+export interface PublicRunner {
+  runPublic(text: string, profile: PublicTurnProfile):
+    Promise<{ status: 'completed' | 'interrupted' | 'failed'; text: string; threadId: string; toolItems: number }>
+  stopPublic(threadId: string): Promise<boolean>
+}
+
+export interface PublicLaneOptions {
+  /** KROT_PUBLIC_WORKSPACE_ROOT: absolute, outside the owner workspace and the state directory. */
+  root: string
+  stateDir: string
+  /** KROT_CODEX_MAX_PARALLEL */
+  maxParallel: number
+  runner: PublicRunner
+  send: (chatId: string, text: string, opts: { reply_to_message_id: number; message_thread_id?: number }) => Promise<void>
+  secrets: readonly string[]
+  timeouts?: { member: number; guest: number }
+  warn?: (message: string) => void
+}
+
+export type PublicReceive = 'accepted' | 'full' | 'refused' | 'stopping'
+
+interface SavedThread { thread_id: string; role: 'member' | 'guest'; cwd: string; last_used_at: string }
+
+const QUEUE_CAP = 16
+const REPLY_CHARS = 4000
+// Private chat: the user ID; group: the chat ID; topic: <chatId>__t<topicId>.
+const CHAT_KEY = /^-?\d{1,20}(?:__t\d{1,12})?$/u
+const DEFAULT_TIMEOUTS = { member: 10 * 60_000, guest: 120_000 }
+const APOLOGY_TIMEOUT = 'Не успела ответить вовремя. Попробуй спросить короче.'
+const APOLOGY_FAILED = 'Не получилось ответить. Попробуй ещё раз позже.'
+
+function readThreads(path: string, warn?: (message: string) => void): Map<string, SavedThread> {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    const record = typeof raw === 'object' && raw !== null ? raw as Record<string, unknown> : {}
+    const threads = typeof record.threads === 'object' && record.threads !== null ? record.threads as Record<string, unknown> : {}
+    if (record.version !== 1) throw new Error('bad version')
+    const result = new Map<string, SavedThread>()
+    for (const [key, value] of Object.entries(threads)) {
+      const entry = typeof value === 'object' && value !== null ? value as Record<string, unknown> : {}
+      if (CHAT_KEY.test(key) && typeof entry.thread_id === 'string' && entry.thread_id !== '' &&
+          (entry.role === 'member' || entry.role === 'guest') && typeof entry.cwd === 'string' &&
+          typeof entry.last_used_at === 'string') {
+        result.set(key, { thread_id: entry.thread_id, role: entry.role, cwd: entry.cwd, last_used_at: entry.last_used_at })
+      }
+    }
+    return result
+  } catch (error) {
+    // A missing or broken file only costs the chats their history: every chat starts a fresh thread.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') warn?.('public-threads.json is unreadable; public chats start fresh threads')
+    return new Map()
+  }
+}
+
+export class PublicLane {
+  private readonly queues = new Map<string, PublicItem[]>()
+  private readonly running = new Set<string>()
+  // Turn counter at the last turn each chat got (scheduling order).
+  private readonly served = new Map<string, number>()
+  private turns = 0
+  private readonly threads: Map<string, SavedThread>
+  private readonly statePath: string
+  private stopping = false
+
+  constructor(private readonly options: PublicLaneOptions) {
+    this.statePath = join(options.stateDir, 'public-threads.json')
+    this.threads = readThreads(this.statePath, options.warn)
+  }
+
+  /** Public turns allowed at once: one slot of KROT_CODEX_MAX_PARALLEL stays the owner's. */
+  get slots(): number {
+    return Math.max(1, this.options.maxParallel - 1)
+  }
+
+  get size(): number {
+    return this.running.size + [...this.queues.values()].reduce((sum, queue) => sum + queue.length, 0)
+  }
+
+  receive(item: PublicItem): PublicReceive {
+    if (this.stopping) return 'stopping'
+    if (!CHAT_KEY.test(item.chatKey)) return 'refused'
+    const queue = this.queues.get(item.chatKey) ?? []
+    if (queue.length >= QUEUE_CAP) return 'full'
+    queue.push(item)
+    this.queues.set(item.chatKey, queue)
+    this.pump()
+    return 'accepted'
+  }
+
+  /** Drops every queued message; running turns finish on their own. */
+  stop(): void {
+    this.stopping = true
+    this.queues.clear()
+  }
+
+  private pump(): void {
+    while (this.running.size < this.slots) {
+      // The waiting chat served longest ago goes first, so one busy chat cannot starve the others.
+      const chatKey = [...this.queues.keys()].filter(key => !this.running.has(key))
+        .sort((a, b) => (this.served.get(a) ?? 0) - (this.served.get(b) ?? 0))[0]
+      if (chatKey === undefined) return
+      const queue = this.queues.get(chatKey)!
+      const item = queue.shift()!
+      if (queue.length === 0) this.queues.delete(chatKey)
+      this.served.set(chatKey, ++this.turns)
+      if (this.served.size > 4096) this.served.delete(this.served.keys().next().value!)
+      this.running.add(chatKey)
+      void this.run(item).catch(() => this.options.warn?.('A public turn failed')).finally(() => {
+        this.running.delete(chatKey)
+        this.pump()
+      })
+    }
+  }
+
+  private async run(item: PublicItem): Promise<void> {
+    const cwd = join(this.options.root, item.chatKey)
+    mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    const saved = this.threads.get(item.chatKey)
+    const provenance = userProvenance({ role: item.role, userId: item.userId, chatKey: item.chatKey })
+    const chat = item.chatType === 'private' ? 'личный чат' : 'группа «' + (item.chatTitle ?? item.chatId) + '»'
+    const text = frameUserMessage(provenance, { ...(item.senderName ? { name: item.senderName } : {}), chat }, item.text)
+    const timeouts = this.options.timeouts ?? DEFAULT_TIMEOUTS
+    let threadId: string | undefined
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      if (threadId) void this.options.runner.stopPublic(threadId).catch(() => this.options.warn?.('Could not stop a public turn'))
+    }, timeouts[item.role])
+    let answer: string
+    try {
+      const result = await this.options.runner.runPublic(text, {
+        cwd, instructions: publicRoleInstructions(item.role),
+        // A thread of another role is never continued: a role change starts fresh.
+        ...(saved && saved.role === item.role ? { threadId: saved.thread_id } : {}),
+        onThread: id => { threadId = id; if (timedOut) void this.options.runner.stopPublic(id).catch(() => undefined) },
+      })
+      this.remember(item, result.threadId, cwd)
+      answer = timedOut ? APOLOGY_TIMEOUT
+        : result.status === 'completed' && result.text.trim() ? result.text : APOLOGY_FAILED
+    } catch {
+      answer = timedOut ? APOLOGY_TIMEOUT : APOLOGY_FAILED
+    } finally {
+      clearTimeout(timer)
+    }
+    const safe = redactSecrets(answer, this.options.secrets)
+    const reply = safe.length > REPLY_CHARS ? safe.slice(0, REPLY_CHARS - 1) + '…' : safe
+    await this.options.send(String(item.chatId), reply, {
+      reply_to_message_id: item.replyTo,
+      ...(item.threadId !== undefined ? { message_thread_id: item.threadId } : {}),
+    })
+  }
+
+  private remember(item: PublicItem, threadId: string, cwd: string): void {
+    this.threads.set(item.chatKey, { thread_id: threadId, role: item.role, cwd, last_used_at: new Date().toISOString() })
+    try {
+      const temp = this.statePath + '.' + randomUUID() + '.tmp'
+      writeFileSync(temp, JSON.stringify({ version: 1, threads: Object.fromEntries(this.threads) }, null, 2) + '\n',
+        { mode: 0o600, flag: 'wx' })
+      renameSync(temp, this.statePath)
+    } catch {
+      this.options.warn?.('Could not save public-threads.json')
+    }
+  }
+}

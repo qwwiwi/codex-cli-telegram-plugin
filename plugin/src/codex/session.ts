@@ -63,6 +63,8 @@ export interface PublicTurnProfile {
   cwd: string
   instructions: string
   threadId?: string
+  // Called once the thread is open, before the turn starts (a timeout can then interrupt it).
+  onThread?: (threadId: string) => void
 }
 
 /** Who a Codex thread belongs to, as the permission hook asks it. */
@@ -544,6 +546,7 @@ export class CodexSession {
       fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
     }
     this.publicTurns.set(threadId, turn)
+    profile.onThread?.(threadId)
     try {
       const response = await this.rpc.request('turn/start', {
         threadId,

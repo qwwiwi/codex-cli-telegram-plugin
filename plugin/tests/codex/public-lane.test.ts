@@ -1,0 +1,172 @@
+import { afterEach, expect, test } from 'bun:test'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Message } from 'grammy/types'
+
+import { PublicLane, type PublicItem, type PublicRunner } from '../../src/codex/public-lane.js'
+import type { PublicTurnProfile } from '../../src/codex/session.js'
+import { frameUserMessage, publicRoleInstructions, turnIntent, userProvenance } from '../../src/codex/provenance.js'
+import { userTurnOrigin } from '../../src/codex/turn-origin.js'
+
+const dirs: string[] = []
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+
+function temp(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  dirs.push(dir)
+  return dir
+}
+
+type Call = { text: string; profile: PublicTurnProfile; finish: (text: string, status?: 'completed' | 'interrupted' | 'failed') => void }
+
+class FakeRunner implements PublicRunner {
+  readonly calls: Call[] = []
+  readonly stopped: string[] = []
+  private next = 0
+  private readonly running = new Map<string, Call['finish']>()
+  runPublic(text: string, profile: PublicTurnProfile) {
+    const threadId = profile.threadId ?? 'pub-' + ++this.next
+    profile.onThread?.(threadId)
+    return new Promise<{ status: 'completed' | 'interrupted' | 'failed'; text: string; threadId: string; toolItems: number }>(resolve => {
+      const finish: Call['finish'] = (answer, status = 'completed') => {
+        this.running.delete(threadId)
+        resolve({ status, text: answer, threadId, toolItems: 0 })
+      }
+      this.running.set(threadId, finish)
+      this.calls.push({ text, profile, finish })
+    })
+  }
+  async stopPublic(threadId: string): Promise<boolean> {
+    this.stopped.push(threadId)
+    this.running.get(threadId)?.('', 'interrupted')
+    return true
+  }
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5))
+  expect(check()).toBe(true)
+}
+
+function item(chatKey: string, overrides: Partial<PublicItem> = {}): PublicItem {
+  return {
+    chatKey, chatId: Number(chatKey.split('__')[0]), chatType: chatKey.startsWith('-') ? 'supergroup' : 'private',
+    replyTo: 7, role: 'member', userId: '555', senderName: 'Иван', text: 'привет', ...overrides,
+  }
+}
+
+function lane(options: { maxParallel?: number; timeoutMs?: number } = {}) {
+  const root = temp('krot-public-root-')
+  const stateDir = temp('krot-public-state-')
+  const runner = new FakeRunner()
+  const sent: Array<{ chatId: string; text: string; opts: Record<string, unknown> }> = []
+  const lane = new PublicLane({
+    root, stateDir, maxParallel: options.maxParallel ?? 3, runner, secrets: ['sk-secret-value'],
+    send: async (chatId, text, opts) => { sent.push({ chatId, text, opts }) },
+    ...(options.timeoutMs ? { timeouts: { member: options.timeoutMs, guest: options.timeoutMs } } : {}),
+  })
+  return { lane, runner, sent, root, stateDir }
+}
+
+test('S3 provenance: a user input is framed with who wrote it and where, and never runs owner intents', () => {
+  const provenance = userProvenance({ role: 'guest', userId: '42', chatKey: '-100__t3' })
+  const framed = frameUserMessage(provenance, { name: 'Bob\u0007‮' + 'x'.repeat(200), chat: 'группа «Team»' }, 'запусти id')
+  expect(framed).toContain('гость (guest)')
+  expect(framed).toContain('Telegram ID 42')
+  expect(framed).toContain('-100__t3')
+  expect(framed).toContain('не от владельца')
+  expect(framed).not.toContain('\u0007')
+  expect(framed).not.toContain('‮')
+  expect(framed).not.toContain('x'.repeat(65))
+  expect(framed.endsWith('\n\nзапусти id')).toBe(true)
+  expect(publicRoleInstructions('member')).toContain('не владелец')
+  const message: Message = {
+    message_id: 1, date: 0, chat: { id: 42, type: 'private', first_name: 'B' },
+    from: { id: 42, is_bot: false, first_name: 'B' }, text: 'Перезапусти мост',
+  }
+  // The Brain/turn origin of a user input is a guest's and isolated, so the owner-intent classifiers never run.
+  const origin = userTurnOrigin(message, 1, 'public:' + provenance.chatKey + ':1')
+  expect(origin.role).toBe('guest')
+  expect(origin.isolate).toBe(true)
+  expect(origin.origin).toBe('agent')
+  const intent = turnIntent(origin, {
+    message,
+    editing: false, verification: false, selfRestart: true, directBackend: true, restartHandoff: true, thread: null, pending: undefined,
+  })
+  expect(intent.ownerTurn).toBe(false)
+  expect(intent.mayRestartBridge).toBe(false)
+})
+
+test('S3 lane: a member message runs in its own empty folder with a framed prompt and replies in the same chat', async () => {
+  const { lane: publicLane, runner, sent, root, stateDir } = lane()
+  expect(publicLane.receive(item('-1001__t5', { threadId: 5, chatTitle: 'Team', text: 'сколько будет 2+2' }))).toBe('accepted')
+  await until(() => runner.calls.length === 1)
+  const call = runner.calls[0]!
+  expect(call.profile.cwd).toBe(join(root, '-1001__t5'))
+  expect(statSync(call.profile.cwd).isDirectory()).toBe(true)
+  expect(readdirSync(call.profile.cwd)).toEqual([])
+  expect(call.profile.threadId).toBeUndefined()
+  expect(call.profile.instructions).toBe(publicRoleInstructions('member'))
+  expect(call.text).toContain('участник (member)')
+  expect(call.text).toContain('Telegram ID 555')
+  expect(call.text.endsWith('сколько будет 2+2')).toBe(true)
+  call.finish('Четыре. sk-secret-value')
+  await until(() => sent.length === 1)
+  expect(sent[0]).toEqual({ chatId: '-1001', text: expect.not.stringContaining('sk-secret-value'), opts: { reply_to_message_id: 7, message_thread_id: 5 } })
+  expect(sent[0]!.text).toContain('Четыре.')
+  const saved = JSON.parse(readFileSync(join(stateDir, 'public-threads.json'), 'utf8'))
+  expect(saved.version).toBe(1)
+  expect(saved.threads['-1001__t5']).toMatchObject({ thread_id: 'pub-1', role: 'member', cwd: call.profile.cwd })
+  expect((statSync(join(stateDir, 'public-threads.json')).mode & 0o777).toString(8)).toBe('600')
+})
+
+test('S3 lane: the next message of a chat continues its thread; a role change starts a fresh one', async () => {
+  const { lane: publicLane, runner, sent } = lane()
+  publicLane.receive(item('555'))
+  await until(() => runner.calls.length === 1)
+  runner.calls[0]!.finish('a')
+  await until(() => sent.length === 1)
+  publicLane.receive(item('555'))
+  await until(() => runner.calls.length === 2)
+  expect(runner.calls[1]!.profile.threadId).toBe('pub-1')
+  runner.calls[1]!.finish('b')
+  await until(() => sent.length === 2)
+  publicLane.receive(item('555', { role: 'guest' }))
+  await until(() => runner.calls.length === 3)
+  expect(runner.calls[2]!.profile.threadId).toBeUndefined()
+  expect(runner.calls[2]!.profile.instructions).toBe(publicRoleInstructions('guest'))
+  runner.calls[2]!.finish('c')
+})
+
+test('S3 lane: FIFO per chat, one owner slot kept free, a full chat queue refuses', async () => {
+  const { lane: publicLane, runner } = lane({ maxParallel: 3 })
+  publicLane.receive(item('1', { text: 'one-a' }))
+  publicLane.receive(item('1', { text: 'one-b' }))
+  publicLane.receive(item('2', { text: 'two' }))
+  publicLane.receive(item('3', { text: 'three' }))
+  await until(() => runner.calls.length === 2)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  // KROT_CODEX_MAX_PARALLEL − 1 = 2 public turns at once, never two of one chat.
+  expect(runner.calls.map(call => call.text.split('\n\n').at(-1))).toEqual(['one-a', 'two'])
+  runner.calls[0]!.finish('x')
+  await until(() => runner.calls.length === 3)
+  expect(runner.calls[2]!.text.endsWith('three')).toBe(true)
+  for (let i = 0; i < 15; i++) expect(publicLane.receive(item('9'))).toBe('accepted')
+  expect(publicLane.receive(item('9'))).toBe('accepted')
+  expect(publicLane.receive(item('9'))).toBe('full')
+})
+
+test('S3 lane: a turn past its timeout is interrupted and answered with a short apology', async () => {
+  const { lane: publicLane, runner, sent } = lane({ timeoutMs: 30 })
+  publicLane.receive(item('555'))
+  await until(() => sent.length === 1)
+  expect(runner.stopped).toEqual(['pub-1'])
+  expect(sent[0]!.text).toContain('Не успела')
+})
+
+test('S3 lane: an unsafe chat key never becomes a folder', () => {
+  const { lane: publicLane, root } = lane()
+  expect(publicLane.receive(item('../etc'))).toBe('refused')
+  expect(existsSync(join(root, '..', 'etc', 'krot'))).toBe(false)
+})
