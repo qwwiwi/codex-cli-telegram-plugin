@@ -47,6 +47,7 @@ import {
   takeContinuation, unfinishedOwnerTask, type ContinuationContext,
 } from './continuation.js'
 import { ControlState } from './control-state.js'
+import { MODEL_MENU_CALLBACK, ModelMenu } from './model-menu.js'
 import { claudeArchiveContext, claudeArchiveDates, claudeArchiveSessions, formatConversation,
   readClaudeArchive, sendConversation } from './conversation-export.js'
 import { CodexInbox, type InboxReply } from './inbox.js'
@@ -364,6 +365,8 @@ async function main(): Promise<void> {
       env: codexEnv,
       ...(process.env.KROT_CODEX_MODEL ? { model: process.env.KROT_CODEX_MODEL } : {}),
       selectedModel: () => controls.model,
+      // The root relay refuses `effort` on turn/start; there the model default stays.
+      ...(proxy ? {} : { selectedEffort: () => controls.effort }),
       // The root relay admits a fixed turn/start key set without `summary`; there the
       // server's own Codex config decides whether summaries stream.
       reasoningSummary: !proxy && config.status.thoughts?.enabled === true,
@@ -515,6 +518,10 @@ async function main(): Promise<void> {
       shutdown()
     })
     if (codex.currentThread) controls.remember(codex.currentThread)
+    const modelMenu = new ModelMenu({
+      ownerId, chat: ownerChat, telegram, controls, models: () => codex.models(), efforts: !proxy,
+      ...(process.env.KROT_CODEX_MODEL ? { defaultModel: process.env.KROT_CODEX_MODEL } : {}),
+    })
     await codex.initialize()
     workerStatusTimer = setInterval(() => {
       if (!stopping) {
@@ -1078,21 +1085,8 @@ async function main(): Promise<void> {
           return
         }
         if (action === 'model') {
-          const models = await codex.models()
-          if (!value) {
-            await send(['Доступные модели Codex', ...models.slice(0, 30).map(x => x.name + (x.default ? ' (по умолчанию)' : '')),
-              'Выбрать: /cc model <имя>'].join('\n'))
-            return
-          }
-          const name = value === 'default'
-            ? process.env.KROT_CODEX_MODEL ?? models.find(x => x.default)?.name
-            : models.find(x => x.name === value)?.name
-          if (!name) {
-            await send('Такой модели нет в списке /cc model.')
-            return
-          }
-          controls.selectModel(name)
-          await send('Модель для следующих запросов: ' + name)
+          if (!value) await modelMenu.open()
+          else await send(await modelMenu.choose(value))
           return
         }
         if (action === 'resume') {
@@ -1379,6 +1373,19 @@ async function main(): Promise<void> {
       await ctx.answerCallbackQuery()
       const command = parseCodexCommand('/cc ' + ctx.match[1], '')
       if (command) await handleCommand(command.name, command.args)
+    })
+
+    bot.callbackQuery(MODEL_MENU_CALLBACK, async ctx => {
+      if (stopping) return
+      let text: string | undefined
+      try {
+        text = await modelMenu.answer({ data: ctx.callbackQuery.data, fromId: ctx.from.id, chatId: ctx.chat?.id,
+          chatType: ctx.chat?.type, messageId: ctx.callbackQuery.message?.message_id })
+      } catch {
+        log.warn('Could not apply the /cc model menu choice')
+        text = 'Codex не смог выполнить /cc model.'
+      }
+      if (text !== undefined) await ctx.answerCallbackQuery({ text }).catch(() => undefined)
     })
 
     const knownOwnerMessages = new Set<number>()
