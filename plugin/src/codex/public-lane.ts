@@ -42,6 +42,8 @@ export interface PublicLaneOptions {
   send: (chatId: string, text: string, opts: { reply_to_message_id: number; message_thread_id?: number }) => Promise<void>
   secrets: readonly string[]
   timeouts?: { member: number; guest: number }
+  /** After a timeout, how long the interrupted turn may take to end before its slot is freed anyway. */
+  graceMs?: number
   warn?: (message: string) => void
 }
 
@@ -150,25 +152,35 @@ export class PublicLane {
     const timeouts = this.options.timeouts ?? DEFAULT_TIMEOUTS
     let threadId: string | undefined
     let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
-      if (threadId) void this.options.runner.stopPublic(threadId).catch(() => this.options.warn?.('Could not stop a public turn'))
-    }, timeouts[item.role])
+    let grace: ReturnType<typeof setTimeout> | undefined
+    // Settles only when an interrupted turn never ends: the slot is freed with the apology.
+    const abandoned = new Promise<undefined>(resolveAbandoned => {
+      const timer = setTimeout(() => {
+        timedOut = true
+        if (threadId) void this.options.runner.stopPublic(threadId).catch(() => this.options.warn?.('Could not stop a public turn'))
+        grace = setTimeout(() => resolveAbandoned(undefined), this.options.graceMs ?? 30_000)
+      }, timeouts[item.role])
+      grace = timer
+    })
     let answer: string
     try {
-      const result = await this.options.runner.runPublic(text, {
+      const result = await Promise.race([this.options.runner.runPublic(text, {
         cwd, instructions: publicRoleInstructions(item.role),
         // A thread of another role is never continued: a role change starts fresh.
         ...(saved && saved.role === item.role ? { threadId: saved.thread_id } : {}),
         onThread: id => { threadId = id; if (timedOut) void this.options.runner.stopPublic(id).catch(() => undefined) },
-      })
+      }), abandoned])
+      if (!result) {
+        this.options.warn?.('A public turn did not end after its interrupt; its slot is freed')
+        throw new Error('abandoned')
+      }
       this.remember(item, result.threadId, cwd)
       answer = timedOut ? APOLOGY_TIMEOUT
         : result.status === 'completed' && result.text.trim() ? result.text : APOLOGY_FAILED
     } catch {
       answer = timedOut ? APOLOGY_TIMEOUT : APOLOGY_FAILED
     } finally {
-      clearTimeout(timer)
+      clearTimeout(grace)
     }
     const safe = redactSecrets(answer, this.options.secrets)
     const reply = safe.length > REPLY_CHARS ? safe.slice(0, REPLY_CHARS - 1) + '…' : safe

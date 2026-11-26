@@ -165,6 +165,21 @@ test('S3 lane: a turn past its timeout is interrupted and answered with a short 
   expect(sent[0]!.text).toContain('Не успела')
 })
 
+test('S3 lane: a turn that ignores the interrupt still frees its slot after a grace period', async () => {
+  const root = temp('krot-public-root-')
+  const stateDir = temp('krot-public-state-')
+  const sent: string[] = []
+  const stuck: PublicRunner = { runPublic: () => new Promise(() => {}), stopPublic: async () => true }
+  const publicLane = new PublicLane({
+    root, stateDir, maxParallel: 2, runner: stuck, secrets: [], graceMs: 20,
+    send: async (_chat, text) => { sent.push(text) }, timeouts: { member: 20, guest: 20 },
+  })
+  publicLane.receive(item('555'))
+  await until(() => sent.length === 1)
+  expect(sent[0]).toContain('Не успела')
+  await until(() => publicLane.size === 0)
+})
+
 test('S3 lane: an unsafe chat key never becomes a folder', () => {
   const { lane: publicLane, root } = lane()
   expect(publicLane.receive(item('../etc'))).toBe('refused')
