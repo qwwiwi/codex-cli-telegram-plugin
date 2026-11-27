@@ -50,6 +50,7 @@ The live product. `rpc.ts` starts app-server and speaks JSON-RPC. `session.ts` m
 - `side-delivery.ts`: what a side turn delivered through its tools, counted per turn ID; a turn that answered that way and ends without text gets no "no answer" notice
 - `side-status.ts`: the status card of an owner side turn: a silent reply to the message sent the moment it is routed («Параллельно: слушаю голосовое…» while a voice is transcribed, then «Параллельно: думаю…»), edited with the side thread's progress at most every 3 s and deleted once the side turn ended; a queued message gets «В очереди: возьму после «<title>»» as a silent reply
 - `error-log.ts`: `errorDetail` (name, code and a description with credential headers, key=value pairs, JSON credential fields, URL queries and long opaque tokens masked) and the daily error journal `<state dir>/errors-YYYY-MM-DD.jsonl` (`KROT_ERROR_LOG_DAYS`), read by `/doctor`
+- `cache-stats.ts`: prompt-cache share of Codex input per thread and for 24 hours from `thread/tokenUsage/updated` (`<state dir>/codex-cache-stats.json`), shown by `/status` and `/doctor`
 - `work-status.ts`, `mirror.ts`: the status bubble and the optional live mirror
 - `commands.ts`, `chat-actions.ts`, `lease.ts`, `learning.ts`: commands and their helpers
 - `components.ts`: widget components for the model (`send_component`, `update_component`, `component_schema`), see [Widget components](#widget-components)

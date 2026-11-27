@@ -481,3 +481,21 @@ test('[S11] an invalid fatal.json time or boot-ledger exit time shows «врем
   expect(text).toContain('fatal.json: последняя остановка из-за ошибки настройки время недоступно: ' +
     'plugin/.env failed validation: TELEGRAM_BOT_TOKEN.')
 })
+
+test('doctor shows the prompt-cache share and flags a low 24 h share with one fix line', async () => {
+  const { repo } = fixture()
+  const good = await collectDoctorReport({
+    repo, env: {}, doctor: healthy, codexVersion,
+    cache: () => ({ thread: { input: 200_000, cached: 186_000, percent: 93 }, day: { input: 900_000, cached: 819_000, percent: 91 } }),
+  })
+  expect(good.problems).toEqual([])
+  expect(formatDoctorReport(good)).toContain('Кеш: 93% входа в этом диалоге, 91% за 24 ч')
+  const low = await collectDoctorReport({
+    repo, env: {}, doctor: healthy, codexVersion,
+    cache: () => ({ day: { input: 300_000, cached: 150_000, percent: 50 } }),
+  })
+  expect(low.problems).toHaveLength(1)
+  const text = formatDoctorReport(low)
+  expect(text).toContain('Кеш: 50% входа за 24 ч')
+  expect(text.match(/Как исправить/g)).toHaveLength(1)
+})

@@ -45,6 +45,7 @@ import { HudAnchor } from './hud-anchor.js'
 import { CardCleanup } from './card-cleanup.js'
 import { sendAttachment } from './attachments.js'
 import { formatReminderEnabled, ownerTurn, questionFollowUpTurn, sideOwnerTurn } from './format-reminder.js'
+import { CacheStats, cacheStatusLine } from './cache-stats.js'
 import { codexAgentName, codexCommandSet, isBuiltInCommand, isStatusQuestion, parseCodexCommand } from './commands.js'
 import { brainHookStatus, chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
 import { collectUsage, usageCommand } from './usage-command.js'
@@ -199,6 +200,7 @@ async function main(): Promise<void> {
   const secrets = exactSecrets(process.env)
   // Every warn and error line also lands in <state dir>/errors-YYYY-MM-DD.jsonl (see error-log.ts).
   const errorJournal = new ErrorJournal({ dir: paths.root, days: errorLogDays(process.env.KROT_ERROR_LOG_DAYS), secrets })
+  const cacheStats = new CacheStats({ file: join(paths.root, 'codex-cache-stats.json') })
   const log = createLogger('krot-codex', {
     secrets, sink: (level, name, message, context) => errorJournal.record(level, name, message, context),
   })
@@ -387,12 +389,13 @@ async function main(): Promise<void> {
     return
   }
 
-  function collectBridgeDoctorReport(sandboxFallback?: string) {
+  function collectBridgeDoctorReport(sandboxFallback?: string, threadId?: string | null) {
     const doctorEnv = { ...process.env, KROT_CODEX_SANDBOX_FALLBACK: sandboxFallback }
     return collectDoctorReport({
       repo: bridgeRepo, env: process.env, secrets,
       doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), doctorEnv),
       errors: () => errorJournal.recent(),
+      cache: () => ({ thread: cacheStats.thread(threadId), day: cacheStats.day() }),
       pendingUpdate: () => selfUpdate.pending(),
       codexUpdate: () => readCodexRecord(paths.root),
       stateDir: paths.root, brain: () => brain.status(),
@@ -712,6 +715,7 @@ async function main(): Promise<void> {
       // server's own Codex config decides whether summaries stream.
       reasoningSummary: !proxy && config.status.thoughts?.enabled === true,
       onWarning: message => log.warn(message),
+      onTokenUsage: (threadId, tokenUsage) => cacheStats.record(threadId, tokenUsage),
       // The one registration point of the owner's main thread (A1, N2): resume, start, fork and archive.
       onMain: id => brain.registerOwnerMain(id),
       aroundMainOpen: open => brain.mainOpen(open),
@@ -1768,7 +1772,7 @@ async function main(): Promise<void> {
 
     const usage = usageCommand(days => collectUsage(bridgeRepo, paths.root, days), send)
     const doctor = new DoctorCommand({
-      collect: () => collectBridgeDoctorReport(sandbox.fallback),
+      collect: () => collectBridgeDoctorReport(sandbox.fallback, codex.currentThread),
       send, repo: bridgeRepo, selfRestart: selfRestartEnabled, secrets,
     })
 
@@ -1936,12 +1940,14 @@ async function main(): Promise<void> {
         const { hasThread, model, usage } = codex.status
         const busy = !!task || codex.isRunning || goalActive || !!recoveringGoal || deliveringGoal
         const step = busy ? plans.find(item => item.status === 'in_progress') : undefined
+        const cache = cacheStatusLine(cacheStats.thread(codex.currentThread), cacheStats.day())
         await send([
           agentTitle,
           'Сессия ' + (busy ? 'занята' : hasThread ? 'готова к продолжению' : 'ещё не начата'),
           ...(step ? ['Текущий этап: ' + step.content] : []),
           ...(model ? ['Модель ' + model] : []),
           ...(usage ? ['Контекст ' + usage.usedTokens.toLocaleString('ru') + ' / ' + usage.windowTokens.toLocaleString('ru')] : []),
+          ...(cache ? [cache] : []),
           ...(inbox.size ? ['В очереди: ' + inbox.size] : []),
           'Зеркало ' + (controls.mirror ? 'включено' : 'выключено'),
           'Подтверждения ' + (approvals ? 'в Telegram' : 'отключены'),
@@ -2212,7 +2218,8 @@ async function main(): Promise<void> {
           const prompt = agent
             ? [sideInstructions(summary, provenance), input.text].filter(Boolean).join('\n\n')
             : sideOwnerTurn(formatReminderOn,
-              [sideInstructions(summary, provenance), ...(brainEnabled ? [] : [agentChatInstructions]), chatContext([message]), input.text])
+              [sideInstructions(summary, provenance), chatContext([message]), input.text],
+              brainEnabled ? '' : agentChatInstructions)
           card?.show(sideThinking)
           const safeReuse = !brainEnabled || !reuse || await brain.isSafeSide(reuse, isolated ? 'guest' : 'side') ? reuse : undefined
           brainTurn = brain.execution(sideOrigin.role, brainInput(message, sideOrigin, input.text))
@@ -2816,7 +2823,7 @@ async function main(): Promise<void> {
             ? (ownerWords(messages, confirmedVoice) ?? input.text) : input.text
           brainTurn = brain.execution(turnOrigin.role, brainInput(first, turnOrigin, journalInput, voiceError))
           const prompt = ownerTurn(formatReminderOn, [
-            ...(isolate ? [] : [leases.instructions(), agentChatInstructions]),
+            ...(isolate ? [] : [leases.instructions()]),
             chatContext(messages), handoff,
             brain.enabled ? '' : learning?.context(ownerText ?? input.text) ?? '',
             config.ask_user_question.enabled
@@ -2830,7 +2837,7 @@ async function main(): Promise<void> {
                 'Изменения выполняй после того, как мост подтвердит, что отчёт относится к сохранённому поручению.',
               !editTarget && question.instructions].filter(Boolean).join(' '), input.text,
             ...(editTarget ? ['Для редактирования верни только готовый новый текст цитируемого сообщения в нужном формате.'] : []),
-          ])
+          ], isolate ? '' : agentChatInstructions)
           // An isolated turn runs on a side thread: restart recovery must find it there, not in the main history.
           const saveSideTurn = (thread: string, turnId: string) => {
             try { inbox.assignTurn(first.message_id, turnId, thread) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }

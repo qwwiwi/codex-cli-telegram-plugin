@@ -86,6 +86,8 @@ type Settings = {
   chatAction?: (key: string, args: unknown, current: () => boolean, tool: string) => ReturnType<AgentChatActions['call']>
   // Operational notes without user content, e.g. a fallback the bridge took.
   onWarning?: (message: string) => void
+  // Every thread/tokenUsage/updated of any thread (main, side, subagent): the prompt-cache counters.
+  onTokenUsage?: (threadId: string, tokenUsage: unknown) => void
   /**
    * Called for the thread the session adopts as its main conversation; idempotent; may throw. Resolves
    * false when nothing could be registered yet (e.g. memory is off): the next turn tries again.
@@ -732,6 +734,13 @@ export class CodexSession {
         (params.threadId === this.active?.threadId || params.threadId === this.goalTurn?.threadId ||
          method === 'turn/started' && params.threadId === this.threadId && this.settings.mayRunGoal?.(params.threadId))) {
       this.lastActivity = Date.now()
+    }
+    if (method === 'thread/tokenUsage/updated' && typeof params.threadId === 'string') {
+      try {
+        this.settings.onTokenUsage?.(params.threadId, params.tokenUsage)
+      } catch {
+        // Statistics only: a failing counter never affects the turn.
+      }
     }
     if (method === 'thread/tokenUsage/updated' && params.threadId === this.threadId) {
       const usage = object(params.tokenUsage)

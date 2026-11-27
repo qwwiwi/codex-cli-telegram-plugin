@@ -6,6 +6,7 @@ import type { BrainStatus } from '../../../codex-brain/src/contract.js'
 import { checkHooksPack, HOOKS_CHECK_PREFIX, managedListing, managedSourcePath, packCommand, type ListedHook, type PackPaths } from '../../../codex-hooks/src/install.js'
 import { redactSecrets } from '../safety/redact.js'
 import { readBootSummary, type BootSummary } from './boot-ledger.js'
+import { cacheDoctorProblem, cacheStatusLine, type CacheShare } from './cache-stats.js'
 import { type ErrorEntry, type ErrorSummary, repeatedWarnLimit } from './error-log.js'
 import { readFatal, type FatalFile } from './exit-codes.js'
 import type { PendingUpdate } from './self-update.js'
@@ -28,6 +29,8 @@ export interface DoctorReport {
   ownerInstructions?: string[]
   /** A fact line with the error journal's counts when none of its entries counts as a problem. */
   errorJournal?: string
+  /** The prompt-cache share of the current thread and of the last 24 hours. */
+  cache?: string
   /** A fact line: the Codex version the last /update codex replaced, kept for /update codex rollback. */
   codexPrevious?: string
   /** A fact line from <state>/boot-ledger.json: boots, unhealthy chain, last exit code, safe-mode flag (S11). */
@@ -243,6 +246,8 @@ export interface DoctorOptions {
   secrets?: readonly string[]
   /** The error journal's recent entries; reading it must not throw. */
   errors?: () => ErrorSummary
+  /** The prompt-cache share of the current thread and of the last 24 hours; reading it must not throw. */
+  cache?: () => { thread?: CacheShare | undefined; day?: CacheShare | undefined }
   /** The /update trial record (S9); reading it must not throw. */
   pendingUpdate?: () => Promise<PendingUpdate | undefined>
   /** The /update codex record (<state>/codex-update.json); reading it must not throw. */
@@ -411,6 +416,11 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   // Only errors and a warning that keeps repeating are problems; other warnings are an info line with the counts.
   if (errors && errors.problemCount > 0) report.problems.push(errorJournalProblem(errors))
   else if (errors) report.errorJournal = `Журнал ошибок: за 24 ч – ${errors.day}, за 7 дн – ${errors.week}.`
+  const cache = options.cache?.()
+  const cacheLine = cacheStatusLine(cache?.thread, cache?.day)
+  if (cacheLine) report.cache = cacheLine + '.'
+  const lowCache = cacheDoctorProblem(cache?.day)
+  if (lowCache) report.problems.push(lowCache)
   return report
 }
 
@@ -455,6 +465,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
     report.brain ?? '',
     ...(report.ownerInstructions ?? []),
     report.errorJournal ?? '',
+    report.cache ?? '',
     report.codexPrevious ?? '',
     report.boot ?? '',
     report.fatal ?? '',
