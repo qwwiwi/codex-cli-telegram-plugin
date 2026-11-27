@@ -15,6 +15,7 @@ import {
 } from './multiuser-readiness.js'
 import { PublicRouter, type PublicRunner } from './public-lane.js'
 import type { PreparedHome, PublicRole } from './public-home.js'
+import { object } from './rpc.js'
 import type { PublicProbe } from './session.js'
 
 export interface PublicSessionLike extends PublicRunner, HookProofRunner {
@@ -39,7 +40,7 @@ export interface StartedPublicRole<S extends PublicSessionLike = PublicSessionLi
 function cachedProof(file: string, hash: string): boolean {
   try {
     const saved: unknown = JSON.parse(readFileSync(file, 'utf8'))
-    return typeof saved === 'object' && saved !== null && (saved as Record<string, unknown>).configHash === hash
+    return object(saved).configHash === hash
   } catch {
     return false
   }

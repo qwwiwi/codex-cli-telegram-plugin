@@ -34,6 +34,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 
 import { PUBLIC_FEATURES_OFF } from './public-profile.js'
+import { object } from './rpc.js'
 
 /**
  * A public home could not be built or checked. Its message names files, roles, servers and
@@ -112,7 +113,7 @@ function issueText(issue: z.ZodIssue): string {
 }
 
 function record(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+  return object(value)
 }
 
 /** Reads the public allowlist; a missing default file gives the defaults. Throws on anything it does not understand. */

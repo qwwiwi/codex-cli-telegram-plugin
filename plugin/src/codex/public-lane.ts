@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 
 import { redactSecrets } from '../safety/redact.js'
 import { frameUserMessage, publicRoleInstructions, userProvenance } from './provenance.js'
+import { object } from './rpc.js'
 import type { PublicTurnProfile } from './session.js'
 
 export interface PublicItem {
@@ -98,12 +99,12 @@ const APOLOGY_UNAVAILABLE = 'Извини, сейчас это временно 
 function readThreads(path: string, warn?: (message: string) => void): Map<string, SavedThread> {
   try {
     const raw: unknown = JSON.parse(readFileSync(path, 'utf8'))
-    const record = typeof raw === 'object' && raw !== null ? raw as Record<string, unknown> : {}
-    const threads = typeof record.threads === 'object' && record.threads !== null ? record.threads as Record<string, unknown> : {}
+    const record = object(raw)
+    const threads = object(record.threads)
     if (record.version !== 1) throw new Error('bad version')
     const result = new Map<string, SavedThread>()
     for (const [key, value] of Object.entries(threads)) {
-      const entry = typeof value === 'object' && value !== null ? value as Record<string, unknown> : {}
+      const entry = object(value)
       if (CHAT_KEY.test(key) && typeof entry.thread_id === 'string' && entry.thread_id !== '' &&
           (entry.role === 'member' || entry.role === 'guest') && typeof entry.cwd === 'string' &&
           typeof entry.last_used_at === 'string') {

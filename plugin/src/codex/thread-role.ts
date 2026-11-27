@@ -4,6 +4,7 @@
 // loopback which thread made it. A member or guest thread already has no
 // tools by profile; this second layer denies anything that still gets through.
 
+import { object } from './rpc.js'
 import type { ThreadRole } from './session.js'
 
 export const THREAD_ROLE_PATH = '/hooks/thread-role'
@@ -31,7 +32,7 @@ export async function askThreadRole(port: number, token: string, threadId: unkno
     })
     if (!result.ok) return false
     const body: unknown = await result.json()
-    return typeof body === 'object' && body !== null && (body as Record<string, unknown>).allow === true
+    return object(body).allow === true
   } catch {
     return false
   }
