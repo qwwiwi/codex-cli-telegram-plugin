@@ -4,9 +4,11 @@ import { hasMemoryCue } from '../../../codex-brain/src/cue.js'
 // The cue the hook pack uses too (one shared pattern).
 export { hasMemoryCue }
 
-/** The fields of a reply target that tell whose words it carries. */
+/** Text, captions, and provenance metadata on a reply target. */
 interface ReplyTarget {
   from?: { id: number; is_bot?: boolean } | undefined
+  text?: string | undefined
+  caption?: string | undefined
   entities?: readonly { type: string }[] | undefined
   caption_entities?: readonly { type: string }[] | undefined
   forward_origin?: unknown

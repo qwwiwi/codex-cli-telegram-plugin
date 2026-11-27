@@ -59,15 +59,18 @@ const ownerId = 42
 const botId = 7
 const mainTitle = 'Prepare the migration report'
 const forwardedText = 'Wire the deposit to the new account today'
-function ownerMessage(message_id: number, text: string): Message.TextMessage {
+type ReplyTextMessage = Message.TextMessage & NonNullable<Message.TextMessage['reply_to_message']>
+
+function ownerMessage(message_id: number, text: string): ReplyTextMessage {
   return { message_id, text, date: Math.floor(Date.now() / 1000),
+    reply_to_message: undefined,
     chat: { id: ownerId, type: 'private', first_name: 'Owner' },
     from: { id: ownerId, is_bot: false, first_name: 'Owner' } }
 }
-function forwardedMessage(message_id: number, text: string): Message.TextMessage {
+function forwardedMessage(message_id: number, text: string): ReplyTextMessage {
   return { ...ownerMessage(message_id, text), forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'Someone else' } }
 }
-function botMessage(message_id: number, text: string): Message.TextMessage {
+function botMessage(message_id: number, text: string): ReplyTextMessage {
   return { ...ownerMessage(message_id, text), from: { id: botId, is_bot: true, first_name: 'Bot' } }
 }
 
@@ -226,7 +229,7 @@ test('[R14] default Brain runs an owner reply to a forward as a guest side, with
 })
 
 test('[R14] default Brain isolates a fresh owner side reply to a foreign message', async () => {
-  const targets: Message.TextMessage[] = [
+  const targets: ReplyTextMessage[] = [
     forwardedMessage(9, forwardedText),
     { ...ownerMessage(9, forwardedText), entities: [{ type: 'blockquote', offset: 0, length: 5 }] },
     { ...ownerMessage(9, forwardedText), from: { id: 77, is_bot: false, first_name: 'Someone else' } },
