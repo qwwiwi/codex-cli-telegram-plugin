@@ -12,6 +12,7 @@ import { readFatal, type FatalFile } from './exit-codes.js'
 import type { PendingUpdate } from './self-update.js'
 import type { CodexUpdateRecord } from './codex-update.js'
 import { OWNER_INSTRUCTIONS_CHECK_PREFIX } from './owner-instructions-lock.js'
+import type { RenderDiff } from './render-eyes.js'
 
 // The /doctor Telegram command: the doctor script's self-check plus a comparison of the installed
 // bridge with its GitHub repository and the recent entries of the bridge's error journal.
@@ -31,6 +32,8 @@ export interface DoctorReport {
   errorJournal?: string
   /** The prompt-cache share of the current thread and of the last 24 hours. */
   cache?: string
+  /** R42: the last render diffs, what the owner saw against what the model wrote, newest first. */
+  renders?: string
   /** A fact line: the Codex version the last /update codex replaced, kept for /update codex rollback. */
   codexPrevious?: string
   /** A fact line from <state>/boot-ledger.json: boots, unhealthy chain, last exit code, safe-mode flag (S11). */
@@ -248,6 +251,8 @@ export interface DoctorOptions {
   errors?: () => ErrorSummary
   /** The prompt-cache share of the current thread and of the last 24 hours; reading it must not throw. */
   cache?: () => { thread?: CacheShare | undefined; day?: CacheShare | undefined }
+  /** The last render diffs, newest first (RenderEyes.recent); reading it must not throw. */
+  renders?: () => readonly RenderDiff[]
   /** The /update trial record (S9); reading it must not throw. */
   pendingUpdate?: () => Promise<PendingUpdate | undefined>
   /** The /update codex record (<state>/codex-update.json); reading it must not throw. */
@@ -421,7 +426,27 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   if (cacheLine) report.cache = cacheLine + '.'
   const lowCache = cacheDoctorProblem(cache?.day)
   if (lowCache) report.problems.push(lowCache)
+  if (options.renders) report.renders = renderDiffLines(options.renders().slice(0, 5))
   return report
+}
+
+/**
+ * R42: the render diffs as /doctor fact lines. The markup they quote comes from the model's text, so it is data:
+ * quoted like journal text.
+ */
+export function renderDiffLines(diffs: readonly RenderDiff[]): string {
+  if (diffs.length === 0) return 'Показ ответов в Telegram: записей пока нет.'
+  const line = (diff: RenderDiff): string => {
+    const counts = new Map<string, number>()
+    for (const format of diff.formats) counts.set(format, (counts.get(format) ?? 0) + 1)
+    const parts = [...counts].map(([format, count]) => `${format} ×${count}`).join(', ')
+    const ids = diff.messageIds.length ? diff.messageIds.map(id => '#' + id).join(', ') : 'в очереди'
+    const found = diff.degradations.map(item => `${item.kind} ${quoted(item.shown, 40)} вместо ${quoted(item.expected, 40)}`)
+    if (diff.collapsedBlankLines > 0) found.push(`пустых строк пропало: ${diff.collapsedBlankLines}`)
+    return `   – ${utcMinute(diff.ts)} · ${ids} · ${parts}: ${found.length ? found.join('; ') : 'без искажений'}`
+  }
+  return `Показ ответов в Telegram (последние ${diffs.length}, новые сверху; текст в кавычках – данные):\n` +
+    diffs.map(line).join('\n')
 }
 
 // The chat report stays well under Telegram's 4096-character message limit, with room for one closing line.
@@ -466,6 +491,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
     ...(report.ownerInstructions ?? []),
     report.errorJournal ?? '',
     report.cache ?? '',
+    report.renders ?? '',
     report.codexPrevious ?? '',
     report.boot ?? '',
     report.fatal ?? '',

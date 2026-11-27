@@ -213,7 +213,7 @@ test('[R12][R13] a trusted Codex thread is offered the component tools and their
   await until(() => turnStarts(rpc).length === 1)
   const start = rpc.calls.find(call => call.method === 'thread/start')!.params as { dynamicTools: Array<{ name: string }> }
   expect(start.dynamicTools.map(tool => tool.name))
-    .toEqual(['telegram_action', 'send_component', 'update_component', 'component_schema'])
+    .toEqual(['telegram_action', 'send_component', 'update_component', 'component_schema', 'render_preview'])
   const threadId = String(turnStarts(rpc)[0]!.threadId)
   await until(() => session.steerableTurn === 'turn-1')
   const call = (tool: string, id: number) => internals.requestApproval({ id, method: 'item/tool/call', params: {

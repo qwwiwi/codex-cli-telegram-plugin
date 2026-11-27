@@ -99,6 +99,8 @@ import { legacyCommand } from './legacy-command.js'
 import { sideQuestion, sideReply, sideReplySchema } from './side-reply.js'
 import { SideDeliveries, sideEndNotice } from './side-delivery.js'
 import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
+import { RenderEyes, type RenderView } from './render-eyes.js'
+import { isRenderPreviewTool, renderPreview } from './render-preview.js'
 import { EXIT } from './exit-codes.js'
 import { startupFailureExit } from './startup-failure.js'
 import { TurnAdmission } from './turn-admission.js'
@@ -207,6 +209,8 @@ async function main(): Promise<void> {
   // A caught error logged at warn with its name, code and redacted description.
   const warnError = (error: unknown, message: string, context: Record<string, unknown> = {}): void =>
     log.warn(message, { ...context, error: errorDetail(error, secrets) })
+  // R42: what the owner sees after each send, diffed against the model's text (see render-eyes.ts).
+  const renderEyes = new RenderEyes({ file: join(paths.root, 'render-diffs.json'), log, secrets })
   const brainHome = resolveBrainHome(process.env)
   const brainScope = bridgeScope(String(env.TELEGRAM_EXPECTED_BOT_ID), String(ownerId))
   const brain = createBrainBridge({
@@ -396,6 +400,7 @@ async function main(): Promise<void> {
       doctor: () => runDoctorScript(join(import.meta.dir, '..', '..', 'scripts', 'doctor.ts'), doctorEnv),
       errors: () => errorJournal.recent(),
       cache: () => ({ thread: cacheStats.thread(threadId), day: cacheStats.day() }),
+      renders: () => renderEyes.recent(),
       pendingUpdate: () => selfUpdate.pending(),
       codexUpdate: () => readCodexRecord(paths.root),
       stateDir: paths.root, brain: () => brain.status(),
@@ -856,6 +861,8 @@ async function main(): Promise<void> {
       ...(sandbox.sandbox ? { sandbox: sandbox.sandbox } : {}),
       ask: (input, signal) => askWithBrain(input, signal),
       chatAction: (key, args, current, tool) => {
+        // R42: a picture for the agent only; nothing goes to Telegram, so it bypasses the action queue.
+        if (isRenderPreviewTool(tool)) return Promise.resolve(renderPreview(args, { shown: id => renderEyes.shown(id), secrets }))
         const epoch = stopEpoch
         const result = isComponentTool(tool)
           ? agentChat.component(key, tool, args, () => !stopping && epoch === stopEpoch && current())
@@ -1049,6 +1056,16 @@ async function main(): Promise<void> {
     // `origin`: the turn the text answers; a question in it is the owner's only for an owner turn.
     async function sendFinalText(source: string, origin: TurnOrigin, containsFiles: boolean, replyTo?: number,
       messageId?: number, onSent?: (id: number) => void, brainKey?: string): Promise<boolean> {
+      // R42: what the owner is shown, part by part, is diffed against the model's text once the send ends.
+      const view = renderEyes.begin(redactSecrets(source, secrets))
+      try {
+        return await sendFinalTextParts(view, source, origin, containsFiles, replyTo, messageId, onSent, brainKey)
+      } finally {
+        view.finish()
+      }
+    }
+    async function sendFinalTextParts(view: RenderView, source: string, origin: TurnOrigin, containsFiles: boolean,
+      replyTo?: number, messageId?: number, onSent?: (id: number) => void, brainKey?: string): Promise<boolean> {
       // Secrets are masked in the source: HTML rendering escapes `&`, `<`, `>` and quotes past exact matching.
       const normalized = normalizeChatReply(redactSecrets(source, secrets))
       const text = splitLongBlock(normalized)
@@ -1148,6 +1165,7 @@ async function main(): Promise<void> {
               { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) }), replyTo),
             value => !('message_id' in value))
           if (result.value && 'message_id' in result.value) {
+            view.shown('rich', text, result.value.message_id)
             agentChat.remember(result.value.message_id, true, true, true)
             await recordQuestion(result.value.message_id)
           }
@@ -1166,6 +1184,7 @@ async function main(): Promise<void> {
           const result = await deliver(documentKey, () =>
             withoutDeletedQuote(id => sendTextDocument(telegram, ownerChat, document, id), replyTo))
           if (result.value) {
+            view.shown('document', document, result.value.message_id)
             agentChat.remember(result.value.message_id, true, true)
             await recordQuestion(result.value.message_id)
           }
@@ -1179,10 +1198,12 @@ async function main(): Promise<void> {
           const result = await deliver(key, () => withoutDeletedQuote(id => tryHtml(part, id), target),
             value => 'fallback' in value)
           if (result.value && 'message_id' in result.value) {
+            view.shown('HTML', part, result.value.message_id)
             agentChat.remember(result.value.message_id, true, true)
             if (index === 0) await recordQuestion(result.value.message_id)
           }
           if (result.state !== 'fallback') continue
+          view.brokenHtml()
           let pieces = plainPlans.get(index)
           if (!pieces) {
             // A plan saved by the previous bridge may already have plain receipts. Its saved HTML
@@ -1204,6 +1225,7 @@ async function main(): Promise<void> {
               subIndex === 0 ? target : undefined)
             })
             if (sent.value) {
+              view.shown('plain', redactSecrets(piece, secrets), sent.value.message_id)
               agentChat.remember(sent.value.message_id, true, true)
               if (index === 0 && subIndex === 0) await recordQuestion(sent.value.message_id)
             }
@@ -1223,6 +1245,7 @@ async function main(): Promise<void> {
         retryAfter = flood.retryAfter
       }
       if (rich && 'message_id' in rich) {
+        view.shown('rich', text, rich.message_id)
         agentChat.remember(rich.message_id, true, true, true)
         onSent?.(rich.message_id)
         await recordQuestion(rich.message_id)
@@ -1238,6 +1261,8 @@ async function main(): Promise<void> {
           // Per-chat FIFO: only the last piece of the final part completes the exchange.
           pending.enqueue(ownerChat, redactSecrets(part, secrets), options, wait, { origin,
             question: first ? question : undefined, brainKey: last ? brainKey : undefined, document: format === 'document' })
+          // Shown later, in this format: the outbox sends it as queued.
+          view.shown(format, redactSecrets(part, secrets))
           queued = true
           return true
         }
@@ -1258,6 +1283,7 @@ async function main(): Promise<void> {
           return queue(outbox, retryAfter)
         }
         if ('fallback' in sent) return false
+        view.shown(format, part, sent.message_id)
         agentChat.remember(sent.message_id, true, true)
         onSent?.(sent.message_id)
         if (first) await recordQuestion(sent.message_id)
@@ -1270,6 +1296,7 @@ async function main(): Promise<void> {
           const first = index === 0
           const last = index === parts.length - 1
           if (validateTelegramHtml(part).downgraded || !await sendOrDefer(part, 'HTML', first, last)) {
+            view.brokenHtml()
             const pieces = splitPlainFallback(part)
             for (const [subIndex, plain] of pieces.entries()) {
               await sendOrDefer(plain, 'plain', first && subIndex === 0, last && subIndex === pieces.length - 1)
@@ -1304,9 +1331,15 @@ async function main(): Promise<void> {
         // Redacted before rendering: HTML escaping hides a secret holding `&`, `<`, `>` or quotes from exact matching.
         const text = redactSecrets(source, secrets)
         const quote = { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) }
+        // R42: the interim reply is diffed like a final one.
+        const view = renderEyes.begin(text)
         if (sendsAsRich(text, ownerChat, config.richMessages)) {
           const result = await telegram.sendRichMessage(ownerChat, text, quote)
-          if ('message_id' in result) return { messageId: result.message_id, rich: true as const }
+          if ('message_id' in result) {
+            view.shown('rich', text, result.message_id)
+            view.finish()
+            return { messageId: result.message_id, rich: true as const }
+          }
         }
         const html = markdownToTelegramHtml(text)
         let singlePart: boolean
@@ -1314,15 +1347,23 @@ async function main(): Promise<void> {
           singlePart = splitMessage(html).length === 1
         } catch (error) {
           if (!(error instanceof PreformattedDocumentError)) throw error
-          const result = await sendTextDocument(telegram, ownerChat, plainTextWithLinks(error.html, Infinity), id)
+          const document = plainTextWithLinks(error.html, Infinity)
+          const result = await sendTextDocument(telegram, ownerChat, document, id)
+          view.shown('document', document, result.message_id)
+          view.finish()
           return { messageId: result.message_id }
         }
-        const { message_id: messageId } = singlePart
-          ? await telegram.sendMessage(ownerChat, html, { ...quote, parse_mode: 'HTML' }).catch(error => {
-            if (!isTelegramHtmlParseError(error)) throw error
-            return telegram.sendMessage(ownerChat, text, quote)
-          })
-          : await telegram.sendMessage(ownerChat, text, quote)
+        const sent = singlePart
+          ? await telegram.sendMessage(ownerChat, html, { ...quote, parse_mode: 'HTML' })
+            .then(result => ({ ...result, format: 'HTML' as const }), error => {
+              if (!isTelegramHtmlParseError(error)) throw error
+              view.brokenHtml()
+              return telegram.sendMessage(ownerChat, text, quote).then(result => ({ ...result, format: 'plain' as const }))
+            })
+          : { ...await telegram.sendMessage(ownerChat, text, quote), format: 'plain' as const }
+        const messageId = sent.message_id
+        view.shown(sent.format, sent.format === 'HTML' ? html : text, messageId)
+        view.finish()
         return { messageId }
       }, target),
       autonomy: async (action, id, resolution) => {
@@ -2218,7 +2259,7 @@ async function main(): Promise<void> {
           const prompt = agent
             ? [sideInstructions(summary, provenance), input.text].filter(Boolean).join('\n\n')
             : sideOwnerTurn(formatReminderOn,
-              [sideInstructions(summary, provenance), chatContext([message]), input.text],
+              [sideInstructions(summary, provenance), chatContext([message]), isolated ? '' : renderEyes.takeNote(), input.text],
               brainEnabled ? '' : agentChatInstructions)
           card?.show(sideThinking)
           const safeReuse = !brainEnabled || !reuse || await brain.isSafeSide(reuse, isolated ? 'guest' : 'side') ? reuse : undefined
@@ -2835,7 +2876,9 @@ async function main(): Promise<void> {
               sameTaskStatus && 'Владелец спросил о состоянии. В этом ходе дай только отчёт и при необходимости проверь состояние чтением. ' +
                 'Если по той же задаче остался разрешённый шаг, укажи его и передай в следующий ход служебной строкой. ' +
                 'Изменения выполняй после того, как мост подтвердит, что отчёт относится к сохранённому поручению.',
-              !editTarget && question.instructions].filter(Boolean).join(' '), input.text,
+              !editTarget && question.instructions].filter(Boolean).join(' '),
+            // R42: how Telegram showed the previous reply, once; after the stable prefix, so the cache prefix holds.
+            ...(isolate ? [] : [renderEyes.takeNote()].filter(Boolean)), input.text,
             ...(editTarget ? ['Для редактирования верни только готовый новый текст цитируемого сообщения в нужном формате.'] : []),
           ], isolate ? '' : agentChatInstructions)
           // An isolated turn runs on a side thread: restart recovery must find it there, not in the main history.

@@ -54,6 +54,7 @@ The live product. `rpc.ts` starts app-server and speaks JSON-RPC. `session.ts` m
 - `work-status.ts`, `mirror.ts`: the status bubble and the optional live mirror
 - `commands.ts`, `chat-actions.ts`, `lease.ts`, `learning.ts`: commands and their helpers
 - `components.ts`: widget components for the model (`send_component`, `update_component`, `component_schema`), see [Widget components](#widget-components)
+- `render-eyes.ts`, `render-preview.ts`: what the owner saw after each send against the model's text, the next-turn note and the `render_preview` tool, see [Render eyes](#render-eyes-r42)
 - `restart-bridge.ts`, `restart-handoff.ts`, `continuation.ts`: self-restart and continuation of unfinished tasks
 - `exit-codes.ts`: exit-code contract with the unit (0 stop, 1 crash, 75 planned restart, 78 fatal config, no restart; `<state dir>/fatal.json`)
 - `boot-ledger.ts`: `<state dir>/boot-ledger.json`, one record per start; restart chain, startup backoff, health mark (first `getUpdates`, Codex handshake, 120 s uptime)
@@ -104,6 +105,7 @@ Markdown to Telegram HTML, message splitting and Rich Message payloads. Used dir
 - `chunk.ts`: `splitMessage`
 - `paragraphs.ts`: `splitLongBlock`, the paragraph safety net for a long final answer without blank lines
 - `rich.ts`: `contentFitsRichLimits` (32768 UTF-8 bytes), `buildRichMessagePayload`
+- `render-png.ts`: `renderTelegramPng`, the Telegram-like PNG behind `render_preview` (bitmap font, no image dependency)
 
 ### `hooks/`
 
@@ -369,6 +371,16 @@ A sent component becomes a known message for `telegram_action`, so the model can
 **Result.** The tool returns JSON such as `{"tool":"send_component","ok":true,"message_ids":[77],"delivery":"widget"}`; `delivery` is `widget`, `text` or `unknown`, and `hint` explains a fallback.
 
 **Root relay.** `plugin/scripts/codex-root-relay.py` admits exactly this tool list (`CHAT_TOOLS`) on `thread/start` and checks each call's arguments against it. When the tools change, update both catalogs; a test compares them.
+
+## Render eyes (R42)
+
+After every send to the owner (final, side and interim replies) the bridge records what Telegram shows and diffs it against the model's text (`codex/render-eyes.ts`): the parts with their format (`HTML`, `plain`, `document`, `rich`) and message IDs, blank-line separators that vanished, and at most one degradation per kind: `raw_markup` (an escaped entity, a tag, `**`, `~~` or a Markdown escape shown as characters outside code), `broken_tags` (an HTML part refused by the validator or by Telegram, sent as plain text), `dropped_markup` (a reply sent as a `.txt` file, or formatted text sent plain) and `split_mid_block` (a code block, quote or line cut between two messages).
+
+- Each degradation is a `warn` in area `render` (kind and message ID only, no text), so it lands in the error journal.
+- The next owner or side turn gets one short note, «в прошлом ответе Telegram показал X вместо Y», once per kind, after the stable prefix (so the prompt-cache prefix stays byte-identical). Guest-isolated turns get none.
+- `/doctor` lists the last 5 diffs; `<state dir>/render-diffs.json` keeps the last 20 with only the offending markup (at most 24 characters, masked like the journal). Sent parts stay in memory for `render_preview` and are never written to disk.
+
+`render_preview` (`codex/render-preview.ts`) is a fourth client-owned tool of trusted threads: with `message_id` (a reply this bridge run sent) or `text` (a draft, rendered through the same renderer, chunker and validator as a final reply) it returns the facts as JSON plus a Telegram-like PNG (`format/render-png.ts`: a 5×7 bitmap font for ASCII and Cyrillic, any other character drawn as a box, a PNG written with `node:zlib`; no image dependency). It sends nothing to Telegram. The root relay admits its result only as text plus one `data:image/png;base64` URL.
 
 ## Parallel threads
 

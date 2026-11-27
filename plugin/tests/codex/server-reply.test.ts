@@ -1,12 +1,16 @@
 import { afterEach, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, unlinkSync } from 'node:fs'
 import { mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Writable } from 'node:stream'
 
 import type { SendDocumentOpts, SendMessageOpts, TelegramApi } from '../../src/channel/tools.js'
 import { normalizeChatReply } from '../../src/codex/continuation.js'
+import { ErrorJournal } from '../../src/codex/error-log.js'
+import { ownerTurn, stableTurnPrefix } from '../../src/codex/format-reminder.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
+import { RenderEyes } from '../../src/codex/render-eyes.js'
 import type { PartStatus } from '../../src/codex/reply-delivery.js'
 import { bridgeOrigin, mainOrigin, storedOrigin, type TurnOrigin } from '../../src/codex/turn-origin.js'
 import * as chunk from '../../src/format/chunk.js'
@@ -64,7 +68,7 @@ const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 't
     isTelegramHtmlParseError, normalizeChatReply, validateTelegramHtml, splitLongBlock, splitLongBlockLegacy,
     splitMessageLegacy, splitMessage, splitMessageFrom, splitPlainFallback, plainTextWithLinks,
     redactedRenderOffset, resumeMessagePlan, protectPlainFallbackCuts, TELEGRAM_MAX_MESSAGE, PreformattedDocumentError,
-    join, tmpdir, mkdtemp, writeFile, unlink, rmdir, ownerChat, outbox, parse429, detectOpenQuestion
+    join, tmpdir, mkdtemp, writeFile, unlink, rmdir, ownerChat, outbox, parse429, detectOpenQuestion, renderEyes
   } = dependencies
   const sendsAsRich = () => false
   const config = { richMessages: { enabled: false } }
@@ -98,11 +102,11 @@ function hasReplyCallbacks(value: unknown): value is ReplyCallbacks {
 }
 
 function delivery(inbox: CodexInbox, secrets: readonly string[], telegram: Partial<TelegramApi>,
-  warn: (message: string) => void = () => {}, outbox?: Outbox): ReplyCallbacks {
+  warn: (message: string) => void = () => {}, outbox?: Outbox, renderEyes = new RenderEyes({ secrets })): ReplyCallbacks {
   const replies: unknown = bindReplies({ inbox, secrets, telegram, log: { warn }, ownerChat: String(owner), ...chunk,
     classifySendError, redactOutboundText, redactSecrets, markdownToTelegramHtml, isTelegramHtmlParseError,
     normalizeChatReply, validateTelegramHtml, splitLongBlock, splitLongBlockLegacy, splitMessageLegacy,
-    join, tmpdir, mkdtemp, writeFile, unlink, rmdir, outbox, parse429, detectOpenQuestion })
+    join, tmpdir, mkdtemp, writeFile, unlink, rmdir, outbox, parse429, detectOpenQuestion, renderEyes })
   if (!hasReplyCallbacks(replies)) throw new Error('Could not bind reply callbacks')
   return replies
 }
@@ -326,4 +330,56 @@ test('a reply document forwards the owner reply flag even without a quote', asyn
     return { message_id: 51 }
   } }, String(owner), 'text')
   expect(uploads).toEqual([{ filename: 'reply.txt', ownerReply: true }])
+})
+
+// R42 «eyes»: what the owner saw after a send, diffed against the model's text.
+function eyesFixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'krot-render-eyes-test-'))
+  const journal = new ErrorJournal({ dir })
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  const log = createLogger('render', { stream: quiet,
+    sink: (level, name, message, context) => journal.record(level, name, message, context) })
+  const eyes = new RenderEyes({ log, secrets: [] })
+  const journaled = (): unknown[] => readdirSync(dir).filter(name => name.startsWith('errors-'))
+    .flatMap(name => readFileSync(join(dir, name), 'utf8').split('\n').filter(Boolean))
+    .map((line): unknown => JSON.parse(line))
+  return { eyes, journaled, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+}
+
+test('[R42] a degraded final reply is journaled as a warn and noted once in the next owner turn', async () => {
+  const { eyes, journaled, cleanup } = eyesFixture()
+  try {
+    // The renderer escapes `&amp;` and leaves a bold span across lines unconverted: the owner sees both raw.
+    const source = 'Итог: Tom &amp; Jerry.\n\nЭто **важно\nочень** сейчас.'
+    const { inbox } = readyReply(source, {})
+    const sent: string[] = []
+    await delivery(inbox, [], { async sendMessage(_chat, text) {
+      sent.push(text)
+      return { message_id: 100 }
+    } }, undefined, undefined, eyes).sendFinalText(source, origin, false, id, id)
+    expect(sent).toHaveLength(1)
+    expect(journaled()).toEqual([expect.objectContaining({ level: 'warn', area: 'render', status: 'raw_markup', messageId: 100 })])
+    const note = eyes.takeNote()
+    expect(note).toContain('в прошлом ответе Telegram показал «&amp;» вместо «&»')
+    // Two raw spans of one kind: the note names the kind once.
+    expect(note.match(/вместо/g)).toHaveLength(1)
+    // The note goes after the stable cache prefix, into the volatile part of the next turn.
+    const turn = ownerTurn(true, [note, 'Следующий вопрос'])
+    expect(turn.startsWith(stableTurnPrefix(true, '') + '\n\n' + note)).toBe(true)
+    // Once per degradation: the turn after that carries no note.
+    expect(eyes.takeNote()).toBe('')
+  } finally { cleanup() }
+})
+
+test('[R42] a clean final reply leaves no note and no render warning', async () => {
+  const { eyes, journaled, cleanup } = eyesFixture()
+  try {
+    const source = 'Обычный **жирный** текст.\n\nВторой абзац с `<b>` в коде.'
+    const { inbox } = readyReply(source, {})
+    await delivery(inbox, [], { async sendMessage() { return { message_id: 101 } } }, undefined, undefined, eyes)
+      .sendFinalText(source, origin, false, id, id)
+    expect(journaled()).toEqual([])
+    expect(eyes.takeNote()).toBe('')
+    expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [101], formats: ['HTML'], degradations: [] })])
+  } finally { cleanup() }
 })

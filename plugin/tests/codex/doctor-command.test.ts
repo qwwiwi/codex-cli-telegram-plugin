@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import {
   collectDoctorReport, dependencyDrift, DoctorCommand, doctorFixTurn, formatDoctorReport, runDoctorScript, type DoctorReport,
 } from '../../src/codex/doctor-command.js'
+import { RenderEyes } from '../../src/codex/render-eyes.js'
+import { markdownToTelegramHtml } from '../../src/format/html.js'
 import { BRAIN_EVENTS, checkHooksPack, installHooks, PACK_EVENTS } from '../../../codex-hooks/src/install.js'
 
 const roots: string[] = []
@@ -498,4 +500,23 @@ test('doctor shows the prompt-cache share and flags a low 24 h share with one fi
   const text = formatDoctorReport(low)
   expect(text).toContain('Кеш: 50% входа за 24 ч')
   expect(text.match(/Как исправить/g)).toHaveLength(1)
+})
+
+test('[R42] doctor lists the last 5 render diffs, kept across a bridge restart', async () => {
+  const { repo, root } = fixture()
+  const file = join(root, 'render-diffs.json')
+  const eyes = new RenderEyes({ file, now: () => Date.parse('2026-11-27T11:20:00Z') })
+  for (let index = 1; index <= 5; index++) {
+    eyes.record({ source: 'Ответ ' + index, parts: [{ format: 'HTML', text: 'Ответ ' + index, messageId: 200 + index }] })
+  }
+  const degraded = 'Tom &amp; Jerry'
+  eyes.record({ source: degraded, parts: [{ format: 'HTML', text: markdownToTelegramHtml(degraded), messageId: 206 }] })
+  const reloaded = new RenderEyes({ file })
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion, renders: () => reloaded.recent() })
+  expect(report.problems).toEqual([])
+  const text = formatDoctorReport(report)
+  expect(text).toContain('Показ ответов в Telegram (последние 5')
+  expect(text).toContain('2026-11-27 11:20 UTC · #206 · HTML ×1: raw_markup "&amp;" вместо "&"')
+  expect(text).toContain('#202 · HTML ×1: без искажений')
+  expect(text).not.toContain('#201')
 })
