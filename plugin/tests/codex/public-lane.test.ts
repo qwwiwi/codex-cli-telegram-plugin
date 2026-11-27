@@ -90,6 +90,20 @@ test('S4 R3 lane: access is rechecked at dispatch; a user removed or demoted whi
   expect(publicLane.size).toBe(0)
 })
 
+test('F3 lane: once stopped, queued turns never run and a running turn sends no reply', async () => {
+  const { lane: publicLane, runner, sent } = lane({ maxParallel: 2 })
+  publicLane.receive(item('555', { text: 'running' }))
+  publicLane.receive(item('777', { userId: '777', text: 'queued' }))
+  await until(() => runner.calls.length === 1)
+  publicLane.stop()
+  expect(publicLane.receive(item('888', { userId: '888' }))).toBe('stopping')
+  // The app-server closes under the running turn: it ends failed, and nobody gets an apology during the stop.
+  runner.calls[0]!.finish('', 'failed')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(runner.calls.map(lastLine)).toEqual(['running'])
+  expect(sent).toEqual([])
+})
+
 test('S4 R3 lane: revoking access cancels that user\'s queued turns and interrupts the running one, silently; others keep theirs', async () => {
   const roles = new Map<string, 'member' | 'guest'>([['555', 'member'], ['777', 'member']])
   const { lane: publicLane, runner, sent } = lane({ maxParallel: 2, authorize: queued => roles.get(queued.userId) })

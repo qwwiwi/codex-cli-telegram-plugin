@@ -97,8 +97,8 @@ export interface PublicLaneOptions {
   warn?: (message: string) => void
 }
 
-// A turn in flight: its item, its thread once known, and whether access was revoked while it ran.
-interface RunningTurn { item: PublicItem; threadId?: string; revoked: boolean }
+// A turn in flight: its item, its thread once known, and whether it was cancelled (access revoked, lane stopped).
+interface RunningTurn { item: PublicItem; threadId?: string; cancelled: boolean }
 
 export type PublicReceive = 'accepted' | 'full' | 'refused' | 'stopping'
 
@@ -171,10 +171,11 @@ export class PublicLane {
     return 'accepted'
   }
 
-  /** Drops every queued message; running turns finish on their own. */
+  /** Drops every queued message; running turns finish on their own but send no reply (the bridge is stopping). */
   stop(): void {
     this.stopping = true
     this.queues.clear()
+    for (const turn of this.running.values()) turn.cancelled = true
   }
 
   // True while the item's sender still has exactly the role the item was accepted with.
@@ -193,8 +194,8 @@ export class PublicLane {
       else this.queues.delete(chatKey)
     }
     for (const turn of this.running.values()) {
-      if (turn.revoked || this.allowed(turn.item)) continue
-      turn.revoked = true
+      if (turn.cancelled || this.allowed(turn.item)) continue
+      turn.cancelled = true
       if (turn.threadId) {
         void this.options.runner.stopPublic(turn.threadId).catch(() => this.options.warn?.('Could not stop a revoked public turn'))
       }
@@ -214,7 +215,7 @@ export class PublicLane {
       if (!this.allowed(item)) continue
       this.served.set(chatKey, ++this.turns)
       if (this.served.size > 4096) this.served.delete(this.served.keys().next().value!)
-      const turn: RunningTurn = { item, revoked: false }
+      const turn: RunningTurn = { item, cancelled: false }
       this.running.set(chatKey, turn)
       void this.run(item, turn).catch(() => this.options.warn?.('A public turn failed')).finally(() => {
         this.running.delete(chatKey)
@@ -258,7 +259,7 @@ export class PublicLane {
         onThread: id => {
           threadId = id
           turn.threadId = id
-          if (timedOut || turn.revoked) void this.options.runner.stopPublic(id).catch(() => undefined)
+          if (timedOut || turn.cancelled) void this.options.runner.stopPublic(id).catch(() => undefined)
         },
       }), abandoned])
       if (!result) {
@@ -273,8 +274,8 @@ export class PublicLane {
     } finally {
       clearTimeout(grace)
     }
-    // Access was revoked while the turn ran: no reply, the journal records it as not delivered.
-    if (turn.revoked) {
+    // Cancelled while it ran (access revoked, the lane stopped): no reply, the journal records it as not delivered.
+    if (turn.cancelled) {
       await item.journal?.settle(false).catch(() => this.options.warn?.('Could not record a public reply in Brain'))
       return
     }

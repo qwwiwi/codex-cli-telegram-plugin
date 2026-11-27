@@ -580,6 +580,9 @@ async function main(): Promise<void> {
   let session: CodexSession | undefined
   // KROT_MULTIUSER=1: one app-server per public role, separate from the owner's.
   const publicSessions: CodexSession[] = []
+  // KROT_MULTIUSER=1: the member and guest lane, assigned once the access list exists. An access change
+  // rechecks its queued and running work; shutdown() stops it first.
+  let publicLane: PublicLane | undefined
   let task: Promise<void> | undefined
   function syncBrainQuestions(): void {
     const thread = session?.currentThread
@@ -602,6 +605,8 @@ async function main(): Promise<void> {
   function shutdown(): void {
     if (stopping) return
     stopping = true
+    // First: no queued public turn may start, and no running one replies or apologizes while the bridge stops.
+    publicLane?.stop()
     // S7: a hanging close must not leave the bridge alive and deaf; the chosen exit code is kept.
     armShutdownWatchdog({
       exit: code => process.exit(code),
@@ -1109,8 +1114,6 @@ async function main(): Promise<void> {
       remove: id => telegram.deleteMessage(ownerChat, id),
       onError: error => warnError(error, 'Could not remove a queue notice'),
     })
-    // Assigned below once the access list exists; an access change rechecks its queued and running work.
-    let publicLane: PublicLane | undefined
     // KROT_MULTIUSER=1: the access list, /users and the /start ID reply. Non-owner
     // messages reach Codex only through the public lane below.
     const accessStore = accessEnv.enabled ? new AccessStore({
