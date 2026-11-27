@@ -148,7 +148,7 @@ test('each owner turn gets a fresh key: only its hash is stored, no caller witho
   expect(shared).toContain('fixture-env-secret')
 })
 
-test('a reply keeps the owner's words, pasted quotes and forwards stay isolated, captions count, unclear voice stays in the main thread', async () => {
+test("a reply keeps the owner's words, pasted quotes and forwards stay isolated, captions count, unclear voice stays in the main thread", async () => {
   const { classifyBrainOrigin } = await import('../../src/codex/brain-origin.js')
   for (const message of [{ ...owner, reply_to_message: { text: 'An older bot answer' } }, { ...owner, quote: {} }, { ...owner, external_reply: {} }]) {
     expect(classifyBrainOrigin(message, 42)).toEqual({ origin: 'owner-direct', inputKind: 'text', isolate: false })
