@@ -150,6 +150,19 @@ function networkDestination(context: unknown): string | undefined {
   return protocol + '://' + host
 }
 
+export function readSavedMainThread(stateFile: string): string | null {
+  try {
+    const saved: unknown = JSON.parse(readFileSync(stateFile, 'utf8'))
+    if (saved !== null && (typeof saved !== 'string' || saved.length === 0)) {
+      throw new Error('Invalid Codex thread state')
+    }
+    return saved
+  } catch (error) {
+    if (object(error).code !== 'ENOENT') throw error
+    return null
+  }
+}
+
 export class CodexSession {
   private readonly pendingServerRequests = new Map<number | string, {
     threadId: string
@@ -158,8 +171,8 @@ export class CodexSession {
   }>()
   private readonly turnApprovals = new WeakMap<Execution, { pending: Set<string>; declined: Set<string> }>()
   private readonly rpc: CodexRpc
-  private threadId: string | null = null
-  private needsResume = false
+  private threadId: string | null
+  private needsResume: boolean
   // The main thread onMain last accepted; a mismatch is retried by getThread.
   private mainRegistered: string | null = null
   private busy = false
@@ -184,16 +197,8 @@ export class CodexSession {
   private readonly restrictedThreads = new Set<string>()
 
   constructor(private readonly settings: Settings, onClose: () => void) {
-    try {
-      const saved: unknown = JSON.parse(readFileSync(settings.stateFile, 'utf8'))
-      if (saved !== null && (typeof saved !== 'string' || saved.length === 0)) {
-        throw new Error('Invalid Codex thread state')
-      }
-      this.threadId = saved
-      this.needsResume = saved !== null
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
+    this.threadId = readSavedMainThread(settings.stateFile)
+    this.needsResume = this.threadId !== null
 
     this.rpc = new CodexRpc(settings.cwd, settings.env, event => this.receive(event), () => {
       this.active?.finish({ status: 'failed', text: '' })

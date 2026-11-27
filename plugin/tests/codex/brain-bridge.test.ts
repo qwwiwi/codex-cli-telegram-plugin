@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DaySchema } from '../../../codex-brain/src/contract.js'
+import { DaySchema, SnapshotMetaSchema } from '../../../codex-brain/src/contract.js'
 import { remember } from '../../../codex-brain/src/permit/remember.js'
+import { scopePaths } from '../../../codex-brain/src/store/paths.js'
 import { CodexRpc } from '../../src/codex/rpc.js'
 import { CodexSession } from '../../src/codex/session.js'
 
@@ -564,4 +565,71 @@ test('O1-13 in degraded mode a rejected turn/start keeps the memory delta for th
     return { turn: { id: 'turn-3' } }
   }, 'turn/start', params))
   expect(sent[2]).not.toContain('fact reports changed')
+})
+
+async function deltaFixture() {
+  const { root, bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  await bridge.firstTurnContext('main')
+  const paths = scopePaths(join(root, 'brain'), 'test')
+  const meta = paths.snapshotMeta('main')
+  const stash = join(paths.snapshotDir, 'main.bridge.delta.json')
+  function append(seq: number, id: string) {
+    appendFileSync(paths.delta, JSON.stringify({ seq, id, action: 'changed', at: day + 'T12:00:00Z' }) + '\n')
+  }
+  function send(n: number, accept = true) {
+    let text = ''
+    const request = bridge.execution('owner', direct(n)).run(() => bridge.request(async (_, body) => {
+      const first: unknown = Array.isArray(body.input) ? body.input[0] : undefined
+      if (first && typeof first === 'object' && 'text' in first && typeof first.text === 'string') text = first.text
+      if (!accept) throw new Error('fixture rejected the turn')
+      return { turn: { id: 'turn-' + n } }
+    }, 'turn/start', { threadId: 'main', input: [{ type: 'text', text: 'run' }] }))
+    return request.then(() => text)
+  }
+  return {
+    bridge, meta, stash, append, send,
+    cursor: () => SnapshotMetaSchema.parse(JSON.parse(readFileSync(meta, 'utf8'))).delta_seen,
+  }
+}
+
+test('the delta cursor waits until the pending stash is written', async () => {
+  const delta = await deltaFixture()
+  delta.append(1, 'reports')
+  // An atomic rename onto a directory fails, simulating an interrupted stash write.
+  mkdirSync(delta.stash)
+  const first = await delta.send(1)
+  expect(delta.cursor()).toBe(0)
+  expect(first.includes('fact reports changed')).toBe(false)
+  rmdirSync(delta.stash)
+  expect((await delta.send(2)).includes('fact reports changed')).toBe(true)
+  expect(delta.cursor()).toBe(1)
+  expect(existsSync(delta.stash)).toBe(false)
+})
+
+test('retry joins stashed and fresh deltas once after a cursor interruption', async () => {
+  const delta = await deltaFixture()
+  const originalMeta = readFileSync(delta.meta, 'utf8')
+  delta.append(1, 'reports')
+  await expect(delta.send(1, false)).rejects.toThrow('fixture rejected the turn')
+  expect(readFileSync(delta.stash, 'utf8')).toContain('fact reports changed')
+  // Recreate the durable state after a crash following the stash write and preceding the cursor write.
+  writeFileSync(delta.meta, originalMeta)
+  delta.append(2, 'schedule')
+  const text = await delta.send(2)
+  expect(text.match(/fact reports changed/gu)).toHaveLength(1)
+  expect(text.includes('read it before use\n\nmemory update: fact schedule changed')).toBe(true)
+  expect(delta.cursor()).toBe(2)
+})
+
+test('working hooks leave a pending bridge delta for the next degraded turn', async () => {
+  const delta = await deltaFixture()
+  delta.append(1, 'reports')
+  await expect(delta.send(1, false)).rejects.toThrow('fixture rejected the turn')
+  delta.bridge.setHooks({ hooks: 'managed', precompact: 'installed' })
+  expect((await delta.send(2)).includes('fact reports changed')).toBe(false)
+  expect(existsSync(delta.stash)).toBe(true)
+  delta.bridge.setHooks({ hooks: 'none', precompact: 'not-installed' })
+  expect((await delta.send(3)).includes('fact reports changed')).toBe(true)
+  expect(existsSync(delta.stash)).toBe(false)
 })

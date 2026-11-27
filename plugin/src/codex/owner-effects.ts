@@ -10,6 +10,7 @@ import type { OpenQuestionDetection } from '../safety/open-question.js'
 import type { OpenQuestionStore } from '../state/open-question-store.js'
 import { extractAttachments } from './attachments.js'
 import { ownerExecutionTask, ownerTaskBlocked } from './continuation.js'
+import type { UnansweredQuestion } from './questions.js'
 import { ownerOrigin, parseTurnOrigin, storedOrigin, type OwnerTurnOrigin, type TurnOrigin } from './turn-origin.js'
 
 export interface OwnerEffectsDeps {
@@ -26,6 +27,28 @@ export interface OwnerEffectsDeps {
 }
 
 export type OwnerEffects = ReturnType<typeof createOwnerEffects>
+
+export function createUnansweredQuestionHandler(deps: {
+  chatId: string
+  questionStore: Pick<OpenQuestionStore, 'get' | 'set'>
+  effects: () => Pick<OwnerEffects, 'recordQuestion'> | undefined
+  syncBrainQuestions: () => void
+}) {
+  const { chatId, questionStore } = deps
+  return async ({ messageId, askedAtMs, snippet, origin }: UnansweredQuestion): Promise<void> => {
+    const previous = questionStore.get(chatId)
+    if (previous?.messageId !== messageId && (previous?.askedAtMs ?? 0) <= askedAtMs) {
+      questionStore.set({ chatId, messageId, askedAtMs, code: 'AQ_CARD', snippet, remindersSent: 0, ...(origin ? { origin } : {}) })
+    }
+    const by = ownerOrigin(parseTurnOrigin(origin, messageId))
+    if (by) {
+      const effects = deps.effects()
+      if (!effects) throw new Error('An unanswered owner question arrived before the bridge was ready')
+      await effects.recordQuestion(by, messageId, snippet)
+    }
+    deps.syncBrainQuestions()
+  }
+}
 
 export function createOwnerEffects(deps: OwnerEffectsDeps) {
   const { chatId, leases, brain, controls, questionStore } = deps

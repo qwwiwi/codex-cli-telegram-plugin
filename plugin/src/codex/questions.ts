@@ -8,7 +8,7 @@ import type { Logger } from '../log.js'
 import { redactSecrets } from '../safety/redact.js'
 import { object } from './rpc.js'
 import type { CardCleanup } from './card-cleanup.js'
-import { StoredTurnOriginSchema, type StoredTurnOrigin } from './turn-origin.js'
+import { mainOrigin, storedOrigin, StoredTurnOriginSchema, type StoredTurnOrigin } from './turn-origin.js'
 
 export const QUESTION_CALLBACK = /^krot:q:([a-f0-9-]{36}):([0-9]|x|d)$/
 const questionMarker = /(?:^|\r?\n)(KROT_QUESTION_[a-f0-9-]{36}) (\{[^\r\n]*\})\s*$/u
@@ -29,7 +29,7 @@ type StoredQuestion = Omit<UnansweredQuestion, 'reason'> & { body: string; state
 type QuestionOptions = {
   timeoutMs: number
   previewChars: number
-  persistence?: { root: string; log: Logger }
+  persistence?: { root: string; log: Logger; legacyMainThread?: () => string | null }
   onUnanswered?: (question: UnansweredQuestion) => void | Promise<void>
 }
 type Pending = { id: string; card?: StoredQuestion;
@@ -87,13 +87,24 @@ export class QuestionCards {
     try {
       const { chat, entries } = object(JSON.parse(readFileSync(join(persistence.root, journalFile), 'utf8')))
       if (chat !== this.chat || !Array.isArray(entries)) return
+      let legacyMainThread: string | null | undefined
       for (const value of entries.slice(-maxSavedCards)) {
         const { messageId, askedAtMs, snippet, body, state, reported, origin: savedOrigin } = object(value)
         if (typeof messageId !== 'number' || !Number.isSafeInteger(messageId) || messageId <= 0 ||
             typeof askedAtMs !== 'number' || !Number.isSafeInteger(askedAtMs) || askedAtMs <= 0 ||
             typeof body !== 'string' || typeof snippet !== 'string' ||
             (state !== 'open' && state !== 'closed' && state !== 'timeout' && state !== 'restart')) continue
-        const origin = parseQuestionOrigin(savedOrigin)
+        let origin = parseQuestionOrigin(savedOrigin)
+        if (!origin) {
+          const legacy = object(savedOrigin)
+          if (legacy.role === 'owner' && typeof legacy.thread === 'string' &&
+              legacy.thread.length > 0 && legacy.thread.length <= 200 && Object.keys(legacy).length === 2) {
+            origin = storedOrigin(mainOrigin(legacy.thread))
+          } else if (savedOrigin === undefined) {
+            if (legacyMainThread === undefined) legacyMainThread = persistence.legacyMainThread?.() ?? null
+            if (legacyMainThread && legacyMainThread.length <= 200) origin = storedOrigin(mainOrigin(legacyMainThread))
+          }
+        }
         this.retained.set(messageId, { messageId, askedAtMs, state, reported: reported === true,
           body: redactSecrets(body, this.secrets).slice(0, 3600),
           snippet: redactSecrets(snippet, this.secrets).slice(0, 200), ...(origin ? { origin } : {}) })
@@ -174,8 +185,10 @@ export class QuestionCards {
     const persistence = this.options.persistence
     if (!persistence) return false
     try {
+      // Explicit null distinguishes newly saved unattributed cards from pre-origin cards.
+      const entries = [...this.retained.values()].map(card => ({ ...card, origin: card.origin ?? null }))
       atomicWriteInRoot(persistence, journalFile,
-        JSON.stringify({ chat: this.chat, entries: [...this.retained.values()] }) + '\n')
+        JSON.stringify({ chat: this.chat, entries }) + '\n')
       return true
     } catch {
       persistence.log.warn('Could not persist pending Telegram questions')

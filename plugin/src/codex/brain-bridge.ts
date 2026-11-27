@@ -66,7 +66,7 @@ const ContextSent = z.object({ boundary: z.string() })
 /** First-turn context prepared for a boundary; `handoff` is the `written` stamp of the handoff it includes. */
 const PreparedContext = z.object({ boundary: z.string(), text: z.string(), handoff: z.string().optional() })
 type PreparedPayload = z.infer<typeof PreparedContext>
-const PendingDelta = z.object({ text: z.string() })
+const PendingDelta = z.object({ text: z.string(), through: z.number().int().positive().optional() })
 interface PreparedFirstTurn extends PreparedPayload { sessionId: string }
 /** Minted keys kept for redaction; a key is useful only while its turn permit lives. */
 const KEPT_PERMIT_KEYS = 32
@@ -262,7 +262,7 @@ export function createBrainBridge(options: BrainOptions) {
 
   const sentFile = (sessionId: string) => join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.json')
   const preparedFile = (sessionId: string) => join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.pending.json')
-  // Memory changes read for a turn Codex has not accepted yet (snapshot.delta marks them seen on read).
+  // Memory changes for a turn Codex has not accepted yet.
   const deltaFile = (sessionId: string) => join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.delta.json')
 
   /**
@@ -614,16 +614,20 @@ export function createBrainBridge(options: BrainOptions) {
       if (execution.ticket?.origin === 'owner-direct') {
         prepared = await prepareFirstTurn(sessionId)
         const context = prepared?.text ?? ''
-        // Reading the delta marks it seen, so it is stashed until Codex accepted the turn carrying it.
-        let delta = readJson(deltaFile(sessionId), PendingDelta)?.text ?? ''
+        let delta = ''
         if (degraded()) {
           try {
-            const fresh = await snapshot.delta(sessionId)
-            if (fresh) {
-              delta += fresh
-              ensureScope(brainHome, scope)
-              writeFileAtomic(deltaFile(sessionId), JSON.stringify({ text: delta }) + '\n')
-            }
+            const file = deltaFile(sessionId)
+            const pending = readJson(file, PendingDelta)
+            let text = pending?.text ?? ''
+            await snapshot.delta(sessionId, {
+              through: pending?.through ?? 0,
+              save(fresh, through) {
+                text = [text.trimEnd(), fresh.trimEnd()].filter(Boolean).join('\n\n')
+                writeFileAtomic(file, JSON.stringify({ text, through }) + '\n')
+              },
+            })
+            delta = text
           } catch { reportFailure('Brain could not load memory changes') }
         }
         const writes = execution.ticket !== undefined && ticketState.get(execution.ticket)?.mayWrite === true

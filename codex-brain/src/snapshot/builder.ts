@@ -61,7 +61,13 @@ function previousDay(day: Day): Day {
 const deltaText = (id: string, action: 'changed' | 'removed'): string =>
   `memory update: fact ${id} ${action} by the owner, read it before use\n`
 
-export function createSnapshotBuilder(options: SnapshotBuilderOptions): SnapshotBuilder {
+type DeltaStash = {
+  through: number
+  /** Persist these changes before the cursor moves, under the same scope lock. */
+  save: (text: string, through: number) => void
+}
+
+export function createSnapshotBuilder(options: SnapshotBuilderOptions) {
   const { brainHome, scope, facts, recent, summaries, sessions, clock } = options
   const config = options.config ?? (() => readBrainConfig(brainHome))
   const paths = scopePaths(brainHome, scope)
@@ -159,7 +165,7 @@ export function createSnapshotBuilder(options: SnapshotBuilderOptions): Snapshot
       return renderRecentTail(await recent.exchanges(), RECENT_TAIL_MAX_TOKENS)
     },
 
-    async delta(sessionId: string): Promise<string> {
+    async delta(sessionId: string, stash?: DeltaStash): Promise<string> {
       if (!enabled()) return ''
       if (!await isPersonalSession(sessions, scope, sessionId)) return ''
       const unseen = (meta: SnapshotMeta) => readJsonLines(paths.delta, DeltaLineSchema)
@@ -173,10 +179,13 @@ export function createSnapshotBuilder(options: SnapshotBuilderOptions): Snapshot
         const lines = unseen(fresh.meta)
         const last = lines.at(-1)
         if (last === undefined) return ''
+        const text = lines.filter(line => line.seq > (stash?.through ?? 0))
+          .map(line => deltaText(line.id, line.action)).join('')
+        if (text) stash?.save(text, last.seq)
         const meta = SnapshotMetaSchema.parse({ ...fresh.meta, delta_seen: last.seq })
         writeFileAtomic(paths.snapshotMeta(sessionId), `${JSON.stringify(meta)}\n`)
-        return lines.map(line => deltaText(line.id, line.action)).join('')
+        return text
       }, options.lock)
     },
-  }
+  } satisfies SnapshotBuilder
 }

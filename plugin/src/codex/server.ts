@@ -79,7 +79,7 @@ import { LearningMemory } from './learning.js'
 import { createBrainBridge } from './brain-bridge.js'
 import { BRAIN_CALLBACK, BRAIN_UNAVAILABLE, MEMORY_REFUSED, MEMORY_WRITE_REFUSED, mayRunMemoryCommand } from './brain-commands.js'
 import { classifyBrainOrigin, hasMemoryCue, isOwnerPrivateChat } from './brain-origin.js'
-import { createOwnerEffects, type OwnerEffects } from './owner-effects.js'
+import { createOwnerEffects, createUnansweredQuestionHandler, type OwnerEffects } from './owner-effects.js'
 import {
   bridgeOrigin, classifyTurn, mainOrigin, ownerOrigin, ownerWords, parseTurnOrigin, storedOrigin, type TurnOrigin,
 } from './turn-origin.js'
@@ -112,7 +112,7 @@ import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from '
 import { QueueNotices } from './queue-notice.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
-import { CodexSession } from './session.js'
+import { CodexSession, readSavedMainThread } from './session.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
 import { object } from './rpc.js'
@@ -483,25 +483,15 @@ async function main(): Promise<void> {
     : undefined
   const leases = new CodexLeases(paths, String(ownerId), log)
   const questionStore = new OpenQuestionStore(paths.openQuestions, log)
+  const threadStateFile = join(paths.root, 'codex-thread.json')
   // The only route to owner memory and owner work (see owner-effects.ts); set once the control state exists.
   let effects: OwnerEffects | undefined
   const questions = new QuestionCards(String(ownerId), telegram, secrets, {
     timeoutMs: config.ask_user_question.timeout_ms, previewChars: config.ask_user_question.max_preview_chars,
-    persistence: { root: paths.root, log },
-    async onUnanswered({ messageId, askedAtMs, snippet, origin }) {
-      const chatId = String(ownerId)
-      const previous = questionStore.get(chatId)
-      if (previous?.messageId !== messageId && (previous?.askedAtMs ?? 0) <= askedAtMs) {
-        questionStore.set({ chatId, messageId, askedAtMs, code: 'AQ_CARD', snippet, remindersSent: 0, ...(origin ? { origin } : {}) })
-      }
-      // The autonomy question list is exported as the owner's open questions: only an owner turn's question joins it.
-      const by = ownerOrigin(parseTurnOrigin(origin, messageId))
-      if (by) {
-        if (effects) await effects.recordQuestion(by, messageId, snippet)
-        else log.warn('An unanswered owner question arrived before the bridge was ready')
-      }
-      syncBrainQuestions()
-    },
+    persistence: { root: paths.root, log, legacyMainThread: () => readSavedMainThread(threadStateFile) },
+    onUnanswered: createUnansweredQuestionHandler({
+      chatId: String(ownerId), questionStore, effects: () => effects, syncBrainQuestions,
+    }),
   }, cards, config.ask_user_question.enabled ? (intent, cardId, messageId) =>
     leases.grantFromQuestion(intent, cardId, messageId) : undefined)
   const questionConfig = config.open_question_reminder
@@ -691,7 +681,7 @@ async function main(): Promise<void> {
     setGoalActive(goalActive)
     const codex: CodexSession = session = new CodexSession({
       cwd: workspace,
-      stateFile: join(paths.root, 'codex-thread.json'),
+      stateFile: threadStateFile,
       env: codexEnv,
       ...(process.env.KROT_CODEX_MODEL ? { model: process.env.KROT_CODEX_MODEL } : {}),
       selectedModel: () => controls.model,
