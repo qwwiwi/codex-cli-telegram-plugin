@@ -1840,6 +1840,11 @@ async function main(): Promise<void> {
     })
 
     async function compact(): Promise<void> {
+      // A compaction is a Codex turn: none starts while /restart or /update holds the maintenance reservation.
+      if (admission.blocker() === 'maintenance') {
+        await send('Сейчас обновляюсь или перезапускаюсь. Сжатие не запускаю: повтори его, когда я вернусь.')
+        return
+      }
       if (task || codex.isRunning) {
         await send('Дождись завершения текущей задачи или отправь /stop.')
         return
@@ -2223,6 +2228,8 @@ async function main(): Promise<void> {
     // Starts a side turn for one message; false leaves it to the usual path.
     // The record stays in the inbox until the side turn finished (see side-recovery.ts).
     function launchSide(message: Message, reuse: string | undefined, provenance: Provenance): boolean {
+      // Under the maintenance reservation the message takes the usual path: it waits in the inbox.
+      if (admission.blocker() === 'maintenance') return false
       const outcome = inbox.beginFollowUp(message, provenance)
       if (outcome === 'duplicate') return true
       if (outcome !== 'accepted') return false

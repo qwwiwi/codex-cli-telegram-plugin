@@ -49,6 +49,7 @@ const bindSide = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).trans
   }
   const recordBrainDelivery = async (ticket, outcome) => { if (ticket) await brain.turnDelivered(ticket, outcome) }
   const startNext = () => {}, resumeInbox = () => {}
+  const admission = { blocker: () => undefined }
   ${section('    const brainKey =', '    function brainRecovery(')}
   ${section('    function mainSummary()', '    function sideDone()')}
   ${section('    function launchSide(', '    // Owner Telegram input only.')}
