@@ -950,7 +950,8 @@ async function main(): Promise<void> {
     type BrainExecution = ReturnType<typeof brain.execution>
     const brainKey = (message: Message) => brainScope + ':' + message.message_id
     const brainDate = (message: Message) => new Date(message.date * 1000).toISOString()
-    function brainInput(message: Message, origin: ReturnType<typeof classifyBrainOrigin>, input?: string, error?: string) {
+    function brainInput(message: Message, classified: ReturnType<typeof classifyBrainOrigin>, input?: string, error?: string) {
+      const { isolate: _isolate, ...origin } = classified
       return {
         ...origin, key: brainKey(message), sessionId: '', tsIn: brainDate(message),
         cue: origin.origin === 'owner-direct' && hasMemoryCue(input ?? ''),
@@ -2558,7 +2559,8 @@ async function main(): Promise<void> {
             if (confirmation['brain-voice']?.answers[0] === yes) confirmedVoice = input.ownerTranscript
           }
           const brainOrigin = classifyBrainOrigin(first, ownerId, { confirmedVoice, continuation: verification })
-          const isolate = brain.enabled && (brainOrigin.origin === 'owner-forward' || brainOrigin.origin === 'agent')
+          // Only foreign text (forward, pasted quote), another agent or a foreign chat runs isolated.
+          const isolate = brain.enabled && brainOrigin.isolate
           const editTarget = first.text && first.reply_to_message && !first.forward_origin &&
             requestedChatAction(first.text, agentName) === 'edit' ? first.reply_to_message : undefined
           const ownerText = !editTarget && !first.forward_origin ? (first.text ?? first.caption)?.trim() : undefined
@@ -2604,7 +2606,7 @@ async function main(): Promise<void> {
           }
           const voiceError = first.voice && !input.ownerTranscript ? 'Автоматическая расшифровка недоступна.' : undefined
           const journalInput = voiceError ? undefined : brainOrigin.origin === 'owner-direct'
-            ? (confirmedVoice ?? first.text ?? input.text) : input.text
+            ? (confirmedVoice ?? first.text ?? first.caption ?? input.text) : input.text
           brainTurn = brain.execution(isolate ? 'guest' : 'owner', brainInput(first, brainOrigin, journalInput, voiceError))
           const prompt = ownerTurn(formatReminderOn, [
             ...(isolate ? [] : [leases.instructions(), agentChatInstructions]),

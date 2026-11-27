@@ -148,17 +148,37 @@ test('each owner turn gets a fresh key: only its hash is stored, no caller witho
   expect(shared).toContain('fixture-env-secret')
 })
 
-test('group, foreign, agent, quote, unconfirmed voice, side and unclaimed guest get no owner rights', async () => {
+test('a reply keeps the owner's words, pasted quotes and forwards stay isolated, captions count, unclear voice stays in the main thread', async () => {
+  const { classifyBrainOrigin } = await import('../../src/codex/brain-origin.js')
+  for (const message of [{ ...owner, reply_to_message: { text: 'An older bot answer' } }, { ...owner, quote: {} }, { ...owner, external_reply: {} }]) {
+    expect(classifyBrainOrigin(message, 42)).toEqual({ origin: 'owner-direct', inputKind: 'text', isolate: false })
+  }
+  for (const message of [{ ...owner, forward_origin: {} }, { ...owner, is_automatic_forward: true }, { ...owner, entities: [{ type: 'blockquote' }] }]) {
+    expect(classifyBrainOrigin(message, 42)).toEqual({ origin: 'owner-forward', inputKind: 'forward', isolate: true })
+  }
+  const photo = { message_id: 8, from: { id: 42 }, chat: { type: 'private', id: 42 }, caption: 'Поправка: логотип слева' }
+  expect(classifyBrainOrigin(photo, 42)).toEqual({ origin: 'owner-direct', inputKind: 'media', isolate: false })
+  expect(classifyBrainOrigin({ ...photo, caption: undefined }, 42)).toEqual({ origin: 'owner-forward', inputKind: 'media', isolate: false })
+  expect(classifyBrainOrigin({ ...owner, text: undefined, voice: {} }, 42)).toEqual({ origin: 'owner-forward', inputKind: 'voice', isolate: false })
+  expect(classifyBrainOrigin({ ...owner, chat: { ...owner.chat, type: 'group' } }, 42)).toMatchObject({ origin: 'agent', isolate: true })
+  expect(classifyBrainOrigin(owner, 42, { agent: true })).toMatchObject({ origin: 'agent', isolate: true })
+  const { bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  const ticket = (await bridge.turnStarting({ ...direct(), ...classifyBrainOrigin(photo, 42), input: photo.caption }))!
+  expect(ticket.origin).toBe('owner-direct')
+  await bridge.turnStarted(ticket, 'photo-turn')
+  expect(await bridge.permits.get('photo-turn')).toMatchObject({ origin: 'owner-direct' })
+  expect(await bridge.journal.reader.fold(day)).toMatchObject([{ origin: 'owner-direct', input_kind: 'media', input: photo.caption }])
+})
+
+test('group, foreign, agent, pasted quote, unconfirmed voice, side and unclaimed guest get no owner rights', async () => {
   const { bridge } = await fixture()
   const { classifyBrainOrigin } = await import('../../src/codex/brain-origin.js')
   for (const input of [
     classifyBrainOrigin({ ...owner, chat: { ...owner.chat, type: 'group' } }, 42),
     classifyBrainOrigin({ ...owner, from: { id: 13 } }, 42),
     classifyBrainOrigin(owner, 42, { agent: true }),
-    classifyBrainOrigin({ ...owner, quote: {} }, 42),
     classifyBrainOrigin({ ...owner, entities: [{ type: 'blockquote' }] }, 42),
-    classifyBrainOrigin({ ...owner, reply_to_message: {} }, 42),
-    classifyBrainOrigin({ ...owner, external_reply: {} }, 42),
     classifyBrainOrigin({ ...owner, text: undefined, voice: {} }, 42),
     classifyBrainOrigin(owner, 42, { side: true }),
     classifyBrainOrigin(owner, 42, { guest: true }),

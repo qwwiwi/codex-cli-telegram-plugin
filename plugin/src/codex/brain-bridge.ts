@@ -263,7 +263,9 @@ export function createBrainBridge(options: BrainOptions) {
     async turnStarting(input: BridgeInput) {
       if (!config().enabled || input.origin === 'terminal') return null
       try {
-        const direct = (input.inputKind === 'text' || input.inputKind === 'voice') && Boolean(input.input?.trim())
+        // A caption on the owner's own photo or document is his text too (only the caption is journaled).
+        const direct = (input.inputKind === 'text' || input.inputKind === 'voice' || input.inputKind === 'media')
+          && Boolean(input.input?.trim())
           && !input.error && await isOwner(input.sessionId)
         const origin = input.origin === 'owner-direct' && !direct ? 'agent' : input.origin
         const ref = await journal.writer.bind({
