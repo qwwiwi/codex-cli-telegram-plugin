@@ -50,8 +50,8 @@ import { codexAgentName, codexCommandSet, isBuiltInCommand, isStatusQuestion, pa
 import { brainHookStatus, chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
 import { collectUsage, usageCommand } from './usage-command.js'
 import { startupSandbox } from './full-access.js'
-import { ETC_CODEX, defaultPaths as hookPaths, fullAccessGuards, listedHooks } from '../../../codex-hooks/src/install.js'
-import { listHooksViaAppServer } from '../../scripts/doctor.js'
+import { checkHooksPack, ETC_CODEX, defaultPaths as hookPaths, fullAccessGuards, listedHooks } from '../../../codex-hooks/src/install.js'
+import { codexHandshake, listHooksViaAppServer } from '../../scripts/doctor.js'
 import {
   directOwnerTask, followUpInstructions, hideContinuationMarker, normalizeChatReply,
   ownerTaskWithdrawn, publicProgress,
@@ -104,6 +104,7 @@ import { startupFailureExit } from './startup-failure.js'
 import { TurnAdmission } from './turn-admission.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
 import { AutoUpdater, autoUpdateConfig, stageUpdate, UpdateAttempts, type AttemptInput } from './auto-update.js'
+import { runSelfTests } from './self-test.js'
 import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, safeModeStop, type SafeModeEntry } from './safe-mode.js'
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
 import { RestartNotices } from './restart-notice.js'
@@ -1817,6 +1818,27 @@ async function main(): Promise<void> {
     const doctor = new DoctorCommand({
       collect: () => collectBridgeDoctorReport(sandbox.fallback, codex.currentThread),
       send, repo: bridgeRepo, selfRestart: selfRestartEnabled, secrets,
+      // R38: /doctor tests. Each check names only what failed; secrets are masked in self-test.ts.
+      selfTest: () => runSelfTests({
+        config: () => {
+          const parsed = RuntimeEnvSchema.safeParse(process.env)
+          if (!parsed.success) throw new Error('не разбираются: ' + parsed.error.issues.map(issue => issue.path.join('.')).join(', '))
+          loadConfig(process.env)
+        },
+        getMe: async () => {
+          const me = await bot.api.getMe()
+          return { id: me.id, username: me.username }
+        },
+        expectedBotId: String(env.TELEGRAM_EXPECTED_BOT_ID),
+        codexHandshake: () => proxy
+          ? codexHandshake(process.env, workspace, ['/usr/bin/sudo', '-n', '--', proxy])
+          : codexHandshake(process.env, workspace),
+        hooks: async () => {
+          const [first] = await checkHooksPack(hookPaths(process.env), () => listHooksViaAppServer(process.env, workspace))
+          return { ok: first?.status === 'ok', detail: first?.message ?? 'статус хуков не получен' }
+        },
+        stateDir: paths.root, secrets,
+      }),
     })
 
     async function compact(): Promise<void> {

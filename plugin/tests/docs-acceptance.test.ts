@@ -177,6 +177,19 @@ test('[S9] the architecture map names the self-update modules and the boot guard
   }
 })
 
+test('[R38] AGENT_INSTALL.md walks a Codex agent from a repo link to a tested install, and both READMEs link it', () => {
+  const guide = read('AGENT_INSTALL.md')
+  for (const step of ['git clone', './install.sh', 'bun test', '/doctor tests', 'codex login status', 'bun --version']) {
+    expect(guide).toContain(step)
+  }
+  // A visible placeholder instead of a token: the agent never asks for the secret in chat.
+  expect(guide).toContain('<BOT_TOKEN_FROM_BOTFATHER>')
+  expect(guide).toMatch(/## \d+\. Report back to your owner/)
+  expect(guide).not.toMatch(/\d{6,}:[A-Za-z0-9_-]{30,}/)
+  expect(read('README.md')).toContain('](AGENT_INSTALL.md)')
+  expect(read('README.ru.md')).toContain('](AGENT_INSTALL.md)')
+})
+
 test('[R29] the automatic update settings are documented with their defaults', () => {
   const install = read('plugin/docs/install.md')
   expect(install).toContain('KROT_AUTO_UPDATE=1')

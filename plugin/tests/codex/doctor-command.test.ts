@@ -521,3 +521,25 @@ test('[R29] /doctor shows the automatic-update setting, the current commit, the 
   expect(quiet).toContain('Плохие коммиты: нет.')
   expect(report.problems).toEqual([])
 })
+
+test('[R38] /doctor tests runs the self-test and prints pass or fail per check without secrets', async () => {
+  const sent: string[] = []
+  const token = '123456:SECRET-token-value'
+  const command = new DoctorCommand({
+    collect: async () => { throw new Error('the report is not collected for /doctor tests') },
+    send: async text => { sent.push(text) }, repo: '/srv/bridge', selfRestart: false, secrets: [token],
+    selfTest: async () => [
+      { name: 'Настройки', ok: true, detail: 'plugin/.env разобран' },
+      { name: 'Telegram API', ok: false, detail: 'fetch failed for https://api.telegram.org/bot' + token + '/getMe' },
+    ],
+  })
+  await command.handle('tests', async () => { throw new Error('must not start a turn') })
+  const text = sent.join('\n')
+  expect(text).toContain('✅ Настройки: plugin/.env разобран')
+  expect(text).toContain('❌ Telegram API: fetch failed')
+  expect(text).toContain('Прошло 1 из 2')
+  expect(text).not.toContain('SECRET-token-value')
+  sent.length = 0
+  await command.handle('bogus', async () => undefined)
+  expect(sent).toEqual(['Используйте /doctor, /doctor tests или /doctor fix.'])
+})

@@ -13,6 +13,7 @@ import { readFatal, type FatalFile } from './exit-codes.js'
 import type { PendingUpdate } from './self-update.js'
 import type { CodexUpdateRecord } from './codex-update.js'
 import { OWNER_INSTRUCTIONS_CHECK_PREFIX } from './owner-instructions-lock.js'
+import { formatSelfTests, type SelfTestResult } from './self-test.js'
 
 // The /doctor Telegram command: the doctor script's self-check plus a comparison of the installed
 // bridge with its GitHub repository and the recent entries of the bridge's error journal.
@@ -570,6 +571,8 @@ interface DoctorCommandHooks {
   selfRestart: boolean
   /** Configured secret values, masked in the chat report and in the turn handed to Codex. */
   secrets: readonly string[]
+  /** R38: the `/doctor tests` smoke set (self-test.ts). */
+  selfTest?: () => Promise<SelfTestResult[]>
 }
 
 export class DoctorCommand {
@@ -577,11 +580,11 @@ export class DoctorCommand {
 
   constructor(private hooks: DoctorCommandHooks) {}
 
-  /** `/doctor` reports; `/doctor fix` also hands the report to Codex through enqueueTurn. */
+  /** `/doctor` reports; `/doctor fix` also hands the report to Codex through enqueueTurn; `/doctor tests` runs the smoke set. */
   async handle(args: string, enqueueTurn: (text: string) => Promise<unknown>): Promise<void> {
     const mode = args.trim().toLowerCase()
-    if (mode && mode !== 'fix') {
-      await this.hooks.send('Используйте /doctor или /doctor fix.')
+    if (mode && mode !== 'fix' && !(mode === 'tests' && this.hooks.selfTest)) {
+      await this.hooks.send(this.hooks.selfTest ? 'Используйте /doctor, /doctor tests или /doctor fix.' : 'Используйте /doctor или /doctor fix.')
       return
     }
     if (this.running) {
@@ -590,6 +593,13 @@ export class DoctorCommand {
     }
     this.running = true
     try {
+      if (mode === 'tests' && this.hooks.selfTest) {
+        await this.hooks.send('Запускаю тесты моста: настройки, Telegram, Codex, хуки, каталог состояния. Это займёт до минуты.')
+        const results = await this.hooks.selfTest().catch(() => undefined)
+        await this.hooks.send(results ? formatSelfTests(results, this.hooks.secrets)
+          : 'Не удалось выполнить тесты моста. Запустите на сервере в папке plugin: bun run doctor.')
+        return
+      }
       await this.hooks.send('Запускаю самопроверку и сравниваю мост с GitHub. Это займёт до минуты.')
       let report: DoctorReport
       try {
