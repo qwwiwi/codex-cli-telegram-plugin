@@ -127,7 +127,7 @@ import { CodexMirror } from './mirror.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
 import { startupErrorMessage } from './startup-error.js'
 import {
-  loadPublicPolicy, preparePublicHome, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary, PUBLIC_ROLES,
+  assertPublicHomesSafe, loadPublicPolicy, preparePublicHome, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary, PUBLIC_ROLES,
   type HookRuntime, type PublicPolicy,
 } from './public-home.js'
 import { publicIntake } from './public-intake.js'
@@ -214,6 +214,8 @@ async function main(): Promise<void> {
   let publicRoot: string | undefined
   let publicPolicy: PublicPolicy | undefined
   let publicRuntime: HookRuntime | undefined
+  // The owner CODEX_HOME a public home is built from and must never overlap.
+  const ownerCodexHome = process.env.CODEX_HOME || join(process.env.HOME ?? '', '.codex')
   if (accessEnv.enabled) {
     const problems = multiuserProblems({ env: process.env, workspace, stateRoot })
     if (problems.length) throw new Error('Multi-user mode cannot start: ' + problems.join('; '))
@@ -222,6 +224,11 @@ async function main(): Promise<void> {
     publicRoot = realpathSync(root)
     // The per-role allowlist (skills, MCP servers, web search); throws on anything it does not understand.
     publicPolicy = loadPublicPolicy(paths.root, process.env)
+    // Before any role home is cleaned: none of them may overlap the owner workspace, the owner Codex home or HOME.
+    assertPublicHomesSafe({
+      homesRoot: join(paths.root, 'codex-public'), ownerWorkspace: workspace, ownerCodexHome,
+      userHome: process.env.HOME ?? '',
+    })
     // The public hooks run on this bridge's own bun; the Codex build and that bun are part of each home hash.
     // One absolute Codex executable, resolved here, is both probed for that build and launched for every public app-server.
     publicRuntime = publicCodexRuntime(process.env, process.execPath)
@@ -964,15 +971,14 @@ async function main(): Promise<void> {
     const hookDenials = new HookDenials()
     let publicRouter: PublicRouter | undefined
     if (publicRoot && publicPolicy && publicRuntime) {
-      const ownerCodexHome = process.env.CODEX_HOME || join(process.env.HOME ?? '', '.codex')
       const policy = publicPolicy
       const runtime = publicRuntime
       const started = await startPublicBackends({
         roles: PUBLIC_ROLES,
-        // The role home is checked against this root, the owner Codex home and HOME before anything in it is cleaned.
+        // The role home is checked against this root, the owner workspace, the owner Codex home and HOME before anything in it is cleaned.
         prepare: role => preparePublicHome({
           role, policy, home: join(paths.root, 'codex-public', role), homesRoot: join(paths.root, 'codex-public'),
-          ownerCodexHome, userHome: process.env.HOME ?? '', runtime,
+          ownerWorkspace: workspace, ownerCodexHome, userHome: process.env.HOME ?? '', runtime,
         }),
         probeCwd: join(publicRoot, '_probe'),
         stopping: () => stopping,

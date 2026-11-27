@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 
 import {
-  loadPublicPolicy, preparePublicHome, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary, PublicHomeError,
+  assertPublicHomesSafe, clearRoleHome, loadPublicPolicy, preparePublicHome, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary, PublicHomeError,
   type HookRuntime, type PublicPolicy,
 } from '../../src/codex/public-home.js'
 
@@ -58,9 +58,11 @@ const OWNER_HOOK ='[[hooks.PreToolUse]]\nmatcher = "*"\n[[hooks.PreToolUse.hooks
   'command = "/opt/krot/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role"\n' +
   'timeout = 135\n'
 
-// The bridge's public-homes root (server.ts: <state>/codex-public) and a HOME that overlaps nothing of the fixture.
+// The bridge's public-homes root (server.ts: <state>/codex-public), a HOME and an owner Codex workspace
+// that overlap nothing of the fixture.
 const FIXTURE_USER_HOME = join(tmpdir(), 'krot-public-home-user')
-const roots = (home: string) => ({ homesRoot: dirname(home), userHome: FIXTURE_USER_HOME })
+const FIXTURE_WORKSPACE = join(tmpdir(), 'krot-public-home-workspace')
+const roots = (home: string) => ({ homesRoot: dirname(home), userHome: FIXTURE_USER_HOME, ownerWorkspace: FIXTURE_WORKSPACE })
 
 function setup(policyText?: string) {
   const base = mkdtempSync(join(tmpdir(), 'krot-public-home-'))
@@ -321,11 +323,76 @@ test('S4 R3: a role home that is HOME or contains it is refused; one under HOME 
     mkdirSync(userHome, { recursive: true })
     writeFileSync(join(userHome, '.profile'), 'owner profile')
     expect(() => preparePublicHome({ role: 'member', policy, home: home('member'), homesRoot: dirname(home('member')), userHome,
-      ownerCodexHome: owner, runtime: RUNTIME })).toThrow('HOME')
+      ownerWorkspace: FIXTURE_WORKSPACE, ownerCodexHome: owner, runtime: RUNTIME })).toThrow('HOME')
     expect(readFileSync(join(userHome, '.profile'), 'utf8')).toBe('owner profile')
   }
   expect(() => preparePublicHome({ role: 'guest', policy, home: home('guest'), homesRoot: dirname(home('guest')), userHome: base,
-    ownerCodexHome: owner, runtime: RUNTIME })).not.toThrow()
+    ownerWorkspace: FIXTURE_WORKSPACE, ownerCodexHome: owner, runtime: RUNTIME })).not.toThrow()
+})
+
+// The owner's Codex workspace (the folder the owner thread runs in) with a file a test can check survived.
+function workspaceAt(dir: string): string {
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'keep.txt'), 'owner work')
+  return dir
+}
+
+test('S4 R3: a role home that is, contains or lies inside the owner workspace is refused, nothing deleted', () => {
+  // State at $HOME/state, the owner workspace at <state>/codex-public/guest/repo: the workspace lies inside the role home.
+  const nested = setup()
+  const repo = workspaceAt(join(nested.home('guest'), 'repo'))
+  expect(() => preparePublicHome({ role: 'guest', policy: nested.policy, home: nested.home('guest'), homesRoot: dirname(nested.home('guest')),
+    userHome: nested.base, ownerWorkspace: repo, ownerCodexHome: nested.owner, runtime: RUNTIME })).toThrow('owner workspace')
+  expect(readFileSync(join(repo, 'keep.txt'), 'utf8')).toBe('owner work')
+  // The role home is the owner workspace itself.
+  const same = setup()
+  const sameWorkspace = workspaceAt(same.home('member'))
+  expect(() => preparePublicHome({ role: 'member', policy: same.policy, home: same.home('member'), homesRoot: dirname(same.home('member')),
+    userHome: FIXTURE_USER_HOME, ownerWorkspace: sameWorkspace, ownerCodexHome: same.owner, runtime: RUNTIME })).toThrow('owner workspace')
+  expect(readFileSync(join(sameWorkspace, 'keep.txt'), 'utf8')).toBe('owner work')
+  // The role home lies inside the owner workspace (the state directory was put into it).
+  const outer = setup()
+  const outerWorkspace = workspaceAt(outer.state)
+  expect(() => preparePublicHome({ role: 'member', policy: outer.policy, home: outer.home('member'), homesRoot: dirname(outer.home('member')),
+    userHome: FIXTURE_USER_HOME, ownerWorkspace: outerWorkspace, ownerCodexHome: outer.owner, runtime: RUNTIME })).toThrow('owner workspace')
+  expect(readFileSync(join(outerWorkspace, 'keep.txt'), 'utf8')).toBe('owner work')
+})
+
+test('S4 R3: the startup check refuses every role home before any of them is cleaned', () => {
+  const { home, base, owner } = setup()
+  // The member home is fine and holds a stale file; the guest home holds the owner workspace.
+  mkdirSync(home('member'), { recursive: true })
+  writeFileSync(join(home('member'), 'stale.txt'), 'stale')
+  const repo = workspaceAt(join(home('guest'), 'repo'))
+  expect(() => assertPublicHomesSafe({ homesRoot: dirname(home('guest')), ownerCodexHome: owner, ownerWorkspace: repo, userHome: base }))
+    .toThrow('owner workspace')
+  expect(readFileSync(join(repo, 'keep.txt'), 'utf8')).toBe('owner work')
+  expect(readFileSync(join(home('member'), 'stale.txt'), 'utf8')).toBe('stale')
+  // Nothing overlapping: the check passes and cleans nothing either.
+  expect(() => assertPublicHomesSafe({ homesRoot: dirname(home('guest')), ownerCodexHome: owner, ownerWorkspace: FIXTURE_WORKSPACE,
+    userHome: base })).not.toThrow()
+  expect(readFileSync(join(home('member'), 'stale.txt'), 'utf8')).toBe('stale')
+})
+
+test('S4 R3: the cleanup re-checks every target against the owner workspace, owner Codex home and HOME right before deleting', () => {
+  const { home, base, owner } = setup()
+  mkdirSync(home('guest'), { recursive: true })
+  writeFileSync(join(home('guest'), 'stale.txt'), 'stale')
+  const repo = workspaceAt(join(home('guest'), 'repo'))
+  for (const protectedPaths of [
+    { ownerWorkspace: repo, ownerCodexHome: owner, userHome: FIXTURE_USER_HOME },
+    { ownerWorkspace: FIXTURE_WORKSPACE, ownerCodexHome: repo, userHome: FIXTURE_USER_HOME },
+    { ownerWorkspace: FIXTURE_WORKSPACE, ownerCodexHome: owner, userHome: repo },
+    // A target that contains a protected folder is refused too.
+    { ownerWorkspace: join(repo, 'deep'), ownerCodexHome: owner, userHome: FIXTURE_USER_HOME },
+  ]) {
+    expect(() => clearRoleHome(home('guest'), protectedPaths)).toThrow(PublicHomeError)
+    expect(readFileSync(join(repo, 'keep.txt'), 'utf8')).toBe('owner work')
+  }
+  // Nothing protected inside: the stale entries go.
+  clearRoleHome(home('guest'), { ownerWorkspace: FIXTURE_WORKSPACE, ownerCodexHome: owner, userHome: base })
+  expect(existsSync(join(home('guest'), 'stale.txt'))).toBe(false)
+  expect(existsSync(repo)).toBe(false)
 })
 
 test('S4 R3: a role home outside the bridge public-homes root, or a symlinked root, is refused', () => {
@@ -334,7 +401,7 @@ test('S4 R3: a role home outside the bridge public-homes root, or a symlinked ro
   mkdirSync(elsewhere, { recursive: true })
   writeFileSync(join(elsewhere, 'keep.txt'), 'not ours')
   expect(() => preparePublicHome({ role: 'guest', policy, home: elsewhere, homesRoot: join(state, 'codex-public'),
-    userHome: FIXTURE_USER_HOME, ownerCodexHome: owner, runtime: RUNTIME })).toThrow('public-homes root')
+    userHome: FIXTURE_USER_HOME, ownerWorkspace: FIXTURE_WORKSPACE, ownerCodexHome: owner, runtime: RUNTIME })).toThrow('public-homes root')
   expect(readFileSync(join(elsewhere, 'keep.txt'), 'utf8')).toBe('not ours')
   // The root itself is a symlink into the owner Codex home.
   symlinkSync(owner, join(state, 'codex-public'))
