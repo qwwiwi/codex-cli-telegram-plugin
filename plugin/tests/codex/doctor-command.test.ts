@@ -542,6 +542,8 @@ test('[R42] the render history keeps only kinds, message IDs and fixed codes, ne
   // The excerpt stays in memory: the next-turn note and render_preview still see what the owner saw.
   expect(eyes.shown(300)).toEqual(part)
   expect(eyes.takeNote()).toContain('«<id blue>» вместо форматирования')
+})
+
 test('[R29] /doctor shows the automatic-update setting, the current commit, the last update attempt and the bad commits', async () => {
   const { repo } = fixture()
   const sha = (c: string) => c.repeat(40)
