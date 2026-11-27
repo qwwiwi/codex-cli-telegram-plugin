@@ -6,6 +6,7 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 ## Unreleased
 
 - Bridge updates and boot recovery share a kernel lock per Git checkout, so a live updater cannot lose its lock to age-based takeover.
+- The boot guard keeps the update lock to itself: a git or bun process left running after it no longer blocks the next recovery. `/update` says when `flock` is missing or the lock cannot be taken, instead of reporting an update in progress.
 - Codex Brain saves direct owner instructions from text or transcribed voice in private chat. Optional save notices (`KROT_BRAIN_SAVE_NOTICE=on`) give a `/memory forget <id>` command for each shown entry.
 - `/memory forget <id>` deletes immediately in Brain and legacy learning. Brain keeps its revision check. `/memory pending` shows text commands by default, and `KROT_BRAIN_REVIEW_BUTTONS=on` enables review and page buttons.
 - Text `/memory approve <id>` refuses updates to facts whose revision changed after the proposal was created.

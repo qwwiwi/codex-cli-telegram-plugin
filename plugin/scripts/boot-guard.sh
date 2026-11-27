@@ -10,7 +10,9 @@
 # cannot be loaded at all.
 #
 # Recovery takes the checkout's update lock. If another instance is updating this checkout,
-# recovery waits for the next start.
+# recovery waits for the next start. The lock lives on fd 9 of this shell only: every external
+# command runs with 9>&-, so a child left behind (a git or bun daemon) cannot keep the lock after
+# the guard exits and make the next guard skip an interrupted rollback.
 #
 # It reads <git-dir>/krotov-update-pending, written by /update (plugin/src/codex/self-update.ts):
 #   phase=trial, boots=0        -> the trial boot of the new commit: count it and start.
@@ -60,7 +62,7 @@ sha='^[0-9a-f]{40}$'
 
 # mark_bad SHA: listed once; a failure to write is logged, the rollback still goes on.
 mark_bad() {
-  if [[ -f $bad ]] && grep -qxF -- "$1" "$bad"; then return 0; fi
+  if [[ -f $bad ]] && grep -qxF -- "$1" "$bad" 9>&-; then return 0; fi
   printf '%s\n' "$1" >> "$bad" || log "could not mark ${1:0:12} as bad"
 }
 
@@ -75,13 +77,13 @@ check_probation() {
   done < "$probation"
   if [[ $v != 1 || ! $from =~ $sha || ! $to =~ $sha || ! $until =~ ^[0-9]+$ || ! $crashes =~ ^[0-9]+$ ]]; then
     log 'malformed probation record, removed'
-    rm -f -- "$probation"
+    rm -f -- "$probation" 9>&-
     return 0
   fi
-  head=$(git -C "$top" rev-parse HEAD)
-  now=$(date +%s)
+  head=$(git -C "$top" rev-parse HEAD 9>&-)
+  now=$(date +%s 9>&-)
   if [[ $head != "$to" ]] || (( now > until )); then
-    rm -f -- "$probation"
+    rm -f -- "$probation" 9>&-
     return 0
   fi
   case $outcome in
@@ -97,12 +99,12 @@ check_probation() {
     # old version tells the owner once (phase=rolled_back).
     write_probation_record() {
       printf 'v=1\nphase=%s\nfrom=%s\nto=%s\nboots=0\nat=%s000\nfails=0\n' "$1" "$from" "$to" "$now" > "$pending.tmp"
-      mv -f -- "$pending.tmp" "$pending"
+      mv -f -- "$pending.tmp" "$pending" 9>&-
     }
     write_probation_record applying
-    rm -f -- "$probation"
+    rm -f -- "$probation" 9>&-
     local phase=rolled_back
-    if ! git -C "$top" reset -q --keep "$from" || ! (cd "$top/plugin" && bun install --frozen-lockfile --ignore-scripts); then
+    if ! git -C "$top" reset -q --keep "$from" 9>&- || ! (cd "$top/plugin" && bun install --frozen-lockfile --ignore-scripts) 9>&-; then
       phase=rollback_failed
     fi
     write_probation_record "$phase"
@@ -111,7 +113,7 @@ check_probation() {
   fi
   tmp="$probation.tmp"
   printf 'v=1\nfrom=%s\nto=%s\nuntil=%s\ncrashes=%s\n' "$from" "$to" "$until" "$crashes" > "$tmp"
-  mv -f -- "$tmp" "$probation"
+  mv -f -- "$tmp" "$probation" 9>&-
 }
 
 if [[ ! -f $pending ]]; then
@@ -136,14 +138,14 @@ fi
 write_record() {
   local tmp="$pending.tmp"
   printf 'v=1\nphase=%s\nfrom=%s\nto=%s\nboots=%s\nat=%s\nfails=%s\n' "$1" "$from" "$to" "$2" "$at" "$3" > "$tmp"
-  mv -f -- "$tmp" "$pending"
+  mv -f -- "$tmp" "$pending" 9>&-
 }
 
 # roll_back [bad]: with `bad` the new commit failed on its own and is never installed automatically again.
 roll_back() {
   log "rolling back from ${to:0:12} to ${from:0:12}"
   if [[ ${1:-} == bad ]]; then mark_bad "$to"; fi
-  if git -C "$top" reset -q --keep "$from" && (cd "$top/plugin" && bun install --frozen-lockfile --ignore-scripts); then
+  if git -C "$top" reset -q --keep "$from" 9>&- && (cd "$top/plugin" && bun install --frozen-lockfile --ignore-scripts) 9>&-; then
     write_record rolled_back "$boots" "$fails"
     log 'rolled back'
   else
@@ -156,7 +158,7 @@ case $phase in
   applying)
     roll_back ;;
   trial)
-    head=$(git -C "$top" rev-parse HEAD)
+    head=$(git -C "$top" rev-parse HEAD 9>&-)
     if [[ $head == "$from" ]]; then
       log 'finishing a rollback that was cut off'
       roll_back

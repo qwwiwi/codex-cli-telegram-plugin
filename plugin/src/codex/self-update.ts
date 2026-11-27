@@ -107,8 +107,8 @@ export function ensureGuardCopy(repo: string, stateDir: string): string | undefi
   const installed = guardFileVersion(target) ?? 0
   if (installed >= GUARD_VERSION) return undefined
   const refused = (why: string) => `Не обновляюсь: проверка запуска (boot-guard.sh) в каталоге состояния устарела ` +
-    `(версия ${installed}, нужна ${GUARD_VERSION}), а заменить её не удалось: ${why}. Со старой проверкой неудачная версия ` +
-    'откатилась бы, но не была бы помечена плохой, и автообновление ставило бы её снова. ' +
+    `(версия ${installed}, нужна ${GUARD_VERSION}), а заменить её не удалось: ${why}. Проверка версии ${GUARD_VERSION} нужна, ` +
+    'чтобы восстановление после сбоя не шло одновременно с обновлением. ' +
     'На сервере выполни ./install.sh --start: он поставит новую проверку.'
   const available = guardFileVersion(join(repo, 'plugin', 'scripts', 'boot-guard.sh')) ?? 0
   if (available < GUARD_VERSION) return refused('в копии моста нет её новой версии')
@@ -139,7 +139,7 @@ export interface PendingUpdate {
 export type UpdateCheck =
   | { kind: 'plan'; from: string; to: string; commits: string[]; total: number }
   | { kind: 'current'; head: string }
-  | { kind: 'refused'; reason: 'dirty' | 'branch' | 'fetch' | 'diverged' | 'no-guard' | 'old-guard' | 'pending' | 'busy'; text: string }
+  | { kind: 'refused'; reason: 'dirty' | 'branch' | 'fetch' | 'diverged' | 'no-guard' | 'old-guard' | 'pending' | 'busy' | 'lock'; text: string }
 
 export type ApplyResult =
   | { ok: true; from: string; to: string }
@@ -277,6 +277,24 @@ export function refreshGuardCopy(repo: string, stateDir: string): void {
   renameSync(target + '.tmp', target)
 }
 
+const busyText = 'Обновление уже идёт.'
+
+/** The checkout's update lock: held (release it when done) or refused with the owner-facing reason. */
+type UpdateLock = { release: () => void } | { refused: 'busy' | 'lock'; text: string }
+
+/**
+ * Why `flock -n 0` did not take the lock: exit 1 is another holder (busy). A missing flock (ENOENT),
+ * a timeout or any other failure is not a running update and gets its own text.
+ */
+function lockRefusal(result: { status: number | null; error?: Error }): UpdateLock {
+  const error = result.error
+  if (error && 'code' in error && error.code === 'ENOENT') {
+    return { refused: 'lock', text: 'Не найдена утилита flock – обновление невозможно. Установи flock и повтори.' }
+  }
+  if (!error && result.status === 1) return { refused: 'busy', text: busyText }
+  return { refused: 'lock', text: 'Не удалось взять блокировку обновления. Повтори позже.' }
+}
+
 export class SelfUpdate {
   private readonly plugin: string
   private readonly now: () => number
@@ -311,21 +329,24 @@ export class SelfUpdate {
    * flock locks the shared open file description, so the bridge keeps the lock after the helper exits.
    * Leave the inode in place so every updater and boot guard locks the same file.
    */
-  private async lock(): Promise<(() => void) | undefined> {
-    if (this.locked) return undefined
+  private async lock(): Promise<UpdateLock> {
+    if (this.locked) return { refused: 'busy', text: busyText }
     this.locked = true
     let fd: number | undefined
     let acquired = false
     try {
       const lockFd = openSync(await this.statePath('krotov-update.lock'), 'a', 0o600)
       fd = lockFd
-      acquired = spawnSync('flock', ['-n', '0'], {
+      const result = spawnSync('flock', ['-n', '0'], {
         stdio: [lockFd, 'ignore', 'ignore'], timeout: 5000, env: updateChildEnv(),
-      }).status === 0
-      if (!acquired) return undefined
-      return () => {
-        this.locked = false
-        closeSync(lockFd)
+      })
+      acquired = result.status === 0
+      if (!acquired) return lockRefusal(result)
+      return {
+        release: () => {
+          this.locked = false
+          closeSync(lockFd)
+        },
       }
     } finally {
       if (!acquired) {
@@ -384,12 +405,12 @@ export class SelfUpdate {
 
   /** Fetches the configured branch and lists what /update would apply. Changes nothing in the tree. */
   async check(): Promise<UpdateCheck> {
-    const release = await this.lock()
-    if (!release) return { kind: 'refused', reason: 'busy', text: 'Обновление уже идёт.' }
+    const lock = await this.lock()
+    if ('refused' in lock) return { kind: 'refused', reason: lock.refused, text: lock.text }
     try {
       return await this.checkLocked()
     } finally {
-      release()
+      lock.release()
     }
   }
 
@@ -454,8 +475,8 @@ export class SelfUpdate {
    * the trial record makes the next boot prove the new version. On failure the copy is back on `from`.
    */
   async apply(plan: Extract<UpdateCheck, { kind: 'plan' }>): Promise<ApplyResult> {
-    const release = await this.lock()
-    if (!release) return { ok: false, stage: 'state', detail: 'Обновление уже идёт.', restored: true }
+    const lock = await this.lock()
+    if ('refused' in lock) return { ok: false, stage: 'state', detail: lock.text, restored: true }
     try {
       const files = await this.dirtyFiles()
       if (!files || files.length > 0 || await this.gitText('rev-parse', 'HEAD') !== plan.from) {
@@ -488,7 +509,7 @@ export class SelfUpdate {
       await this.writeRecord(PENDING_FILE, { ...record, phase: 'trial' })
       return { ok: true, from: plan.from, to: plan.to }
     } finally {
-      release()
+      lock.release()
     }
   }
 
@@ -528,8 +549,8 @@ export class SelfUpdate {
 
   /** /update rollback: returns the copy to the commit before the last update. The caller exits 75. */
   async rollback(): Promise<RollbackResult> {
-    const release = await this.lock()
-    if (!release) return { ok: false, reason: 'failed', text: 'Обновление уже идёт.' }
+    const lock = await this.lock()
+    if ('refused' in lock) return { ok: false, reason: 'failed', text: lock.text }
     try {
       const head = await this.gitText('rev-parse', 'HEAD')
       // A live trial of HEAD (the boot after /update, before its health mark) is rolled back from its own record.
@@ -557,7 +578,7 @@ export class SelfUpdate {
       await this.removeRecord(LAST_FILE)
       return { ok: true, from: last.to, to: last.from }
     } finally {
-      release()
+      lock.release()
     }
   }
 }
