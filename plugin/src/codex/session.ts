@@ -657,6 +657,32 @@ export class CodexSession {
   }
 
   /**
+   * threadRole for the permission hook, plus the subagent race: a subagent's first tool call can reach
+   * the hook before its turn/started put it in turn.children. Such a thread counts only when thread/read
+   * on this (the owner's) app-server shows a subagent spawned under exactly one running turn of this
+   * session, in its folder; it then takes that turn's role. A public thread lives on its own
+   * app-server and is never vouched for here.
+   */
+  async resolveThreadRole(threadId: string): Promise<ThreadRole> {
+    const known = this.threadRole(threadId)
+    if (known !== 'unknown') return known
+    if (!this.runningTurns().length) return 'unknown'
+    const read = await this.rpc.request('thread/read', { threadId, includeTurns: false }).catch(() => undefined)
+    // Rechecked after the await: the thread may have been registered or become public meanwhile.
+    const now = this.threadRole(threadId)
+    if (now !== 'unknown') return now
+    const thread = object(read?.thread)
+    const spawn = object(object(object(thread.source).subAgent).thread_spawn)
+    if (thread.id !== threadId || thread.cwd !== this.settings.cwd || typeof thread.parentThreadId !== 'string' ||
+        spawn.parent_thread_id !== thread.parentThreadId || typeof spawn.depth !== 'number' ||
+        !Number.isSafeInteger(spawn.depth) || spawn.depth < 1) return 'unknown'
+    const parents = this.runningTurns().filter(turn => turn.threadId === thread.sessionId &&
+      (spawn.depth !== 1 || turn.threadId === thread.parentThreadId))
+    if (parents.length !== 1) return 'unknown'
+    return parents[0]!.untrusted ? 'agent' : 'owner'
+  }
+
+  /**
    * Startup and /doctor check: opens an ephemeral public thread and returns
    * Codex's reply (sandbox, approvalPolicy, cwd) and what that thread can
    * reach: MCP servers, skills and apps (connectors). A list RPC this Codex

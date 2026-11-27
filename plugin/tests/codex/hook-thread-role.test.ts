@@ -70,6 +70,23 @@ test('S4: the bridge answers a thread role on loopback behind the policy token o
   }
 })
 
+test('R3: the thread-role endpoint awaits an asynchronous lookup (an owner subagent verified by thread/read)', async () => {
+  const server = await startExternalTasks(0, 'tasks-only', '123', () => { throw Error('Unexpected queued task') }, {
+    token, request: async () => 'decline',
+    threadRole: async id => id === 'late-child' ? 'owner' : 'unknown', multiuser: true,
+  })
+  try {
+    const address = server.address()
+    if (!address || typeof address === 'string') throw Error('Missing local address')
+    const ask = (body: unknown) => fetch('http://127.0.0.1:' + address.port + '/hooks/thread-role', {
+      method: 'POST', headers: { authorization: 'Bearer ' + token }, body: JSON.stringify(body) })
+    expect(await (await ask({ thread_id: 'late-child' })).json()).toEqual({ role: 'owner', allow: true })
+    expect(await (await ask({ thread_id: 'pub' })).json()).toEqual({ role: 'unknown', allow: false })
+  } finally {
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections?.() })
+  }
+})
+
 test('S4: with --thread-role the hook denies every tool of a public thread and allows the owner', async () => {
   const { policy, tokenFile } = files()
   const server = await startExternalTasks(0, 'tasks-only', '123', () => { throw Error('Unexpected queued task') }, {

@@ -19,7 +19,7 @@ type PolicyApproval = {
   request: (approval: PolicyApprovalRequest) => Promise<ApprovalDecision>
   legacy?: { timeoutMs: number; request: (approval: ApprovalRequest, signal: AbortSignal) => Promise<ApprovalDecision> }
   /** POST /hooks/thread-role for the permission hook's --thread-role check (S4). */
-  threadRole?: (threadId: string) => ThreadRole
+  threadRole?: (threadId: string) => ThreadRole | Promise<ThreadRole>
   multiuser?: boolean
   /** Called with the thread of every thread-role answer that denies (the startup hook proof watches it). */
   onDenied?: (threadId: string) => void
@@ -132,7 +132,9 @@ export async function startExternalTasks(port: number, token: string, chatId: st
         try { raw = JSON.parse(body.buf.toString('utf8')) } catch { return reply(res, 400, { error: 'invalid json' }) }
         const threadId = object(raw).thread_id
         if (typeof threadId !== 'string' || !/^[\w:-]{1,128}$/u.test(threadId)) return reply(res, 400, { allow: false })
-        const role = roleRoute.threadRole(threadId)
+        // A failed lookup is an unknown thread: denied with multi-user on.
+        const lookup = roleRoute.threadRole
+        const role = await Promise.resolve().then(() => lookup(threadId)).catch((): ThreadRole => 'unknown')
         const allow = threadToolAccess(role, roleRoute.multiuser === true)
         if (!allow) roleRoute.onDenied?.(threadId)
         return reply(res, 200, { role, allow })

@@ -3315,7 +3315,8 @@ async function main(): Promise<void> {
           request: request => stopping || !approvals ? Promise.resolve('decline')
             : session ? session.requestPolicyApproval(request) : approvals.request(request),
           // The permission hook's --thread-role check (KROT_MULTIUSER=1 needs it; see multiuser-readiness.ts).
-          threadRole: threadId => session && !stopping ? session.threadRole(threadId) : 'unknown',
+          // A subagent asked about before its turn/started is verified by thread/read (resolveThreadRole).
+          threadRole: threadId => session && !stopping ? session.resolveThreadRole(threadId) : 'unknown',
           multiuser: accessEnv.enabled,
           onDenied: threadId => hookDenials.record(threadId),
           ...(approvals && config.permission_gate.enabled ? { legacy: {
