@@ -79,3 +79,74 @@ test('bridge notices are foreign and the main thread origin is the owner one', (
   expect(ownerOrigin(bridgeOrigin('main'))).toBeUndefined()
   expect(ownerOrigin(mainOrigin('main'))).toMatchObject({ thread: 'main', role: 'owner' })
 })
+
+test('O1-10 every stored artifact keeps a guest origin as guest and reads one without origin as guest', async () => {
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { CodexInbox } = await import('../../src/codex/inbox.js')
+  const { Outbox } = await import('../../src/safety/outbox.js')
+  const { OpenQuestionStore } = await import('../../src/state/open-question-store.js')
+  const { createLogger } = await import('../../src/log.js')
+  const root = mkdtempSync(join(tmpdir(), 'krot-origin-carrier-'))
+  const log = createLogger('test')
+  try {
+    const forward = message(21, quoted('чужой вопрос'))
+    const guest = withTurn(classifyTurn([forward], OWNER, ownerProvenance, { brain: true, key: 'test:21' }), 'side-21', 'turn-21')
+    // Inbox active record and side job.
+    let inbox = new CodexInbox(root, OWNER)
+    inbox.receive(forward, ownerProvenance)
+    inbox.take()
+    inbox.start(21, guest)
+    inbox.beginFollowUp(message(22, quoted('ещё')), ownerProvenance)
+    inbox.startSide(22, 'side-22', guest)
+    inbox = new CodexInbox(root, OWNER)
+    expect(inbox.activeOrigin).toMatchObject({ role: 'guest', key: 'test:21' })
+    expect(ownerOrigin(inbox.activeOrigin)).toBeUndefined()
+    expect(inbox.sideJobs.map(job => job.origin.role)).toEqual(['guest'])
+    // Outbox item.
+    const outbox = () => new Outbox({ stateDir: root, log, now: () => 0, sendFn: async () => ({ message_id: 70 }) })
+    outbox().enqueue('42', 'Жду твоего ответа', {}, 5, { origin: guest, question: { code: 'OQ_TEST', snippet: 'Жду твоего ответа' } })
+    expect(outbox().snapshot().map(item => parseTurnOrigin(item.origin, 70).role)).toEqual(['guest'])
+    // Reminder record.
+    const file = join(root, 'open-questions.json')
+    new OpenQuestionStore(file, log).set({ chatId: '42', messageId: 70, askedAtMs: 1, code: 'OQ_TEST', snippet: 'q',
+      remindersSent: 0, origin: storedOrigin(guest) })
+    expect(parseTurnOrigin(new OpenQuestionStore(file, log).get('42')?.origin, 70).role).toBe('guest')
+    // Without an origin every artifact reads as guest.
+    const saved = JSON.parse(readFileSync(join(root, 'codex-inbox.json'), 'utf8'))
+    delete saved.active.origin
+    delete saved.sides['22'].origin
+    saved.active.outcome = { stage: 'running', turnId: 'turn-21', thread: 'side-21' }
+    writeFileSync(join(root, 'codex-inbox.json'), JSON.stringify(saved))
+    inbox = new CodexInbox(root, OWNER)
+    expect(inbox.activeOrigin?.role).toBe('guest')
+    expect(inbox.sideJobs.map(job => job.origin.role)).toEqual(['guest'])
+    writeFileSync(join(root, 'outbox.json'), JSON.stringify([{ id: 'x', chatId: '42', text: 't', opts: {}, notBefore: 0,
+      attempts: 0, v: 2, question: { code: 'OQ', snippet: 's' } }]))
+    expect(parseTurnOrigin(outbox().snapshot()[0]?.origin, 1).role).toBe('guest')
+    writeFileSync(file, JSON.stringify({ '42': { chatId: '42', messageId: 70, askedAtMs: 1, code: 'OQ', snippet: 's',
+      remindersSent: 0, origin: { thread: 'main', role: 'owner' } } }))
+    expect(parseTurnOrigin(new OpenQuestionStore(file, log).get('42')?.origin, 70).role).toBe('guest')
+  } finally { rmSync(root, { force: true, recursive: true }) }
+})
+
+test('O1-10 a pre-M5 inbox record of an owner main-thread turn loads as owner, one with a side thread as guest', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { CodexInbox } = await import('../../src/codex/inbox.js')
+  const root = mkdtempSync(join(tmpdir(), 'krot-origin-legacy-'))
+  try {
+    const record = (outcome: object) => JSON.stringify({ ready: [], albums: {}, accepted: [30], origins: { 30: { origin: 'owner' } },
+      active: { messages: [message(30, { text: 'Сделай' })], outcome, work: { mayRestartBridge: true } } })
+    writeFileSync(join(root, 'codex-inbox.json'), record({ stage: 'running', turnId: 'turn-30' }))
+    const main = new CodexInbox(root, OWNER)
+    expect(ownerOrigin(main.activeOrigin)).toBeDefined()
+    expect(main.active?.work).toEqual({ mayRestartBridge: true })
+    writeFileSync(join(root, 'codex-inbox.json'), record({ stage: 'running', turnId: 'turn-30', thread: 'side-30' }))
+    const side = new CodexInbox(root, OWNER)
+    expect(side.activeOrigin?.role).toBe('guest')
+    expect(side.active?.work).toBeUndefined()
+  } finally { rmSync(root, { force: true, recursive: true }) }
+})

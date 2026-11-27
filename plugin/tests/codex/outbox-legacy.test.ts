@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { htmlToPlainText } from '../../src/format/chunk.js'
 import { createLogger } from '../../src/log.js'
 import { Outbox } from '../../src/safety/outbox.js'
+import { bridgeOrigin } from '../../src/codex/turn-origin.js'
 import { redactOutboundText } from '../../src/safety/safe-telegram-api.js'
 
 const SECRET = 'Synth&Secret<value>"42"'
@@ -85,7 +86,7 @@ test('the Brain key of a deferred reply survives a restart and reaches the deliv
   const log = createLogger('test')
   const first = new Outbox({ stateDir: dir, log, now: () => 0, sendFn: async () => ({ message_id: 1 }) })
   first.enqueue('1', 'Part one', { parse_mode: 'HTML' }, 5)
-  first.enqueue('1', 'Part two', { parse_mode: 'HTML' }, 5, undefined, 'scope:77')
+  first.enqueue('1', 'Part two', { parse_mode: 'HTML' }, 5, { origin: bridgeOrigin(null), brainKey: 'scope:77' })
   expect(JSON.parse(readFileSync(join(dir, 'outbox.json'), 'utf8')).map((item: { brainKey?: string }) => item.brainKey))
     .toEqual([undefined, 'scope:77'])
   const delivered: Array<[string | undefined, number]> = []

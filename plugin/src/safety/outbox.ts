@@ -42,6 +42,7 @@ import { parse429 } from './rate-limited-telegram-api.js'
 import type { SendMessageOpts } from '../channel/tools.js'
 import type { Logger } from '../log.js'
 import type { OpenQuestionDetection } from './open-question.js'
+import { storedOrigin, StoredTurnOriginSchema, type StoredTurnOrigin, type TurnOrigin } from '../codex/turn-origin.js'
 
 export interface OutboxItem {
   /** Unique id (uuid) — diagnostics + dedupe of persisted entries. */
@@ -56,6 +57,8 @@ export interface OutboxItem {
   question?: OpenQuestionDetection
   /** The Brain exchange key of the reply whose last part this is: its delivery completes that exchange. */
   brainKey?: string
+  /** The origin of the turn whose reply this is; an item without one (or a damaged one) is a guest's. */
+  origin?: StoredTurnOrigin
   /**
    * 2: enqueued by a bridge that masks secrets in the source text before rendering and splitting. An item without
    * it was saved before: its parts were redacted one by one (see migrateLegacy).
@@ -117,6 +120,19 @@ function joinParts(left: string, right: string, html: boolean): string {
   return left.slice(0, left.length - closers.length) + right.slice(openers.length)
 }
 
+/** What a turn's reply part carries into the outbox. */
+export interface OutboxReply {
+  origin: TurnOrigin
+  question?: OpenQuestionDetection | undefined
+  brainKey?: string | undefined
+}
+
+// A saved origin is kept only when it is well formed; otherwise the item has none and reads as a guest's.
+function storedOriginField(value: unknown): { origin?: StoredTurnOrigin } {
+  const parsed = StoredTurnOriginSchema.safeParse(value)
+  return parsed.success ? { origin: parsed.data } : {}
+}
+
 const DEFAULT_MAX_ITEMS = 200
 const DEFAULT_MAX_ATTEMPTS = 5
 const DEFAULT_FILE_NAME = 'outbox.json'
@@ -149,8 +165,11 @@ export class Outbox {
   // Append an undelivered reply. `retryAfterSec` is the ban's cooldown (from
   // the 429) — the item won't be re-sent before now()+retryAfterSec. Persists
   // synchronously so a crash right after enqueue can't lose the reply.
-  enqueue(chatId: string, text: string, opts: SendMessageOpts, retryAfterSec: number, question?: OpenQuestionDetection,
-    brainKey?: string): void {
+  // A reply of a turn passes `reply`: its origin is required, so a deferred question keeps whose question it is.
+  enqueue(chatId: string, text: string, opts: SendMessageOpts, retryAfterSec: number, reply?: OutboxReply): void {
+    const origin = reply?.origin
+    const question = reply?.question
+    const brainKey = reply?.brainKey
     const wait = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : 0
     this.items.push({
       id: randomUUID(),
@@ -162,6 +181,7 @@ export class Outbox {
       v: 2,
       ...(question ? { question } : {}),
       ...(brainKey ? { brainKey } : {}),
+      ...(origin ? { origin: storedOrigin(origin) } : {}),
     })
     // Bounded: never grow without limit. Drop the OLDEST (front) so the most
     // recent replies survive — and NEVER silently (warn on every drop).
@@ -364,6 +384,7 @@ export class Outbox {
             ...(e.question && typeof e.question.code === 'string' && typeof e.question.snippet === 'string'
               ? { question: e.question } : {}),
             ...(typeof e.brainKey === 'string' && e.brainKey ? { brainKey: e.brainKey } : {}),
+            ...storedOriginField(e.origin),
           })
         }
       }

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import type { TelegramApi } from '../../src/channel/tools.js'
 import { QuestionCards, type UnansweredQuestion } from '../../src/codex/questions.js'
 import { createLogger } from '../../src/log.js'
+import type { StoredTurnOrigin } from '../../src/codex/turn-origin.js'
 
 const request = [{ id: 'format', question: '[LEASE: Сверить отчёт] Сохранить отчёт? secret-note',
   options: [{ label: 'Да' }, { label: 'Нет' }], isOther: true }]
@@ -114,7 +115,8 @@ test('a question of an isolated turn keeps its thread and role through restart, 
   const reports: UnansweredQuestion[] = []
   const settings = { timeoutMs: 2000, previewChars: 100, persistence: { root, log: createLogger('test') },
     onUnanswered: (item: UnansweredQuestion) => { reports.push(item) } }
-  const origin = { thread: 'side-thread', role: 'guest' as const }
+  const origin: StoredTurnOrigin = { key: 'test:17', messageId: 17, origin: 'owner-forward', inputKind: 'forward',
+    isolate: true, role: 'guest', thread: 'side-thread' }
   try {
     const first = new QuestionCards('111', api, [], settings)
     const signal = new AbortController()

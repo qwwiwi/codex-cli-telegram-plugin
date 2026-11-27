@@ -8,21 +8,21 @@ import type { Logger } from '../log.js'
 import { redactSecrets } from '../safety/redact.js'
 import { object } from './rpc.js'
 import type { CardCleanup } from './card-cleanup.js'
+import { StoredTurnOriginSchema, type StoredTurnOrigin } from './turn-origin.js'
 
 export const QUESTION_CALLBACK = /^krot:q:([a-f0-9-]{36}):([0-9]|x|d)$/
 const questionMarker = /(?:^|\r?\n)(KROT_QUESTION_[a-f0-9-]{36}) (\{[^\r\n]*\})\s*$/u
 type Answer = Record<string, { answers: string[] }>
 type Choice = { label: string; description?: string }
-/** The Codex thread a question came from and the bridge role of its turn (an isolated turn is not the owner's). */
-export interface QuestionOrigin { thread: string; role: 'owner' | 'side' | 'guest' }
+/** The origin of the turn that asked (an isolated turn is not the owner's); read through parseTurnOrigin. */
+export type QuestionOrigin = StoredTurnOrigin
 export type UnansweredQuestion = {
   messageId: number; askedAtMs: number; snippet: string; reason: 'timeout' | 'restart'; origin?: QuestionOrigin
 }
 
 export function parseQuestionOrigin(value: unknown): QuestionOrigin | undefined {
-  const { thread, role } = object(value)
-  return typeof thread === 'string' && thread.length <= 200 && (role === 'owner' || role === 'side' || role === 'guest')
-    ? { thread, role } : undefined
+  const parsed = StoredTurnOriginSchema.safeParse(value)
+  return parsed.success ? parsed.data : undefined
 }
 type CardState = 'open' | 'closed' | UnansweredQuestion['reason']
 type StoredQuestion = Omit<UnansweredQuestion, 'reason'> & { body: string; state: CardState; reported: boolean }
