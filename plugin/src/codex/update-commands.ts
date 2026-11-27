@@ -122,13 +122,15 @@ export class UpdateCommands {
       if (!result.ok) {
         const detail = (stageText[result.stage] ?? result.stage) + ': ' + result.detail
         this.deps.recordAttempt?.({ trigger, result: 'apply_failed', from: plan.from, to: plan.to, detail })
-        return { kind: 'failed', detail }
+        return { kind: 'failed', detail, restored: result.restored }
       }
       this.deps.recordAttempt?.({ trigger, result: 'applied', from: plan.from, to: plan.to })
-      await this.notify(`Автообновление: установил ${short(plan.from)} → ${short(plan.to)} (новых коммитов: ${plan.total}). ` +
+      await this.notify(`${trigger === 'owner' ? 'Обновление по /cc update' : 'Автообновление'}: установил ` +
+        `${short(plan.from)} → ${short(plan.to)} (новых коммитов: ${plan.total}). ` +
         'Перезапускаюсь. Если новая версия не заработает, сам верну прежнюю и напишу.')
       restarting = await this.restart('update', undefined, result.to)
-      return restarting ? { kind: 'restarting' } : { kind: 'failed', detail: 'перезапуск отклонён' }
+      // A refused restart (loop guard) leaves the new commit installed; it starts with the next restart.
+      return restarting ? { kind: 'restarting' } : { kind: 'installed' }
     } finally {
       if (!restarting) {
         this.reserved = undefined

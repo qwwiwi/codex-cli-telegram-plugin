@@ -70,15 +70,20 @@ check_probation() {
   if (( crashes >= 3 )); then
     log "rolling back from ${to:0:12} to ${from:0:12} after $crashes crashes"
     mark_bad "$to"
-    # The same record a failed trial leaves: the old version tells the owner once (phase=rolled_back).
+    # phase=applying first: a guard killed during the reset or the install is finished by the next
+    # start through the applying branch below. The end is the record a failed trial leaves, so the
+    # old version tells the owner once (phase=rolled_back).
+    write_probation_record() {
+      printf 'v=1\nphase=%s\nfrom=%s\nto=%s\nboots=0\nat=%s000\nfails=0\n' "$1" "$from" "$to" "$now" > "$pending.tmp"
+      mv -f -- "$pending.tmp" "$pending"
+    }
+    write_probation_record applying
+    rm -f -- "$probation"
     local phase=rolled_back
     if ! git -C "$top" reset -q --keep "$from" || ! (cd "$top/plugin" && bun install --frozen-lockfile --ignore-scripts); then
       phase=rollback_failed
     fi
-    tmp="$pending.tmp"
-    printf 'v=1\nphase=%s\nfrom=%s\nto=%s\nboots=0\nat=%s000\nfails=0\n' "$phase" "$from" "$to" "$now" > "$tmp"
-    mv -f -- "$tmp" "$pending"
-    rm -f -- "$probation"
+    write_probation_record "$phase"
     log "$phase"
     return 0
   fi

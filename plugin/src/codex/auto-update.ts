@@ -65,7 +65,7 @@ export class UpdateAttempts {
   }
 }
 
-export type StageResult = { ok: true } | { ok: false; stage: 'archive' | 'install' | 'test' | 'doctor'; detail: string }
+export type StageResult = { ok: true } | { ok: false; stage: 'archive' | 'install' | 'test' | 'build' | 'doctor'; detail: string }
 
 export interface StageOptions {
   /** The bridge checkout (repository root); its plugin/.env is what the staged doctor reads. */
@@ -104,6 +104,10 @@ export async function stageUpdate(options: StageOptions): Promise<StageResult> {
     if (install.code !== 0) return failed('install', install)
     const tests = await options.run(options.bun, ['--no-env-file', 'test'], { cwd: plugin, timeoutMs: 1_800_000 })
     if (tests.code !== 0) return failed('test', tests)
+    // As update.sh: the bridge entry point must bundle. The bundle goes into the staged copy, not to stdout.
+    const build = await options.run(options.bun, ['--no-env-file', 'build', 'src/codex/server.ts', '--target=bun', '--outdir', join(stage, 'build')],
+      { cwd: plugin, timeoutMs: 300_000 })
+    if (build.code !== 0) return failed('build', build)
     // Like update.sh: the doctor reads the production settings only after the tests finished.
     const doctor = await options.run(options.bun, [`--env-file=${join(options.repo, 'plugin', '.env')}`, 'run', 'doctor'],
       { cwd: plugin, timeoutMs: 300_000 })
@@ -117,8 +121,12 @@ export async function stageUpdate(options: StageOptions): Promise<StageResult> {
   }
 }
 
-/** UpdateCommands.applyWhenIdle: busy = something runs, try later; restarting = the process is ending. */
-export type IdleApply = { kind: 'busy' } | { kind: 'restarting' } | { kind: 'failed'; detail: string }
+/**
+ * UpdateCommands.applyWhenIdle: busy = something runs, try later; restarting = the process is ending;
+ * installed = the checkout is on the new commit but the restart was refused; failed = not applied,
+ * `restored` false when the old version could not be put back either.
+ */
+export type IdleApply = { kind: 'busy' } | { kind: 'restarting' } | { kind: 'installed' } | { kind: 'failed'; detail: string; restored: boolean }
 
 export interface AutoUpdaterDeps {
   config: AutoUpdateConfig
@@ -137,7 +145,7 @@ export interface AutoUpdaterDeps {
 }
 
 const short = (sha: string) => sha.slice(0, 12)
-const stageNames: Record<string, string> = { archive: 'подготовка копии', install: 'установка зависимостей', test: 'тесты', doctor: 'doctor' }
+const stageNames: Record<string, string> = { archive: 'подготовка копии', install: 'установка зависимостей', test: 'тесты', build: 'сборка', doctor: 'doctor' }
 
 export class AutoUpdater {
   private running = false
@@ -216,8 +224,13 @@ export class AutoUpdater {
       return
     }
     // applyWhenIdle recorded the result itself; a restart needs no further word.
-    if (applied.kind === 'failed') {
-      await this.deps.send('Автообновление не установилось: ' + applied.detail + '. Бот работает на прежней версии.')
+    if (applied.kind === 'installed') {
+      await this.deps.send(`Автообновление: новая версия ${short(plan.to)} установлена, но перезапуск сейчас отклонён. ` +
+        'Она заработает после следующего перезапуска (/restart).')
+    } else if (applied.kind === 'failed') {
+      await this.deps.send('Автообновление не установилось: ' + applied.detail + '. ' + (applied.restored
+        ? 'Бот работает на прежней версии.'
+        : '⚠️ Вернуть прежнюю версию автоматически не получилось. Проверь на сервере git status и bun install.'))
     }
   }
 }

@@ -270,7 +270,7 @@ test('[R29] a failed automatic apply releases the reservation and records why', 
     selfUpdate: { ...harness().commands.deps.selfUpdate,
       apply: async () => ({ ok: false, stage: 'tsc', detail: 'error TS2322', restored: true }) },
   })
-  expect(await h.commands.applyWhenIdle(plan)).toEqual({ kind: 'failed', detail: 'проверка типов (tsc): error TS2322' })
+  expect(await h.commands.applyWhenIdle(plan)).toEqual({ kind: 'failed', detail: 'проверка типов (tsc): error TS2322', restored: true })
   expect(h.commands.maintenance()).toBe(false)
   expect(attempts).toEqual([{ trigger: 'auto', result: 'apply_failed', from: plan.from, to: plan.to, detail: 'проверка типов (tsc): error TS2322' }])
 })
@@ -280,4 +280,10 @@ test('[R29] a manual /update is recorded as the last update attempt for /doctor'
   const h = harness({ recordAttempt: attempt => { attempts.push(attempt) } })
   await h.commands.handle('update', '', 7)
   expect(attempts).toEqual([{ trigger: 'manual', result: 'applied', from: plan.from, to: plan.to }])
+})
+
+test('[R29] an applied automatic update whose restart is refused reports it installed, not failed', async () => {
+  const h = harness({ restart: () => ({ ok: false, reason: 'loop' }) })
+  expect(await h.commands.applyWhenIdle(plan)).toEqual({ kind: 'installed' })
+  expect(h.commands.maintenance()).toBe(false)
 })

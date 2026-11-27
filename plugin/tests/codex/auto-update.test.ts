@@ -62,6 +62,7 @@ test('[R29] the new commit is checked in a staged copy inside the state director
     `tar -xf ${join(state, 'update-stage.tar')} -C ${stage} @${state}`,
     `bun-bin install --frozen-lockfile --ignore-scripts @${join(stage, 'plugin')}`,
     `bun-bin --no-env-file test @${join(stage, 'plugin')}`,
+    `bun-bin --no-env-file build src/codex/server.ts --target=bun --outdir ${join(stage, 'build')} @${join(stage, 'plugin')}`,
     `bun-bin --env-file=/repo/plugin/.env run doctor @${join(stage, 'plugin')}`,
   ])
   // Nothing of the staged copy is left behind.
@@ -173,4 +174,22 @@ test('[R29] a second run while one is in progress does nothing', async () => {
   expect(a.sent).toEqual(['Проверка обновлений уже идёт.'])
   release()
   await first
+})
+
+test('[R29] a failed apply that could not restore the old version warns the owner instead of reassuring', async () => {
+  const lost = auto({ applyWhenIdle: async () => ({ kind: 'failed', detail: 'установка зависимостей: x', restored: false }) })
+  await lost.updater.run('auto')
+  expect(lost.sent[0]).toContain('⚠️')
+  expect(lost.sent[0]).toContain('git status')
+  expect(lost.sent[0]).not.toContain('прежней версии.')
+  const kept = auto({ applyWhenIdle: async () => ({ kind: 'failed', detail: 'проверка типов (tsc): x', restored: true }) })
+  await kept.updater.run('auto')
+  expect(kept.sent[0]).toContain('Бот работает на прежней версии.')
+})
+
+test('[R29] an installed update whose restart was refused says it starts with the next restart', async () => {
+  const a = auto({ applyWhenIdle: async () => ({ kind: 'installed' }) })
+  await a.updater.run('auto')
+  expect(a.sent).toEqual(['Автообновление: новая версия bbbbbbbbbbbb установлена, но перезапуск сейчас отклонён. ' +
+    'Она заработает после следующего перезапуска (/restart).'])
 })

@@ -209,3 +209,16 @@ test('[R29] boot guard: clean stops and planned restarts on probation do not cou
   expect(probationText(box.repo)).toBe('')
   expect(badList(box.repo)).toEqual([])
 })
+
+test('[R29] boot guard: a probation rollback records itself before the reset, so a kill in the middle is finished on the next start', () => {
+  const box = checkout()
+  const root = resolve(box.repo, '..')
+  const seen = join(root, 'seen')
+  // A bun that shows what the pending record says while the rollback installs.
+  writeFileSync(join(root, 'bin', 'bun'), `#!/usr/bin/env bash\ncat "${join(box.repo, '.git', 'krotov-update-pending')}" >> "${seen}"\nexit 0\n`, { mode: 0o700 })
+  probation(box, 'crashes=2\noutcome=crash\n')
+  expect(box.run().exitCode).toBe(0)
+  expect(readFileSync(seen, 'utf8')).toContain('phase=applying')
+  expect(box.read()).toContain('phase=rolled_back')
+  expect(git(box.repo, 'rev-parse', 'HEAD')).toBe(box.from)
+})

@@ -171,8 +171,8 @@ hours (default `6`, minimum `1`). The owner can start a check at any time with
 
 Each check fetches the tracked branch (or `KROT_UPDATE_BRANCH`). Only a new
 fast-forward commit goes further. The bridge copies that commit to
-`<state>/update-stage`, installs its locked dependencies there, runs its tests
-and then `bun run doctor` with the saved `plugin/.env`, as `./update.sh` does.
+`<state>/update-stage`, installs its locked dependencies there, runs its tests,
+bundles the bridge entry point and then runs `bun run doctor` with the saved `plugin/.env`, as `./update.sh` does.
 The checkout is touched only after this staged check passes, and only while no
 turn, goal, side thread or queued message is running: the update waits for an
 idle bridge, then fast-forwards, type-checks and restarts.
