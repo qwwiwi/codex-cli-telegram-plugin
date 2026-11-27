@@ -16,6 +16,7 @@ import {
 import { basename, dirname, join } from 'node:path'
 import { z } from 'zod'
 
+import type { SentMessage, SentText } from '../channel/tools.js'
 import { htmlToPlainText } from '../format/chunk.js'
 import { markdownToTelegramHtml } from '../format/html.js'
 import type { Logger } from '../log.js'
@@ -24,6 +25,11 @@ import { object } from './rpc.js'
 
 /** How a part reached the owner: Telegram HTML, plain text, a .txt document or a Rich Message (Markdown). */
 export type ShownFormat = 'HTML' | 'plain' | 'document' | 'rich'
+
+/** The recorded form of what the safe wrapper reports it sent (MarkdownV2 is never an owner reply format). */
+export function shownSent(sent: SentText): { format: ShownFormat; text: string } {
+  return { format: sent.format === 'HTML' ? 'HTML' : 'plain', text: sent.text }
+}
 
 /** One message the owner got: its format, its text as sent and its Telegram message ID once known. */
 export interface ShownPart {
@@ -274,6 +280,16 @@ export class RenderView {
     this.parts.push(messageId === undefined ? { format, text } : { format, text, messageId })
   }
 
+  /**
+   * A message the transport sent, recorded with the payload and format the safe wrapper reports; `format` and
+   * `text` (already masked) only when a raw transport reports none. An HTML part sent as plain text counts as refused.
+   */
+  sent(result: SentMessage, format: ShownFormat, text: string): void {
+    const shown = result.sent === undefined ? { format, text } : shownSent(result.sent)
+    if (format === 'HTML' && shown.format !== 'HTML') this.brokenHtml()
+    this.shown(shown.format, shown.text, result.message_id)
+  }
+
   /** A part the outbox queued (flood wait): its message ID comes with RenderEyes.delivered. */
   deferred(outboxId: string, format: ShownFormat, text: string): void {
     this.queued.set(outboxId, this.parts.length)
@@ -304,7 +320,7 @@ export class RenderEyes {
   private readonly secrets: readonly string[]
   private readonly now: () => number
   private readonly files: RenderHistoryFiles
-  // A corrupt history file is still in place (moving it aside failed): no save may replace it.
+  // A corrupt history file is still in place (moving it aside failed) or could not be read: no save may replace it.
   private blocked = false
 
   // The bridge process is the history's single owner. Every file operation below is synchronous, so the load, the
@@ -323,7 +339,7 @@ export class RenderEyes {
   /**
    * Judges the history on disk and makes it safe to write: a corrupt file is moved aside, a legacy one rewritten
    * without excerpts. A file that changed since it was read is judged again, never moved or rewritten on the old
-   * judgement. Returns the kept diffs, or undefined while a corrupt file stays in place.
+   * judgement. Returns the kept diffs, or undefined while a corrupt or unreadable file stays in place.
    */
   private settle(file: string): RenderDiff[] | undefined {
     for (let attempt = 0; attempt < settleAttempts; attempt++) {
@@ -331,8 +347,10 @@ export class RenderEyes {
       try {
         read = this.files.read(file)
       } catch (error) {
-        if (object(error).code !== 'ENOENT') this.warnFailure('Could not read the render history', error)
-        return []
+        if (object(error).code === 'ENOENT') return []
+        // A history that exists but cannot be read (EACCES…) is never overwritten: saves wait until it can be.
+        this.warnFailure('Could not read the render history', error)
+        return undefined
       }
       let raw: unknown
       try {

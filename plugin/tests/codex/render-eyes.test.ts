@@ -136,3 +136,32 @@ test('[R42] no save replaces a corrupt history until it is moved aside', async (
     expect(saved).toMatchObject({ diffs: [{ messageIds: [401] }, { messageIds: [402] }] })
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('[R42] an unreadable history blocks every save until it can be read, then keeps its diffs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'krot-render-history-'))
+  try {
+    const file = join(dir, filename)
+    const kept: RenderDiff = { ts: '2026-11-27T11:20:00.000Z', messageIds: [300], formats: ['HTML'],
+      collapsedBlankLines: 0, degradations: [] }
+    const body = JSON.stringify({ diffs: [kept] })
+    writeFileSync(file, body)
+    let denied = 2
+    const files: RenderHistoryFiles = { ...renderHistoryFiles, read(path) {
+      if (denied > 0) {
+        denied -= 1
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      }
+      return renderHistoryFiles.read(path)
+    } }
+    const eyes = new RenderEyes({ file, files })
+    const part = { format: 'plain' as const, text: 'plain' }
+    eyes.record({ source: 'plain', parts: [{ ...part, messageId: 401 }] })
+    await new Promise(resolve => setImmediate(resolve))
+    // Still unreadable at the first save: the history on disk is left exactly as it was.
+    expect(readFileSync(file, 'utf8')).toBe(body)
+    eyes.record({ source: 'plain', parts: [{ ...part, messageId: 402 }] })
+    await new Promise(resolve => setImmediate(resolve))
+    const saved: unknown = JSON.parse(readFileSync(file, 'utf8'))
+    expect(saved).toMatchObject({ diffs: [{ messageIds: [300] }, { messageIds: [401] }, { messageIds: [402] }] })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

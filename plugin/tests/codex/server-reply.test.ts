@@ -10,7 +10,7 @@ import { normalizeChatReply } from '../../src/codex/continuation.js'
 import { ErrorJournal } from '../../src/codex/error-log.js'
 import { ownerTurn, stableTurnPrefix } from '../../src/codex/format-reminder.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
-import { RenderEyes } from '../../src/codex/render-eyes.js'
+import { RenderEyes, shownSent } from '../../src/codex/render-eyes.js'
 import { renderPreview } from '../../src/codex/render-preview.js'
 import type { PartStatus } from '../../src/codex/reply-delivery.js'
 import { bridgeOrigin, mainOrigin, storedOrigin, type TurnOrigin } from '../../src/codex/turn-origin.js'
@@ -70,6 +70,7 @@ const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 't
     isTelegramHtmlParseError, normalizeChatReply, validateTelegramHtml, splitLongBlock, splitLongBlockLegacy,
     splitMessageLegacy, splitMessage, splitMessageFrom, splitPlainFallback, plainTextWithLinks,
     redactedRenderOffset, resumeMessagePlan, protectPlainFallbackCuts, TELEGRAM_MAX_MESSAGE, PreformattedDocumentError,
+    keepShownSecretsWhole, maskedPlainFallback, telegramTextLength, shownSent,
     join, tmpdir, mkdtemp, writeFile, unlink, rmdir, ownerChat, outbox, parse429, detectOpenQuestion, renderEyes
   } = dependencies
   const sendsAsRich = () => false
@@ -103,7 +104,7 @@ interface ReplyCallbacks {
   sendReply(source: string, target?: number): Promise<{ messageId: number }>
   sendTextDocument(api: Pick<TelegramApi, 'sendDocument'>, chat: string, body: string, target?: number):
     Promise<{ message_id: number; body: string }>
-  onDeferredDelivery(item: Readonly<OutboxItem>, messageId: number, sent?: OutboxSent): void
+  onDeferredDelivery(item: Readonly<OutboxItem>, messageId: number, sent: OutboxSent): void
 }
 
 function hasReplyCallbacks(value: unknown): value is ReplyCallbacks {
@@ -119,7 +120,7 @@ function delivery(inbox: CodexInbox, secrets: readonly string[], telegram: Parti
   const replies: unknown = bindReplies({ inbox, secrets, telegram, log: { warn }, ownerChat: String(owner), ...chunk,
     classifySendError, redactOutboundText, redactSecrets, markdownToTelegramHtml, isTelegramHtmlParseError,
     normalizeChatReply, validateTelegramHtml, splitLongBlock, splitLongBlockLegacy, splitMessageLegacy,
-    join, tmpdir, mkdtemp, writeFile, unlink, rmdir, outbox, parse429, detectOpenQuestion, renderEyes })
+    join, tmpdir, mkdtemp, writeFile, unlink, rmdir, outbox, parse429, detectOpenQuestion, renderEyes, shownSent })
   if (!hasReplyCallbacks(replies)) throw new Error('Could not bind reply callbacks')
   return replies
 }
@@ -460,7 +461,7 @@ test('[R42] a reply deferred by a flood wait is recorded when the outbox deliver
   const outbox = new Outbox({ stateDir: dir, log: createLogger('test'), now: () => 0,
     sendFn: async (_chat, text) => { flushed.push(text); return { message_id: 77 } },
     // The production wiring: Outbox.onDelivered -> onDeferredDelivery.
-    onDelivered: (item, messageId) => replies?.onDeferredDelivery(item, messageId) })
+    onDelivered: (item, messageId, sent) => replies?.onDeferredDelivery(item, messageId, sent) })
   replies = delivery(inbox, [], { async sendMessage() { throw { error_code: 429, parameters: { retry_after: 5 } } } },
     undefined, outbox, eyes)
   expect(await replies.sendFinalText(source, origin, false, id)).toBe(true)
@@ -482,7 +483,7 @@ test('[R42] identical queued replies keep their own diff when the degraded item 
   let replies: ReplyCallbacks | undefined
   const outbox = new Outbox({ stateDir: dir, log: createLogger('test', { stream: quiet }),
     now: () => 0, maxItems: 1, sendFn: async () => ({ message_id: 78 }),
-    onDelivered: (item, messageId) => replies?.onDeferredDelivery(item, messageId) })
+    onDelivered: (item, messageId, sent) => replies?.onDeferredDelivery(item, messageId, sent) })
   let refuseHtml = true
   replies = delivery(inbox, [], { async sendMessage(_chat, _text, options) {
     if (refuseHtml && options.parse_mode === 'HTML') throw new Error("can't parse entities")
@@ -604,3 +605,112 @@ test('[R42] a transport rejection reaches the caller before the eyes write their
     expect(existsSync(history)).toBe(true)
   } finally { cleanup() }
 })
+
+// The production transport: a recording raw Telegram behind the real safe wrapper (the redaction choke point).
+function safeRecordingTelegram(secrets: readonly string[], options: { flood?: () => boolean } = {}) {
+  const messages: { id: number; text: string; format: 'HTML' | 'plain' | 'document' }[] = []
+  let next = 300
+  const unused = async (): Promise<never> => { throw new Error('not used') }
+  const raw: TelegramApi = {
+    async sendMessage(_chat, text, opts) {
+      if (options.flood?.()) throw { error_code: 429, parameters: { retry_after: 5 } }
+      if (opts.parse_mode === 'HTML' && validateTelegramHtml(text).downgraded) throw new Error("can't parse entities")
+      next += 1
+      messages.push({ id: next, text, format: opts.parse_mode === 'HTML' ? 'HTML' : 'plain' })
+      return { message_id: next }
+    },
+    async sendDocument(_chat, file) {
+      if (options.flood?.()) throw { error_code: 429, parameters: { retry_after: 5 } }
+      next += 1
+      messages.push({ id: next, text: readFileSync(file, 'utf8'), format: 'document' })
+      return { message_id: next }
+    },
+    editMessageText: unused, setMessageReaction: unused, sendChatAction: unused, sendPhoto: unused,
+    downloadFile: unused, deleteMessage: unused, answerGuestQuery: unused, sendWidget: unused,
+    sendRichMessage: async () => ({ fallback: true as const }),
+  }
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  return { messages, safe: createSafeTelegramApi(raw, createLogger('test', { stream: quiet }), secrets) }
+}
+
+// H-a: an invalid file:/// link forces the plain fallback; `Bearer` and its bold value land on either side of the cut.
+const bearerValue = 'Zq7Kp2Wm9X'
+const straddlingBearer = '[x](file:///' + 'д'.repeat(4073) + ') Bearer **' + bearerValue + '**'
+
+test.each([
+  ['a direct send', undefined],
+  ['a planned send', id],
+])('[R42] %s of a plain fallback masks a token split from its prefix by the cut, sent and recorded', async (_label, planned) => {
+  const eyes = new RenderEyes({})
+  const { inbox } = readyReply(straddlingBearer, {})
+  const { messages, safe } = safeRecordingTelegram([])
+  await delivery(inbox, [], safe, undefined, undefined, eyes).sendFinalText(straddlingBearer, origin, false, id, planned)
+  expect(messages.length).toBeGreaterThan(1)
+  // A hard cut inside the value leaves no part whole in one message: check the messages joined, too.
+  expect(messages.map(message => message.text).join('').includes(bearerValue)).toBe(false)
+  for (const message of messages) {
+    expect(message.text.includes(bearerValue)).toBe(false)
+    expect(eyes.shown(message.id)).toEqual({ format: message.format, text: message.text, messageId: message.id })
+  }
+})
+
+test('[R42] a deferred plain text is recorded with the text the outbox actually sent', async () => {
+  const eyes = new RenderEyes({})
+  const value = 'late-path-value-42'
+  const source = 'See https://example.com/files/' + value + '/report.txt now'
+  const { dir, inbox } = readyReply(source, {})
+  // The shared redaction list: a key issued after the enqueue is masked by the transport at the flush.
+  const secrets: string[] = []
+  let flood = true
+  const { messages, safe } = safeRecordingTelegram(secrets, { flood: () => flood })
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  let replies: ReplyCallbacks | undefined
+  const outbox = new Outbox({ stateDir: dir, log: createLogger('test', { stream: quiet }), now: () => 0,
+    sendFn: (chat, text, options) => safe.sendMessage(chat, text, options),
+    onDelivered: (item, messageId, sent) => replies?.onDeferredDelivery(item, messageId, sent) })
+  replies = delivery(inbox, secrets, safe, undefined, outbox, eyes)
+  expect(await replies.sendFinalText(source, origin, false, id)).toBe(true)
+  secrets.push(value)
+  flood = false
+  await outbox.flushDue(5_000)
+  expect(messages).toHaveLength(1)
+  const [message] = messages
+  if (message === undefined) throw new Error('The outbox did not send the deferred reply')
+  expect(message.text.includes(value)).toBe(false)
+  expect(eyes.shown(message.id)).toEqual({ format: message.format, text: message.text, messageId: message.id })
+})
+
+// Synthetic secrets at every offset around each cut: a registered value and a pattern token behind its prefix.
+const registered = 'Kv9-registered-77'
+const shapes: [string, (filler: string) => string, string][] = [
+  ['plain fallback, registered', filler => '[x](file:///tmp/a) ' + filler + ' ' + registered + ' tail', registered],
+  ['plain fallback, bearer', filler => '[x](file:///tmp/a) ' + filler + ' Bearer **' + bearerValue + '** tail', bearerValue],
+  ['HTML, registered', filler => filler + ' **' + registered + '** tail', registered],
+  ['HTML, bearer', filler => filler + ' Bearer **' + bearerValue + '** tail', bearerValue],
+  ['document, registered', filler => '```\n' + filler + ' ' + registered + ' ' + ' '.repeat(8200) + 'end\n```', registered],
+  ['document, bearer', filler => '```\n' + filler + ' Bearer ' + bearerValue + ' ' + ' '.repeat(8200) + 'end\n```', bearerValue],
+]
+test.each(shapes)('[R42] property: %s at every offset around a cut never reaches Telegram or a record', async (_label, shape, raw) => {
+  for (let length = 3960; length <= 4110; length += 1) {
+    const filler = 'слово '.repeat(Math.ceil(length / 6)).slice(0, length).trimEnd()
+    const source = shape(filler)
+    for (const planned of [undefined, id]) {
+      const eyes = new RenderEyes({})
+      const { inbox } = readyReply(source, {})
+      const { messages, safe } = safeRecordingTelegram([registered])
+      await delivery(inbox, [registered], safe, undefined, undefined, eyes)
+        .sendFinalText(source, origin, false, id, planned)
+      expect(messages.length).toBeGreaterThan(0)
+      if (messages.map(message => message.text).join('').includes(raw)) {
+        throw new Error(`raw value sent across a cut at filler ${length} (${String(planned)})`)
+      }
+      for (const message of messages) {
+        if (message.text.includes(raw)) throw new Error(`raw value sent at filler ${length} (${String(planned)})`)
+        const shown = eyes.shown(message.id)
+        if (shown?.text !== message.text || shown.format !== message.format) {
+          throw new Error(`record differs from the sent message at filler ${length} (${String(planned)})`)
+        }
+      }
+    }
+  }
+}, 120_000)

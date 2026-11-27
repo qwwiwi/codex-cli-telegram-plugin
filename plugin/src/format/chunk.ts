@@ -148,6 +148,29 @@ export function splitPlainFallback(html: string, max: number = TELEGRAM_MAX_MESS
   return splitTokens(segments.map(segment => segment.text).join(''), tokens, max)
 }
 
+/**
+ * The plain fallback of `html` cut into messages, masked as one text: a cut can split a token or separate it from the
+ * prefix that marks it (`Bearer` | value), which no per-message redaction sees. When the whole plain text holds
+ * anything `redact` masks, the masked whole is what is split.
+ */
+export function maskedPlainFallback(html: string, redact: (text: string) => string,
+  max: number = TELEGRAM_MAX_MESSAGE): string[] {
+  const whole = plainTextWithLinks(html, Infinity)
+  const masked = redact(whole)
+  return masked === whole ? splitPlainFallback(html, max) : splitPlainMessage(masked, max)
+}
+
+/**
+ * The parts of `html` from splitMessage, unless the text Telegram shows for the whole still holds something `redact`
+ * masks (markup between a token and its prefix): then no cut may separate them, and the reply stays one part, longer
+ * than a message, which the sender delivers through maskedPlainFallback.
+ */
+export function keepShownSecretsWhole(parts: string[], html: string, redact: (text: string) => string): string[] {
+  if (parts.length < 2) return parts
+  const shown = htmlToPlainText(html)
+  return redact(shown) === shown ? parts : [html]
+}
+
 /** The length Telegram checks against its message limit: the text after entity parsing, in UTF-16 units. */
 export function telegramTextLength(html: string): number {
   return htmlToPlainText(html).length

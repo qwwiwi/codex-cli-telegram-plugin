@@ -39,7 +39,7 @@ import { join } from 'node:path'
 
 import { plainTextWithLinks, PreformattedDocumentError, splitMessage, splitPlainMessage } from '../format/chunk.js'
 import { parse429 } from './rate-limited-telegram-api.js'
-import type { SendMessageOpts } from '../channel/tools.js'
+import type { SendMessageOpts, SentMessage } from '../channel/tools.js'
 import type { Logger } from '../log.js'
 import type { OpenQuestionDetection } from './open-question.js'
 import { storedOrigin, StoredTurnOriginSchema, type StoredTurnOrigin, type TurnOrigin } from '../codex/turn-origin.js'
@@ -76,9 +76,11 @@ export type OutboxSendFn = (
   opts: SendMessageOpts,
 ) => Promise<OutboxSent>
 
-/** What a re-send delivered: its message ID and, for a document, the body actually uploaded (redacted at upload). */
-export interface OutboxSent {
-  message_id: number
+/**
+ * What a re-send delivered: its message ID and, for a document, the body actually uploaded (redacted at upload); for
+ * a text, the payload the safe wrapper sent.
+ */
+export interface OutboxSent extends SentMessage {
   body?: string
 }
 

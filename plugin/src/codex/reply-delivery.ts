@@ -1,5 +1,5 @@
 import { carriesExpandableBlockquote } from '../channel/tools.js'
-import { splitMessage, splitMessageFrom } from '../format/chunk.js'
+import { keepShownSecretsWhole, splitMessage, splitMessageFrom } from '../format/chunk.js'
 import { splitMessageLegacy } from '../format/chunk-legacy.js'
 import { markdownToTelegramHtml } from '../format/html.js'
 import { splitLongBlock, splitLongBlockLegacy } from '../format/paragraphs.js'
@@ -75,7 +75,7 @@ export function plannedTextParts(receipts: ReplyReceipts, id: number, text: stri
   const legacy = receipts.replyPart(id, 'text:0') !== undefined
   const source = redact(text)
   const html = markdownToTelegramHtml(legacy ? splitLongBlockLegacy(source) : splitLongBlock(source))
-  const parts = legacy ? legacyResumeParts(receipts, id, html) : splitMessage(html)
+  const parts = legacy ? legacyResumeParts(receipts, id, html) : keepShownSecretsWhole(splitMessage(html), html, redact)
   receipts.setReplyPlan(id, parts)
   return parts
 }

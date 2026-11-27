@@ -429,8 +429,23 @@ export function resolveGuestStagingChatId(
   }
 }
 
+/**
+ * The payload a message actually went out with, after the safe wrapper's redaction and HTML check: the only copy a
+ * recorder (render diffs, previews, deferred delivery) may keep.
+ */
+export interface SentText {
+  text: string
+  format: 'HTML' | 'MarkdownV2' | 'plain'
+}
+
+export interface SentMessage {
+  message_id: number
+  /** Set by the safe wrapper (createSafeTelegramApi); a raw transport leaves it out. */
+  sent?: SentText
+}
+
 export interface TelegramApi {
-  sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<{ message_id: number }>
+  sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<SentMessage>
   // Telegram Bot API 10.1 Rich Messages: ship RAW markdown that Telegram
   // renders server-side (tables/math/headings/task-lists/<details>/footnotes,
   // up to 32768 bytes). The result is either a message_id (sent) or
