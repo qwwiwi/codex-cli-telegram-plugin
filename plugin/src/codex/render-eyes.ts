@@ -16,7 +16,7 @@ import { atomicWriteInRoot } from '../autonomy/store.js'
 import { htmlToPlainText } from '../format/chunk.js'
 import { markdownToTelegramHtml } from '../format/html.js'
 import type { Logger } from '../log.js'
-import { maskDiagnostic } from './error-log.js'
+import { errorDetail, maskDiagnostic } from './error-log.js'
 
 /** How a part reached the owner: Telegram HTML, plain text, a .txt document or a Rich Message (Markdown). */
 export type ShownFormat = 'HTML' | 'plain' | 'document' | 'rich'
@@ -268,18 +268,41 @@ export class RenderEyes {
         if (this.messages.size > keptMessages) this.messages.delete(this.messages.keys().next().value!)
       }
       for (const item of masked) {
-        // The journal gets the kind and the message ID only, never the text.
-        this.options.log?.warn('Telegram showed the reply degraded', {
-          area: 'render', status: item.kind, ...(messageIds[0] === undefined ? {} : { messageId: messageIds[0] }),
-        })
         if (!this.pending.has(item.kind)) this.pending.set(item.kind, item)
       }
       this.diffs = [...this.diffs, diff].slice(-keptDiffs)
-      this.save()
+      this.later(() => {
+        for (const item of masked) {
+          // The journal gets the kind and the message ID only, never the text.
+          this.options.log?.warn('Telegram showed the reply degraded', {
+            area: 'render', status: item.kind, ...(messageIds[0] === undefined ? {} : { messageId: messageIds[0] }),
+          })
+        }
+        this.save()
+      })
       return diff
     } catch {
       return undefined
     }
+  }
+
+  // The journal and the history fsync their files: that I/O runs a macrotask after the send path returned, so a
+  // delivery result or a transport rejection reaches its caller first (a microtask would still run before the
+  // caller's continuation). The diff, the pending note and the sent parts are in memory at once.
+  private later(write: () => void): void {
+    setImmediate(() => {
+      try {
+        write()
+      } catch (error) {
+        this.warnFailure('Could not write render diagnostics', error)
+      }
+    })
+  }
+
+  private warnFailure(message: string, error: unknown): void {
+    try {
+      this.options.log?.warn(message, { area: 'render', error: errorDetail(error, this.secrets) })
+    } catch { /* A broken logger never breaks a send. */ }
   }
 
   /** The note for the next turn, once: each degradation kind seen since the last call, then nothing. */
@@ -309,6 +332,9 @@ export class RenderEyes {
     if (!file) return
     try {
       atomicWriteInRoot({ root: dirname(file) }, basename(file), JSON.stringify({ diffs: this.diffs }) + '\n')
-    } catch { /* The in-memory diffs still serve /doctor. */ }
+    } catch (error) {
+      // The in-memory diffs still serve /doctor.
+      this.warnFailure('Could not save the render history', error)
+    }
   }
 }

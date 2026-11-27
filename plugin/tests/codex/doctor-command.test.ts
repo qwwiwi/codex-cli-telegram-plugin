@@ -511,6 +511,8 @@ test('[R42] doctor lists the last 5 render diffs, kept across a bridge restart',
   }
   const degraded = 'Tom &amp; Jerry'
   eyes.record({ source: degraded, parts: [{ format: 'HTML', text: markdownToTelegramHtml(degraded), messageId: 206 }] })
+  // The history is written one macrotask after the send path returned.
+  await new Promise(resolve => setImmediate(resolve))
   const reloaded = new RenderEyes({ file })
   const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion, renders: () => reloaded.recent() })
   expect(report.problems).toEqual([])

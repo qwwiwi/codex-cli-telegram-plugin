@@ -339,12 +339,15 @@ function eyesFixture() {
   const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
   const log = createLogger('render', { stream: quiet,
     sink: (level, name, message, context) => journal.record(level, name, message, context) })
-  const eyes = new RenderEyes({ log, secrets: [] })
+  const history = join(dir, 'render-diffs.json')
+  const eyes = new RenderEyes({ log, secrets: [], file: history })
   const journaled = (): unknown[] => readdirSync(dir).filter(name => name.startsWith('errors-'))
     .flatMap(name => readFileSync(join(dir, name), 'utf8').split('\n').filter(Boolean))
     .map((line): unknown => JSON.parse(line))
-  return { eyes, journaled, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+  return { eyes, journaled, history, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
 }
+// The eyes write their journal lines and history after the send path returned (one macrotask later).
+const diagnosticsWritten = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
 test('[R42] a degraded final reply is journaled as a warn and noted once in the next owner turn', async () => {
   const { eyes, journaled, cleanup } = eyesFixture()
@@ -358,6 +361,7 @@ test('[R42] a degraded final reply is journaled as a warn and noted once in the 
       return { message_id: 100 }
     } }, undefined, undefined, eyes).sendFinalText(source, origin, false, id, id)
     expect(sent).toHaveLength(1)
+    await diagnosticsWritten()
     expect(journaled()).toEqual([expect.objectContaining({ level: 'warn', area: 'render', status: 'raw_markup', messageId: 100 })])
     const note = eyes.takeNote()
     expect(note).toContain('в прошлом ответе Telegram показал «&amp;» вместо «&»')
@@ -378,8 +382,33 @@ test('[R42] a clean final reply leaves no note and no render warning', async () 
     const { inbox } = readyReply(source, {})
     await delivery(inbox, [], { async sendMessage() { return { message_id: 101 } } }, undefined, undefined, eyes)
       .sendFinalText(source, origin, false, id, id)
+    await diagnosticsWritten()
     expect(journaled()).toEqual([])
     expect(eyes.takeNote()).toBe('')
     expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [101], formats: ['HTML'], degradations: [] })])
+  } finally { cleanup() }
+})
+
+test('[R42] a transport rejection reaches the caller before the eyes write their journal line and history', async () => {
+  const { eyes, journaled, history, cleanup } = eyesFixture()
+  try {
+    const source = 'Итог **важно**'
+    const { inbox } = readyReply(source, {})
+    const reply = delivery(inbox, [], { async sendMessage(_chat, _text, options) {
+      // Telegram refuses the HTML, then the plain fallback hits a transport failure.
+      if (options.parse_mode === 'HTML') throw new Error("can't parse entities")
+      throw Object.assign(new Error('offline'), { code: 'ECONNREFUSED' })
+    } }, undefined, undefined, eyes)
+    let atCaller: { error: string; journal: number; history: boolean } | undefined
+    await reply.sendFinalText(source, origin, false, id).catch((error: unknown) => {
+      atCaller = { error: String(error), journal: journaled().length, history: existsSync(history) }
+    })
+    // No fsync of the journal or the history ran between the failure and its caller.
+    expect(atCaller).toEqual({ error: 'Error: offline', journal: 0, history: false })
+    // The diff itself is in memory at once (the next turn's note does not wait for the disk).
+    expect(eyes.recent()).toEqual([expect.objectContaining({ degradations: [{ kind: 'broken_tags', code: 'html_refused' }] })])
+    await diagnosticsWritten()
+    expect(journaled()).toEqual([expect.objectContaining({ level: 'warn', area: 'render', status: 'broken_tags' })])
+    expect(existsSync(history)).toBe(true)
   } finally { cleanup() }
 })
