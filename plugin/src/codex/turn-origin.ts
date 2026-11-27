@@ -61,6 +61,8 @@ export interface ClassifyOptions {
   side?: boolean
   confirmedVoice?: string | undefined
   continuation?: boolean
+  /** Side only: the reply target is the bot's answer from the verified owner side thread the reply reuses. */
+  trustedReply?: boolean
 }
 
 type Fields = Omit<OriginFields, 'role' | 'isolate'>
@@ -110,6 +112,7 @@ export function classifyTurn(messages: readonly Message[], ownerId: number, send
     ...(agent ? { agent: true } : {}),
     ...(options.side ? { side: true } : {}),
     ...(options.continuation ? { continuation: true } : {}),
+    ...(options.trustedReply ? { trustedReply: true } : {}),
     ...(index === 0 && options.confirmedVoice !== undefined ? { confirmedVoice: options.confirmedVoice } : {}),
   }))
   const chosen = leastTrusted(items)

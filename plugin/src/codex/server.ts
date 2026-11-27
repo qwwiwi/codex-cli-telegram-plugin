@@ -2131,8 +2131,11 @@ async function main(): Promise<void> {
 
     function mainSummary() {
       const first = inbox.active?.messages[0]
-      const title = first ? taskTitle(agentBody(first.text) ?? first.caption) : goalActive ? 'цель агента' : 'текущая задача'
-      const step = plans.find(item => item.status === 'in_progress')?.content ?? plans.at(-1)?.content
+      // Only the owner's own main turn is described: an isolated turn (a forward, another agent) carries foreign text.
+      const described = !first || ownerOrigin(inbox.activeOrigin) !== undefined
+      const title = !first ? goalActive ? 'цель агента' : 'текущая задача'
+        : described ? taskTitle(agentBody(first.text) ?? first.caption) : 'основная задача'
+      const step = described ? plans.find(item => item.status === 'in_progress')?.content ?? plans.at(-1)?.content : undefined
       return {
         title: redactSecrets(title, secrets),
         ...(step ? { step } : {}),
@@ -2159,7 +2162,6 @@ async function main(): Promise<void> {
       const epoch = stopEpoch
       const agent = provenance.origin === 'agent'
       const brainEnabled = brain.enabled
-      const sideOrigin = classifyTurn([message], ownerId, provenance, { brain: brainEnabled, key: brainKey(message), side: true })
       sides.begin(id, redactSecrets(taskTitle(agentBody(message.text) ?? message.caption), secrets), reuse)
       const settleSide = () => {
         try { inbox.finishSide(id) } catch (error) { warnError(error, 'Could not clear a finished parallel turn') }
@@ -2171,6 +2173,13 @@ async function main(): Promise<void> {
       card?.show(sideFirstStage(message))
       let cardThread: string | undefined
       void (async () => {
+        // A reply to the bot's answer from the verified owner side thread it reuses brings nothing new into that
+        // fork; any other reply target that is not the owner's own words isolates the turn (see brain-origin.ts).
+        const target = message.reply_to_message
+        const trustedReply = brainEnabled && !agent && reuse !== undefined && target?.from?.is_bot === true &&
+          sides.threadOf(target.message_id) === reuse && await brain.isSafeSide(reuse, 'side').catch(() => false)
+        const sideOrigin = classifyTurn([message], ownerId, provenance,
+          { brain: brainEnabled, key: brainKey(message), side: true, ...(trustedReply ? { trustedReply } : {}) })
         let started = false
         let brainTurn: BrainExecution | undefined
         // `thread` set: Codex accepted the turn, keep it as a side job; unset: drop the follow-up.

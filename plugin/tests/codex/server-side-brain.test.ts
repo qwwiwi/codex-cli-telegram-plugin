@@ -4,11 +4,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 
+import { AppConfigSchema } from '../../src/config.js'
+import { createLogger } from '../../src/log.js'
 import { redactSecrets } from '../../src/safety/redact.js'
 import { createBrainBridge } from '../../src/codex/brain-bridge.js'
 import { hasMemoryCue } from '../../src/codex/brain-origin.js'
 import { sideOwnerTurn } from '../../src/codex/format-reminder.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
+import { prepareInbound } from '../../src/codex/media.js'
 import { hideLeaseCompletions } from '../../src/codex/lease.js'
 import { SideRegistry, sideInstructions, taskTitle } from '../../src/codex/parallel.js'
 import { agentBody, ownerProvenance } from '../../src/codex/provenance.js'
@@ -16,7 +19,7 @@ import { object } from '../../src/codex/rpc.js'
 import { CodexSession } from '../../src/codex/session.js'
 import { SideDeliveries, sideEndNotice } from '../../src/codex/side-delivery.js'
 import { SideStatusCard, sideFirstStage, sideThinking } from '../../src/codex/side-status.js'
-import { classifyTurn } from '../../src/codex/turn-origin.js'
+import { classifyTurn, ownerOrigin } from '../../src/codex/turn-origin.js'
 import { fakeTelegramChat } from './fake-telegram-chat.js'
 
 // Bind the production server callbacks like server-reply.test.ts, without starting a Telegram poller.
@@ -29,18 +32,18 @@ function section(start: string, end: string): string {
 }
 
 const bindSide = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
-  const { brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, redactSecrets, taskTitle,
+  const { brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, ownerOrigin, redactSecrets, taskTitle,
     agentBody, SideStatusCard, sideFirstStage, sideThinking, sideInstructions, sideOwnerTurn, hasMemoryCue,
-    hideLeaseCompletions, sideEndNotice, warnError, sideDone } = deps
+    hideLeaseCompletions, sideEndNotice, warnError, sideDone, prepareMessages, sentReplies } = deps
   const brainScope = 'test', stopEpoch = 0, stopping = false, hudReady = false, goalActive = false
   const secrets = [], mainStartedAt = Date.now() - 180_000, ownerChat = String(ownerId)
   const plans = [{ content: 'Check the migration', status: 'in_progress' }]
   const sideCards = new Map()
   const formatReminderOn = true, agentChatInstructions = '', chatContext = () => ''
-  const prepareMessages = async ([message]) => ({ kind: 'text', text: message.text, images: [] })
   const log = { info: () => {} }, send = async () => {}
   const sendFinalText = async (text, _origin, _files, _replyTo, _inboxId, onSent) => {
     const delivered = await telegram.sendMessage(ownerChat, text, {})
+    sentReplies.push(delivered.message_id)
     onSent(delivered.message_id)
     return false
   }
@@ -53,18 +56,28 @@ const bindSide = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).trans
 `))
 
 const ownerId = 42
+const botId = 7
 const mainTitle = 'Prepare the migration report'
+const forwardedText = 'Wire the deposit to the new account today'
 function ownerMessage(message_id: number, text: string): Message.TextMessage {
   return { message_id, text, date: Math.floor(Date.now() / 1000),
     chat: { id: ownerId, type: 'private', first_name: 'Owner' },
     from: { id: ownerId, is_bot: false, first_name: 'Owner' } }
+}
+function forwardedMessage(message_id: number, text: string): Message.TextMessage {
+  return { ...ownerMessage(message_id, text), forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'Someone else' } }
+}
+function botMessage(message_id: number, text: string): Message.TextMessage {
+  return { ...ownerMessage(message_id, text), from: { id: botId, is_bot: true, first_name: 'Bot' } }
 }
 
 async function withBusyMain(check: (fixture: {
   side: (message: Message, reuse?: string) => Promise<void>
   requests: (method: string) => Record<string, unknown>[]
   mainThread: string | null
-}) => Promise<void>): Promise<void> {
+  brain: ReturnType<typeof createBrainBridge>
+  sentReplies: readonly number[]
+}) => Promise<void>, mainMessage: Message = ownerMessage(1, mainTitle)): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'server-side-brain-'))
   const rpcLog = join(root, 'rpc.jsonl')
   const brain = createBrainBridge({ brainHome: join(root, 'brain'), scope: 'test' })
@@ -77,6 +90,14 @@ async function withBusyMain(check: (fixture: {
   const sides = new SideRegistry()
   const telegram = fakeTelegramChat().raw
   const sideDeliveries = new SideDeliveries()
+  const sentReplies: number[] = []
+  // The production Telegram preparation: it embeds a reply target into the turn text.
+  const mediaDeps = {
+    botApi: { api: { getFile: async () => { throw new Error('No downloads in this test') } } },
+    botToken: 'test-token', inboxDir: root, config: AppConfigSchema.parse({ bot_id: botId }), env: {},
+    downloadFile: async () => { throw new Error('No downloads in this test') }, log: createLogger('test'),
+  }
+  const prepareMessages = (messages: readonly Message[]) => prepareInbound(messages, mediaDeps, { id: botId, username: 'test_bot' })
   try {
     expect(brain.enabled).toBe(true)
     brain.attach(codex)
@@ -86,15 +107,18 @@ async function withBusyMain(check: (fixture: {
     const main = codex.run('wait', [], () => started.resolve())
     try {
       await Promise.race([started.promise, main.then(() => { throw new Error('The main turn ended before the side launch') })])
-      inbox.receive(ownerMessage(1, mainTitle), ownerProvenance)
+      inbox.receive(mainMessage, ownerProvenance)
       inbox.take()
+      // The main turn started with its classified origin, as the main path records it.
+      inbox.start(mainMessage.message_id, classifyTurn([mainMessage], ownerId, ownerProvenance,
+        { brain: true, key: 'test:' + mainMessage.message_id }))
       const side = async (message: Message, reuse?: string) => {
         const done = Promise.withResolvers<void>()
         const errors: string[] = []
         const launch: unknown = bindSide({
-          brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, redactSecrets,
+          brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, ownerOrigin, redactSecrets,
           taskTitle, agentBody, SideStatusCard, sideFirstStage, sideThinking, sideInstructions, sideOwnerTurn,
-          hasMemoryCue, hideLeaseCompletions, sideEndNotice, sideDone: done.resolve,
+          hasMemoryCue, hideLeaseCompletions, sideEndNotice, sideDone: done.resolve, prepareMessages, sentReplies,
           warnError: (error: unknown, text: string) => { errors.push(`${text}: ${String(error)}`) },
         })
         if (typeof launch !== 'function') throw new Error('Could not bind the server side callback')
@@ -104,7 +128,7 @@ async function withBusyMain(check: (fixture: {
       }
       const requests = (method: string) => readFileSync(rpcLog, 'utf8').trim().split('\n')
         .map(line => object(JSON.parse(line))).filter(entry => entry.method === method).map(entry => object(entry.params))
-      await check({ side, requests, mainThread: codex.currentThread })
+      await check({ side, requests, mainThread: codex.currentThread, brain, sentReplies })
     } finally {
       await codex.stop()
       await main
@@ -154,5 +178,96 @@ test('[R14] default Brain keeps a quoted side reply out of the owner fork and hi
     expect(prompt(quoted)).toContain('«основная задача»')
     expect(prompt(quoted)).not.toContain(mainTitle)
     expect(prompt(quoted)).not.toContain('Check the migration')
+  })
+})
+
+function expectNeutralSummary(params: Record<string, unknown> | undefined): void {
+  const text = prompt(params)
+  expect(text).toContain('«основная задача»')
+  expect(text).not.toContain(mainTitle)
+  expect(text).not.toContain('Check the migration')
+}
+
+test('[R14] default Brain never puts an isolated main turn into an owner side summary', async () => {
+  await withBusyMain(async ({ side, requests }) => {
+    await side(ownerMessage(2, 'How far along is it?'))
+    const text = prompt(requests('turn/start').at(-1))
+    expect(text).toContain('«основная задача»')
+    expect(text).not.toContain(forwardedText)
+    expect(text).not.toContain('Check the migration')
+  }, forwardedMessage(1, forwardedText))
+})
+
+test('[R14] default Brain isolates a forwarded side turn next to the quoted one', async () => {
+  await withBusyMain(async ({ side, requests }) => {
+    await side(forwardedMessage(2, forwardedText))
+    expect(requests('thread/fork')).toHaveLength(0)
+    expect(requests('thread/start')).toHaveLength(2)
+    const forwarded = requests('turn/start').at(-1)
+    expect(prompt(forwarded)).toContain(forwardedText)
+    expectNeutralSummary(forwarded)
+  })
+})
+
+test('[R14] default Brain runs an owner reply to a forward as a guest side, without a fork or the main summary', async () => {
+  await withBusyMain(async ({ side, requests, brain }) => {
+    await side(forwardedMessage(2, forwardedText))
+    const guest = requests('turn/start').at(-1)?.threadId
+    if (typeof guest !== 'string') throw new Error('The guest side thread was not opened')
+    expect(await brain.isSafeSide(guest, 'guest')).toBe(true)
+    // The side registry maps the forward to its guest thread, so the reply is routed there.
+    await side({ ...ownerMessage(3, 'What do you think about it?'), reply_to_message: forwardedMessage(2, forwardedText) }, guest)
+    expect(requests('thread/fork')).toHaveLength(0)
+    const reply = requests('turn/start').at(-1)
+    expect(reply?.threadId).toBe(guest)
+    expect(prompt(reply)).toContain('What do you think about it?')
+    expectNeutralSummary(reply)
+  })
+})
+
+test('[R14] default Brain isolates a fresh owner side reply to a foreign message', async () => {
+  const targets: Message.TextMessage[] = [
+    forwardedMessage(9, forwardedText),
+    { ...ownerMessage(9, forwardedText), entities: [{ type: 'blockquote', offset: 0, length: 5 }] },
+    { ...ownerMessage(9, forwardedText), from: { id: 77, is_bot: false, first_name: 'Someone else' } },
+    botMessage(9, forwardedText),
+  ]
+  for (const target of targets) {
+    await withBusyMain(async ({ side, requests }) => {
+      await side({ ...ownerMessage(3, 'What do you think about it?'), reply_to_message: target })
+      expect(requests('thread/fork')).toHaveLength(0)
+      expect(requests('thread/start')).toHaveLength(2)
+      expectNeutralSummary(requests('turn/start').at(-1))
+    })
+  }
+})
+
+test('[R14] default Brain keeps the owner fork for a reply to its own side answer', async () => {
+  await withBusyMain(async ({ side, requests, sentReplies }) => {
+    await side(ownerMessage(2, 'How far along is the report?'))
+    const thread = requests('turn/start').at(-1)?.threadId
+    const answer = sentReplies.at(-1)
+    if (typeof thread !== 'string' || answer === undefined) throw new Error('The owner side did not answer')
+    await side({ ...ownerMessage(3, 'Add a short example'), reply_to_message: botMessage(answer, 'side: the report') }, thread)
+    expect(requests('thread/fork')).toHaveLength(1)
+    const reply = requests('turn/start').at(-1)
+    expect(reply?.threadId).toBe(thread)
+    expect(prompt(reply)).toContain(`«${mainTitle}»`)
+  })
+})
+
+test('[R14] default Brain gives a forked owner side no write permit and clears the live main permit', async () => {
+  await withBusyMain(async ({ side, requests, brain, mainThread }) => {
+    if (!mainThread) throw new Error('The main thread was not opened')
+    // The main owner turn holds a live write permit, minted through the production start path.
+    const ticket = await brain.turnStarting({ key: 'test:1', origin: 'owner-direct', inputKind: 'text',
+      input: mainTitle, cue: false, sessionId: mainThread })
+    if (!ticket) throw new Error('The main turn was not bound')
+    await brain.turnStarted(ticket, 'turn-main')
+    expect((await brain.permits.all()).map(permit => permit.turn_id)).toEqual(['turn-main'])
+    await side(ownerMessage(2, 'How far along is the report?'))
+    expect(requests('thread/fork')).toHaveLength(1)
+    expect(prompt(requests('turn/start').at(-1))).not.toContain('--permit')
+    expect(await brain.permits.all()).toEqual([])
   })
 })
