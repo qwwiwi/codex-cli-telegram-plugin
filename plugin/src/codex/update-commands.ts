@@ -40,7 +40,7 @@ export interface UpdateCommandDeps {
 const short = (sha: string) => sha.slice(0, 12)
 const busyText = 'Сейчас идёт задача. Дождись её конца или отправь /stop, потом повтори команду.'
 const stageText: Record<string, string> = {
-  state: 'проверка копии', merge: 'git fast-forward', install: 'установка зависимостей', tsc: 'проверка типов (tsc)',
+  state: 'проверка копии', guard: 'проверка запуска (boot-guard.sh)', merge: 'git fast-forward', install: 'установка зависимостей', tsc: 'проверка типов (tsc)',
   version: 'проверка версии', handshake: 'проверка связи с Codex App Server',
 }
 

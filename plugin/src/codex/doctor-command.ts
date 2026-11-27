@@ -51,6 +51,8 @@ export interface UpdateStatus {
   last?: UpdateAttempt
   /** Commits the boot guard rolled back after failed boots. */
   bad: readonly string[]
+  /** Why the installed boot-guard.sh copy keeps updates out (self-update.ts guardCopyProblem); absent when it is current. */
+  guard?: string
 }
 
 const attemptTrigger: Record<UpdateAttempt['trigger'], string> = { auto: 'автоматически', owner: '/cc update', manual: '/update' }
@@ -462,6 +464,7 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   if (options.updates) {
     const updates = await Promise.resolve().then(() => options.updates?.()).catch(() => undefined)
     if (updates) report.updates = updateStatusLines(updates)
+    if (updates?.guard) report.problems.push({ text: updates.guard, fix: 'на сервере выполни ./install.sh --start.' })
   }
   const errors = options.errors?.()
   // Only errors and a warning that keeps repeating are problems; other warnings are an info line with the counts.

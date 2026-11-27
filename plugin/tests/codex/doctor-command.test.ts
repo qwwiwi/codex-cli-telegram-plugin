@@ -522,6 +522,15 @@ test('[R29] /doctor shows the automatic-update setting, the current commit, the 
   expect(report.problems).toEqual([])
 })
 
+test('[R29] /doctor says why automatic update is refused while the installed boot guard is too old', async () => {
+  const { repo } = fixture()
+  const guard = 'Проверка запуска boot-guard.sh в каталоге состояния устарела (версия 0, нужна 2).'
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion,
+    updates: () => ({ auto: { enabled: true, intervalMs: 6 * 3_600_000 }, bad: [], guard }) })
+  expect(report.problems.map(problem => problem.text)).toContain(guard)
+  expect(formatDoctorReport(report)).toContain(guard)
+})
+
 test('[R38] /doctor tests runs the self-test and prints pass or fail per check without secrets', async () => {
   const sent: string[] = []
   const token = '123456:SECRET-token-value'

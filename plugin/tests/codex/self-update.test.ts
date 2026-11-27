@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { INSTALL_ARGS, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor, type Runner } from '../../src/codex/self-update.js'
+import { GUARD_VERSION, guardVersion, INSTALL_ARGS, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor, type Runner } from '../../src/codex/self-update.js'
 
 const temporary: string[] = []
 afterEach(() => { for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -293,19 +293,20 @@ test('[S9.5] the end of a trial boot is written into the record for the guard; o
 test('[S9] a healthy trial refreshes the guard copy the unit runs from the state directory', async () => {
   const { author, repo } = repos()
   mkdirSync(join(author, 'plugin', 'scripts'), { recursive: true })
-  const target = commit(author, 'plugin/scripts/boot-guard.sh', '# new guard\n', 'New guard')
+  const marker = `# krotov-boot-guard-version: ${GUARD_VERSION}\n`
+  const target = commit(author, 'plugin/scripts/boot-guard.sh', marker + '# new guard\n', 'New guard')
   git(author, 'push', '-q', 'origin', 'main')
   const state = mkdtempSync(join(tmpdir(), 'krot-state-'))
   temporary.push(state)
-  writeFileSync(join(state, 'boot-guard.sh'), '# old guard\n')
+  writeFileSync(join(state, 'boot-guard.sh'), marker + '# old guard\n')
   const { run } = runner()
   const plan = await updater(repo, run, { stateDir: state }).check()
   if (plan.kind !== 'plan') throw new Error('no plan')
   await updater(repo, run, { stateDir: state }).apply(plan)
   // Not before the health mark: the trial is still running the old copy.
-  expect(readFileSync(join(state, 'boot-guard.sh'), 'utf8')).toBe('# old guard\n')
+  expect(readFileSync(join(state, 'boot-guard.sh'), 'utf8')).toBe(marker + '# old guard\n')
   expect(await updater(repo, run, { stateDir: state }).markHealthy(target)).toMatchObject({ to: target })
-  expect(readFileSync(join(state, 'boot-guard.sh'), 'utf8')).toBe('# new guard\n')
+  expect(readFileSync(join(state, 'boot-guard.sh'), 'utf8')).toBe(marker + '# new guard\n')
 })
 
 test('[R29] the health mark of an update starts a 10-minute probation that the boot guard reads', async () => {
@@ -396,4 +397,46 @@ test('[S9] the update lock file in the state directory keeps out a second proces
   writeFileSync(lock, '2147483646\n')
   expect(await updater(repo, runner().run, { stateDir: state }).check()).toMatchObject({ kind: 'plan' })
   expect(existsSync(lock)).toBe(false)
+})
+
+test('[R29] the boot guard of this checkout carries the version marker the bridge requires', () => {
+  const guard = readFileSync(join(import.meta.dir, '..', '..', 'scripts', 'boot-guard.sh'), 'utf8')
+  expect(guardVersion(guard)).toBe(GUARD_VERSION)
+  expect(guardVersion('#!/usr/bin/env bash\n# an older guard without a marker\n')).toBe(0)
+})
+
+test('[R29] an installed guard copy older than the bridge needs is refreshed from the checkout before an update', async () => {
+  const { author, repo } = repos()
+  mkdirSync(join(author, 'plugin', 'scripts'), { recursive: true })
+  const current = `#!/usr/bin/env bash\n# krotov-boot-guard-version: ${GUARD_VERSION}\n`
+  commit(author, 'plugin/scripts/boot-guard.sh', current, 'Current guard')
+  git(author, 'push', '-q', 'origin', 'main')
+  git(repo, 'pull', '-q', '--ff-only')
+  commit(author, 'b.txt', '2\n', 'Second version')
+  git(author, 'push', '-q', 'origin', 'main')
+  const state = mkdtempSync(join(tmpdir(), 'krot-state-'))
+  temporary.push(state)
+  // The guard copy an install of an earlier release left: it exists, but it does not mark bad commits.
+  writeFileSync(join(state, 'boot-guard.sh'), '#!/usr/bin/env bash\n# old guard\n')
+  expect(await updater(repo, runner().run, { stateDir: state }).check()).toMatchObject({ kind: 'plan' })
+  expect(readFileSync(join(state, 'boot-guard.sh'), 'utf8')).toBe(current)
+})
+
+test('[R29] without a compatible guard copy the update is refused with the reason, and nothing is applied', async () => {
+  const { author, repo, base } = repos()
+  commit(author, 'b.txt', '2\n', 'Second version')
+  git(author, 'push', '-q', 'origin', 'main')
+  const state = mkdtempSync(join(tmpdir(), 'krot-state-'))
+  temporary.push(state)
+  writeFileSync(join(state, 'boot-guard.sh'), '#!/usr/bin/env bash\n# old guard\n')
+  // This checkout has no current guard to install: the old copy cannot be replaced.
+  const refused = await updater(repo, runner().run, { stateDir: state }).check()
+  expect(refused).toMatchObject({ kind: 'refused', reason: 'old-guard' })
+  if (refused.kind !== 'refused') throw new Error('not refused')
+  expect(refused.text).toContain('boot-guard.sh')
+  const plan = await updater(repo, runner().run).check()
+  if (plan.kind !== 'plan') throw new Error('no plan')
+  expect(await updater(repo, runner().run, { stateDir: state }).apply(plan)).toMatchObject({ ok: false, stage: 'guard', restored: true })
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(base)
+  expect(existsSync(join(repo, '.git', 'krotov-update-pending'))).toBe(false)
 })

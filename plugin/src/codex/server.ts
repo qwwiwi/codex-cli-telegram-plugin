@@ -110,7 +110,7 @@ import { RestartIntents, refusedRestartText, type RestartAdmission, type Restart
 import { RestartNotices } from './restart-notice.js'
 import { createTelegramStack, ownerNoticeSender } from './telegram-stack.js'
 import { ownerInstructionsHome, reportOwnerInstructionsAtStartup } from './owner-instructions-lock.js'
-import { GUARD_FILE, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
+import { GUARD_FILE, guardCopyProblem, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
 import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodexRecord, recoverCodexUpdate, stagedCodexProbe } from './codex-update.js'
 import { KeySpike, keyspikeUrl } from './keyspike.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
@@ -415,7 +415,9 @@ async function main(): Promise<void> {
       stateDir: paths.root, brain: () => brain.status(),
       updates: async () => {
         const last = updateAttempts.last()
-        return { auto: autoConfig, bad: await selfUpdate.badCommits(), ...(headCommit ? { commit: headCommit } : {}), ...(last ? { last } : {}) }
+        const guard = guardCopyProblem(paths.root)
+        return { auto: autoConfig, bad: await selfUpdate.badCommits(), ...(headCommit ? { commit: headCommit } : {}),
+          ...(last ? { last } : {}), ...(guard ? { guard } : {}) }
       },
     })
   }

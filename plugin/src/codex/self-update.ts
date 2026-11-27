@@ -57,6 +57,64 @@ export const PROBATION_MS = 600_000
 /** The copy of plugin/scripts/boot-guard.sh in the state directory that the unit's ExecStartPre runs. */
 export const GUARD_FILE = 'boot-guard.sh'
 /**
+ * The boot-guard.sh behaviour this bridge relies on, the `# krotov-boot-guard-version:` line of
+ * plugin/scripts/boot-guard.sh. 2 = R29: a rolled-back commit is recorded in krotov-update-bad, and probation.
+ * An older copy would roll a broken commit back without marking it bad, so the next automatic run retries it.
+ */
+export const GUARD_VERSION = 2
+const guardMarker = /^# krotov-boot-guard-version: (\d+)$/m
+
+/** The version a boot-guard.sh text declares; 0 for a guard from before the marker. */
+export function guardVersion(text: string): number {
+  const match = guardMarker.exec(text)
+  return match ? Number(match[1]) : 0
+}
+
+/** The version of a guard file; undefined when it cannot be read. */
+function guardFileVersion(path: string): number | undefined {
+  try {
+    return guardVersion(readFileSync(path, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+/** For /doctor: why the guard copy in the state directory keeps updates out, undefined when it is current. Read-only. */
+export function guardCopyProblem(stateDir: string): string | undefined {
+  const installed = guardFileVersion(join(stateDir, GUARD_FILE))
+  if (installed === undefined) {
+    return `Проверка запуска boot-guard.sh не установлена в каталоге состояния: /update и автообновление не ставят новые версии.`
+  }
+  if (installed >= GUARD_VERSION) return undefined
+  return `Проверка запуска boot-guard.sh в каталоге состояния устарела (версия ${installed}, нужна ${GUARD_VERSION}): ` +
+    'перед установкой мост заменит её сам, а если не сможет, не поставит новую версию.'
+}
+
+/**
+ * Before an update: <state>/boot-guard.sh must speak GUARD_VERSION. An older copy (an install or update.sh
+ * of an earlier release left it) is replaced by the running checkout's guard first. Undefined when the
+ * copy is current, otherwise the owner-facing reason the update is refused.
+ */
+export function ensureGuardCopy(repo: string, stateDir: string): string | undefined {
+  const target = join(stateDir, GUARD_FILE)
+  const installed = guardFileVersion(target) ?? 0
+  if (installed >= GUARD_VERSION) return undefined
+  const refused = (why: string) => `Не обновляюсь: проверка запуска (boot-guard.sh) в каталоге состояния устарела ` +
+    `(версия ${installed}, нужна ${GUARD_VERSION}), а заменить её не удалось: ${why}. Со старой проверкой неудачная версия ` +
+    'откатилась бы, но не была бы помечена плохой, и автообновление ставило бы её снова. ' +
+    'На сервере выполни ./install.sh --start: он поставит новую проверку.'
+  const available = guardFileVersion(join(repo, 'plugin', 'scripts', 'boot-guard.sh')) ?? 0
+  if (available < GUARD_VERSION) return refused('в копии моста нет её новой версии')
+  try {
+    refreshGuardCopy(repo, stateDir)
+  } catch (error) {
+    return refused(error instanceof Error ? error.message : String(error))
+  }
+  const now = guardFileVersion(target) ?? 0
+  return now >= GUARD_VERSION ? undefined : refused('после замены версия всё ещё старая')
+}
+
+/**
  * The update lock in the state directory (the git directory without one): check, apply and rollback hold
  * it, so an automatic preflight and an /update never interleave, also across processes. It holds the pid.
  */
@@ -79,11 +137,11 @@ export interface PendingUpdate {
 export type UpdateCheck =
   | { kind: 'plan'; from: string; to: string; commits: string[]; total: number }
   | { kind: 'current'; head: string }
-  | { kind: 'refused'; reason: 'dirty' | 'branch' | 'fetch' | 'diverged' | 'no-guard' | 'pending' | 'busy'; text: string }
+  | { kind: 'refused'; reason: 'dirty' | 'branch' | 'fetch' | 'diverged' | 'no-guard' | 'old-guard' | 'pending' | 'busy'; text: string }
 
 export type ApplyResult =
   | { ok: true; from: string; to: string }
-  | { ok: false; stage: 'state' | 'merge' | 'install' | 'tsc'; detail: string; restored: boolean }
+  | { ok: false; stage: 'state' | 'guard' | 'merge' | 'install' | 'tsc'; detail: string; restored: boolean }
 
 export type RollbackResult =
   | { ok: true; from: string; to: string }
@@ -391,6 +449,9 @@ export class SelfUpdate {
       return { kind: 'refused', reason: 'no-guard', text: 'Не обновляюсь: служба не запускает проверку запуска (boot-guard.sh) из каталога состояния, без неё неудачную версию нельзя откатить автоматически. ' +
         'На сервере выполни ./update.sh, затем ./install.sh --start (он обновит файл службы), и /update заработает из чата.' }
     }
+    // R29: the installed copy must be the guard that marks a rolled-back commit bad; an older one is replaced first.
+    const guard = this.options.stateDir ? ensureGuardCopy(this.options.repo, this.options.stateDir) : undefined
+    if (guard) return { kind: 'refused', reason: 'old-guard', text: guard }
     const total = Number(await this.gitText('rev-list', '--count', `${from}..${to}`) ?? 0)
     const log = await this.gitText('log', '--no-decorate', '--format=%h %s', '-n', String(maxCommits), `${from}..${to}`) ?? ''
     return { kind: 'plan', from, to, total, commits: log.split('\n').filter(Boolean) }
@@ -418,6 +479,9 @@ export class SelfUpdate {
       if (!files || files.length > 0 || await this.gitText('rev-parse', 'HEAD') !== plan.from) {
         return { ok: false, stage: 'state', detail: 'Копия моста изменилась после проверки. Повтори /update.', restored: true }
       }
+      // Checked again right before the apply: the staged check of an automatic update takes minutes.
+      const guard = this.options.stateDir ? ensureGuardCopy(this.options.repo, this.options.stateDir) : undefined
+      if (guard) return { ok: false, stage: 'guard', detail: guard, restored: true }
       const record: PendingUpdate = { phase: 'applying', from: plan.from, to: plan.to, boots: 0, at: this.now() }
       await this.writeRecord(PENDING_FILE, record)
       // --no-overwrite-ignore: an ignored local file (plugin/.env) that the target starts tracking stops the merge.
