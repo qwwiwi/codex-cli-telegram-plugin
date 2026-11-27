@@ -112,9 +112,16 @@ function voiceMessage(message_id: number): Message.VoiceMessage {
 function isMessage(value: unknown): value is Message {
   if (typeof value !== 'object' || value === null) return false
   if (!('message_id' in value) || typeof value.message_id !== 'number') return false
-  if (!('date' in value) || typeof value.date !== 'number' || !('chat' in value)) return false
+  if (!('date' in value) || typeof value.date !== 'number') return false
+  if (!('chat' in value)) return false
   const chat = value.chat
   return typeof chat === 'object' && chat !== null && 'id' in chat && typeof chat.id === 'number'
+}
+
+function telegramMessage(json: unknown): Message {
+  const parsed: unknown = JSON.parse(JSON.stringify(json))
+  if (!isMessage(parsed)) throw new Error('bad fixture')
+  return parsed
 }
 
 async function mainInput(bridge: Bridge, first: Message, input: MediaInput, asked: unknown[],
@@ -157,10 +164,9 @@ test('two direct owner voices need no question and each can save immediately', a
 const botReply = {
   message_id: 2, date: 1, chat: voiceMessage(1).chat,
   from: { id: 7, is_bot: true, first_name: 'Bridge bot' }, text: 'Previous answer',
-  reply_to_message: undefined,
-} satisfies NonNullable<Message['reply_to_message']>
-const foreignOrigin: NonNullable<Message['forward_origin']> = { type: 'hidden_user', date: 1, sender_user_name: 'Someone else' }
-const replyCases: { name: string; direct: boolean; reply: Pick<Message, 'reply_to_message' | 'external_reply' | 'quote'> }[] = [
+}
+const foreignOrigin = { type: 'hidden_user', date: 1, sender_user_name: 'Someone else' }
+const replyCases: { name: string; direct: boolean; reply: Record<string, unknown> }[] = [
   { name: 'this bot', direct: true, reply: { reply_to_message: botReply } },
   { name: 'this bot forwarding a message', direct: false, reply: { reply_to_message: { ...botReply, forward_origin: foreignOrigin } } },
   { name: 'an external reply', direct: false, reply: { external_reply: { origin: foreignOrigin } } },
@@ -182,8 +188,9 @@ for (const { name, direct, reply } of replyCases) {
     test(`owner ${inputKind} reply to ${name} is ${direct ? 'direct' : 'non-direct'}`, async () => {
       const { bridge } = await fixture()
       const { message_id, date, chat, from, voice } = voiceMessage(1)
-      const incoming: Message = { message_id, date, chat, from, ...reply,
+      const base = { message_id, date, chat, from,
         ...(inputKind === 'voice' ? { voice } : { text: owner.text }) }
+      const incoming = telegramMessage({ ...base, ...reply })
       const input: MediaInput = { kind: 'input', text: owner.text, images: [],
         ...(inputKind === 'voice' ? { ownerTranscript: owner.text } : {}) }
       await bridge.sessionStarted('main', 'owner')
