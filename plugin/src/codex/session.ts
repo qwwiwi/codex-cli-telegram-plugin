@@ -4,6 +4,7 @@ import { resolve as resolvePath } from 'node:path'
 import { CodexRpc, object, type CodexEvent, type CodexServerRequest } from './rpc.js'
 import { sameFilePatch, type NativeFileChange } from './file-approval.js'
 import { agentTools, type AgentChatActions } from './chat-actions.js'
+import type { PreviewToolResult } from './render-preview.js'
 import { isRoutineServerCommand } from './server-approval-policy.js'
 import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
@@ -114,8 +115,9 @@ type Settings = {
   riskyApprovals?: boolean
   sandbox?: CodexSandboxMode
   ask?: (questions: unknown, signal?: AbortSignal) => Promise<Record<string, { answers: string[] }>>
-  // `tool` is one of agentTools: telegram_action or a component tool.
-  chatAction?: (key: string, args: unknown, current: () => boolean, tool: string) => ReturnType<AgentChatActions['call']>
+  // `tool` is one of agentTools: telegram_action, a component tool or render_preview (text and one PNG).
+  chatAction?: (key: string, args: unknown, current: () => boolean, tool: string) =>
+    Promise<Awaited<ReturnType<AgentChatActions['call']>> | PreviewToolResult>
   // Operational notes without user content, e.g. a fallback the bridge took.
   onWarning?: (message: string) => void
   // Every thread/tokenUsage/updated of any thread (main, side, subagent): the prompt-cache counters.
@@ -782,7 +784,9 @@ export class CodexSession {
       cwd: this.settings.cwd,
       ...this.permissions(),
       ...(model ? { model } : {}),
-      ...(this.settings.chatAction ? { dynamicTools: agentTools } : {}),
+      // A guest (untrusted) thread gets no client tool catalog: it could never call them (requestApproval refuses
+      // untrusted turns), and a tool it is not offered is a tool it cannot even try.
+      ...(this.settings.chatAction && !untrusted ? { dynamicTools: agentTools } : {}),
     })
     const id = object(reply.thread).id
     if (typeof id !== 'string' || !id || id === this.threadId) throw new Error('Codex did not return a side thread ID')

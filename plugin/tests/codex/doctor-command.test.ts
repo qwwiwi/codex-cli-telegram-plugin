@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import {
   collectDoctorReport, dependencyDrift, DoctorCommand, doctorFixTurn, formatDoctorReport, runDoctorScript, type DoctorReport,
 } from '../../src/codex/doctor-command.js'
+import { RenderEyes, type ShownPart } from '../../src/codex/render-eyes.js'
+import { markdownToTelegramHtml } from '../../src/format/html.js'
 import { BRAIN_EVENTS, checkHooksPack, installHooks, PACK_EVENTS } from '../../../codex-hooks/src/install.js'
 
 const roots: string[] = []
@@ -498,4 +500,46 @@ test('doctor shows the prompt-cache share and flags a low 24 h share with one fi
   const text = formatDoctorReport(low)
   expect(text).toContain('Кеш: 50% входа за 24 ч')
   expect(text.match(/Как исправить/g)).toHaveLength(1)
+})
+
+test('[R42] doctor lists the last 5 render diffs, kept across a bridge restart', async () => {
+  const { repo, root } = fixture()
+  const file = join(root, 'render-diffs.json')
+  const eyes = new RenderEyes({ file, now: () => Date.parse('2026-11-27T11:20:00Z') })
+  for (let index = 1; index <= 5; index++) {
+    eyes.record({ source: 'Ответ ' + index, parts: [{ format: 'HTML', text: 'Ответ ' + index, messageId: 200 + index }] })
+  }
+  const degraded = 'Tom &amp; Jerry'
+  eyes.record({ source: degraded, parts: [{ format: 'HTML', text: markdownToTelegramHtml(degraded), messageId: 206 }] })
+  // The history is written one macrotask after the send path returned.
+  await new Promise(resolve => setImmediate(resolve))
+  const reloaded = new RenderEyes({ file })
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion, renders: () => reloaded.recent() })
+  expect(report.problems).toEqual([])
+  const text = formatDoctorReport(report)
+  expect(text).toContain('Показ ответов в Telegram (последние 5')
+  expect(text).toContain('2026-11-27 11:20 UTC · #206 · HTML ×1: raw_markup entity:amp')
+  expect(text).toContain('#202 · HTML ×1: без искажений')
+  expect(text).not.toContain('#201')
+})
+
+test('[R42] the render history keeps only kinds, message IDs and fixed codes, never the reply text', async () => {
+  const { repo, root } = fixture()
+  const file = join(root, 'render-diffs.json')
+  const eyes = new RenderEyes({ file })
+  // A whole reply that is one unknown tag shown raw: an excerpt of the offending markup is the entire reply.
+  const part: ShownPart = { format: 'HTML', text: '&lt;id blue&gt;', messageId: 300 }
+  eyes.record({ source: '<id blue>', parts: [part] })
+  // The write may run after the send path returned (it is diagnostics, not delivery).
+  await new Promise(resolve => setImmediate(resolve))
+  const saved = readFileSync(file, 'utf8')
+  expect(saved).not.toContain('id blue')
+  expect(JSON.parse(saved)).toEqual({ diffs: [{ ts: expect.any(String), messageIds: [300], formats: ['HTML'],
+    collapsedBlankLines: 0, degradations: [{ kind: 'raw_markup', code: 'tag' }] }] })
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion,
+    renders: () => new RenderEyes({ file }).recent() })
+  expect(formatDoctorReport(report)).toContain('#300 · HTML ×1: raw_markup tag')
+  // The excerpt stays in memory: the next-turn note and render_preview still see what the owner saw.
+  expect(eyes.shown(300)).toEqual(part)
+  expect(eyes.takeNote()).toContain('«<id blue>» вместо форматирования')
 })
