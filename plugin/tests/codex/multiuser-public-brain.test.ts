@@ -12,6 +12,7 @@ import type { BrainPort, TurnOutcome, TurnStartInput, TurnTicket } from '../../.
 import { accessSettings } from '../../src/access/env.js'
 import { gateInbound } from '../../src/access/gate.js'
 import { AccessStore } from '../../src/access/store.js'
+import { MEMORY_REFUSED } from '../../src/codex/brain-commands.js'
 import { sideInstructions } from '../../src/codex/parallel.js'
 import { frameUserMessage, ownerProvenance, publicRoleInstructions, userProvenance } from '../../src/codex/provenance.js'
 import { publicBrainKey, publicIntake } from '../../src/codex/public-intake.js'
@@ -95,7 +96,7 @@ test('[S3/M5] KROT_MULTIUSER=1: a member group message reaches the public lane, 
   })
   const brain = new BrainFake()
   const outcome = await publicIntake({
-    lane, brain, ownerId: OWNER, scope: SCOPE,
+    lane, brain, ownerId: OWNER, scope: SCOPE, botUsername: 'krot_bot',
     send: async (chatId, reply) => { sent.push({ chatId, text: reply }) },
     warn: () => undefined,
   }, message, decision)
@@ -123,4 +124,33 @@ test('[S3/M5] KROT_MULTIUSER=1: a member group message reaches the public lane, 
   }])
   expect(brain.started[0]!.key.startsWith(SCOPE + ':public:')).toBe(true)
   expect(brain.delivered[0]!.outcome).toEqual({ status: 'delivered' })
+})
+
+test('F1 KROT_MULTIUSER=1: an admitted member\'s /memory gets the fixed refusal before any inference or journal entry', async () => {
+  const stateDir = temp('krot-mu-state-')
+  const store = new AccessStore({ stateDir, ownerId: String(OWNER), envMembers: [String(MEMBER)] })
+  const runner = new PublicRunnerFake()
+  const lane = new PublicLane({ root: temp('krot-mu-public-'), stateDir, maxParallel: 3, runner, secrets: [], send: async () => undefined })
+  const brain = new BrainFake()
+  for (const text of ['/memory', '/memory list', '/memory@krot_bot forget all']) {
+    const sent: Array<{ chatId: string; text: string }> = []
+    const message: Message = {
+      message_id: 43, date: 1_800_000_000, chat: { id: MEMBER, type: 'private', first_name: 'Иван' },
+      from: { id: MEMBER, is_bot: false, first_name: 'Иван' }, text,
+    }
+    const decision = gateInbound({
+      messageId: message.message_id, chatId: MEMBER, chatType: 'private', fromId: MEMBER, isBot: false, text, forwarded: false,
+    }, { ownerId: String(OWNER), botId: BOT_ID, botUsername: 'krot_bot', roleOf: id => store.roleOf(id), chat: id => store.chat(id) })
+    if (decision.kind !== 'placeholder') throw new Error('expected the public lane, got ' + decision.kind)
+    const outcome = await publicIntake({
+      lane, brain, ownerId: OWNER, scope: SCOPE, botUsername: 'krot_bot',
+      send: async (chatId, reply) => { sent.push({ chatId, text: reply }) },
+      warn: () => undefined,
+    }, message, decision)
+    expect(outcome).toBe('memory_refused')
+    expect(sent).toEqual([{ chatId: String(MEMBER), text: MEMORY_REFUSED }])
+  }
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(runner.calls).toEqual([])
+  expect(brain.started).toEqual([])
 })

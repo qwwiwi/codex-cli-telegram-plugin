@@ -9,6 +9,8 @@ import type { Message } from 'grammy/types'
 
 import type { BrainPort, TurnTicket } from '../../../codex-brain/src/contract.js'
 import type { GateDecision } from '../access/gate.js'
+import { MEMORY_REFUSED } from './brain-commands.js'
+import { parseCodexCommand } from './commands.js'
 import type { PublicJournal, PublicLane, PublicReceive } from './public-lane.js'
 import { userTurnOrigin } from './turn-origin.js'
 
@@ -22,6 +24,8 @@ export interface PublicIntakeDeps {
   ownerId: number
   /** The bridge's Brain scope (`bridgeScope`). */
   scope: string
+  /** The bot's username, so `/memory@bot` is recognised like `/memory`. */
+  botUsername: string
   send: (chatId: string, text: string, opts: ReplyOpts) => Promise<void>
   warn: (message: string) => void
 }
@@ -52,14 +56,21 @@ function brainJournal(brain: PublicIntakeDeps['brain'], message: Message, ownerI
   }
 }
 
-/** Queues one member or guest message on the public lane and answers in the same chat when it cannot. */
+/**
+ * Queues one member or guest message on the public lane and answers in the same chat when it cannot.
+ * A `/memory` command gets the fixed owner-only refusal, before any inference or journal entry.
+ */
 export async function publicIntake(deps: PublicIntakeDeps, message: Message, decision: PublicDecision):
-  Promise<PublicReceive | 'unsupported'> {
+  Promise<PublicReceive | 'unsupported' | 'memory_refused'> {
   const opts: ReplyOpts = {
     reply_to_message_id: decision.replyTo,
     ...(decision.threadId !== undefined ? { message_thread_id: decision.threadId } : {}),
   }
   const chatId = String(decision.chatId)
+  if (!message.forward_origin && parseCodexCommand(message.text?.trim(), deps.botUsername)?.name === 'memory') {
+    await deps.send(chatId, MEMORY_REFUSED, opts).catch(() => deps.warn('Could not answer a non-owner message'))
+    return 'memory_refused'
+  }
   const text = (message.text ?? message.caption)?.trim()
   if (!deps.lane || !text) {
     await deps.send(chatId, TEXT_ONLY, opts).catch(() => deps.warn('Could not answer a non-owner message'))

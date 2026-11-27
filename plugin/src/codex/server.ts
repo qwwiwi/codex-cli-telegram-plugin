@@ -2644,7 +2644,7 @@ async function main(): Promise<void> {
           // A member or guest thread: the public lane, never the owner's inbox, main thread or memory;
           // Brain journals it as foreign (public-intake.ts).
           await publicIntake({
-            lane: publicLane, brain, ownerId, scope: brainScope,
+            lane: publicLane, brain, ownerId, scope: brainScope, botUsername: bot.botInfo.username ?? '',
             async send(chat, text, opts) { await telegram.sendMessage(chat, text, opts) },
             warn: text => log.warn(text),
           }, message, decision)
