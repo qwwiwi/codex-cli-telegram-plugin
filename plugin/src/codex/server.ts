@@ -7,7 +7,7 @@ import { Bot } from 'grammy'
 import type { Message } from 'grammy/types'
 import {
   ACCESS_CALLBACK, accessCommand, AccessController, accessSettings, AccessStore, assertSingleOwnerEnv, CHAT_CALLBACK,
-  gateInbound, GroupController, placeholderReply,
+  gateInbound, GroupController,
 } from '../access/index.js'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
 import type { SendMessageOpts, TelegramApi } from '../channel/tools.js'
@@ -130,6 +130,7 @@ import {
   loadPublicPolicy, preparePublicHome, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary, PUBLIC_ROLES,
   type HookRuntime, type PublicPolicy,
 } from './public-home.js'
+import { publicIntake } from './public-intake.js'
 import { PublicLane, PublicRouter } from './public-lane.js'
 import { doctorPublicRoles, provePublicHooks, startPublicBackends, type StartedPublicRole } from './public-backends.js'
 import { CodexSession, readSavedMainThread } from './session.js'
@@ -2625,26 +2626,13 @@ async function main(): Promise<void> {
           return
         }
         if (decision.kind === 'placeholder') {
-          // A member or guest thread: the public lane, never the owner's inbox.
-          const { opts } = placeholderReply(decision)
-          const text = (message.text ?? message.caption)?.trim()
-          if (!publicLane || !text) {
-            await telegram.sendMessage(String(decision.chatId), 'Пока я понимаю только текстовые сообщения.', opts)
-              .catch(() => log.warn('Could not answer a non-owner message'))
-            return
-          }
-          const outcome = publicLane.receive({
-            chatKey: decision.chatKey, chatId: decision.chatId, chatType: ctx.chat.type,
-            ...('title' in ctx.chat && ctx.chat.title ? { chatTitle: ctx.chat.title } : {}),
-            replyTo: decision.replyTo, ...(decision.threadId !== undefined ? { threadId: decision.threadId } : {}),
-            role: decision.role, userId: String(ctx.from.id),
-            senderName: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' '),
-            text,
-          })
-          if (outcome === 'full') {
-            await telegram.sendMessage(String(decision.chatId), 'Очередь этого чата заполнена, напиши позже.', opts)
-              .catch(() => log.warn('Could not answer a non-owner message'))
-          } else if (outcome !== 'accepted') log.warn('A non-owner message was not queued', { outcome })
+          // A member or guest thread: the public lane, never the owner's inbox, main thread or memory;
+          // Brain journals it as foreign (public-intake.ts).
+          await publicIntake({
+            lane: publicLane, brain, ownerId, scope: brainScope,
+            async send(chat, text, opts) { await telegram.sendMessage(chat, text, opts) },
+            warn: text => log.warn(text),
+          }, message, decision)
           return
         }
       }

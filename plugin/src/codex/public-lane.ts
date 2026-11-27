@@ -25,6 +25,14 @@ export interface PublicItem {
   userId: string
   senderName?: string
   text: string
+  /** Where the turn is recorded outside the lane (the owner's Brain journal, always as foreign). */
+  journal?: PublicJournal
+}
+
+/** The record of one public turn: bound before it runs, settled once its reply was or was not sent. */
+export interface PublicJournal {
+  start(): Promise<void>
+  settle(delivered: boolean): Promise<void>
 }
 
 export interface PublicRunner {
@@ -187,6 +195,7 @@ export class PublicLane {
     const chat = item.chatType === 'private' ? 'личный чат' : 'группа «' + (item.chatTitle ?? item.chatId) + '»'
     const text = frameUserMessage(provenance, { ...(item.senderName ? { name: item.senderName } : {}), chat }, item.text)
     const timeouts = this.options.timeouts ?? DEFAULT_TIMEOUTS
+    await item.journal?.start().catch(() => this.options.warn?.('Could not record a public turn in Brain'))
     let threadId: string | undefined
     let timedOut = false
     let grace: ReturnType<typeof setTimeout> | undefined
@@ -226,10 +235,16 @@ export class PublicLane {
     }
     const safe = redactSecrets(answer, this.options.secrets)
     const reply = safe.length > REPLY_CHARS ? safe.slice(0, REPLY_CHARS - 1) + '…' : safe
-    await this.options.send(String(item.chatId), reply, {
-      reply_to_message_id: item.replyTo,
-      ...(item.threadId !== undefined ? { message_thread_id: item.threadId } : {}),
-    })
+    let delivered = false
+    try {
+      await this.options.send(String(item.chatId), reply, {
+        reply_to_message_id: item.replyTo,
+        ...(item.threadId !== undefined ? { message_thread_id: item.threadId } : {}),
+      })
+      delivered = true
+    } finally {
+      await item.journal?.settle(delivered).catch(() => this.options.warn?.('Could not record a public reply in Brain'))
+    }
   }
 
   private remember(item: PublicItem, threadId: string, cwd: string): void {
