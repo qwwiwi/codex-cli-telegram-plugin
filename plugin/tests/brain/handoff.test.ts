@@ -293,7 +293,7 @@ for (const count of [IN_FLIGHT_SCAN - 1, IN_FLIGHT_SCAN, IN_FLIGHT_SCAN + 10]) {
       const ref = await r.journal.bind({ key: `${SCOPE}${PUBLIC_KEY_SEGMENT}-100777:${i}`, origin: 'agent', input_kind: 'text' })
       await r.journal.delivered(ref)
     }
-    const expected = { ref: owner, origin: 'owner-direct', quote: 'Finish the quarterly plan' }
+    const expected: { ref: string; origin: 'owner-direct'; quote: string } = { ref: owner, origin: 'owner-direct', quote: 'Finish the quarterly plan' }
     expect((await r.handoff.write({ sessionId: SID, turnId: 'turn-9', trigger: 'auto' })).in_flight).toEqual(expected)
     // Without a turn id the newest in-flight exchange of this thread is found the same way.
     expect((await r.handoff.write({ sessionId: SID, trigger: 'auto' })).in_flight).toEqual(expected)
