@@ -300,6 +300,47 @@ test('[R12] a flood wait from a widget holds every later send until its deadline
   for (const [, at] of sentAt) expect(at - start).toBeGreaterThanOrEqual(30_000)
 })
 
+test('an in-flight retry honors an extended bot cooldown and can be cancelled while waiting', async () => {
+  for (const cancel of [false, true]) {
+    let clock = 0
+    const attempts: number[] = []
+    const waits: { until: number; release: () => void }[] = []
+    const short429 = { error_code: 429, parameters: { retry_after: 1 } }
+    const chat = fakeTelegramChat()
+    const api = createRateLimitedTelegramApi({
+      ...chat.raw,
+      async sendMessage() {
+        attempts.push(clock)
+        if (attempts.length === 1) throw short429
+        return { message_id: 1 }
+      },
+      async setMessageReaction() { throw { error_code: 429, parameters: { retry_after: 30 } } },
+    }, createLogger('components-test'), {
+      now: () => clock, jitterMaxMs: 0,
+      sleep: ms => new Promise<void>(release => { waits.push({ until: clock + ms, release }) }),
+    })
+    const releaseNext = (): void => {
+      const next = waits.shift()!
+      clock = next.until
+      next.release()
+    }
+    const signal = new AbortController()
+    const send = api.sendMessage(OWNER, 'retry me', { signal: signal.signal }).catch(error => error)
+    await Bun.sleep(0)
+    expect(waits.map(wait => wait.until)).toEqual([1_000])
+    clock = 500
+    await expect(api.setMessageReaction('456', 2, '👀')).rejects.toMatchObject({ error_code: 429 })
+    releaseNext()
+    await Bun.sleep(0)
+    expect(attempts).toEqual([0])
+    expect(waits.map(wait => wait.until)).toEqual([30_500])
+    if (cancel) signal.abort()
+    else releaseNext()
+    expect(await send).toEqual(cancel ? short429 : { message_id: 1 })
+    expect(attempts).toEqual(cancel ? [0] : [0, 30_500])
+  }
+})
+
 test('[R12][R13] component message IDs stay out of the persisted target cache', async () => {
   const root = mkdtempSync(join(tmpdir(), 'krot-component-targets-'))
   try {

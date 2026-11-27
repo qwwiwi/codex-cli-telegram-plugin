@@ -37,7 +37,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 
-import { splitMessage, splitPlainMessage } from '../format/chunk.js'
+import { plainTextWithLinks, PreformattedDocumentError, splitMessage, splitPlainMessage } from '../format/chunk.js'
 import { parse429 } from './rate-limited-telegram-api.js'
 import type { SendMessageOpts } from '../channel/tools.js'
 import type { Logger } from '../log.js'
@@ -59,6 +59,7 @@ export interface OutboxItem {
   brainKey?: string
   /** The origin of the turn whose reply this is; an item without one (or a damaged one) is a guest's. */
   origin?: StoredTurnOrigin
+  document?: true
   /**
    * 2: enqueued by a bridge that masks secrets in the source text before rendering and splitting. An item without
    * it was saved before: its parts were redacted one by one (see migrateLegacy).
@@ -79,6 +80,7 @@ export interface OutboxOptions {
   /** Plugin state dir; the outbox writes `<fileName>` here. */
   stateDir: string
   sendFn: OutboxSendFn
+  sendDocument?: OutboxSendFn
   onDelivered?: (item: Readonly<OutboxItem>, messageId: number) => void
   log: Logger
   /** Test seam: replace Date.now() for enqueue's notBefore computation. */
@@ -125,6 +127,7 @@ export interface OutboxReply {
   origin: TurnOrigin
   question?: OpenQuestionDetection | undefined
   brainKey?: string | undefined
+  document?: boolean
 }
 
 // A saved origin is kept only when it is well formed; otherwise the item has none and reads as a guest's.
@@ -140,6 +143,7 @@ const DEFAULT_FILE_NAME = 'outbox.json'
 export class Outbox {
   private readonly stateDir: string
   private readonly sendFn: OutboxSendFn
+  private readonly sendDocument: OutboxOptions['sendDocument']
   private readonly onDelivered: OutboxOptions['onDelivered']
   private readonly log: Logger
   private readonly now: () => number
@@ -152,6 +156,7 @@ export class Outbox {
   constructor(opts: OutboxOptions) {
     this.stateDir = opts.stateDir
     this.sendFn = opts.sendFn
+    this.sendDocument = opts.sendDocument
     this.onDelivered = opts.onDelivered
     this.log = opts.log
     this.now = opts.now ?? ((): number => Date.now())
@@ -182,6 +187,7 @@ export class Outbox {
       ...(question ? { question } : {}),
       ...(brainKey ? { brainKey } : {}),
       ...(origin ? { origin: storedOrigin(origin) } : {}),
+      ...(reply?.document ? { document: true } : {}),
     })
     // Bounded: never grow without limit. Drop the OLDEST (front) so the most
     // recent replies survive — and NEVER silently (warn on every drop).
@@ -218,8 +224,10 @@ export class Outbox {
         for (const item of arr) {
           // FIFO: a not-due head holds the whole chat this round.
           if (item.notBefore > now) break
+          const send = item.document ? this.sendDocument : this.sendFn
+          if (!send) break
           try {
-            const result = await this.sendFn(item.chatId, item.text, item.opts)
+            const result = await send(item.chatId, item.text, item.opts)
             toRemove.add(item)
             changed = true
             try { this.onDelivered?.(item, result.message_id) } catch { this.log.warn('Could not record delivered outbox message') }
@@ -333,14 +341,23 @@ export class Outbox {
         continue
       }
       rewritten += 1
-      const parts = parseMode === 'HTML' ? splitMessage(redacted) : splitPlainMessage(redacted)
       const { reply_to_message_id: _quote, ...restOpts } = head.opts
       const notBefore = Math.max(...group.map(item => item.notBefore))
       const attempts = Math.max(...group.map(item => item.attempts))
+      let parts: string[]
+      try {
+        parts = parseMode === 'HTML' ? splitMessage(redacted) : splitPlainMessage(redacted)
+      } catch (error) {
+        if (!(error instanceof PreformattedDocumentError)) throw error
+        const { parse_mode: _mode, ...opts } = head.opts
+        out.push({ ...head, opts, notBefore, attempts, document: true, v: 2,
+          text: this.redact(plainTextWithLinks(error.html, Infinity), undefined) })
+        continue
+      }
       parts.forEach((text, index) => {
         out.push({
           id: index === 0 ? head.id : randomUUID(), chatId: head.chatId, text,
-          opts: index === 0 ? head.opts : restOpts, notBefore, attempts,
+          opts: index === 0 ? head.opts : restOpts, notBefore, attempts: index === 0 ? attempts : 0,
           ...(index === 0 && head.question ? { question: head.question } : {}), v: 2,
         })
       })
@@ -381,6 +398,7 @@ export class Outbox {
             notBefore: e.notBefore,
             attempts: typeof e.attempts === 'number' ? e.attempts : 0,
             ...(e.v === 2 ? { v: 2 as const } : {}),
+            ...(e.document === true ? { document: e.document } : {}),
             ...(e.question && typeof e.question.code === 'string' && typeof e.question.snippet === 'string'
               ? { question: e.question } : {}),
             ...(typeof e.brainKey === 'string' && e.brainKey ? { brainKey: e.brainKey } : {}),

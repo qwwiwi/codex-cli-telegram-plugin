@@ -56,6 +56,27 @@ test('a legacy deferred reply with a secret split across two HTML parts replays 
   expect(readFileSync(join(dir, 'outbox.json'), 'utf8')).toBe('[]')
 })
 
+test('an unpartitionable migrated reply is delivered as a redacted document and retains its receipt', async () => {
+  const spaces = ' '.repeat(8_100)
+  const dir = legacyOutbox([
+    { id: 'head', chatId: '1', text: '<pre>' + escaped.slice(0, 10), opts, notBefore: 10, attempts: 3 },
+    { id: 'tail', chatId: '1', text: escaped.slice(10) + spaces + 'end</pre>', opts, notBefore: 10, attempts: 0 },
+  ])
+  const documents: string[] = []
+  const create = () => new Outbox({
+    stateDir: dir, log: createLogger('test'), sendFn: async () => { throw new Error('Expected a document') },
+    sendDocument: async (_chat, text) => { documents.push(text); return { message_id: 51 } },
+    redact: (text, parseMode) => redactOutboundText(text, parseMode, [SECRET]),
+  })
+  const migrated = create().snapshot()
+  expect(migrated.map(({ id, attempts }) => ({ id, attempts }))).toEqual([{ id: 'head', attempts: 3 }])
+  const restarted = create()
+  expect(restarted.snapshot()).toEqual(migrated)
+  await restarted.flushDue(10_000)
+  expect(documents).toEqual(['[REDACTED]' + spaces + 'end'])
+  expect(restarted.size()).toBe(0)
+})
+
 test('a secret cut inside a code block, where the old chunker closed and reopened the block, replays redacted', async () => {
   const cut = 'Synth&amp;'.length
   const dir = legacyOutbox([
@@ -120,4 +141,21 @@ test('O1-7 a deferred question saved without an origin is delivered and stays ou
   expect(questionStore.get('42')?.messageId).toBe(80)
   expect(parseTurnOrigin(questionStore.get('42')?.origin, 80).role).toBe('guest')
   expect(leases).toEqual([])
+})
+
+test('rewritten legacy tails start with a fresh retry budget after restart', async () => {
+  const dir = legacyOutbox([
+    { id: 'head', chatId: '1', text: 'а'.repeat(3950) + escaped.slice(0, 10),
+      opts: { ...opts, reply_to_message_id: 9 }, notBefore: 10, attempts: 4 },
+    { id: 'tail', chatId: '1', text: escaped.slice(10) + 'б'.repeat(150), opts, notBefore: 10, attempts: 1 },
+  ])
+  const migrated = open(dir, []).snapshot()
+  expect(migrated.map(item => item.attempts)).toEqual([4, 0])
+  expect(migrated[0]?.id).toBe('head')
+  expect(migrated[1]?.opts.reply_to_message_id).toBeUndefined()
+  const sent: string[] = []
+  const restarted = open(dir, sent)
+  expect(restarted.snapshot()).toEqual(migrated)
+  await restarted.flushDue(10_000)
+  expect(sent.map(htmlToPlainText).join('')).toBe('а'.repeat(3950) + '[REDACTED]' + 'б'.repeat(150))
 })

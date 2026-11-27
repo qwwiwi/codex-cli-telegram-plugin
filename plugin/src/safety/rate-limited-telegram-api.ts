@@ -64,6 +64,13 @@ import type {
   TelegramApi,
 } from '../channel/tools.js'
 
+declare module '../channel/tools.js' {
+  interface SendDocumentOpts {
+    // Uses the owner's reply queue and minute-budget reserve for sendDocument.
+    ownerReply?: boolean
+  }
+}
+
 interface TokenBucket {
   tokens: number
   capacity: number
@@ -148,7 +155,7 @@ interface ChatState {
   // chat does not affect others. Worst-case per-chat stall is bounded by
   // `maxRetries * MAX_RETRY_AFTER_S`.
   tail: Promise<void>
-  // FIFO tail for the owner's replies (SendMessageOpts.ownerReply). Separate
+  // FIFO tail for the owner's replies (ownerReply). Separate
   // from `tail`: an auxiliary send parked on the minute budget must never hold
   // a reply, which may use the reserved slots it may not.
   replyTail: Promise<void>
@@ -541,6 +548,11 @@ export function createRateLimitedTelegramApi(
         })
         try {
           await pause(waitTotalMs, signal)
+          // Another chat can extend the bot's cooldown while this call sleeps.
+          for (let remaining = cooldownUntil - now(); remaining > 0; remaining = cooldownUntil - now()) {
+            await pause(remaining, signal)
+          }
+          if (signal?.aborted) break
         } catch {
           // Cancelled during the backoff: report the 429 that stopped it.
           break
@@ -760,6 +772,7 @@ export function createRateLimitedTelegramApi(
     filePath: string,
     label: string,
     op: () => Promise<SendFileResult>,
+    kind: 'reply' | 'send' = 'send',
   ): Promise<SendFileResult> {
     const size = fileSizeBytes(filePath)
     const isHeavy =
@@ -771,7 +784,7 @@ export function createRateLimitedTelegramApi(
     // chain: the contact sheet that explains a render would otherwise
     // inherit the video's 90s wait, and the agent goes silent exactly when
     // it has something to show.
-    if (!isHeavy) return enqueueSend(chatId, op, label)
+    if (!isHeavy) return enqueueSend(chatId, op, label, 0, undefined, false, kind)
 
     const prev = uploadTail.get(chatId) ?? Promise.resolve()
     let release!: () => void
@@ -806,7 +819,7 @@ export function createRateLimitedTelegramApi(
         // back. Retry no sooner than a full window: obeying a 1s retry_after
         // literally would re-stream the video three times in ten seconds,
         // into the very ban it is reporting.
-        return await enqueueSend(chatId, op, label, cfg.heavyUploadMinIntervalMs)
+        return await enqueueSend(chatId, op, label, cfg.heavyUploadMinIntervalMs, undefined, false, kind)
       } finally {
         // Stamp on ANY completed attempt, not just success. Over-stamping
         // costs one extra window; under-stamping costs the 1.5h ban this
@@ -901,8 +914,13 @@ export function createRateLimitedTelegramApi(
       filePath: string,
       docOpts: SendDocumentOpts,
     ): Promise<SendFileResult> {
-      return enqueueUpload(chatId, filePath, 'sendDocument', () =>
-        raw.sendDocument(chatId, filePath, docOpts),
+      const { ownerReply, ...rest } = docOpts
+      return enqueueUpload(
+        chatId,
+        filePath,
+        'sendDocument',
+        () => raw.sendDocument(chatId, filePath, rest),
+        ownerReply === true ? 'reply' : 'send',
       )
     },
 
