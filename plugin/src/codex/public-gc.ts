@@ -2,7 +2,8 @@ import { lstatSync, readdirSync, readFileSync, rmdirSync, statSync, unlinkSync, 
 import { dirname, join, resolve } from 'node:path'
 
 import { GENERATION_ID, type openPublicGenerations } from './public-generations.js'
-import { HOOK_PROOF_NAME, isPublicOwner, PUBLIC_ROLES, samePublicObject } from './public-home.js'
+import { HOOK_PROOF_NAME, isPublicOwner, PUBLIC_ROLES, samePublicObject, validHookProof } from './public-home.js'
+import { PUBLISH_TEMP } from './public-publish.js'
 import { object } from './rpc.js'
 
 interface Identity { dev: string; ino: string }
@@ -16,14 +17,16 @@ export interface GcInput {
   generations: Candidate[]
   /** Kept import sources whose unused login is removed. */
   retire: Candidate[]
-  /** Hook proofs (codex-public/<name>) for another home hash. */
+  /** Stale or invalid hook proofs and interrupted publish temps (codex-public/<name>). */
   proofs: Candidate[]
+  /** Paths that stopped this collection (damaged marker, missing retry id): no generation is removed. */
+  stopped: string[]
   /** The bridge that planned this run; the child stops once it is gone or lost the token lock. */
   parentPid: number
   lockFile: string
 }
 
-export interface GcResult { problems: string[]; legacy: string[]; quarantined: string[] }
+export interface GcResult { problems: string[]; legacy: string[]; quarantined: string[]; stopped: string[] }
 
 export interface GcOptions {
   /** Generation ids that are never collected (the running home, failed import sources). */
@@ -64,11 +67,23 @@ function current(): BigIntStats {
   return statSync('.', { bigint: true })
 }
 
+// Links to this file in the current directory. A file whose links are all siblings here (the
+// marker or proof next to its interrupted publish temp, public-publish.ts) has nothing outside.
+function linksHere(stat: BigIntStats): bigint {
+  let count = 0n
+  for (const name of readdirSync('.')) {
+    const sibling = at(name)
+    if (sibling && samePublicObject(sibling, stat)) count++
+  }
+  return count
+}
+
+// Files: called with the containing directory as the current directory.
 function safeEntry(stat: BigIntStats, device: bigint, artifact?: Artifact): boolean {
   if (!isPublicOwner(stat) || stat.dev !== device) return false
   if (artifact === 'link') return stat.isSymbolicLink() && stat.nlink === 1n
   if (artifact === 'socket') return stat.isSocket() && stat.nlink === 1n
-  return stat.isDirectory() || stat.isFile() && stat.nlink === 1n
+  return stat.isDirectory() || stat.isFile() && (stat.nlink === 1n || stat.nlink <= linksHere(stat))
 }
 
 function artifactAt(relative: string): Artifact | undefined {
@@ -213,7 +228,7 @@ export function collectPublicHomes(input: GcInput, hooks: GcHooks = {}): GcResul
     before: hooks.before ?? (() => {}), afterCheck: hooks.afterCheck ?? (() => {}),
     alive: parentAlive(input.parentPid, input.lockFile),
   }
-  const result: GcResult = { problems: [], legacy: [], quarantined: [] }
+  const result: GcResult = { problems: [], legacy: [], quarantined: [], stopped: input.stopped }
   const attempt = (path: string, visit: () => void): void => {
     try {
       visit()
@@ -298,18 +313,24 @@ function identityOf(stat: BigIntStats): Identity {
   return { dev: String(stat.dev), ino: String(stat.ino) }
 }
 
+const PROOF_ENTRY = new RegExp(HOOK_PROOF_NAME.source + '|' + PUBLISH_TEMP.source, 'u')
+
 /** Under the token lock: the fixed list of what the child may remove, with each entry's identity. */
 export function planPublicGc(store: ReturnType<typeof openPublicGenerations>, options: GcOptions): GcInput {
   store.check()
   const keep = new Set(options.keep)
   const retire = new Set(options.retire ?? [])
+  const stopped = store.stopped.length > 0
   const generations: Candidate[] = []
+  const retired: Candidate[] = []
   for (const name of readdirSync(store.directory)) {
     if (!GENERATION_ID.test(name) || keep.has(name)) continue
     const stat = lstatSync(join(store.directory, name), { bigint: true, throwIfNoEntry: false })
-    if (stat) generations.push({ name, ...identityOf(stat) })
+    if (!stat) continue
+    // Stopped: every generation stays; only the login of each one except the running home goes.
+    if (!stopped) generations.push({ name, ...identityOf(stat) })
+    else if (stat.isDirectory()) retired.push({ name, ...identityOf(stat) })
   }
-  const retired: Candidate[] = []
   for (const source of store.sources) {
     if (source.id !== undefined && keep.has(source.id) && retire.has(source.id)) {
       retired.push({ name: source.id, ...identityOf(source.identity) })
@@ -318,23 +339,31 @@ export function planPublicGc(store: ReturnType<typeof openPublicGenerations>, op
   const proofs: Candidate[] = []
   if (options.keepProofs) {
     const current = new Set(options.keepProofs)
+    const temps: Candidate[] = []
     for (const name of readdirSync(store.root)) {
-      if (!HOOK_PROOF_NAME.test(name) || current.has(name)) continue
+      const temp = PUBLISH_TEMP.test(name)
+      if (!temp && !HOOK_PROOF_NAME.test(name)) continue
+      // A current proof stays unless it is invalid (partial, corrupt, extra link): the proving after
+      // this collection saves a good one under the same name.
+      if (current.has(name) && validHookProof(store.root, name)) continue
       const stat = lstatSync(join(store.root, name), { bigint: true, throwIfNoEntry: false })
-      // A stale proof is collected only as a regular own file; anything else is left alone.
-      if (stat?.isFile() && isPublicOwner(stat) && stat.nlink === 1n) proofs.push({ name, ...identityOf(stat) })
+      // Only regular own files with at most the publish twin as a second link; the child re-checks
+      // that every link is a sibling. Anything else is left alone.
+      if (stat?.isFile() && isPublicOwner(stat) && stat.nlink <= 2n) (temp ? temps : proofs).push({ name, ...identityOf(stat) })
     }
+    // Temps first: a proof left with nlink 2 by a crash is down to one link once its twin is gone.
+    proofs.unshift(...temps)
   }
   store.check()
   return {
-    root: store.root, identities: store.identities, generations, retire: retired, proofs,
+    root: store.root, identities: store.identities, generations, retire: retired, proofs, stopped: [...store.stopped],
     // Absolute: the child reads it after changing directories.
     parentPid: process.pid, lockFile: resolve(options.lockFile),
   }
 }
 
 export function runPublicGc(store: ReturnType<typeof openPublicGenerations>, options: GcOptions): GcResult {
-  const fallback = { problems: [displayPath(store.root)], legacy: [], quarantined: [] }
+  const fallback = { problems: [displayPath(store.root)], legacy: [], quarantined: [], stopped: [...store.stopped] }
   try {
     const request = planPublicGc(store, options)
     const run = Bun.spawnSync([process.execPath, '--no-env-file', import.meta.path, JSON.stringify(request)], {
@@ -343,8 +372,8 @@ export function runPublicGc(store: ReturnType<typeof openPublicGenerations>, opt
     if (run.exitCode !== 0) return fallback
     const result = object(JSON.parse(run.stdout.toString()))
     const paths = (value: unknown): value is string[] => Array.isArray(value) && value.every(path => typeof path === 'string')
-    if (!paths(result.problems) || !paths(result.legacy) || !paths(result.quarantined)) return fallback
-    return { problems: result.problems, legacy: result.legacy, quarantined: result.quarantined }
+    if (!paths(result.problems) || !paths(result.legacy) || !paths(result.quarantined) || !paths(result.stopped)) return fallback
+    return { problems: result.problems, legacy: result.legacy, quarantined: result.quarantined, stopped: result.stopped }
   } catch {
     return fallback
   }
@@ -367,15 +396,17 @@ function parseCandidates(value: unknown, name: RegExp): Candidate[] {
 
 if (import.meta.main) {
   const input = object(JSON.parse(process.argv[2] ?? ''))
+  const stopped = input.stopped
   if (typeof input.root !== 'string' || !Array.isArray(input.identities) || typeof input.parentPid !== 'number' ||
-      typeof input.lockFile !== 'string') {
+      typeof input.lockFile !== 'string' || !Array.isArray(stopped) || !stopped.every(path => typeof path === 'string')) {
     throw new Error('Invalid GC request')
   }
   const result = collectPublicHomes({
     root: input.root, identities: input.identities.map(parseIdentity),
     generations: parseCandidates(input.generations, GENERATION_ID),
     retire: parseCandidates(input.retire, GENERATION_ID),
-    proofs: parseCandidates(input.proofs, HOOK_PROOF_NAME),
+    proofs: parseCandidates(input.proofs, PROOF_ENTRY),
+    stopped: stopped.filter((path): path is string => typeof path === 'string'),
     parentPid: input.parentPid, lockFile: input.lockFile,
   })
   console.log(JSON.stringify(result))

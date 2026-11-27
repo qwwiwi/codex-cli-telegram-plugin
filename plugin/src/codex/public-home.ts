@@ -249,6 +249,37 @@ export function hookProofName(role: PublicRole, hash: string): string {
   return role + '.hook-proof-' + createHash('sha256').update(hash).digest('hex').slice(0, 16) + '.json'
 }
 
+export const HOOK_PROOF_VERSION = 1
+
+/**
+ * The home hash a hook proof file was made for, or undefined unless it is a regular bridge-owned
+ * file with one link (opened without following a link) holding a version 1 proof.
+ */
+export function readHookProof(file: string): string | undefined {
+  try {
+    const entry = lstatSync(file, { bigint: true, throwIfNoEntry: false })
+    if (!entry?.isFile() || !isPublicOwner(entry) || entry.nlink !== 1n) return undefined
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const stat = fstatSync(fd, { bigint: true })
+      if (!stat.isFile() || !isPublicOwner(stat) || stat.nlink !== 1n || !samePublicObject(entry, stat)) return undefined
+      const proof = object(JSON.parse(readFileSync(fd, 'utf8')))
+      return proof.version === HOOK_PROOF_VERSION && typeof proof.configHash === 'string' ? proof.configHash : undefined
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** True when the proof file at `name` (a HOOK_PROOF_NAME) is valid and made for the hash its name encodes. */
+export function validHookProof(directory: string, name: string): boolean {
+  const role = PUBLIC_ROLES.find(candidate => name.startsWith(candidate + '.'))
+  const hash = readHookProof(join(directory, name))
+  return role !== undefined && hash !== undefined && hookProofName(role, hash) === name
+}
+
 export function ownedPublicDirectory(path: string, expected?: BigIntStats): BigIntStats {
   const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false })
   if (!stat?.isDirectory() || !isPublicOwner(stat) || (expected && !samePublicObject(stat, expected))) {

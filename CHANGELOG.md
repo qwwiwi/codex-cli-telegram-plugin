@@ -10,6 +10,10 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
   - The cleanup process removes only the old folders its bridge listed under the token lock and stops if that bridge is gone, so it can never touch a home built by a newer bridge.
   - The links and sockets Codex itself creates in a home on each start are removed, so old generations no longer pile up in quarantine with extra login copies. `/doctor` shows how many folders are in quarantine.
   - The hook proof is saved as one exclusive file per home hash (`<role>.hook-proof-<hash>.json`) and is never written through a planted link.
+  - The generation marker (`complete.json`) and the hook proof are written to a temporary file, synced to disk and then linked into place, so a crash or a full disk never leaves a half-written one. Imported chat files and their folders are synced to disk before the marker appears.
+  - Cleanup stops when any generation marker is damaged or names a missing generation: no generation folder is removed, old login copies are still removed, and `/doctor` names the folder. Chats in a damaged generation are still copied into the new home.
+  - A hook proof that passed but could not be saved no longer disables the role: `/doctor` shows a separate line and the proof runs again at the next start. A broken proof file is ignored and cleaned up.
+  - Multi-user mode refuses to start, with a clear message, when the state folder's file system does not support hard links.
   - Rollback to v0.5: chats created after the upgrade live in `codex-public/generations/` and v0.5 does not see them; upgrading again does not import what v0.5 wrote during the rollback.
 - Codex Brain saves direct owner instructions from text or transcribed voice in private chat. Optional save notices (`KROT_BRAIN_SAVE_NOTICE=on`) give a `/memory forget <id>` command for each shown entry.
 - `/memory forget <id>` deletes immediately in Brain and legacy learning. Brain keeps its revision check. `/memory pending` shows text commands by default, and `KROT_BRAIN_REVIEW_BUTTONS=on` enables review and page buttons.

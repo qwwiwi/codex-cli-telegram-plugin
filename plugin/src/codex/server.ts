@@ -138,7 +138,9 @@ import { runPublicGc, type GcOptions } from './public-gc.js'
 import { createPublicGeneration, openPublicGenerations } from './public-generations.js'
 import { publicIntake } from './public-intake.js'
 import { PublicLane, PublicRouter } from './public-lane.js'
-import { doctorPublicRoles, provePublicHooks, startPublicBackends, type StartedPublicRole } from './public-backends.js'
+import {
+  doctorPublicRoles, proofCacheLine, provePublicHooks, startPublicBackends, type ProofCacheProblem, type StartedPublicRole,
+} from './public-backends.js'
 import { CodexSession, readSavedMainThread } from './session.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
@@ -1023,6 +1025,10 @@ async function main(): Promise<void> {
     const legacyPublicHomes = new Set<string>()
     const quarantinedPublicHomes = new Set<string>()
     const publicImportFailures = new Set<string>()
+    // Damaged generation markers or missing retry ids: this start's collections removed no generation.
+    const publicGcStopped = new Set<string>()
+    // Hook proofs that passed live but could not be cached; the roles work, the proof reruns next start.
+    const publicProofCacheProblems: ProofCacheProblem[] = []
     // Thread-role denials the loopback endpoint answered; the hook proof of each role reads them.
     const hookDenials = new HookDenials()
     let publicRouter: PublicRouter | undefined
@@ -1039,6 +1045,10 @@ async function main(): Promise<void> {
           publicGcProblems.add(path)
         }
         for (const path of gc.quarantined) quarantinedPublicHomes.add(path)
+        for (const path of gc.stopped) {
+          if (!publicGcStopped.has(path)) log.warn('Public home cleanup stopped: a generation marker is damaged or missing; no generation was removed', { path })
+          publicGcStopped.add(path)
+        }
         for (const path of gc.legacy) legacyPublicHomes.add(path)
       }
       collect({ keep: generations.keep, retire: generations.keep })
@@ -2066,7 +2076,15 @@ async function main(): Promise<void> {
             ...(quarantinedPublicHomes.size > 0
               ? [{ text: 'Папок Codex на карантине (не удалены из-за ссылок или чужих файлов): ' + quarantinedPublicHomes.size }]
               : []),
-            ...[...publicGcProblems].map(path => ({ text: 'Пропущена очистка папки Codex: ' + path })))
+            ...[...publicGcProblems].map(path => ({ text: 'Пропущена очистка папки Codex: ' + path })),
+            ...[...publicGcStopped].map(path => ({
+              text: 'Очистка папок Codex остановлена, ни одна папка не удалена: отметка поколения повреждена или не найдена — ' + path,
+              fix: 'Проверьте файл complete.json в этой папке; пока он повреждён, старые папки не удаляются.',
+            })),
+            ...publicProofCacheProblems.map(problem => ({
+              text: proofCacheLine(problem),
+              fix: 'Проверьте, что папка доступна мосту на запись и на диске есть место.',
+            })))
         }
         return report
       },
@@ -3536,8 +3554,12 @@ async function main(): Promise<void> {
     // failure its messages get «временно недоступно». Runs in the background: one model turn per role.
     if (publicRoot && publicRoles.length) {
       void provePublicHooks(publicRoles, { denials: hookDenials, probeCwd: join(publicRoot, '_probe'), timeoutMs: 120_000 })
-        .then(problems => {
-          for (const problem of problems) log.error('Public role disabled until a restart: ' + problem)
+        .then(result => {
+          for (const problem of result.problems) log.error('Public role disabled until a restart: ' + problem)
+          for (const problem of result.cacheProblems) {
+            log.warn('The public hook proof passed but could not be saved; it runs again at the next start', { path: problem.path })
+            publicProofCacheProblems.push(problem)
+          }
         })
         .catch(() => log.error('The public hook proof failed; public roles stay disabled'))
     }

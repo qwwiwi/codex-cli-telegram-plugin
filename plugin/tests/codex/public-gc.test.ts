@@ -56,7 +56,7 @@ function planHere(store: Store, keep: string[] = []): GcInput {
   return { ...planPublicGc(store, { keep, lockFile: lockFile(store, process.ppid) }), parentPid: process.ppid }
 }
 
-const clean = { problems: [], legacy: [], quarantined: [] }
+const clean = { problems: [], legacy: [], quarantined: [], stopped: [] }
 
 test('A4 the child keeps retention bounded across 20 starts with five interrupted builds', () => {
   const { root, policy, runtime, ownerCodexHome } = fixture()
@@ -271,7 +271,8 @@ test('GC removes hook proofs of another home hash only when they are regular own
   const linked = hookProofName('guest', 'hash-old')
   const outside = join(base, 'owner', 'keep.txt')
   writeFileSync(outside, 'owner work')
-  for (const name of [current, stale, 'member.hook-proof.json']) writeFileSync(join(root, name), '{}')
+  writeFileSync(join(root, current), JSON.stringify({ version: 1, configHash: 'hash-now' }))
+  for (const name of [stale, 'member.hook-proof.json']) writeFileSync(join(root, name), '{}')
   symlinkSync(outside, join(root, linked))
   expect(gc(store, [], [], [current])).toEqual(clean)
   expect(existsSync(join(root, current))).toBe(true)
