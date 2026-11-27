@@ -1,7 +1,8 @@
 // Guards for the operator documentation: each test checks that a documented
 // behaviour, entry point or setting is described and matches the code.
 import { expect, test } from 'bun:test'
-import { existsSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import { formatCodexLimitsLine } from '../src/status/codex-limits.js'
@@ -198,15 +199,33 @@ test('[R29] the automatic update settings are documented with their defaults', (
   expect(install).toContain('krotov-update-bad')
 })
 
-test('[R38] AGENT_INSTALL.md saves the token file from a hidden prompt under umask 077, never from a command line', () => {
+test('[R38] AGENT_INSTALL.md saves the token from a hidden prompt into a fresh private file, never into an existing one', () => {
   const guide = read('AGENT_INSTALL.md')
-  const umask = guide.indexOf('umask 077')
-  const prompt = guide.indexOf('read -rs')
-  const write = guide.indexOf('> ~/bot-token')
-  // The file is private from its creation on, and the token is typed where neither history nor ps sees it.
-  expect(umask).toBeGreaterThan(-1)
-  expect(prompt).toBeGreaterThan(umask)
-  expect(write).toBeGreaterThan(prompt)
+  const snippet = /```bash\n([^`]*read -rs[^`]*)```/.exec(guide)?.[1]
+  if (!snippet) throw new Error('no token snippet in AGENT_INSTALL.md')
+  const home = mkdtempSync(join(tmpdir(), 'krot-token-'))
+  try {
+    // A ~/bot-token from an earlier attempt, readable by everyone.
+    const existing = join(home, 'bot-token')
+    writeFileSync(existing, 'old\n')
+    chmodSync(existing, 0o644)
+    const result = Bun.spawnSync(['bash', '-c', snippet + 'printf "TOKEN_FILE=%s\\n" "$TOKEN_FILE"\n'], {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home },
+      stdin: Buffer.from('123:secret\n'), stdout: 'pipe', stderr: 'pipe',
+    })
+    expect(result.exitCode).toBe(0)
+    // The snippet never writes into a file that already exists.
+    expect(readFileSync(existing, 'utf8')).toBe('old\n')
+    const path = /TOKEN_FILE=(.+)\n/.exec(result.stdout.toString())?.[1] ?? ''
+    expect(path.startsWith(join(home, 'bot-token.'))).toBe(true)
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    expect(readFileSync(path, 'utf8')).toBe('123:secret\n')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+  // The token is typed where neither history nor ps sees it; the installer gets the path, then the file goes.
   expect(guide).not.toMatch(/(?:printf|echo)[^\n]*<BOT_TOKEN_FROM_BOTFATHER>/)
-  expect(guide).not.toContain('chmod 600 ~/bot-token')
+  const install = guide.indexOf('--token-file <TOKEN_FILE>')
+  expect(install).toBeGreaterThan(-1)
+  expect(guide.indexOf('rm -f -- <TOKEN_FILE>')).toBeGreaterThan(install)
 })

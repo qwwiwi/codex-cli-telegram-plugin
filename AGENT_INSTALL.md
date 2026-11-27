@@ -46,14 +46,15 @@ The owner creates a bot in [BotFather](https://t.me/BotFather) (`/newbot`) and r
 Two safe ways to hand it to the installer:
 
 - The owner types it into the hidden prompt of `./install.sh` in an SSH terminal.
-- The owner saves it on the server in a private file and gives you only the path. The owner runs this in an SSH terminal and pastes the token at the hidden prompt: the token never appears on a command line or in the shell history, and `umask 077` makes the file private from the moment it is created.
+- The owner saves it on the server in a private file and gives you only the path. The owner runs this in an SSH terminal and pastes the token at the hidden prompt: the token never appears on a command line or in the shell history. `mktemp` always creates a new file with a random name that only the owner can read (mode 600), so the token never lands in an older file that others can read. The last line prints the path to hand over.
 
   ```bash
-  (
-    umask 077
+  TOKEN_FILE=$(mktemp "${XDG_RUNTIME_DIR:-$HOME}/bot-token.XXXXXX") && {
     read -rs -p 'Bot token (input is hidden): ' token; echo
-    printf '%s\n' "$token" > ~/bot-token
-  )
+    printf '%s\n' "$token" > "$TOKEN_FILE"
+    unset token
+    echo "Token file: $TOKEN_FILE"
+  }
   ```
 
 ## 4. Run the installer
@@ -65,10 +66,11 @@ Preview first, then install and start the service:
 ./install.sh --start
 ```
 
-`./install.sh --start` asks for the token in a hidden prompt, prints a one-time code, and waits until the owner presses **Start** in the bot chat and sends that code. With a token file and a known numeric Telegram ID of the owner, run instead:
+`./install.sh --start` asks for the token in a hidden prompt, prints a one-time code, and waits until the owner presses **Start** in the bot chat and sends that code. With a token file and a known numeric Telegram ID of the owner, run instead (`<TOKEN_FILE>` is the path the owner's snippet printed). The installer copies the token into `plugin/.env`, so remove the token file once it has finished successfully:
 
 ```bash
-./install.sh --non-interactive --token-file /absolute/path/bot-token --owner-id <OWNER_TELEGRAM_ID> --start
+./install.sh --non-interactive --token-file <TOKEN_FILE> --owner-id <OWNER_TELEGRAM_ID> --start
+rm -f -- <TOKEN_FILE>
 ```
 
 Without a known ID, use `--pair-code` as described in [INSTALL-WITH-AGENT.md](INSTALL-WITH-AGENT.md). The installer writes the private `plugin/.env`, the workspace, the state directory and the Codex hooks pack. If `loginctl` needs an administrator to enable linger, ask the owner for that one command, then run `./install.sh --start` again.
