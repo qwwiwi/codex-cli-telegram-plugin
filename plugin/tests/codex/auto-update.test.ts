@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { AutoUpdater, autoUpdateConfig, stageUpdate, UpdateAttempts, type AutoUpdaterDeps, type UpdateAttempt } from '../../src/codex/auto-update.js'
-import type { Runner, UpdateCheck } from '../../src/codex/self-update.js'
+import { runCommand, type Runner, type UpdateCheck } from '../../src/codex/self-update.js'
 
 const temporary: string[] = []
 afterEach(() => { for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -41,15 +41,18 @@ test('[R29] the last update attempt survives a restart; a corrupt record reads a
 /** Records the staged steps; `fail` makes the named step exit 1. */
 function stageRunner(fail?: string) {
   const calls: string[] = []
-  const run: Runner = async (command, args, { cwd }) => {
+  /** The extra environment of each bun step and whether its TMPDIR existed when the step ran. */
+  const envs: { env: Readonly<Record<string, string>> | undefined; tmpExists: boolean }[] = []
+  const run: Runner = async (command, args, { cwd, env }) => {
     const line = `${command} ${args.join(' ')} @${cwd}`
     calls.push(line)
+    if (command === 'bun-bin') envs.push({ env, tmpExists: existsSync(env?.TMPDIR ?? '') })
     if (command === 'tar') mkdirSync(join(cwd, 'update-stage', 'plugin'), { recursive: true })
     const step = command === 'git' ? 'archive' : command === 'tar' ? 'extract' : args.includes('install') ? 'install'
       : args.includes('test') ? 'test' : 'doctor'
     return step === fail ? { code: 1, stdout: '', stderr: step + ' failed' } : { code: 0, stdout: '', stderr: '' }
   }
-  return { run, calls }
+  return { run, calls, envs }
 }
 
 test('[R29] the new commit is checked in a staged copy inside the state directory: install, tests, then doctor with the saved .env', async () => {
@@ -192,4 +195,27 @@ test('[R29] an installed update whose restart was refused says it starts with th
   await a.updater.run('auto')
   expect(a.sent).toEqual(['Автообновление: новая версия bbbbbbbbbbbb установлена, но перезапуск сейчас отклонён. ' +
     'Она заработает после следующего перезапуска (/restart).'])
+})
+
+test('[R29] the staged install, tests, build and doctor keep temporary files and caches inside the stage; HOME is untouched', async () => {
+  const state = tempDir()
+  const { run, envs } = stageRunner()
+  expect(await stageUpdate({ repo: '/repo', stateDir: state, run, bun: 'bun-bin', to: plan.to })).toEqual({ ok: true })
+  const stage = join(state, 'update-stage')
+  expect(envs).toHaveLength(4)
+  for (const { env, tmpExists } of envs) {
+    for (const key of ['TMPDIR', 'TMP', 'TEMP', 'XDG_CACHE_HOME', 'BUN_INSTALL_CACHE_DIR']) {
+      expect(env?.[key]?.startsWith(stage + '/')).toBe(true)
+    }
+    expect(tmpExists).toBe(true)
+    expect(env && 'HOME' in env).toBe(false)
+  }
+  // The stage, its temporary files and caches included, is gone afterwards.
+  expect(existsSync(stage)).toBe(false)
+})
+
+test('[R29] a command run for an update gets the extra environment on top of the filtered one', async () => {
+  const state = tempDir()
+  const result = await runCommand('sh', ['-c', 'printf %s "$TMPDIR|$HOME"'], { cwd: state, env: { TMPDIR: join(state, 'tmp') } })
+  expect(result).toMatchObject({ code: 0, stdout: `${join(state, 'tmp')}|${process.env.HOME ?? ''}` })
 })

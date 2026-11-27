@@ -7,7 +7,8 @@
 // fast-forwards the checkout and restarts (exit 75). The trial boot, the probation and the rollback of
 // a commit that does not work are the boot guard's (plugin/scripts/boot-guard.sh); a rolled-back commit
 // lands in <git-dir>/krotov-update-bad and is never tried again automatically.
-// Every file this module writes is in the bridge state directory.
+// Every file this module writes is in the bridge state directory, and so is every file the staged steps
+// write: their TMPDIR and caches point into the staged copy (stageEnv).
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -78,6 +79,16 @@ export interface StageOptions {
   to: string
 }
 
+/**
+ * The extra environment of the staged steps: temporary files and caches (the bun install cache too) stay
+ * inside the staged copy and go with it. HOME is left as it is: Codex and the doctor read the real one.
+ */
+export function stageEnv(stage: string): Record<string, string> {
+  const tmp = join(stage, '.stage-tmp')
+  const cache = join(stage, '.stage-cache')
+  return { TMPDIR: tmp, TMP: tmp, TEMP: tmp, XDG_CACHE_HOME: cache, BUN_INSTALL_CACHE_DIR: join(cache, 'bun') }
+}
+
 function tail(text: string, chars = 300): string {
   const clean = text.trim()
   return clean.length > chars ? '…' + clean.slice(-chars) : clean
@@ -96,21 +107,25 @@ export async function stageUpdate(options: StageOptions): Promise<StageResult> {
   try {
     rmSync(stage, { recursive: true, force: true })
     mkdirSync(stage, { recursive: true, mode: 0o700 })
+    const env = stageEnv(stage)
+    for (const dir of [env.TMPDIR, env.XDG_CACHE_HOME, env.BUN_INSTALL_CACHE_DIR]) {
+      if (dir) mkdirSync(dir, { recursive: true, mode: 0o700 })
+    }
     const packed = await options.run('git', ['archive', '--format=tar', '-o', archive, options.to], { cwd: options.repo, timeoutMs: 120_000 })
     if (packed.code !== 0) return failed('archive', packed)
     const unpacked = await options.run('tar', ['-xf', archive, '-C', stage], { cwd: options.stateDir, timeoutMs: 120_000 })
     if (unpacked.code !== 0) return failed('archive', unpacked)
-    const install = await options.run(options.bun, INSTALL_ARGS, { cwd: plugin, timeoutMs: 600_000 })
+    const install = await options.run(options.bun, INSTALL_ARGS, { cwd: plugin, timeoutMs: 600_000, env })
     if (install.code !== 0) return failed('install', install)
-    const tests = await options.run(options.bun, ['--no-env-file', 'test'], { cwd: plugin, timeoutMs: 1_800_000 })
+    const tests = await options.run(options.bun, ['--no-env-file', 'test'], { cwd: plugin, timeoutMs: 1_800_000, env })
     if (tests.code !== 0) return failed('test', tests)
     // As update.sh: the bridge entry point must bundle. The bundle goes into the staged copy, not to stdout.
     const build = await options.run(options.bun, ['--no-env-file', 'build', 'src/codex/server.ts', '--target=bun', '--outdir', join(stage, 'build')],
-      { cwd: plugin, timeoutMs: 300_000 })
+      { cwd: plugin, timeoutMs: 300_000, env })
     if (build.code !== 0) return failed('build', build)
     // Like update.sh: the doctor reads the production settings only after the tests finished.
     const doctor = await options.run(options.bun, [`--env-file=${join(options.repo, 'plugin', '.env')}`, 'run', 'doctor'],
-      { cwd: plugin, timeoutMs: 300_000 })
+      { cwd: plugin, timeoutMs: 300_000, env })
     if (doctor.code !== 0) return failed('doctor', doctor)
     return { ok: true }
   } catch (error) {

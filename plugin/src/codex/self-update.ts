@@ -20,7 +20,13 @@ import { join } from 'node:path'
 import { updateEnvironment } from './environment.js'
 
 export interface RunResult { code: number; stdout: string; stderr: string }
-export type Runner = (command: string, args: readonly string[], options: { cwd: string; timeoutMs?: number }) => Promise<RunResult>
+export interface RunOptions {
+  cwd: string
+  timeoutMs?: number
+  /** Set on top of updateChildEnv() (the staged check points TMPDIR and the caches into its copy). */
+  env?: Readonly<Record<string, string>>
+}
+export type Runner = (command: string, args: readonly string[], options: RunOptions) => Promise<RunResult>
 
 /** The environment of every child /update runs: no bot token, no GBRAIN_BEARER, no other credential. */
 export function updateChildEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
@@ -33,8 +39,8 @@ export function updateChildEnv(env: NodeJS.ProcessEnv = process.env): Record<str
  * The child gets only updateChildEnv(). bun still reads plugin/.env by itself, which is why every
  * install runs with --ignore-scripts (INSTALL_ARGS): no dependency script runs to see that file's token.
  */
-export const runCommand: Runner = (command, args, { cwd, timeoutMs = 300_000 }) => new Promise(resolve => {
-  execFile(command, [...args], { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: updateChildEnv() },
+export const runCommand: Runner = (command, args, { cwd, timeoutMs = 300_000, env }) => new Promise(resolve => {
+  execFile(command, [...args], { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: { ...updateChildEnv(), ...env } },
     (error, stdout, stderr) => {
       const code = error ? (typeof error.code === 'number' ? error.code : 1) : 0
       resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error && code !== 0 ? error.message : '') })
