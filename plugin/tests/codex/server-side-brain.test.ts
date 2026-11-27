@@ -9,7 +9,7 @@ import { createLogger } from '../../src/log.js'
 import { redactSecrets } from '../../src/safety/redact.js'
 import { createBrainBridge } from '../../src/codex/brain-bridge.js'
 import { hasMemoryCue } from '../../src/codex/brain-origin.js'
-import { sideOwnerTurn } from '../../src/codex/format-reminder.js'
+import { formatReminder, sideOwnerTurn } from '../../src/codex/format-reminder.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { prepareInbound } from '../../src/codex/media.js'
 import { hideLeaseCompletions } from '../../src/codex/lease.js'
@@ -34,12 +34,12 @@ function section(start: string, end: string): string {
 const bindSide = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
   const { brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, ownerOrigin, redactSecrets, taskTitle,
     agentBody, SideStatusCard, sideFirstStage, sideThinking, sideInstructions, sideOwnerTurn, hasMemoryCue,
-    hideLeaseCompletions, sideEndNotice, warnError, sideDone, prepareMessages, sentReplies } = deps
+    hideLeaseCompletions, sideEndNotice, warnError, sideDone, prepareMessages, sentReplies, formatReminderOn } = deps
   const brainScope = 'test', stopEpoch = 0, stopping = false, hudReady = false, goalActive = false
   const secrets = [], mainStartedAt = Date.now() - 180_000, ownerChat = String(ownerId)
   const plans = [{ content: 'Check the migration', status: 'in_progress' }]
   const sideCards = new Map()
-  const formatReminderOn = true, agentChatInstructions = '', chatContext = () => ''
+  const agentChatInstructions = '', chatContext = () => ''
   const log = { info: () => {} }, send = async () => {}
   const sendFinalText = async (text, _origin, _files, _replyTo, _inboxId, onSent) => {
     const delivered = await telegram.sendMessage(ownerChat, text, {})
@@ -93,7 +93,7 @@ async function withBusyMain(check: (fixture: {
   mainThread: string | null
   brain: ReturnType<typeof createBrainBridge>
   sentReplies: readonly number[]
-}) => Promise<void>, mainMessage: Message = ownerMessage(1, mainTitle)): Promise<void> {
+}) => Promise<void>, mainMessage: Message = ownerMessage(1, mainTitle), formatReminderOn = true): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'server-side-brain-'))
   const rpcLog = join(root, 'rpc.jsonl')
   const brain = createBrainBridge({ brainHome: join(root, 'brain'), scope: 'test' })
@@ -135,6 +135,7 @@ async function withBusyMain(check: (fixture: {
           brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, ownerOrigin, redactSecrets,
           taskTitle, agentBody, SideStatusCard, sideFirstStage, sideThinking, sideInstructions, sideOwnerTurn,
           hasMemoryCue, hideLeaseCompletions, sideEndNotice, sideDone: done.resolve, prepareMessages, sentReplies,
+          formatReminderOn,
           warnError: (error: unknown, text: string) => { errors.push(`${text}: ${String(error)}`) },
         })
         if (typeof launch !== 'function') throw new Error('Could not bind the server side callback')
@@ -164,6 +165,24 @@ test('[R02] default Brain gives an owner side turn the live main task title, ste
     await side(ownerMessage(2, 'How far along is the report?'))
     expect(prompt(requests('turn/start').at(-1))).toContain(`«${mainTitle}», текущий шаг: «Check the migration», идёт 3 мин.`)
   })
+})
+
+test('Brain owner side turns start with the same static guidance when the format reminder is off', async () => {
+  const prefixes: string[] = []
+  for (const title of [mainTitle, 'Review the release notes']) {
+    await withBusyMain(async ({ side, requests }) => {
+      await side(ownerMessage(2, 'How far along is it?'))
+      const text = prompt(requests('turn/start').at(-1))
+      if (typeof text !== 'string') throw new Error('The side turn did not send a prompt')
+      expect(text).not.toContain(formatReminder)
+      const summary = `\n«${title}», текущий шаг: «Check the migration», идёт `
+      expect(text).toContain(summary)
+      prefixes.push(text.slice(0, text.indexOf(summary)))
+    }, ownerMessage(1, title), false)
+  }
+  expect(prefixes[0]).toContain('Ответь на новое сообщение владельца сам и быстро')
+  expect(prefixes[0]).toContain('Рабочая папка общая')
+  expect(prefixes[1]).toBe(prefixes[0])
 })
 
 test('[R14] default Brain opens an owner side as an ephemeral fork and reuses it for an owner reply', async () => {

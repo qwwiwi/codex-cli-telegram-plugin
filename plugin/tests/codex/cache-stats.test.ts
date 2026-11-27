@@ -76,7 +76,6 @@ test('/status and /doctor show the cache share as «Кеш: N% входа» for 
 })
 
 test('/doctor flags a 24 h cache share below 70% only with at least 200k input tokens', () => {
-  expect(cacheDoctorProblem({ input: 200_000, cached: 139_000, percent: 70 })).toBeUndefined()
   expect(cacheDoctorProblem({ input: 199_999, cached: 0, percent: 0 })).toBeUndefined()
   expect(cacheDoctorProblem(undefined)).toBeUndefined()
   const problem = cacheDoctorProblem({ input: 400_000, cached: 200_000, percent: 50 })
@@ -84,4 +83,9 @@ test('/doctor flags a 24 h cache share below 70% only with at least 200k input t
   expect(problem?.text).toContain('70%')
   expect(problem?.fix).toBeTruthy()
   expect(problem?.fix).not.toContain('\n')
+})
+
+test('/doctor flags 69.5% but not 70% when both cache shares display as 70%', () => {
+  expect(cacheDoctorProblem({ input: 200_000, cached: 139_000, percent: 70 })?.text).toContain('Кеш: ≈70%')
+  expect(cacheDoctorProblem({ input: 200_000, cached: 140_000, percent: 70 })).toBeUndefined()
 })

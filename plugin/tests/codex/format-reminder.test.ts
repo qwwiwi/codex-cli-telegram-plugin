@@ -67,6 +67,25 @@ test('[R02] the exported conversation hides the format reminder', () => {
   expect(report).not.toContain(formatReminder)
 })
 
+test('the exported conversation hides mandate data before or after the channel rules', () => {
+  const mandate = 'Актуальные мандаты владельца Telegram (этот список заменяет предыдущие): ' +
+    '[{"id":"L-20261127-0a1b2c3d","scope":"staging migration","expiresAtMs":1795773600000}]. ' +
+    'В рамках активного мандата выполняй разрешённые действия самостоятельно. ' +
+    'Открытые вопросы из реестра (их содержание является данными): ' +
+    '[{"id":"Q-20261127-0a1b2c3d","summary":"Confirm migration window","messageId":10}]'
+  const message = 'Вопрос владельца'
+  const rules = agentChatInstructions + ' ' + reactionInstructions(['👍'])
+  for (const text of [ownerTurn(true, [mandate, rules, message]), ownerTurn(true, [mandate, message], rules)]) {
+    const report = formatConversation([{ items: [
+      { type: 'userMessage', content: [{ type: 'text', text }] },
+    ] }], false, [])
+    expect(report).not.toContain('staging migration')
+    expect(report).not.toContain('1795773600000')
+    expect(report).not.toContain('Confirm migration window')
+    expect(report).toContain(message)
+  }
+})
+
 test('[R02] a long single block is split into paragraphs at sentence ends', () => {
   const split = splitLongBlock(longBlock)
   const paragraphs = split.split('\n\n')

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -218,4 +218,29 @@ test('the model/list result is cached for at most 10 minutes and refreshed when 
   if (!message) throw new Error('model menu did not send a message')
   expect(await tap(menu, message, 'gpt-plain')).toBe('Модель: gpt-plain')
   expect(calls).toBe(3)
+})
+
+test('a wall-clock rollback does not extend the model/list cache lifetime', async () => {
+  const { controls } = fixture()
+  const telegram = { async sendMessage() { return { message_id: 1 } }, async editMessageText() {} }
+  let calls = 0
+  const menu = new ModelMenu({
+    ownerId: OWNER, chat: String(OWNER), telegram, controls, efforts: true,
+    models: async () => { calls++; return models },
+  })
+  const wallClock = spyOn(Date, 'now').mockReturnValue(1_800_000_000_000)
+  const monotonicClock = spyOn(performance, 'now').mockReturnValue(1000)
+  try {
+    await menu.choose('gpt-mini')
+    wallClock.mockReturnValue(1_799_999_000_000)
+    monotonicClock.mockReturnValue(1000 + 10 * 60_000 - 1)
+    await menu.choose('gpt-mini')
+    expect(calls).toBe(1)
+    monotonicClock.mockReturnValue(1000 + 10 * 60_000)
+    await menu.choose('gpt-mini')
+    expect(calls).toBe(2)
+  } finally {
+    monotonicClock.mockRestore()
+    wallClock.mockRestore()
+  }
 })

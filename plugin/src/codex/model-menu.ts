@@ -61,6 +61,7 @@ export interface ModelMenuOptions {
   efforts: boolean
   // KROT_CODEX_MODEL: what `/cc model default` selects when set.
   defaultModel?: string
+  // Monotonic time in milliseconds, injectable for tests.
   now?: () => number
 }
 
@@ -86,7 +87,7 @@ export class ModelMenu {
 
   // The App Server's model list, reused for up to 10 minutes; `refresh` always asks again. An empty list is not kept.
   private async models(refresh = false): Promise<CodexModel[]> {
-    const now = (this.options.now ?? Date.now)()
+    const now = this.options.now?.() ?? performance.now()
     if (!refresh && this.cached && now - this.cached.at < modelListTtlMs) return this.cached.models
     const models = await this.options.models()
     this.cached = models.length ? { at: now, models } : undefined

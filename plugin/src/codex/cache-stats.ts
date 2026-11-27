@@ -150,9 +150,10 @@ export function cacheStatusLine(thread: CacheShare | undefined, day: CacheShare 
 
 /** A /doctor problem when under 70% of at least 200k input tokens of the last 24 hours came from the cache. */
 export function cacheDoctorProblem(day: CacheShare | undefined): DoctorProblem | undefined {
-  if (!day || day.input < lowCacheMinInput || day.percent >= lowCacheSharePercent) return undefined
+  if (!day || day.input < lowCacheMinInput || day.cached * 100 >= day.input * lowCacheSharePercent) return undefined
+  const percent = day.percent === lowCacheSharePercent ? `≈${day.percent}` : day.percent
   return {
-    text: `Кеш: ${day.percent}% входа за 24 ч (${day.cached.toLocaleString('ru')} из ${day.input.toLocaleString('ru')} токенов), ` +
+    text: `Кеш: ${percent}% входа за 24 ч (${day.cached.toLocaleString('ru')} из ${day.input.toLocaleString('ru')} токенов), ` +
       `ниже ${lowCacheSharePercent}%: Codex заново оплачивает уже отправленный текст.`,
     fix: 'Смена модели и новый диалог начинают кеш заново: держите одну модель в течение дня (/cc → «Модель») ' +
       'и не начинайте новый диалог (/new) без нужды. Если так и было, обновите мост: ./update.sh.',
