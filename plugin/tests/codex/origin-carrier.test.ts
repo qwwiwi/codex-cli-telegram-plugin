@@ -1,0 +1,81 @@
+// One origin carrier per turn: classified once, persisted with every artifact, required by every owner sink.
+import { expect, test } from 'bun:test'
+import type { Message } from 'grammy/types'
+import {
+  bridgeOrigin, classifyTurn, mainOrigin, ownerOrigin, ownerWords, parseTurnOrigin, storedOrigin, withTurn,
+} from '../../src/codex/turn-origin.js'
+import { agentProvenance, ownerProvenance } from '../../src/codex/provenance.js'
+
+const OWNER = 42
+const chat = { id: OWNER, type: 'private' as const, first_name: 'Owner' }
+const from = { id: OWNER, is_bot: false as const, first_name: 'Owner' }
+function message(id: number, extra: Partial<Message> = {}): Message {
+  return { message_id: id, date: 1, chat, from, ...extra } as Message
+}
+const photo = [{ file_id: 'p', file_unique_id: 'p', width: 1, height: 1 }]
+const quoted = (text: string): Partial<Message> => ({ text, entities: [{ type: 'blockquote', offset: 0, length: text.length }] })
+
+test('O1-11 an album with a pasted quote in a later item is isolated as owner-forward', () => {
+  const album = [
+    message(10, { media_group_id: 'g', photo, caption: 'Логотип слева' }),
+    message(11, { media_group_id: 'g', photo, caption: 'Цитата', caption_entities: [{ type: 'blockquote', offset: 0, length: 6 }] }),
+  ]
+  const origin = classifyTurn(album, OWNER, ownerProvenance, { brain: true, key: 'test:10' })
+  expect(origin).toMatchObject({ origin: 'owner-forward', inputKind: 'forward', isolate: true, role: 'guest', messageId: 10 })
+  expect(ownerOrigin(origin)).toBeUndefined()
+})
+
+test('O1-11 an album of plain captions is owner-direct and its journal text is the joined captions', () => {
+  const album = [
+    message(10, { media_group_id: 'g', photo, caption: 'Первый кадр' }),
+    message(11, { media_group_id: 'g', photo }),
+    message(12, { media_group_id: 'g', photo, caption: 'Третий кадр' }),
+  ]
+  const origin = classifyTurn(album, OWNER, ownerProvenance, { brain: true, key: 'test:10' })
+  expect(origin).toMatchObject({ origin: 'owner-direct', inputKind: 'media', isolate: false, role: 'owner' })
+  expect(ownerOrigin(origin)).toBe(origin)
+  expect(ownerWords(album)).toBe('Первый кадр\n\nТретий кадр')
+})
+
+test('the role is derived from the input: agent is guest, side is side, an isolated forward is guest', () => {
+  const text = message(5, { text: 'Сделай отчёт' })
+  expect(classifyTurn([text], OWNER, agentProvenance('peer'), { brain: true, key: 'k' }).role).toBe('guest')
+  expect(classifyTurn([text], OWNER, ownerProvenance, { brain: true, key: 'k', side: true }).role).toBe('side')
+  expect(classifyTurn([message(5, quoted('чужой текст'))], OWNER, ownerProvenance, { brain: true, key: 'k' }).role).toBe('guest')
+  expect(classifyTurn([text], OWNER, ownerProvenance, { brain: true, key: 'k' }).role).toBe('owner')
+})
+
+test('O1-15 with Brain off an owner forward runs on the main thread with the owner role', () => {
+  const forward = message(6, { text: 'Пересланное', forward_origin: { type: 'hidden_user', sender_user_name: 'X', date: 1 } })
+  const origin = classifyTurn([forward], OWNER, ownerProvenance, { brain: false, key: 'test:6' })
+  expect(origin).toMatchObject({ role: 'owner', isolate: false, origin: 'owner-forward' })
+  expect(ownerOrigin(origin)).toBeDefined()
+})
+
+test('an origin is immutable and withTurn binds the thread on a new value', () => {
+  const origin = classifyTurn([message(5, { text: 'Сделай' })], OWNER, ownerProvenance, { brain: true, key: 'k' })
+  expect(Object.isFrozen(origin)).toBe(true)
+  const bound = withTurn(origin, 'main', 'turn-1')
+  expect(bound).not.toBe(origin)
+  expect(origin.thread).toBeUndefined()
+  expect(bound).toMatchObject({ thread: 'main', turn: 'turn-1', role: 'owner' })
+  expect(ownerOrigin(bound)).toBe(bound)
+})
+
+test('O1-10 a stored origin reads back with its role; a missing or damaged one reads as guest', () => {
+  const guest = classifyTurn([message(5, quoted('чужое'))], OWNER, ownerProvenance, { brain: true, key: 'k:5' })
+  const owner = classifyTurn([message(6, { text: 'моё' })], OWNER, ownerProvenance, { brain: true, key: 'k:6' })
+  const roundTrip = (value: unknown, id: number) => parseTurnOrigin(JSON.parse(JSON.stringify(value)), id)
+  expect(roundTrip(storedOrigin(guest), 5)).toMatchObject({ role: 'guest', isolate: true, key: 'k:5' })
+  expect(ownerOrigin(roundTrip(storedOrigin(owner), 6))).toMatchObject({ role: 'owner', key: 'k:6' })
+  for (const damaged of [undefined, null, 'owner', { role: 'owner' }, { ...storedOrigin(owner), isolate: true }]) {
+    const read = parseTurnOrigin(damaged, 9)
+    expect(read).toMatchObject({ role: 'guest', origin: 'agent', isolate: true, messageId: 9 })
+    expect(ownerOrigin(read)).toBeUndefined()
+  }
+})
+
+test('bridge notices are foreign and the main thread origin is the owner one', () => {
+  expect(ownerOrigin(bridgeOrigin('main'))).toBeUndefined()
+  expect(ownerOrigin(mainOrigin('main'))).toMatchObject({ thread: 'main', role: 'owner' })
+})
