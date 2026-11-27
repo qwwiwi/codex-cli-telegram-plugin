@@ -14,7 +14,8 @@
 // refreshed only when an update reached its health mark, so the new commit cannot delete or break it.
 // Each trial boot writes how it ended (outcome=…) into the record; the guard decides from that (S9.5).
 import { execFile, spawnSync } from 'node:child_process'
-import { copyFileSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { copyFileSync, linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { updateEnvironment } from './environment.js'
@@ -122,11 +123,15 @@ export function ensureGuardCopy(repo: string, stateDir: string): string | undefi
 
 /**
  * The update lock in the state directory (the git directory without one): check, apply and rollback hold
- * it, so an automatic preflight and an /update never interleave, also across processes. It holds the pid.
+ * it, so an automatic preflight and an /update never interleave, also across processes. It holds one JSON
+ * line {pid, startedAt, token}, written in full to a temporary file before it is linked into place, so no
+ * contender ever sees a lock without its holder.
  */
 export const LOCK_FILE = 'self-update.lock'
 /** A lock older than this is stale whatever its pid says (a reused pid): an apply takes minutes, not hours. */
 const lockStaleMs = 3 * 3_600_000
+/** A lock younger than this is held whatever it says (empty, unreadable, dead pid): it is never taken over. */
+const lockGraceMs = 60_000
 const sha = /^[0-9a-f]{40}$/
 const maxCommits = 20
 
@@ -138,6 +143,8 @@ export interface PendingUpdate {
   /** Trial boots that failed without a verdict (killed, exit 75); the second one rolls back. */
   fails?: number
   outcome?: TrialOutcome
+  /** The apply that wrote this record; only that apply may delete it. The boot guard ignores the key. */
+  token?: string
 }
 
 export type UpdateCheck =
@@ -182,19 +189,22 @@ export function parsePending(text: string): PendingUpdate | undefined {
   const at = Number(fields.get('at'))
   const fails = Number(fields.get('fails') ?? 0)
   const outcome = fields.get('outcome')
+  const token = fields.get('token')
   if (fields.get('v') !== '1' || !sha.test(from) || !sha.test(to) || !Number.isInteger(boots) || !Number.isFinite(at)) return
   if (!Number.isInteger(fails)) return
   if (phase !== 'applying' && phase !== 'trial' && phase !== 'rolled_back' && phase !== 'rollback_failed') return
   const record: PendingUpdate = { phase, from, to, boots, at }
   if (fails > 0) record.fails = fails
   if (outcome === 'stop' || outcome === 'crash' || outcome === 'watchdog' || outcome === 'planned') record.outcome = outcome
+  if (token) record.token = token
   return record
 }
 
 /** The same key=value lines plugin/scripts/boot-guard.sh reads and writes. */
 export function formatPending(pending: PendingUpdate): string {
   return `v=1\nphase=${pending.phase}\nfrom=${pending.from}\nto=${pending.to}\nboots=${pending.boots}\nat=${pending.at}\n` +
-    `fails=${pending.fails ?? 0}\n` + (pending.outcome ? `outcome=${pending.outcome}\n` : '')
+    `fails=${pending.fails ?? 0}\n` + (pending.outcome ? `outcome=${pending.outcome}\n` : '') +
+    (pending.token ? `token=${pending.token}\n` : '')
 }
 
 function writeFileAtomic(path: string, text: string): void {
@@ -206,34 +216,105 @@ function errorCode(error: unknown): unknown {
   return error instanceof Error && 'code' in error ? error.code : undefined
 }
 
-// True while the process that wrote the lock still runs; a lock of this very pid is from an earlier
-// process (this one tracks its own lock in memory), and an unreadable or old lock is stale.
-function lockHolderAlive(path: string): boolean {
+interface LockHolder { pid: number; startedAt: number; token: string }
+
+/** The tokens of the update locks this process holds now. */
+const heldLockTokens = new Set<string>()
+
+function parseLockHolder(text: string): LockHolder | undefined {
+  let value: unknown
   try {
-    if (Date.now() - statSync(path).mtimeMs > lockStaleMs) return false
-    const pid = Number(readFileSync(path, 'utf8').trim())
-    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    // EPERM: the process exists but belongs to another user.
-    return errorCode(error) === 'EPERM'
+    value = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (typeof value !== 'object' || value === null) return undefined
+  const pid = 'pid' in value ? value.pid : undefined
+  const startedAt = 'startedAt' in value ? value.startedAt : undefined
+  const token = 'token' in value ? value.token : undefined
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return undefined
+  if (typeof startedAt !== 'number' || typeof token !== 'string' || !token) return undefined
+  return { pid, startedAt, token }
+}
+
+/**
+ * The text of the lock when it is stale, undefined while it is held. A lock younger than lockGraceMs is
+ * always held. After that it is stale when it has no readable holder, is older than lockStaleMs, or its
+ * process is gone (a lock of this pid counts as gone unless this process holds its token).
+ */
+function staleLockText(path: string): string | undefined {
+  try {
+    const age = Date.now() - statSync(path).mtimeMs
+    const text = readFileSync(path, 'utf8')
+    if (age < lockGraceMs) return undefined
+    const holder = parseLockHolder(text)
+    if (!holder || age > lockStaleMs) return text
+    if (holder.pid === process.pid) return heldLockTokens.has(holder.token) ? undefined : text
+    try {
+      process.kill(holder.pid, 0)
+      return undefined
+    } catch (error) {
+      // EPERM: the process exists but belongs to another user.
+      return errorCode(error) === 'EPERM' ? undefined : text
+    }
+  } catch {
+    // Gone or unreadable right now: treated as held this round.
+    return undefined
   }
 }
 
-/** Creates the lock file with this pid; false when a live process holds it. A stale lock is replaced once. */
-function takeLockFile(path: string): boolean {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(path, `${process.pid}\n`, { flag: 'wx', mode: 0o600 })
-      return true
-    } catch (error) {
-      if (errorCode(error) !== 'EEXIST') throw error
-      if (lockHolderAlive(path)) return false
-      rmSync(path, { force: true })
-    }
+/**
+ * Moves a stale lock out of the way: renamed aside first, so of two contenders taking over the same stale
+ * lock only the one that moved exactly that lock goes on. A lock that changed in between is put back.
+ */
+function removeStaleLock(path: string, stale: string, token: string): boolean {
+  const aside = `${path}.${token}.stale`
+  try {
+    renameSync(path, aside)
+  } catch {
+    return false
   }
-  return false
+  try {
+    if (readFileSync(aside, 'utf8') === stale) return true
+    try {
+      linkSync(aside, path)
+    } catch { /* another contender took the path meanwhile */ }
+    return false
+  } finally {
+    rmSync(aside, { force: true })
+  }
+}
+
+/**
+ * Takes the lock file atomically: the full holder line goes into a private temporary file that is then
+ * hard-linked to the lock path (EEXIST = held). False when the lock is held. A stale lock is replaced once.
+ */
+function takeLockFile(path: string, token: string): boolean {
+  const temp = `${path}.${token}.tmp`
+  const holder: LockHolder = { pid: process.pid, startedAt: Date.now(), token }
+  writeFileSync(temp, JSON.stringify(holder) + '\n', { flag: 'wx', mode: 0o600 })
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        linkSync(temp, path)
+        return true
+      } catch (error) {
+        if (errorCode(error) !== 'EEXIST') throw error
+      }
+      const stale = staleLockText(path)
+      if (stale === undefined || !removeStaleLock(path, stale, token)) return false
+    }
+    return false
+  } finally {
+    rmSync(temp, { force: true })
+  }
+}
+
+/** Removes the lock file only while it is still the one this token took. */
+function releaseLockFile(path: string, token: string): void {
+  try {
+    if (parseLockHolder(readFileSync(path, 'utf8'))?.token === token) rmSync(path, { force: true })
+  } catch { /* already gone */ }
 }
 
 function gitSync(repo: string, ...args: string[]): string | undefined {
@@ -350,12 +431,16 @@ export class SelfUpdate {
     this.locked = true
     try {
       const path = this.options.stateDir ? join(this.options.stateDir, LOCK_FILE) : await this.statePath(LOCK_FILE)
-      if (!takeLockFile(path)) {
+      const token = randomUUID()
+      heldLockTokens.add(token)
+      if (!takeLockFile(path, token)) {
+        heldLockTokens.delete(token)
         this.locked = false
         return undefined
       }
       return () => {
-        rmSync(path, { force: true })
+        releaseLockFile(path, token)
+        heldLockTokens.delete(token)
         this.locked = false
       }
     } catch (error) {
@@ -378,6 +463,11 @@ export class SelfUpdate {
 
   private async removeRecord(name: string): Promise<void> {
     rmSync(await this.statePath(name), { force: true })
+  }
+
+  /** Deletes the pending record only while it is still the one the apply with this token wrote. */
+  private async removeOwnPending(token: string): Promise<void> {
+    if ((await this.readRecord(PENDING_FILE))?.token === token) await this.removeRecord(PENDING_FILE)
   }
 
   /** The current pending record (for /doctor and /status). */
@@ -489,11 +579,13 @@ export class SelfUpdate {
       const guard = this.options.stateDir ? ensureGuardCopy(this.options.repo, this.options.stateDir) : undefined
       if (guard) return { ok: false, stage: 'guard', detail: guard, restored: true }
       const record: PendingUpdate = { phase: 'applying', from: plan.from, to: plan.to, boots: 0, at: this.now() }
-      await this.writeRecord(PENDING_FILE, record)
+      // The token marks the applying record as this apply's: a failure below deletes only its own record.
+      const token = randomUUID()
+      await this.writeRecord(PENDING_FILE, { ...record, token })
       // --no-overwrite-ignore: an ignored local file (plugin/.env) that the target starts tracking stops the merge.
       const merge = await this.git('merge', '--ff-only', '--no-overwrite-ignore', plan.to)
       if (merge.code !== 0) {
-        await this.removeRecord(PENDING_FILE)
+        await this.removeOwnPending(token)
         return { ok: false, stage: 'merge', detail: tail(merge.stderr), restored: await this.gitText('rev-parse', 'HEAD') === plan.from }
       }
       const install = await this.install()
@@ -502,7 +594,7 @@ export class SelfUpdate {
         : undefined
       if (install.code !== 0 || (tsc && tsc.code !== 0)) {
         const restored = await this.restore(plan.from)
-        if (restored) await this.removeRecord(PENDING_FILE)
+        if (restored) await this.removeOwnPending(token)
         else await this.writeRecord(PENDING_FILE, { ...record, phase: 'rollback_failed' })
         const failed = tsc ?? install
         return { ok: false, stage: tsc ? 'tsc' : 'install', detail: tail(failed.stdout + '\n' + failed.stderr), restored }

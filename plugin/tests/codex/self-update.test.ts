@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -390,14 +390,86 @@ test('[S9] the update lock file in the state directory keeps out a second proces
   temporary.push(state)
   writeFileSync(join(state, 'boot-guard.sh'), `# krotov-boot-guard-version: ${GUARD_VERSION}\n`)
   const lock = join(state, 'self-update.lock')
-  // A live process (the test runner's parent) holds the lock.
-  writeFileSync(lock, `${process.ppid}\n`)
+  const tenMinutesAgo = new Date(Date.now() - 600_000)
+  // A live process (the test runner's parent) holds the lock, however old the lock is.
+  const live = JSON.stringify({ pid: process.ppid, startedAt: tenMinutesAgo.getTime(), token: 'live' }) + '\n'
+  writeFileSync(lock, live)
+  utimesSync(lock, tenMinutesAgo, tenMinutesAgo)
   expect(await updater(repo, runner().run, { stateDir: state }).check()).toMatchObject({ kind: 'refused', reason: 'busy' })
-  expect(readFileSync(lock, 'utf8')).toBe(`${process.ppid}\n`)
-  // A lock left by a process that no longer exists does not block forever and is gone afterwards.
-  writeFileSync(lock, '2147483646\n')
+  expect(readFileSync(lock, 'utf8')).toBe(live)
+  // A fresh lock of a process that no longer exists is still held: it is never taken over before the grace period.
+  writeFileSync(lock, JSON.stringify({ pid: 2147483646, startedAt: Date.now(), token: 'dead' }) + '\n')
+  expect(await updater(repo, runner().run, { stateDir: state }).check()).toMatchObject({ kind: 'refused', reason: 'busy' })
+  // Once it is older than that, a dead holder's lock does not block forever and is gone afterwards.
+  utimesSync(lock, tenMinutesAgo, tenMinutesAgo)
   expect(await updater(repo, runner().run, { stateDir: state }).check()).toMatchObject({ kind: 'plan' })
   expect(existsSync(lock)).toBe(false)
+})
+
+test('[S9] a lock file another updater created but has not written yet is held, never taken over', async () => {
+  const { author, repo } = repos()
+  commit(author, 'b.txt', '2\n', 'Second version')
+  git(author, 'push', '-q', 'origin', 'main')
+  const state = mkdtempSync(join(tmpdir(), 'krot-state-'))
+  temporary.push(state)
+  writeFileSync(join(state, 'boot-guard.sh'), `# krotov-boot-guard-version: ${GUARD_VERSION}\n`)
+  const lock = join(state, 'self-update.lock')
+  // Contender A is paused between creating the lock file and writing its holder into it.
+  writeFileSync(lock, '')
+  // Contender B must refuse instead of reading the empty file as a dead holder.
+  expect(await updater(repo, runner().run, { stateDir: state }).check()).toMatchObject({ kind: 'refused', reason: 'busy' })
+  expect(readFileSync(lock, 'utf8')).toBe('')
+})
+
+test('[S9] a failed merge of one updater never deletes the recovery record another updater wrote', async () => {
+  const { author, repo, base } = repos()
+  const target = commit(author, 'b.txt', '2\n', 'Second version')
+  git(author, 'push', '-q', 'origin', 'main')
+  const plan = await updater(repo, runner().run).check()
+  if (plan.kind !== 'plan') throw new Error('no plan')
+  const pending = join(repo, '.git', 'krotov-update-pending')
+  const pause = () => {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    return { gate, release: () => release() }
+  }
+  // Two contenders that both got past the lock (separate state directories stand in for the lost race).
+  const atMerge = pause()
+  let bPaused = false
+  const contenderB: Runner = async (command, args, options) => {
+    if (command === 'git' && args[0] === 'merge') {
+      bPaused = true
+      await atMerge.gate
+      return { code: 1, stdout: '', stderr: 'fatal: Not possible to fast-forward, aborting.' }
+    }
+    return runner().run(command, args, options)
+  }
+  const atInstall = pause()
+  let aPaused = false
+  const contenderA: Runner = async (command, args, options) => {
+    if (command === 'bun-bin' && args[0] === 'install' && !aPaused) {
+      aPaused = true
+      await atInstall.gate
+    }
+    return runner().run(command, args, options)
+  }
+  const stateB = mkdtempSync(join(tmpdir(), 'krot-state-'))
+  const stateA = mkdtempSync(join(tmpdir(), 'krot-state-'))
+  temporary.push(stateA, stateB)
+  for (const state of [stateA, stateB]) writeFileSync(join(state, 'boot-guard.sh'), `# krotov-boot-guard-version: ${GUARD_VERSION}\n`)
+  const applyingB = updater(repo, contenderB, { stateDir: stateB }).apply(plan)
+  while (!bPaused) await new Promise(resolve => setTimeout(resolve, 5))
+  const applyingA = updater(repo, contenderA, { stateDir: stateA }).apply(plan)
+  while (!aPaused) await new Promise(resolve => setTimeout(resolve, 5))
+  // A has merged and its applying record is what the boot guard would recover from.
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(target)
+  atMerge.release()
+  expect(await applyingB).toMatchObject({ ok: false, stage: 'merge' })
+  expect(existsSync(pending)).toBe(true)
+  expect(readFileSync(pending, 'utf8')).toContain(`phase=applying\nfrom=${base}\nto=${target}\n`)
+  atInstall.release()
+  expect(await applyingA).toEqual({ ok: true, from: base, to: target })
+  expect(readFileSync(pending, 'utf8')).toBe(`v=1\nphase=trial\nfrom=${base}\nto=${target}\nboots=0\nat=5000\nfails=0\n`)
 })
 
 test('[R29] the boot guard of this checkout carries the version marker the bridge requires', () => {
