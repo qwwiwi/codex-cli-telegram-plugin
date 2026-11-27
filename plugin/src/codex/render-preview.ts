@@ -85,7 +85,8 @@ export function draftSend(text: string, secrets: readonly string[]): RenderSend 
       continue
     }
     brokenHtml += 1
-    for (const piece of splitPlainFallback(part)) parts.push({ format: 'plain', text: piece })
+    // Dropping the tags can join a token with its prefix (`Bearer <b>…</b>`): mask the plain text, as the send does.
+    for (const piece of splitPlainFallback(part)) parts.push({ format: 'plain', text: redactSecrets(piece, secrets) })
   }
   return { source, parts, brokenHtml }
 }

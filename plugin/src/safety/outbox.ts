@@ -74,14 +74,20 @@ export type OutboxSendFn = (
   chatId: string,
   text: string,
   opts: SendMessageOpts,
-) => Promise<{ message_id: number }>
+) => Promise<OutboxSent>
+
+/** What a re-send delivered: its message ID and, for a document, the body actually uploaded (redacted at upload). */
+export interface OutboxSent {
+  message_id: number
+  body?: string
+}
 
 export interface OutboxOptions {
   /** Plugin state dir; the outbox writes `<fileName>` here. */
   stateDir: string
   sendFn: OutboxSendFn
   sendDocument?: OutboxSendFn
-  onDelivered?: (item: Readonly<OutboxItem>, messageId: number) => void
+  onDelivered?: (item: Readonly<OutboxItem>, messageId: number, sent: OutboxSent) => void
   log: Logger
   /** Test seam: replace Date.now() for enqueue's notBefore computation. */
   now?: () => number
@@ -232,7 +238,7 @@ export class Outbox {
             const result = await send(item.chatId, item.text, item.opts)
             toRemove.add(item)
             changed = true
-            try { this.onDelivered?.(item, result.message_id) } catch { this.log.warn('Could not record delivered outbox message') }
+            try { this.onDelivered?.(item, result.message_id, result) } catch { this.log.warn('Could not record delivered outbox message') }
             // Delivered — drain the next same-chat item this round.
             continue
           } catch (err) {

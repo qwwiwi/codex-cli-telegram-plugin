@@ -288,7 +288,7 @@ async function main(): Promise<void> {
   const outbox = resolveOutboxEnabled(config)
     ? new Outbox({ stateDir: paths.root, sendFn: (id, text, opts) => safeTelegram.sendMessage(id, text, opts),
       sendDocument: (id, text, opts) => sendTextDocument(safeTelegram, id, text, opts.reply_to_message_id),
-      onDelivered: (item, messageId) => onDeferredDelivery?.(item, messageId), log,
+      onDelivered: (item, messageId, sent) => onDeferredDelivery?.(item, messageId, sent), log,
       // A legacy reply saved part by part is redacted as a whole on load (a secret may be cut across its parts).
       redact: (text, parseMode) => redactOutboundText(text, parseMode, secrets) })
     : undefined
@@ -1414,14 +1414,19 @@ async function main(): Promise<void> {
             const sent = await deliver(key + ':plain:' + subIndex, async () => {
               if (!piece) return undefined
               const plain = redactSecrets(piece, secrets)
-              return withoutDeletedQuote(id => plain.length > TELEGRAM_MAX_MESSAGE
+              return withoutDeletedQuote<{ message_id: number; body: string | undefined }>(id =>
+                plain.length > TELEGRAM_MAX_MESSAGE
                 ? sendTextDocument(telegram, ownerChat, plain, id)
                 : telegram.sendMessage(ownerChat, plain,
-                  { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) }),
+                  { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) })
+                  .then(result => ({ message_id: result.message_id, body: undefined })),
               subIndex === 0 ? target : undefined)
             })
             if (sent.value) {
-              view.shown('plain', redactSecrets(piece, secrets), sent.value.message_id)
+              // A piece past the message limit went as a document: record the uploaded body in that format.
+              const { body } = sent.value
+              if (body !== undefined) view.shown('document', body, sent.value.message_id)
+              else view.shown('plain', redactSecrets(piece, secrets), sent.value.message_id)
               agentChat.remember(sent.value.message_id, true, true)
               if (index === 0 && subIndex === 0) await recordQuestion(sent.value.message_id)
             }
@@ -1494,7 +1499,8 @@ async function main(): Promise<void> {
           const last = index === parts.length - 1
           if (validateTelegramHtml(part).downgraded || !await sendOrDefer(part, 'HTML', first, last)) {
             view.brokenHtml()
-            const pieces = splitPlainFallback(part)
+            // Dropping the tags can join a token with its prefix (`Bearer <b>…</b>`): send and record the masked text.
+            const pieces = splitPlainFallback(part).map(piece => redactSecrets(piece, secrets))
             for (const [subIndex, plain] of pieces.entries()) {
               await sendOrDefer(plain, 'plain', first && subIndex === 0, last && subIndex === pieces.length - 1)
             }
@@ -1588,7 +1594,7 @@ async function main(): Promise<void> {
         })
       },
     })
-    onDeferredDelivery = (item, id) => {
+    onDeferredDelivery = (item, id, sent) => {
       if (item.chatId !== ownerChat) return
       // The outbox sent the last part of a reply, so the exchange is delivered and can report its receipt.
       if (item.brainKey) {
@@ -1599,7 +1605,9 @@ async function main(): Promise<void> {
       work.repost(id)
       agentChat.remember(id, true, true)
       // R42: a deferred part is shown now, under this message ID; its send is recorded once all its parts are.
-      renderEyes.delivered(item.id, id)
+      // A document is uploaded with the redactions current at the flush: record that body, not the queued one.
+      renderEyes.delivered(item.id, id, item.document && sent.body !== undefined
+        ? { format: 'document', text: sent.body } : undefined)
       // An item saved without an origin is a guest's: its question never becomes the owner's.
       if (questionConfig.enabled && item.question) {
         void ownerEffects.questionSeen(parseTurnOrigin(item.origin, id), id, item.question)

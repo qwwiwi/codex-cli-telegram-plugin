@@ -54,6 +54,16 @@ test('[R42] a draft document body masks a token exposed by plain conversion', ()
   expect(png(preview).equals(png(masked))).toBe(true)
 })
 
+test('[R42] a draft plain fallback masks a token exposed by plain conversion', () => {
+  // The file:/// link downgrades the part to plain text; dropping the bold tags joins `Bearer` and the value.
+  const value = 'mock-value-123'
+  const options = { shown: () => undefined, secrets: [] }
+  const preview = renderPreview({ text: '[link](file:///tmp/x) Bearer **' + value + '**' }, options)
+  const masked = renderPreview({ text: '[link](file:///tmp/x) Bearer [REDACTED]' }, options)
+  expect(JSON.parse(preview.contentItems[0].text)).toMatchObject({ formats: ['plain'] })
+  expect(png(preview).equals(png(masked))).toBe(true)
+})
+
 test('[R42] render_preview returns a Telegram-like PNG of a draft and of a sent message', () => {
   const eyes = new RenderEyes({})
   const options = { shown: (id: number) => eyes.shown(id), secrets: [] }

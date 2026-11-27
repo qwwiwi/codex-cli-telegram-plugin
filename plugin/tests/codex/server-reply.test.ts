@@ -21,7 +21,7 @@ import { splitLongBlock, splitLongBlockLegacy } from '../../src/format/paragraph
 import { createLogger } from '../../src/log.js'
 import { validateTelegramHtml } from '../../src/safety/html-validator.js'
 import { detectOpenQuestion } from '../../src/safety/open-question.js'
-import { Outbox, type OutboxItem } from '../../src/safety/outbox.js'
+import { Outbox, type OutboxItem, type OutboxSent } from '../../src/safety/outbox.js'
 import { parse429 } from '../../src/safety/rate-limited-telegram-api.js'
 import { redactSecrets } from '../../src/safety/redact.js'
 import { classifySendError } from '../../src/safety/reliable-telegram-api.js'
@@ -93,7 +93,7 @@ const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 't
   const work = { repost: () => {} }
   const parseTurnOrigin = () => undefined
   let onDeferredDelivery
-  ${section(server, '    onDeferredDelivery = (item, id) => {', '    function chatContext(')}
+  ${section(server, '    onDeferredDelivery = (item, id, sent) => {', '    function chatContext(')}
   return { sendFinalText, sendReply, sendTextDocument, onDeferredDelivery }
 `))
 
@@ -101,8 +101,9 @@ interface ReplyCallbacks {
   sendFinalText(source: string, origin: TurnOrigin, files: boolean, target?: number, id?: number,
     onSent?: (id: number) => void, brainKey?: string): Promise<boolean>
   sendReply(source: string, target?: number): Promise<{ messageId: number }>
-  sendTextDocument(api: Pick<TelegramApi, 'sendDocument'>, chat: string, body: string, target?: number): Promise<unknown>
-  onDeferredDelivery(item: Readonly<OutboxItem>, messageId: number): void
+  sendTextDocument(api: Pick<TelegramApi, 'sendDocument'>, chat: string, body: string, target?: number):
+    Promise<{ message_id: number; body: string }>
+  onDeferredDelivery(item: Readonly<OutboxItem>, messageId: number, sent?: OutboxSent): void
 }
 
 function hasReplyCallbacks(value: unknown): value is ReplyCallbacks {
@@ -499,6 +500,85 @@ test('[R42] identical queued replies keep their own diff when the degraded item 
   expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [78], formats: ['HTML'], degradations: [] })])
   expect(eyes.shown(78)).toEqual({ format: 'HTML', text: source, messageId: 78 })
   expect(eyes.takeNote()).toBe('')
+})
+
+test('[R42] a direct plain fallback sends and records the masked text when plain conversion exposes a token', async () => {
+  const value = 'mock-value-123'
+  const source = '[link](file:///tmp/x) Bearer **' + value + '**'
+  const eyes = new RenderEyes({})
+  const { inbox } = readyReply(source, {})
+  const sent: string[] = []
+  await delivery(inbox, [], { async sendMessage(_chat, text, options) {
+    expect(options.parse_mode).toBeUndefined()
+    sent.push(text)
+    return { message_id: 61 }
+  } }, undefined, undefined, eyes).sendFinalText(source, origin, false, id)
+  expect(sent).toEqual(['link (file:///tmp/x) Bearer [REDACTED]'])
+  expect(eyes.shown(61)).toEqual({ format: 'plain', text: 'link (file:///tmp/x) Bearer [REDACTED]', messageId: 61 })
+})
+
+test('[R42] a deferred document is recorded with the body the outbox uploaded', async () => {
+  const eyes = new RenderEyes({})
+  const value = 'late-secret-value'
+  const source = 'Note ' + value + '\n\n```\nx' + ' '.repeat(8100) + 'end\n```'
+  const { dir, inbox } = readyReply(source, {})
+  // The shared redaction list: a key issued after the enqueue is masked by the outbox's upload.
+  const secrets: string[] = []
+  const uploads: string[] = []
+  let flood = true
+  const api = { async sendDocument(_chat: string, file: string) {
+    if (flood) throw { error_code: 429, parameters: { retry_after: 5 } }
+    uploads.push(readFileSync(file, 'utf8'))
+    return { message_id: 81 }
+  } }
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  let replies: ReplyCallbacks | undefined
+  const outbox = new Outbox({ stateDir: dir, log: createLogger('test', { stream: quiet }), now: () => 0,
+    sendFn: async () => { throw new Error('Expected a document') },
+    sendDocument: async (chat, text, options) => {
+      if (!replies) throw new Error('Reply callbacks are not bound')
+      return replies.sendTextDocument(api, chat, text, options.reply_to_message_id)
+    },
+    onDelivered: (item, messageId, sent) => replies?.onDeferredDelivery(item, messageId, sent) })
+  replies = delivery(inbox, secrets, api, undefined, outbox, eyes)
+  expect(await replies.sendFinalText(source, origin, false, id)).toBe(true)
+  expect(outbox.snapshot()).toMatchObject([{ document: true }])
+  secrets.push(value)
+  flood = false
+  await outbox.flushDue(5_000)
+  expect(uploads).toHaveLength(1)
+  const [upload] = uploads
+  if (upload === undefined) throw new Error('Missing document upload')
+  expect(upload.includes(value)).toBe(false)
+  expect(eyes.shown(81)?.text === upload).toBe(true)
+  expect(eyes.shown(81)?.format).toBe('document')
+})
+
+test('[R42] a resumed plain piece that grows past the message limit is recorded as the uploaded document', async () => {
+  const before = 'д'.repeat(4096 - 'label (file:///'.length - 'anchor'.length)
+  const after = 'я'.repeat(400)
+  const source = `<a href="file:///${before}anchorpiece${after}">label</a> suffix`
+  const { dir, inbox } = readyReply(source, { rich: 'fallback' }, [source])
+  await expect(delivery(inbox, [], {
+    async sendMessage() { throw Object.assign(new Error('offline'), { code: 'ECONNREFUSED' }) },
+  }).sendFinalText(source, origin, false, id, id)).rejects.toThrow('offline')
+  const eyes = new RenderEyes({})
+  const uploads: string[] = []
+  const reloaded = new CodexInbox(dir, owner)
+  // The new secret crosses the saved cut: protecting it moves its tail into the first piece, past 4096 characters.
+  await delivery(reloaded, ['anchorpiece'], {
+    async sendMessage() { return { message_id: 92 } },
+    async sendDocument(_chat, file) {
+      uploads.push(readFileSync(file, 'utf8'))
+      return { message_id: 91 }
+    },
+  }, undefined, undefined, eyes).sendFinalText(source, origin, false, id, id)
+  expect(uploads).toHaveLength(1)
+  const [upload] = uploads
+  if (upload === undefined) throw new Error('Missing document upload')
+  expect(eyes.shown(91)?.format).toBe('document')
+  expect(eyes.shown(91)?.text === upload).toBe(true)
+  expect(eyes.recent()[0]?.formats).toEqual(['document', 'plain'])
 })
 
 test('[R42] a transport rejection reaches the caller before the eyes write their journal line and history', async () => {
