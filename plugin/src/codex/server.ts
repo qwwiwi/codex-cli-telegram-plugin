@@ -131,9 +131,11 @@ import { CodexMirror } from './mirror.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
 import { startupErrorMessage } from './startup-error.js'
 import {
-  assertPublicHomesSafe, loadPublicPolicy, preparePublicHome, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary, PUBLIC_ROLES,
+  assertPublicHomesSafe, loadPublicPolicy, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary, PUBLIC_ROLES,
   type HookRuntime, type PublicPolicy,
 } from './public-home.js'
+import { runPublicGc } from './public-gc.js'
+import { createPublicGeneration, openPublicGenerations } from './public-generations.js'
 import { publicIntake } from './public-intake.js'
 import { PublicLane, PublicRouter } from './public-lane.js'
 import { doctorPublicRoles, provePublicHooks, startPublicBackends, type StartedPublicRole } from './public-backends.js'
@@ -218,6 +220,7 @@ async function main(): Promise<void> {
   let publicRoot: string | undefined
   let publicPolicy: PublicPolicy | undefined
   let publicRuntime: HookRuntime | undefined
+  const publicHomesRoot = join(stateRoot, 'codex-public')
   // The owner CODEX_HOME a public home is built from and must never overlap.
   const ownerCodexHome = process.env.CODEX_HOME || join(process.env.HOME ?? '', '.codex')
   if (accessEnv.enabled) {
@@ -228,9 +231,9 @@ async function main(): Promise<void> {
     publicRoot = realpathSync(root)
     // The per-role allowlist (skills, MCP servers, web search); throws on anything it does not understand.
     publicPolicy = loadPublicPolicy(paths.root, process.env)
-    // Before any role home is cleaned: none of them may overlap the owner workspace, the owner Codex home or HOME.
+    // Reject state that overlaps the owner workspace, the owner Codex home or contains HOME.
     assertPublicHomesSafe({
-      homesRoot: join(paths.root, 'codex-public'), ownerWorkspace: workspace, ownerCodexHome,
+      homesRoot: publicHomesRoot, ownerWorkspace: workspace, ownerCodexHome,
       userHome: process.env.HOME ?? '',
     })
     // The public hooks run on this bridge's own bun; the Codex build and that bun are part of each home hash.
@@ -1016,23 +1019,32 @@ async function main(): Promise<void> {
     // allowlist (public-home.ts), never the owner's. Live half of the startup check: a fresh
     // thread of each must report the public profile and reach exactly the allowlist (fail closed).
     let publicRoles: StartedPublicRole<CodexSession>[] = []
+    const publicGcProblems = new Set<string>()
+    const legacyPublicHomes = new Set<string>()
     // Thread-role denials the loopback endpoint answered; the hook proof of each role reads them.
     const hookDenials = new HookDenials()
     let publicRouter: PublicRouter | undefined
     if (publicRoot && publicPolicy && publicRuntime) {
       const policy = publicPolicy
       const runtime = publicRuntime
+      const generations = openPublicGenerations(publicHomesRoot)
+      const collect = (keep?: string, retireImportAuth = false) => {
+        const gc = runPublicGc(generations, keep, retireImportAuth)
+        for (const path of gc.problems) {
+          if (!publicGcProblems.has(path)) log.warn('Public home cleanup skipped an unsafe or inaccessible path', { path })
+          publicGcProblems.add(path)
+        }
+        for (const path of gc.legacy) legacyPublicHomes.add(path)
+      }
+      collect(generations.importId, true)
+      const generation = createPublicGeneration(generations, message => log.warn(message))
       const started = await startPublicBackends({
         roles: PUBLIC_ROLES,
-        // The role home is checked against this root, the owner workspace, the owner Codex home and HOME before anything in it is cleaned.
-        prepare: role => preparePublicHome({
-          role, policy, home: join(paths.root, 'codex-public', role), homesRoot: join(paths.root, 'codex-public'),
-          ownerWorkspace: workspace, ownerCodexHome, userHome: process.env.HOME ?? '', runtime,
-        }),
+        prepare: role => generation.prepare({ role, policy, ownerCodexHome, runtime }),
         probeCwd: join(publicRoot, '_probe'),
         stopping: () => stopping,
-        // Outside the role's home: a rebuild clears the home, the proof stays valid while the home hash matches.
-        proofFile: role => join(paths.root, 'codex-public', role + '.hook-proof.json'),
+        // The proof stays outside the generations and is valid while the home hash matches.
+        proofFile: role => join(publicHomesRoot, role + '.hook-proof.json'),
         createSession: (role, prepared, onExit) => {
           const publicSession = new CodexSession({
             cwd: publicRoot,
@@ -1055,6 +1067,8 @@ async function main(): Promise<void> {
           return publicSession
         },
       })
+      generation.publish()
+      collect(generation.id)
       publicRoles = started.roles
       publicRouter = started.router
     }
@@ -2034,8 +2048,10 @@ async function main(): Promise<void> {
             probeCwd: join(publicRoot, '_probe'), canaryDir: join(publicRoot, '_canary'), canaryTimeoutMs: 120_000,
           })
           report.passes = [...report.passes ?? [],
-            ...publicRolesSummary(publicRoles.map(role => role.prepared)).map(line => 'ℹ️ ' + line), ...roles.passes]
-          report.problems.push(...roles.problems)
+            ...publicRolesSummary(publicRoles.map(role => role.prepared)).map(line => 'ℹ️ ' + line), ...roles.passes,
+            ...[...legacyPublicHomes].map(path => 'ℹ️ Устаревшую папку роли можно удалить вручную: ' + path)]
+          report.problems.push(...roles.problems,
+            ...[...publicGcProblems].map(path => ({ text: 'Пропущена очистка папки Codex: ' + path })))
         }
         return report
       },

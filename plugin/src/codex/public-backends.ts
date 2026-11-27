@@ -56,12 +56,13 @@ function saveProof(file: string, hash: string): void {
 /** Starts and probes one app-server per role; throws (multi-user mode does not start) on the first problem. */
 export async function startPublicBackends<S extends PublicSessionLike>(input: {
   roles: readonly PublicRole[]
+  /** Builds this role in the generation opened by the caller before starting either backend. */
   prepare: (role: PublicRole) => PreparedHome
   /** `onExit` is called when this role's app-server stops. */
   createSession: (role: PublicRole, prepared: PreparedHome, onExit: () => void) => S
   probeCwd: string
   stopping: () => boolean
-  /** Where the hook proof of a role's home is cached (outside the home: a rebuild clears the home). */
+  /** Where the hook proof of a role's home is cached (outside the generations). */
   proofFile: (role: PublicRole) => string
 }): Promise<{ roles: StartedPublicRole<S>[]; router: PublicRouter }> {
   const roles: StartedPublicRole<S>[] = []
