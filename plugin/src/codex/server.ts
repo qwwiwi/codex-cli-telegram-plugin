@@ -673,7 +673,7 @@ async function main(): Promise<void> {
       statusConfig.status.interval_ms = active ? Math.max(5000, config.status.interval_ms) : config.status.interval_ms
     }
     setGoalActive(goalActive)
-    const codex = session = new CodexSession({
+    const codex: CodexSession = session = new CodexSession({
       cwd: workspace,
       stateFile: join(paths.root, 'codex-thread.json'),
       env: codexEnv,
