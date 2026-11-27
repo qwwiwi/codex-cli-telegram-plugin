@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path'
 import {
   isPublicOwner, ownedPublicDirectory, preparePublicHome, PublicHomeError, PUBLIC_ROLES, samePublicObject, type PublicRole,
 } from './public-home.js'
+import { publishExclusive, type PublishFault } from './public-publish.js'
 import { object } from './rpc.js'
 
 export const GENERATION_ID = /^\d{12}-[a-f0-9]{16}$/u
@@ -303,7 +304,7 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
     keep(): string[] {
       return [id, ...[...failed].flatMap(source => source.id === undefined ? [] : [source.id])]
     },
-    publish() {
+    publish(fault?: PublishFault) {
       const marker = join(path, 'complete.json')
       before(marker)
       checkGeneration()
@@ -313,7 +314,7 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
         check()
       }
       const retry = [...failed].map(source => source.id ?? LEGACY)
-      writeFileSync(marker, JSON.stringify(retry.length > 0 ? { id, retry } : { id }) + '\n', { flag: 'wx', mode: 0o600 })
+      publishExclusive(path, 'complete.json', JSON.stringify(retry.length > 0 ? { id, retry } : { id }) + '\n', checkGeneration, fault)
     },
   }
 }

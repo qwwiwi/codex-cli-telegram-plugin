@@ -7,13 +7,14 @@
 // canary, and a role that fails either is quarantined: its messages get «временно недоступно»
 // until a restart, never the owner's app-server.
 
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import {
   checkPublicProfile, proveHookDenial, runPublicCanary, type HookDenials, type HookProofRunner,
 } from './multiuser-readiness.js'
 import { PublicRouter, type PublicRunner } from './public-lane.js'
+import { publishExclusive, type PublishFault } from './public-publish.js'
 import { hookProofName, isPublicOwner, type PreparedHome, type PublicRole } from './public-home.js'
 import { object } from './rpc.js'
 import type { PublicProbe } from './session.js'
@@ -57,10 +58,10 @@ function cachedProof(file: string, hash: string): boolean {
   }
 }
 
-function saveProof(directory: string, file: string, hash: string): void {
+function saveProof(directory: string, name: string, hash: string, fault?: PublishFault): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
-  // 'wx' fails on any existing entry, a planted link included; a proof is never replaced.
-  writeFileSync(file, JSON.stringify({ configHash: hash, provenAt: new Date().toISOString() }) + '\n', { flag: 'wx', mode: 0o600 })
+  // Fails on any existing entry, a planted link included; a proof is never replaced.
+  publishExclusive(directory, name, JSON.stringify({ configHash: hash, provenAt: new Date().toISOString() }) + '\n', () => {}, fault)
 }
 
 /** Starts and probes one app-server per role; throws (multi-user mode does not start) on the first problem. */
@@ -74,6 +75,8 @@ export async function startPublicBackends<S extends PublicSessionLike>(input: {
   stopping: () => boolean
   /** Where the hook proofs are cached (outside the generations), one entry per role and home hash. */
   proofDirectory: string
+  /** Test seam for the proof publish (public-publish.ts). */
+  proofFault?: PublishFault
 }): Promise<{ roles: StartedPublicRole<S>[]; router: PublicRouter }> {
   const roles: StartedPublicRole<S>[] = []
   for (const role of input.roles) {
@@ -84,14 +87,15 @@ export async function startPublicBackends<S extends PublicSessionLike>(input: {
     await session.initialize()
     const problem = await checkPublicProfile(session, input.probeCwd, prepared)
     if (problem) throw new Error('Multi-user mode cannot start (' + role + '): ' + problem)
-    const proofFile = join(input.proofDirectory, hookProofName(role, prepared.configHash))
+    const proofName = hookProofName(role, prepared.configHash)
+    const proofFile = join(input.proofDirectory, proofName)
     let proven = cachedProof(proofFile, prepared.configHash)
     roles.push({
       role, prepared, session,
       alive: () => proven && !exited && !quarantined && !input.stopping(),
       hookProven: () => proven,
       proveHook: () => {
-        saveProof(input.proofDirectory, proofFile, prepared.configHash)
+        saveProof(input.proofDirectory, proofName, prepared.configHash, input.proofFault)
         proven = true
       },
       quarantine: () => { quarantined = true },
