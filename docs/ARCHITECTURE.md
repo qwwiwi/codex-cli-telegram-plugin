@@ -498,6 +498,8 @@ Only the variables below are read from the environment by `RuntimeEnvSchema`.
 | `KROT_CODEX_COMMANDS_DIR` | `codex/server.ts` | folder with custom prompt commands for `/cc <name>` |
 | `KROT_UPDATE_REMOTE` | `codex/doctor-command.ts` | Git remote where `/doctor` looks up the branch ref with `git ls-remote` to compare it with the installed commit; default `public` if present, else `origin` |
 | `KROT_UPDATE_BRANCH` | `codex/doctor-command.ts` | branch of that remote `/doctor` compares with; default `main` |
+| `KROT_AUTO_UPDATE` | `codex/auto-update.ts` | `1` arms the automatic update timer; any other value or unset leaves it off (`/cc update` still checks on demand) |
+| `KROT_AUTO_UPDATE_HOURS` | `codex/auto-update.ts` | hours between automatic update checks; default 6, at least 1 |
 | `KROT_CODEX_LEARNING` | `codex/server.ts` | `1` turns on learning memory and `/memory` ([plugin/docs/learning.md](../plugin/docs/learning.md)) |
 | `KROT_CODEX_LEARNING_INTERVAL` | `codex/server.ts` | turns between background reviews (1 to 30, default 10) |
 | `KROT_CODEX_LEARNING_AUTO_SAVE` | `codex/server.ts` | `1` saves learning suggestions as approved without waiting for `/memory approve` |
