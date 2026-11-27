@@ -270,7 +270,7 @@ test('ten owner turns add identical empty memory bytes after the boundary', asyn
   const transmitted: string[] = []
   for (let i = 0; i < 11; i++) {
     await bridge.execution('owner', direct(i + 1)).run(() => bridge.request(async (_, params) => {
-      const [first] = Array.isArray(params.input) ? params.input : []
+      const [first]: unknown[] = Array.isArray(params.input) ? params.input : []
       const text = typeof first === 'object' && first !== null && 'text' in first && typeof first.text === 'string' ? first.text : ''
       transmitted.push(text.split('\n\nBrain turn key: ')[0] ?? '')
       return { turn: { id: `turn-${i}` } }
