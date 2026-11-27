@@ -6,10 +6,13 @@ import { join } from 'node:path'
 import { DaySchema } from '../../../codex-brain/src/contract.js'
 import { remember } from '../../../codex-brain/src/permit/remember.js'
 import { CodexRpc } from '../../src/codex/rpc.js'
+import { CodexSession } from '../../src/codex/session.js'
 
 const day = DaySchema.parse('2026-01-12')
 const roots: string[] = []
+const openSessions: CodexSession[] = []
 afterEach(() => {
+  for (const session of openSessions.splice(0)) session.close()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 const owner = { message_id: 7, from: { id: 42 }, chat: { type: 'private', id: 42 }, text: 'Поправка: отчёт по пятницам' }
@@ -63,7 +66,8 @@ test('binds before the fake app server receives turn/start', async () => {
   }
   bridge.attach({ rpc })
   await turn.run(async () => {
-    await rpc.request('thread/start', {})
+    // Only the session's main-open path makes a new thread the owner's.
+    await bridge.mainOpen(() => rpc.request('thread/start', {}))
     await rpc.request('turn/start', { threadId: 'main', input: [{ type: 'text', text: 'run' }] })
     expect(await bridge.permits.get('turn-1')).toMatchObject({ origin: 'owner-direct', cue: true })
   })
@@ -249,17 +253,77 @@ test('with working hooks, an owner thread the hook skipped gets first-turn HOT f
   expect(await bridge.firstTurnContext('main')).toBe('')
 })
 
-test('resuming an unregistered thread upgrades it to an owner session only for the owner execution', async () => {
+/** A Codex session on the fake app server wired to the bridge the way server.ts wires it. */
+async function wired(saved?: string) {
+  const { root, bridge } = await fixture()
+  const stateFile = join(root, 'thread.json')
+  if (saved !== undefined) writeFileSync(stateFile, JSON.stringify(saved) + '\n')
+  const session = new CodexSession({
+    cwd: import.meta.dir, stateFile, env: process.env,
+    command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
+    onMain: id => bridge.registerOwnerMain(id),
+    aroundMainOpen: open => bridge.mainOpen(open),
+  }, () => {})
+  openSessions.push(session)
+  bridge.attach(session)
+  await session.initialize()
+  await bridge.facts.writer({ turnId: 'fixture' }).put({ ...fact, source: 'tg-command' })
+  /** One owner-direct turn on the main thread; the fake app server echoes the text Codex received. */
+  const ownerTurn = (n: number) => bridge.execution('owner', { ...direct(n), sessionId: '' }).run(() => session.run(owner.text))
+  return { bridge, session, ownerTurn }
+}
+
+test('O1-1 a pre-M5 thread resumed by the goal restore outside any execution is the owner thread on the next turn', async () => {
+  const { bridge, session, ownerTurn } = await wired('legacy-thread')
+  expect(await session.goal()).toBeNull()
+  expect(await bridge.sessions.resolve('legacy-thread')).toMatchObject({ role: 'owner', scope: 'test' })
+  const result = await ownerTurn(1)
+  expect(result.text).toContain('Friday reports')
+  expect(result.text).toMatch(KEY_LINE)
+})
+
+test('O1-2 /cc resume of an unregistered thread and inbox recovery through previousTurnIdle register the owner thread', async () => {
+  const resumed = await wired()
+  await resumed.session.resume('chosen-thread')
+  expect(await resumed.bridge.sessions.resolve('chosen-thread')).toMatchObject({ role: 'owner' })
+  expect((await resumed.ownerTurn(1)).text).toMatch(KEY_LINE)
+  const recovered = await wired('saved-thread')
+  await recovered.session.previousTurnIdle()
+  expect(await recovered.bridge.sessions.resolve('saved-thread')).toMatchObject({ role: 'owner' })
+  expect((await recovered.ownerTurn(2)).text).toMatch(KEY_LINE)
+})
+
+test('O1-4 a forked goal thread and an archive thread opened outside an execution are registered as owner', async () => {
+  const forked = await wired()
+  const thread = await forked.session.fork()
+  expect(await forked.bridge.sessions.resolve(thread)).toMatchObject({ role: 'owner' })
+  const archive = await wired()
+  await archive.session.openArchive('Контекст из архива')
+  const opened = archive.session.currentThread
+  expect(opened).not.toBeNull()
+  expect(await archive.bridge.sessions.resolve(opened ?? '')).toMatchObject({ role: 'owner' })
+})
+
+test('O1-5 an owner execution opening a side thread registers it guest, and guest or side entries are never upgraded', async () => {
   const { bridge } = await fixture()
-  await bridge.execution('owner', direct()).run(() => bridge.request(async (method, params) => {
-    expect(method).toBe('thread/resume')
-    expect(params.threadId).toBe('legacy')
-    expect(await bridge.sessions.resolve('legacy')).toMatchObject({ role: 'owner', scope: 'test' })
-    return { thread: { id: 'legacy' } }
-  }, 'thread/resume', { threadId: 'legacy' }))
-  await bridge.execution('guest', { ...direct(2), origin: 'agent' }).run(() =>
-    bridge.request(async () => ({ thread: { id: 'other' } }), 'thread/resume', { threadId: 'other' }))
-  expect(await bridge.sessions.resolve('other')).toBeNull()
+  await bridge.execution('owner', direct()).run(() =>
+    bridge.request(async () => ({ thread: { id: 'opened-side' } }), 'thread/start', {}))
+  expect(await bridge.sessions.resolve('opened-side')).toMatchObject({ role: 'guest' })
+  await bridge.execution('owner', direct(2)).run(() =>
+    bridge.request(async () => ({ thread: { id: 'forked-side' } }), 'thread/fork', { threadId: 'main' }))
+  expect(await bridge.sessions.resolve('forked-side')).toMatchObject({ role: 'guest' })
+  // thread/resume registers nothing.
+  await bridge.execution('owner', direct(3)).run(() =>
+    bridge.request(async () => ({ thread: { id: 'legacy' } }), 'thread/resume', { threadId: 'legacy' }))
+  expect(await bridge.sessions.resolve('legacy')).toBeNull()
+  await bridge.sessionStarted('side', 'side')
+  for (const [id, role] of [['opened-side', 'guest'], ['side', 'side']] as const) {
+    await expect(bridge.registerOwnerMain(id)).rejects.toThrow(id)
+    expect(await bridge.sessions.resolve(id)).toMatchObject({ role })
+  }
+  expect(await bridge.registerOwnerMain('main')).toBe(true)
+  expect(await bridge.registerOwnerMain('main')).toBe(true)
+  expect(await bridge.sessions.resolve('main')).toMatchObject({ role: 'owner' })
 })
 
 test('ten owner turns add identical empty memory bytes after the boundary', async () => {

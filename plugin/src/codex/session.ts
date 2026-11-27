@@ -86,6 +86,13 @@ type Settings = {
   chatAction?: (key: string, args: unknown, current: () => boolean, tool: string) => ReturnType<AgentChatActions['call']>
   // Operational notes without user content, e.g. a fallback the bridge took.
   onWarning?: (message: string) => void
+  /**
+   * Called for the thread the session adopts as its main conversation; idempotent; may throw. Resolves
+   * false when nothing could be registered yet (e.g. memory is off): the next turn tries again.
+   */
+  onMain?: (threadId: string) => Promise<boolean>
+  /** Wraps the thread/start, thread/resume or thread/fork that opens the main conversation. */
+  aroundMainOpen?: <T>(open: () => Promise<T>) => Promise<T>
 }
 
 type Result = { status: 'completed' | 'interrupted' | 'failed'; text: string }
@@ -153,6 +160,8 @@ export class CodexSession {
   private readonly rpc: CodexRpc
   private threadId: string | null = null
   private needsResume = false
+  // The main thread onMain last accepted; a mismatch is retried by getThread.
+  private mainRegistered: string | null = null
   private busy = false
   private stopRequested = false
   private model: string | undefined
@@ -235,12 +244,13 @@ export class CodexSession {
 
   async fork(): Promise<string> {
     const source = await this.attachGoalThread()
-    const response = await this.rpc.request('thread/fork', {
+    const response = await this.mainOpen(() => this.rpc.request('thread/fork', {
       threadId: source, cwd: this.settings.cwd, excludeTurns: true, ...this.permissions(),
-    })
+    }))
     const id = object(response.thread).id
     if (typeof id !== 'string' || !id || id === source) throw new Error('Codex did not return a forked thread')
     this.saveThread(id)
+    await this.registerMain(id)
     return id
   }
 
@@ -611,8 +621,30 @@ export class CodexSession {
   }
 
   private async getThread(): Promise<string> {
-    if (this.threadId && !this.needsResume) return this.threadId
+    if (this.threadId && !this.needsResume) {
+      // Retry after an earlier failure: a thread adopted without registration stays a guest's otherwise.
+      if (this.mainRegistered !== this.threadId) await this.registerMain(this.threadId)
+      return this.threadId
+    }
     return this.openThread(this.threadId)
+  }
+
+  /** The single call of onMain; a failure is reported and leaves the thread unregistered for the next retry. */
+  private async registerMain(id: string): Promise<void> {
+    if (!this.settings.onMain) {
+      this.mainRegistered = id
+      return
+    }
+    try {
+      if (await this.settings.onMain(id)) this.mainRegistered = id
+    } catch (error) {
+      this.settings.onWarning?.('Could not register the main Codex thread ' + id + ': ' +
+        (error instanceof Error ? error.message : String(error)))
+    }
+  }
+
+  private mainOpen<T>(open: () => Promise<T>): Promise<T> {
+    return this.settings.aroundMainOpen ? this.settings.aroundMainOpen(open) : open()
   }
 
   private permissions(): { approvalPolicy: 'on-request' | 'never'; sandbox: CodexSandboxMode } {
@@ -629,12 +661,14 @@ export class CodexSession {
       ...this.permissions(),
       ...(model ? { model } : {}),
     }
-    const reply = expected
-      ? await this.rpc.request('thread/resume', { ...options, threadId: expected, excludeTurns: true })
-      : await this.rpc.request('thread/start', {
+    // Registered before thread/resume: a SessionStart hook may resolve the registry during the RPC.
+    if (expected && this.mainRegistered !== expected) await this.registerMain(expected)
+    const reply = await this.mainOpen(() => expected
+      ? this.rpc.request('thread/resume', { ...options, threadId: expected, excludeTurns: true })
+      : this.rpc.request('thread/start', {
         ...options,
         ...(this.settings.chatAction ? { dynamicTools: agentTools } : {}),
-      })
+      }))
     const id = object(reply.thread).id
     if (typeof id !== 'string' || !id || (expected && id !== expected)) {
       throw new Error('Codex did not return the expected thread ID')
@@ -642,6 +676,7 @@ export class CodexSession {
     this.model = typeof reply.model === 'string' ? reply.model : undefined
     if (id !== this.threadId) this.usage = undefined
     this.saveThread(id)
+    if (this.mainRegistered !== id) await this.registerMain(id)
     if (expected) await this.seedForkAnchor(id)
     return id
   }

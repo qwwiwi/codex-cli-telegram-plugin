@@ -106,6 +106,8 @@ export function createBrainBridge(options: BrainOptions) {
   const jobs = options.summarizer && createBrainJobs({ brainHome, scope, journal: journal.reader, proposals, receipts, clock,
     summarizer: (prompt, schema, signal) => options.summarizer!(clean(prompt), schema, signal) })
   const executions = new AsyncLocalStorage<ExecutionState>()
+  // Set only while the session opens its main conversation (thread/start, thread/fork, thread/resume).
+  const mainOpens = new AsyncLocalStorage<true>()
   const startupLock = lockFor(paths.stateDir + ':thread-start')
   const permitLock = lockFor(paths.stateDir + ':turn-permits')
   const contextLock = lockFor(paths.stateDir + ':context')
@@ -137,8 +139,20 @@ export function createBrainBridge(options: BrainOptions) {
     if (state) state.unavailable = true
   }
 
-  function changeState(sessionId: string, role: SessionRole, registered: string) {
-    return sessions.register({ scope, session_id: sessionId, thread_id: sessionId, role, registered })
+  /**
+   * The single writer of session roles. An absent entry is written; the same scope and role is kept;
+   * another role or scope is refused and nothing is written, so a guest or side thread never becomes
+   * the owner's (and the owner's never becomes a guest's).
+   */
+  async function registerThread(sessionId: string, role: SessionRole): Promise<'registered' | 'kept' | 'refused'> {
+    const existing = await sessions.resolve(sessionId)
+    if (existing) {
+      if (existing.scope === scope && existing.role === role) return 'kept'
+      warn('Brain refused to register thread ' + sessionId + ' as ' + role + ': it is already ' + existing.role)
+      return 'refused'
+    }
+    await sessions.register({ scope, session_id: sessionId, thread_id: sessionId, role, registered: clock.now().toISOString() })
+    return 'registered'
   }
 
   async function isOwner(sessionId: string): Promise<boolean> {
@@ -324,10 +338,7 @@ export function createBrainBridge(options: BrainOptions) {
 
     async sessionStarted(sessionId, role, intent) {
       try {
-        if (config().enabled) {
-          const existing = await sessions.resolve(sessionId)
-          await changeState(sessionId, role === 'terminal' ? 'guest' : role, existing?.registered ?? clock.now().toISOString())
-        }
+        if (config().enabled) await registerThread(sessionId, role === 'terminal' ? 'guest' : role)
       } catch { reportFailure('Brain session could not be registered') }
       finally {
         if (intent) await sessions.withdraw(intent).catch(() => reportFailure('Brain session intent could not be cleared'))
@@ -528,20 +539,13 @@ export function createBrainBridge(options: BrainOptions) {
       return send(method, params, timeout)
     }
     const execution = executions.getStore()
-    if (method === 'thread/resume') {
-      // A pre-M5 owner thread was never registered: the owner execution resuming its own stored
-      // thread is the evidence, so it is upgraded to an owner session before Codex resumes it.
-      const sessionId = params.threadId
-      if (execution?.role === 'owner' && typeof sessionId === 'string') {
-        try {
-          if (!await sessions.resolve(sessionId)) await port.sessionStarted(sessionId, 'owner')
-        } catch { reportFailure('Brain could not register the resumed owner thread') }
-      }
-      return send(method, params, timeout)
-    }
+    // The main thread is registered by the session (registerOwnerMain), never by a resume.
+    if (method === 'thread/resume') return send(method, params, timeout)
+    // Only the session's main-open path makes a new thread the owner's; any other new thread gets
+    // the execution's role, an owner execution's side thread being a guest's.
+    const role: BridgeRole = mainOpens.getStore() ? 'owner' : execution?.role === 'side' ? 'side' : 'guest'
     if (method === 'thread/start') {
       return startupLock.run(async () => {
-        const role = execution?.role ?? 'guest'
         for (let attempt = 0; attempt < 2; attempt++) {
           const intent = await port.sessionStarting(role)
           try {
@@ -578,7 +582,7 @@ export function createBrainBridge(options: BrainOptions) {
     if (method === 'thread/fork') {
       const response = await send(method, params, timeout)
       const sessionId = object(response.thread).id
-      if (typeof sessionId === 'string') await port.sessionStarted(sessionId, execution?.role ?? 'guest')
+      if (typeof sessionId === 'string') await port.sessionStarted(sessionId, role)
       return response
     }
     const sessionId = params.threadId
@@ -639,6 +643,21 @@ export function createBrainBridge(options: BrainOptions) {
     get enabled() { return config().enabled },
     setHooks(state: typeof hookState) { hookState = state },
     setNativeMemories(enabled: boolean) { nativeMemories = enabled },
+    /**
+     * Registers the session's main conversation as the owner's. Resolves false while memory is off
+     * (nothing written, the session retries); throws when the thread already has another role.
+     */
+    async registerOwnerMain(threadId: string): Promise<boolean> {
+      if (!config().enabled) return false
+      if (await registerThread(threadId, 'owner') === 'refused') {
+        throw new Error('Brain refused to make thread ' + threadId + ' the owner thread')
+      }
+      return true
+    },
+    /** Runs the RPC that opens the main conversation; a thread it starts or forks is the owner's. */
+    mainOpen<T>(open: () => Promise<T>): Promise<T> {
+      return mainOpens.run(true, open)
+    },
     stop() {
       stopped = true
       jobsAbort.abort()
