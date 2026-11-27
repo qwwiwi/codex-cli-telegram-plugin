@@ -99,6 +99,32 @@ done
   expect(statSync(join(box.repo, '.git', 'krotov-update.lock')).mode & 0o777).toBe(0o600)
 }, 15_000)
 
+test('[A5] boot guard descendants do not inherit the checkout lock', () => {
+  const realGit = Bun.which('git')
+  if (!realGit) throw new Error('Fixture needs git')
+  for (const stub of ['bun', 'git']) {
+    const box = checkout()
+    const pids = join(box.root, 'pids')
+    // A stub that leaves a background sleep behind (stdio detached), the way a daemonizing child would.
+    const leave = `sleep 5 </dev/null >/dev/null 2>&1 &\necho $! >> ${JSON.stringify(pids)}\n`
+    if (stub === 'bun') writeFileSync(join(box.bin, 'bun'), `#!/usr/bin/env bash\n${leave}exit 0\n`, { mode: 0o700 })
+    else writeFileSync(join(box.bin, 'git'), `#!/usr/bin/env bash\n${leave}exec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o700 })
+    box.write('applying', 0)
+    try {
+      const result = box.run()
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      expect(box.read()).toContain('phase=rolled_back')
+      expect(readFileSync(pids, 'utf8').trim()).not.toBe('')
+      const lock = join(box.repo, '.git', 'krotov-update.lock')
+      expect(spawnSync('flock', ['-n', lock, 'true'], { timeout: 5000 }).status, stub).toBe(0)
+    } finally {
+      for (const pid of existsSync(pids) ? readFileSync(pids, 'utf8').split('\n').filter(Boolean) : []) {
+        try { process.kill(Number(pid)) } catch { /* already gone */ }
+      }
+    }
+  }
+})
+
 test('[A7] boot guard still recovers an interrupted apply when flock is missing', () => {
   const box = checkout()
   for (const command of ['bash', 'git', 'mv']) {

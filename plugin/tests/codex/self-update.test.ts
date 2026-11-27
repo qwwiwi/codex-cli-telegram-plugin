@@ -593,7 +593,12 @@ test('[A7] check refuses when flock is missing without changing the checkout', a
   })
   try {
     process.env.PATH = emptyPath
-    expect(await update.check()).toMatchObject({ kind: 'refused', reason: 'busy' })
+    expect(await update.check()).toEqual({ kind: 'refused', reason: 'lock',
+      text: 'Не найдена утилита flock – обновление невозможно. Установи flock и повтори.' })
+    expect(await update.apply({ kind: 'plan', from: base, to: base, commits: [], total: 0 })).toMatchObject({ ok: false, stage: 'state',
+      detail: 'Не найдена утилита flock – обновление невозможно. Установи flock и повтори.' })
+    expect(await update.rollback()).toEqual({ ok: false, reason: 'failed',
+      text: 'Не найдена утилита flock – обновление невозможно. Установи flock и повтори.' })
   } finally {
     if (path === undefined) delete process.env.PATH
     else process.env.PATH = path
@@ -603,6 +608,25 @@ test('[A7] check refuses when flock is missing without changing the checkout', a
   expect(git(repo, 'status', '--porcelain')).toBe('')
   expect(existsSync(join(repo, '.git', 'krotov-update-pending'))).toBe(false)
 })
+
+test('[A7] a flock that does not answer in time is a lock failure, not a busy update', async () => {
+  const { root, repo, base } = repos()
+  const path = process.env.PATH
+  const slow = join(root, 'slow-flock')
+  mkdirSync(slow)
+  writeFileSync(join(slow, 'flock'), '#!/bin/sh\nexec sleep 10\n', { mode: 0o700 })
+  const update = updater(repo, async () => ({ code: 0, stdout: join(repo, '.git'), stderr: '' }))
+  try {
+    process.env.PATH = slow + ':/usr/bin:/bin'
+    expect(await update.check()).toEqual({ kind: 'refused', reason: 'lock',
+      text: 'Не удалось взять блокировку обновления. Повтори позже.' })
+  } finally {
+    if (path === undefined) delete process.env.PATH
+    else process.env.PATH = path
+  }
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(base)
+  expect(existsSync(join(repo, '.git', 'krotov-update-pending'))).toBe(false)
+}, 15_000)
 
 test('[R29] the boot guard of this checkout carries the version marker the bridge requires', () => {
   const guard = readFileSync(join(import.meta.dir, '..', '..', 'scripts', 'boot-guard.sh'), 'utf8')
@@ -641,6 +665,8 @@ test('[R29] without a compatible guard copy the update is refused with the reaso
   expect(refused).toMatchObject({ kind: 'refused', reason: 'old-guard' })
   if (refused.kind !== 'refused') throw new Error('not refused')
   expect(refused.text).toContain('boot-guard.sh')
+  expect(refused.text).toContain(`Проверка версии ${GUARD_VERSION} нужна, чтобы восстановление после сбоя не шло одновременно с обновлением.`)
+  expect(refused.text).not.toContain('помечена плохой')
   const plan = await updater(repo, runner().run).check()
   if (plan.kind !== 'plan') throw new Error('no plan')
   expect(await updater(repo, runner().run, { stateDir: state }).apply(plan)).toMatchObject({ ok: false, stage: 'guard', restored: true })
