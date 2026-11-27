@@ -197,3 +197,16 @@ test('[R29] the automatic update settings are documented with their defaults', (
   expect(install).toContain('/cc update')
   expect(install).toContain('krotov-update-bad')
 })
+
+test('[R38] AGENT_INSTALL.md saves the token file from a hidden prompt under umask 077, never from a command line', () => {
+  const guide = read('AGENT_INSTALL.md')
+  const umask = guide.indexOf('umask 077')
+  const prompt = guide.indexOf('read -rs')
+  const write = guide.indexOf('> ~/bot-token')
+  // The file is private from its creation on, and the token is typed where neither history nor ps sees it.
+  expect(umask).toBeGreaterThan(-1)
+  expect(prompt).toBeGreaterThan(umask)
+  expect(write).toBeGreaterThan(prompt)
+  expect(guide).not.toMatch(/(?:printf|echo)[^\n]*<BOT_TOKEN_FROM_BOTFATHER>/)
+  expect(guide).not.toContain('chmod 600 ~/bot-token')
+})

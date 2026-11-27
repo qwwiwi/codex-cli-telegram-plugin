@@ -46,7 +46,15 @@ The owner creates a bot in [BotFather](https://t.me/BotFather) (`/newbot`) and r
 Two safe ways to hand it to the installer:
 
 - The owner types it into the hidden prompt of `./install.sh` in an SSH terminal.
-- The owner saves it on the server in a private file, for example `printf '%s\n' '<BOT_TOKEN_FROM_BOTFATHER>' > ~/bot-token && chmod 600 ~/bot-token`, and gives you only the path.
+- The owner saves it on the server in a private file and gives you only the path. The owner runs this in an SSH terminal and pastes the token at the hidden prompt: the token never appears on a command line or in the shell history, and `umask 077` makes the file private from the moment it is created.
+
+  ```bash
+  (
+    umask 077
+    read -rs -p 'Bot token (input is hidden): ' token; echo
+    printf '%s\n' "$token" > ~/bot-token
+  )
+  ```
 
 ## 4. Run the installer
 
