@@ -176,3 +176,11 @@ test('[S9] the architecture map names the self-update modules and the boot guard
     expect(doc).toContain(name)
   }
 })
+
+test('[R29] the automatic update settings are documented with their defaults', () => {
+  const install = read('plugin/docs/install.md')
+  expect(install).toContain('KROT_AUTO_UPDATE=1')
+  expect(install).toContain('KROT_AUTO_UPDATE_HOURS')
+  expect(install).toContain('/cc update')
+  expect(install).toContain('krotov-update-bad')
+})

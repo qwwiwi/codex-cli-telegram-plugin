@@ -306,3 +306,38 @@ test('[S9] a healthy trial refreshes the guard copy the unit runs from the state
   expect(await updater(repo, run, { stateDir: state }).markHealthy(target)).toMatchObject({ to: target })
   expect(readFileSync(join(state, 'boot-guard.sh'), 'utf8')).toBe('# new guard\n')
 })
+
+test('[R29] the health mark of an update starts a 10-minute probation that the boot guard reads', async () => {
+  const { author, repo, base } = repos()
+  const target = commit(author, 'b.txt', '2\n', 'Second version')
+  git(author, 'push', '-q', 'origin', 'main')
+  const { run } = runner()
+  const plan = await updater(repo, run).check()
+  if (plan.kind !== 'plan') throw new Error('no plan')
+  await updater(repo, run).apply(plan)
+  // now() is 5000 ms: the probation ends 600 s after the health mark, in whole seconds for bash.
+  expect(await updater(repo, run).markHealthy(target)).toEqual({ from: base, to: target })
+  const probation = readFileSync(join(repo, '.git', 'krotov-update-probation'), 'utf8')
+  expect(probation).toBe(`v=1\nfrom=${base}\nto=${target}\nuntil=605\ncrashes=0\n`)
+})
+
+test('[R29] the exit of a commit on probation is written for the guard; another commit or no probation writes nothing', () => {
+  const { repo, base } = repos()
+  const path = join(repo, '.git', 'krotov-update-probation')
+  recordTrialOutcome(repo, 'crash')
+  expect(existsSync(path)).toBe(false)
+  writeFileSync(path, `v=1\nfrom=${'c'.repeat(40)}\nto=${base}\nuntil=999\ncrashes=1\n`)
+  recordTrialOutcome(repo, 'crash')
+  expect(readFileSync(path, 'utf8')).toBe(`v=1\nfrom=${'c'.repeat(40)}\nto=${base}\nuntil=999\ncrashes=1\noutcome=crash\n`)
+  writeFileSync(path, `v=1\nfrom=${'c'.repeat(40)}\nto=${'d'.repeat(40)}\nuntil=999\ncrashes=1\n`)
+  recordTrialOutcome(repo, 'crash')
+  expect(readFileSync(path, 'utf8')).not.toContain('outcome=')
+})
+
+test('[R29] the bad-commit list the boot guard writes is read back, malformed lines ignored', async () => {
+  const { repo } = repos()
+  const update = updater(repo, runner().run)
+  expect(await update.badCommits()).toEqual([])
+  writeFileSync(join(repo, '.git', 'krotov-update-bad'), `${'e'.repeat(40)}\nnot a sha\n${'f'.repeat(40)}\n`)
+  expect(await update.badCommits()).toEqual(['e'.repeat(40), 'f'.repeat(40)])
+})

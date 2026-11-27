@@ -5,6 +5,7 @@ import { z } from 'zod'
 import type { BrainStatus } from '../../../codex-brain/src/contract.js'
 import { checkHooksPack, HOOKS_CHECK_PREFIX, managedListing, managedSourcePath, packCommand, type ListedHook, type PackPaths } from '../../../codex-hooks/src/install.js'
 import { redactSecrets } from '../safety/redact.js'
+import type { AutoUpdateConfig, UpdateAttempt } from './auto-update.js'
 import { readBootSummary, type BootSummary } from './boot-ledger.js'
 import { cacheDoctorProblem, cacheStatusLine, type CacheShare } from './cache-stats.js'
 import { type ErrorEntry, type ErrorSummary, repeatedWarnLimit } from './error-log.js'
@@ -37,6 +38,49 @@ export interface DoctorReport {
   boot?: string
   /** A fact line about <state>/fatal.json, the record of the last stop on a configuration error (S11). */
   fatal?: string
+  /** R29: fact lines about updates: the automatic-update setting, the current commit, the last attempt, bad commits. */
+  updates?: string[]
+}
+
+/** R29: what /doctor shows about updates. */
+export interface UpdateStatus {
+  auto: AutoUpdateConfig
+  /** The commit the running bridge was started from. */
+  commit?: string
+  last?: UpdateAttempt
+  /** Commits the boot guard rolled back after failed boots. */
+  bad: readonly string[]
+}
+
+const attemptTrigger: Record<UpdateAttempt['trigger'], string> = { auto: 'автоматически', owner: '/cc update', manual: '/update' }
+const attemptResult: Record<UpdateAttempt['result'], string> = {
+  current: 'версия актуальна',
+  refused: 'проверка отказала',
+  bad: 'новая версия помечена плохой и пропущена',
+  stage_failed: 'новая версия не прошла проверку в отдельной копии',
+  busy: 'бот не освободился, обновление отложено',
+  apply_failed: 'установка не удалась',
+  applied: 'установлено',
+}
+
+/** The update facts as /doctor lines. */
+export function updateStatusLines(status: UpdateStatus): string[] {
+  const short = (sha: string) => sha.slice(0, 12)
+  const hours = status.auto.intervalMs / 3_600_000
+  const lines = [status.auto.enabled
+    ? `Автообновление: включено, проверка каждые ${Number.isInteger(hours) ? hours : hours.toFixed(1)} ч.`
+    : 'Автообновление: выключено (KROT_AUTO_UPDATE=1 включает).']
+  if (status.commit) lines.push(`Текущий коммит: ${short(status.commit)}.`)
+  const last = status.last
+  if (last) {
+    const range = last.from && last.to ? `${short(last.from)} → ${short(last.to)}` : last.from ? short(last.from) : ''
+    // The detail comes from command output: one line, bounded; secrets are masked with the whole report.
+    const detail = last.detail?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 200)
+    lines.push(`Последняя попытка обновления: ${[utcMinute(last.at), attemptTrigger[last.trigger], range].filter(Boolean).join(', ')}: ` +
+      attemptResult[last.result] + (detail ? ` (${detail})` : '') + '.')
+  } else lines.push('Последняя попытка обновления: не записана.')
+  lines.push(status.bad.length ? `Плохие коммиты (автоматически не ставлю): ${status.bad.map(short).join(', ')}.` : 'Плохие коммиты: нет.')
+  return lines
 }
 
 // A time a state file holds as an invalid date or one out of the Date range is shown as unavailable, not thrown.
@@ -254,6 +298,8 @@ export interface DoctorOptions {
   codexUpdate?: () => CodexUpdateRecord | undefined
   /** The bridge state directory: boot-ledger.json and fatal.json are read from it. */
   stateDir?: string
+  /** R29: the update facts; reading them must not throw. */
+  updates?: () => UpdateStatus | Promise<UpdateStatus>
 }
 
 /** The /update codex record as a /doctor fact (finished) or problem (cut off and not repaired). */
@@ -412,6 +458,10 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
     }
     report.fatal = fatalLine(readFatal(options.stateDir))
   }
+  if (options.updates) {
+    const updates = await Promise.resolve().then(() => options.updates?.()).catch(() => undefined)
+    if (updates) report.updates = updateStatusLines(updates)
+  }
   const errors = options.errors?.()
   // Only errors and a warning that keeps repeating are problems; other warnings are an info line with the counts.
   if (errors && errors.problemCount > 0) report.problems.push(errorJournalProblem(errors))
@@ -469,6 +519,7 @@ export function formatDoctorReport(report: DoctorReport, maxChars = Number.POSIT
     report.codexPrevious ?? '',
     report.boot ?? '',
     report.fatal ?? '',
+    ...(report.updates ?? []),
   ].filter(Boolean)
   if (!report.problems.length) return ['🩺 Доктор: всё в порядке.', ...facts].join('\n')
   const head = [`🩺 Доктор нашёл проблемы: ${report.problems.length}.`, '']

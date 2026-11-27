@@ -48,6 +48,12 @@ export const TSC_ARGS: readonly string[] = ['--no-env-file', 'node_modules/types
 
 export const PENDING_FILE = 'krotov-update-pending'
 export const LAST_FILE = 'krotov-update-last'
+/** R29: after the health mark the new commit is on probation; the guard rolls it back on its third crash. */
+export const PROBATION_FILE = 'krotov-update-probation'
+/** R29: commits the guard rolled back because their own boots failed, one per line; never installed automatically. */
+export const BAD_FILE = 'krotov-update-bad'
+/** How long after the health mark crashes of the new commit still count (crashes N=3 in 10 min). */
+export const PROBATION_MS = 600_000
 /** The copy of plugin/scripts/boot-guard.sh in the state directory that the unit's ExecStartPre runs. */
 export const GUARD_FILE = 'boot-guard.sh'
 const sha = /^[0-9a-f]{40}$/
@@ -134,13 +140,15 @@ function gitSync(repo: string, ...args: string[]): string | undefined {
  * At the end of the process: when this boot is the trial of an /update (phase=trial for HEAD), writes
  * how it ended into the record for the boot guard and returns that record. Synchronous and never throws,
  * so it also runs on a startup error before anything else was set up. A missing outcome (killed, power
- * loss) is counted by the guard as one failed trial boot.
+ * loss) is counted by the guard as one failed trial boot. R29: a commit on probation after its health
+ * mark gets the outcome in its probation record the same way.
  */
 export function recordTrialOutcome(repo: string, outcome: TrialOutcome): PendingUpdate | undefined {
   try {
     const gitDir = gitSync(repo, 'rev-parse', '--path-format=absolute', '--git-dir')
     const head = gitSync(repo, 'rev-parse', 'HEAD')
     if (!gitDir || !head) return undefined
+    recordProbationOutcome(join(gitDir, PROBATION_FILE), head, outcome)
     const path = join(gitDir, PENDING_FILE)
     const pending = parsePending(readFileSync(path, 'utf8'))
     if (pending?.phase !== 'trial' || pending.to !== head) return undefined
@@ -149,6 +157,32 @@ export function recordTrialOutcome(repo: string, outcome: TrialOutcome): Pending
   } catch {
     return undefined
   }
+}
+
+/** The probation record (boot-guard.sh reads it): from, to, until in epoch seconds, crashes so far. */
+export interface Probation { from: string; to: string; until: number; crashes: number }
+
+export function formatProbation(probation: Probation): string {
+  return `v=1\nfrom=${probation.from}\nto=${probation.to}\nuntil=${probation.until}\ncrashes=${probation.crashes}\n`
+}
+
+function parseProbation(text: string): Probation | undefined {
+  const fields = new Map(text.split('\n').map(line => line.split('=', 2) as [string, string]).filter(pair => pair.length === 2))
+  const from = fields.get('from') ?? ''
+  const to = fields.get('to') ?? ''
+  const until = Number(fields.get('until'))
+  const crashes = Number(fields.get('crashes'))
+  if (fields.get('v') !== '1' || !sha.test(from) || !sha.test(to) || !Number.isInteger(until) || !Number.isInteger(crashes)) return
+  return { from, to, until, crashes }
+}
+
+// Never throws: a missing or foreign probation record is left alone.
+function recordProbationOutcome(path: string, head: string, outcome: TrialOutcome): void {
+  try {
+    const probation = parseProbation(readFileSync(path, 'utf8'))
+    if (probation?.to !== head) return
+    writeFileAtomic(path, formatProbation(probation) + `outcome=${outcome}\n`)
+  } catch { /* no probation */ }
 }
 
 /** The trial outcome for an exit code; `watchdog` when the startup watchdog asked for the exit. */
@@ -217,6 +251,15 @@ export class SelfUpdate {
   /** The current pending record (for /doctor and /status). */
   pending(): Promise<PendingUpdate | undefined> {
     return this.readRecord(PENDING_FILE)
+  }
+
+  /** R29: commits boot-guard.sh rolled back after failed boots (for automatic update and /doctor). */
+  async badCommits(): Promise<string[]> {
+    try {
+      return readFileSync(await this.statePath(BAD_FILE), 'utf8').split('\n').map(line => line.trim()).filter(line => sha.test(line))
+    } catch {
+      return []
+    }
   }
 
   private async dirtyFiles(): Promise<string[] | undefined> {
@@ -342,6 +385,10 @@ export class SelfUpdate {
     if (pending?.phase !== 'trial' || pending.to !== commit) return
     const { fails: _fails, outcome: _outcome, ...last } = pending
     await this.writeRecord(LAST_FILE, { ...last, at: this.now() })
+    // R29: three crashes of this commit within PROBATION_MS still roll it back (boot-guard.sh).
+    writeFileAtomic(await this.statePath(PROBATION_FILE), formatProbation({
+      from: pending.from, to: pending.to, until: Math.floor((this.now() + PROBATION_MS) / 1000), crashes: 0,
+    }))
     await this.removeRecord(PENDING_FILE)
     // The new version proved itself: its guard becomes the one the unit runs.
     if (this.options.stateDir) {

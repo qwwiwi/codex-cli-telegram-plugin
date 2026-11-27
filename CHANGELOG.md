@@ -3,6 +3,10 @@
 Fork of Krotov-plugin by Pavel Krotov (Apache-2.0, see [NOTICE](NOTICE)); fork point
 upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANGES.md).
 
+## Automatic update
+
+- Added opt-in automatic update (`KROT_AUTO_UPDATE=1`, every `KROT_AUTO_UPDATE_HOURS`, default 6) and the owner command `/cc update`: a new fast-forward commit is checked in a staged copy (tests and doctor) and applied only while the bridge is idle. After its health mark a new commit stays on probation for 10 minutes; a third crash rolls it back. A rolled-back commit is marked bad and never installed automatically again. `/doctor` shows the setting, the current commit, the last update attempt and the bad commits. [Automatic update](plugin/docs/install.md#automatic-update).
+
 ## Usage analytics
 
 - Added the owner command `/usage` and a local JSON export for token trends and observed subscription quota. [Usage analytics](docs/usage-analytics.md).

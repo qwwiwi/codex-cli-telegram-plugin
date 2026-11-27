@@ -499,3 +499,25 @@ test('doctor shows the prompt-cache share and flags a low 24 h share with one fi
   expect(text).toContain('Кеш: 50% входа за 24 ч')
   expect(text.match(/Как исправить/g)).toHaveLength(1)
 })
+
+test('[R29] /doctor shows the automatic-update setting, the current commit, the last update attempt and the bad commits', async () => {
+  const { repo } = fixture()
+  const sha = (c: string) => c.repeat(40)
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion,
+    updates: () => ({
+      auto: { enabled: true, intervalMs: 6 * 3_600_000 }, commit: sha('c'), bad: [sha('d'), sha('e')],
+      last: { at: Date.UTC(2026, 10, 27, 9, 30), trigger: 'auto', result: 'stage_failed', from: sha('c'), to: sha('f'), detail: '3 tests failed' },
+    }) })
+  const text = formatDoctorReport(report)
+  expect(text).toContain('Автообновление: включено, проверка каждые 6 ч.')
+  expect(text).toContain('Текущий коммит: cccccccccccc.')
+  expect(text).toContain('Последняя попытка обновления: 2026-11-27 09:30 UTC, автоматически, cccccccccccc → ffffffffffff: ' +
+    'новая версия не прошла проверку в отдельной копии (3 tests failed).')
+  expect(text).toContain('Плохие коммиты (автоматически не ставлю): dddddddddddd, eeeeeeeeeeee.')
+  const quiet = formatDoctorReport(await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion,
+    updates: () => ({ auto: { enabled: false, intervalMs: 6 * 3_600_000 }, commit: sha('c'), bad: [] }) }))
+  expect(quiet).toContain('Автообновление: выключено (KROT_AUTO_UPDATE=1 включает).')
+  expect(quiet).toContain('Последняя попытка обновления: не записана.')
+  expect(quiet).toContain('Плохие коммиты: нет.')
+  expect(report.problems).toEqual([])
+})

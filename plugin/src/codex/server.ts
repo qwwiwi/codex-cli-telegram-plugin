@@ -103,6 +103,7 @@ import { EXIT } from './exit-codes.js'
 import { startupFailureExit } from './startup-failure.js'
 import { TurnAdmission } from './turn-admission.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
+import { AutoUpdater, autoUpdateConfig, stageUpdate, UpdateAttempts, type AttemptInput } from './auto-update.js'
 import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, safeModeStop, type SafeModeEntry } from './safe-mode.js'
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
 import { RestartNotices } from './restart-notice.js'
@@ -318,6 +319,12 @@ async function main(): Promise<void> {
     },
   })
   const headCommit = (await runCommand('git', ['rev-parse', 'HEAD'], { cwd: bridgeRepo, timeoutMs: 10_000 })).stdout.trim()
+  // R29: the last update attempt (/update, /cc update, the timer) for /doctor; KROT_AUTO_UPDATE=1 arms the timer.
+  const updateAttempts = new UpdateAttempts(paths.root)
+  const autoConfig = autoUpdateConfig(process.env)
+  const recordUpdateAttempt = (attempt: AttemptInput): void => {
+    try { updateAttempts.record(attempt) } catch (error) { warnError(error, 'Could not record the update attempt') }
+  }
   // S6: every planned restart is recorded before exit 75; a stale or looping one is refused.
   const intents = new RestartIntents(paths.root)
   function admitRestart(kind: RestartIntent['kind'], ownerMessageId: number | undefined, toCommit?: string): RestartAdmission {
@@ -357,12 +364,18 @@ async function main(): Promise<void> {
     const report = await selfUpdate.bootReport(headCommit)
     // Not awaited: a slow Telegram must not delay polling and the health mark.
     const notify = (text: string) => { void sendOwner(text).catch((error: unknown) => warnError(error, 'Could not send the update notice')) }
+    // R29: the record is reported once (bootReport removes it); the journal keeps it for /doctor.
+    const bad = report && report.kind !== 'trial' && (await selfUpdate.badCommits()).includes(report.to)
+    const badText = bad ? ' Эта версия помечена плохой: автоматически я её больше не поставлю.' : ''
     if (report?.kind === 'rolled_back') {
+      log.error('Update rolled back after failed boots', { from: report.from, to: report.to, markedBad: Boolean(bad) })
       notify('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало нормально, поэтому я вернул прежнюю версию ' +
-        report.from.slice(0, 12) + '. Бот работает как раньше. Причину видно на сервере: journalctl --user -u krotov-telegram.service -n 80')
+        report.from.slice(0, 12) + '. Бот работает как раньше.' + badText +
+        ' Причину видно на сервере: journalctl --user -u krotov-telegram.service -n 80')
     } else if (report?.kind === 'rollback_failed') {
+      log.error('Update rollback failed', { from: report.from, to: report.to, markedBad: Boolean(bad) })
       notify('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало, и вернуть версию ' + report.from.slice(0, 12) +
-        ' автоматически не удалось. Проверь на сервере git status и bun install.')
+        ' автоматически не удалось.' + badText + ' Проверь на сервере git status и bun install.')
     } else if (report?.kind === 'trial') {
       trialPending = true
       log.info('Trial boot of an update', { from: report.from, to: report.to })
@@ -399,6 +412,10 @@ async function main(): Promise<void> {
       pendingUpdate: () => selfUpdate.pending(),
       codexUpdate: () => readCodexRecord(paths.root),
       stateDir: paths.root, brain: () => brain.status(),
+      updates: async () => {
+        const last = updateAttempts.last()
+        return { auto: autoConfig, bad: await selfUpdate.badCommits(), ...(headCommit ? { commit: headCommit } : {}), ...(last ? { last } : {}) }
+      },
     })
   }
 
@@ -895,6 +912,7 @@ async function main(): Promise<void> {
       onIdle: () => startNext(),
       restart: plannedRestart,
       trialPending: () => trialPending,
+      recordAttempt: recordUpdateAttempt,
       selfUpdate,
       codexUpdate: proxy ? undefined : new CodexUpdate({
         run: runCommand, fetchText: fetchTextOrUndefined, home: process.env.HOME ?? workspace, stateDir: paths.root,
@@ -904,6 +922,26 @@ async function main(): Promise<void> {
       }),
     })
     maintenanceActive = () => updateCommands.maintenance()
+    // R29: the timer (KROT_AUTO_UPDATE=1) and /cc update. Staged check first; the apply waits for an idle bridge.
+    const autoUpdater = new AutoUpdater({
+      config: autoConfig,
+      check: () => selfUpdate.check(),
+      badCommits: () => selfUpdate.badCommits(),
+      stage: to => stageUpdate({ repo: bridgeRepo, stateDir: paths.root, run: runCommand, bun: process.execPath, to }),
+      applyWhenIdle: (plan, trigger) => updateCommands.applyWhenIdle(plan, trigger),
+      send: text => send(text),
+      attempts: { last: () => updateAttempts.last(), record: recordUpdateAttempt },
+      sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    })
+    const runAutoUpdate = (trigger: 'auto' | 'owner'): void => {
+      // The boot after an update proves itself first: no new update before its health mark.
+      if (trigger === 'auto' && trialPending) return
+      void autoUpdater.run(trigger).catch((error: unknown) => warnError(error, 'Automatic update check failed'))
+    }
+    // The timer goes through runAutoUpdate: it skips a trial boot and logs a failed check.
+    if (autoUpdater.start((_tick, ms) => { setInterval(() => runAutoUpdate('auto'), ms).unref() })) {
+      log.info('Automatic update armed', { hours: autoConfig.intervalMs / 3_600_000 })
+    }
     await codex.initialize()
     health.handshake()
     if (brain.enabled) {
@@ -1663,6 +1701,11 @@ async function main(): Promise<void> {
           await telegram.sendMessage(ownerChat, 'Управление Codex', { reply_markup: {
             inline_keyboard: buttons.map(row => row.map(([key, title]) => ({ text: title!, callback_data: 'krot:cc:' + key }))),
           } })
+          return
+        }
+        if (action === 'update') {
+          // R29: an automatic-update check now (staged check, idle-only apply), also when the timer is off.
+          runAutoUpdate('owner')
           return
         }
         if (action === 'archive') {
