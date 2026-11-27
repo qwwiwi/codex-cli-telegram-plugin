@@ -542,4 +542,55 @@ test('[R42] the render history keeps only kinds, message IDs and fixed codes, ne
   // The excerpt stays in memory: the next-turn note and render_preview still see what the owner saw.
   expect(eyes.shown(300)).toEqual(part)
   expect(eyes.takeNote()).toContain('«<id blue>» вместо форматирования')
+test('[R29] /doctor shows the automatic-update setting, the current commit, the last update attempt and the bad commits', async () => {
+  const { repo } = fixture()
+  const sha = (c: string) => c.repeat(40)
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion,
+    updates: () => ({
+      auto: { enabled: true, intervalMs: 6 * 3_600_000 }, commit: sha('c'), bad: [sha('d'), sha('e')],
+      last: { at: Date.UTC(2026, 10, 27, 9, 30), trigger: 'auto', result: 'stage_failed', from: sha('c'), to: sha('f'), detail: '3 tests failed' },
+    }) })
+  const text = formatDoctorReport(report)
+  expect(text).toContain('Автообновление: включено, проверка каждые 6 ч.')
+  expect(text).toContain('Текущий коммит: cccccccccccc.')
+  expect(text).toContain('Последняя попытка обновления: 2026-11-27 09:30 UTC, автоматически, cccccccccccc → ffffffffffff: ' +
+    'новая версия не прошла проверку в отдельной копии (3 tests failed).')
+  expect(text).toContain('Плохие коммиты (автоматически не ставлю): dddddddddddd, eeeeeeeeeeee.')
+  const quiet = formatDoctorReport(await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion,
+    updates: () => ({ auto: { enabled: false, intervalMs: 6 * 3_600_000 }, commit: sha('c'), bad: [] }) }))
+  expect(quiet).toContain('Автообновление: выключено (KROT_AUTO_UPDATE=1 включает).')
+  expect(quiet).toContain('Последняя попытка обновления: не записана.')
+  expect(quiet).toContain('Плохие коммиты: нет.')
+  expect(report.problems).toEqual([])
+})
+
+test('[R29] /doctor says why automatic update is refused while the installed boot guard is too old', async () => {
+  const { repo } = fixture()
+  const guard = 'Проверка запуска boot-guard.sh в каталоге состояния устарела (версия 0, нужна 2).'
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion,
+    updates: () => ({ auto: { enabled: true, intervalMs: 6 * 3_600_000 }, bad: [], guard }) })
+  expect(report.problems.map(problem => problem.text)).toContain(guard)
+  expect(formatDoctorReport(report)).toContain(guard)
+})
+
+test('[R38] /doctor tests runs the self-test and prints pass or fail per check without secrets', async () => {
+  const sent: string[] = []
+  const token = '123456:SECRET-token-value'
+  const command = new DoctorCommand({
+    collect: async () => { throw new Error('the report is not collected for /doctor tests') },
+    send: async text => { sent.push(text) }, repo: '/srv/bridge', selfRestart: false, secrets: [token],
+    selfTest: async () => [
+      { name: 'Настройки', ok: true, detail: 'plugin/.env разобран' },
+      { name: 'Telegram API', ok: false, detail: 'fetch failed for https://api.telegram.org/bot' + token + '/getMe' },
+    ],
+  })
+  await command.handle('tests', async () => { throw new Error('must not start a turn') })
+  const text = sent.join('\n')
+  expect(text).toContain('✅ Настройки: plugin/.env разобран')
+  expect(text).toContain('❌ Telegram API: fetch failed')
+  expect(text).toContain('Прошло 1 из 2')
+  expect(text).not.toContain('SECRET-token-value')
+  sent.length = 0
+  await command.handle('bogus', async () => undefined)
+  expect(sent).toEqual(['Используйте /doctor, /doctor tests или /doctor fix.'])
 })

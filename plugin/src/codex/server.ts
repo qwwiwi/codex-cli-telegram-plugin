@@ -54,8 +54,8 @@ import { codexAgentName, codexCommandSet, isBuiltInCommand, isStatusQuestion, pa
 import { brainHookStatus, chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
 import { collectUsage, usageCommand } from './usage-command.js'
 import { startupSandbox } from './full-access.js'
-import { ETC_CODEX, defaultPaths as hookPaths, fullAccessGuards, listedHooks } from '../../../codex-hooks/src/install.js'
-import { listHooksViaAppServer } from '../../scripts/doctor.js'
+import { checkHooksPack, ETC_CODEX, defaultPaths as hookPaths, fullAccessGuards, listedHooks } from '../../../codex-hooks/src/install.js'
+import { codexHandshake, listHooksViaAppServer } from '../../scripts/doctor.js'
 import {
   directOwnerTask, followUpInstructions, hideContinuationMarker, normalizeChatReply,
   ownerTaskWithdrawn, publicProgress,
@@ -109,12 +109,14 @@ import { EXIT } from './exit-codes.js'
 import { startupFailureExit } from './startup-failure.js'
 import { TurnAdmission } from './turn-admission.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
+import { AutoUpdater, autoUpdateConfig, stageUpdate, UpdateAttempts, type AttemptInput } from './auto-update.js'
+import { runSelfTests, selfTestHooks } from './self-test.js'
 import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, safeModeStop, type SafeModeEntry } from './safe-mode.js'
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
 import { RestartNotices } from './restart-notice.js'
 import { createTelegramStack, ownerNoticeSender } from './telegram-stack.js'
 import { ownerInstructionsHome, reportOwnerInstructionsAtStartup } from './owner-instructions-lock.js'
-import { GUARD_FILE, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
+import { GUARD_FILE, guardCopyProblem, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor } from './self-update.js'
 import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodexRecord, recoverCodexUpdate, stagedCodexProbe } from './codex-update.js'
 import { KeySpike, keyspikeUrl } from './keyspike.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
@@ -358,6 +360,12 @@ async function main(): Promise<void> {
     },
   })
   const headCommit = (await runCommand('git', ['rev-parse', 'HEAD'], { cwd: bridgeRepo, timeoutMs: 10_000 })).stdout.trim()
+  // R29: the last update attempt (/update, /cc update, the timer) for /doctor; KROT_AUTO_UPDATE=1 arms the timer.
+  const updateAttempts = new UpdateAttempts(paths.root)
+  const autoConfig = autoUpdateConfig(process.env)
+  const recordUpdateAttempt = (attempt: AttemptInput): void => {
+    try { updateAttempts.record(attempt) } catch (error) { warnError(error, 'Could not record the update attempt') }
+  }
   // S6: every planned restart is recorded before exit 75; a stale or looping one is refused.
   const intents = new RestartIntents(paths.root)
   function admitRestart(kind: RestartIntent['kind'], ownerMessageId: number | undefined, toCommit?: string): RestartAdmission {
@@ -397,12 +405,18 @@ async function main(): Promise<void> {
     const report = await selfUpdate.bootReport(headCommit)
     // Not awaited: a slow Telegram must not delay polling and the health mark.
     const notify = (text: string) => { void sendOwner(text).catch((error: unknown) => warnError(error, 'Could not send the update notice')) }
+    // R29: the record is reported once (bootReport removes it); the journal keeps it for /doctor.
+    const bad = report && report.kind !== 'trial' && (await selfUpdate.badCommits()).includes(report.to)
+    const badText = bad ? ' Эта версия помечена плохой: автоматически я её больше не поставлю.' : ''
     if (report?.kind === 'rolled_back') {
+      log.error('Update rolled back after failed boots', { from: report.from, to: report.to, markedBad: Boolean(bad) })
       notify('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало нормально, поэтому я вернул прежнюю версию ' +
-        report.from.slice(0, 12) + '. Бот работает как раньше. Причину видно на сервере: journalctl --user -u krotov-telegram.service -n 80')
+        report.from.slice(0, 12) + '. Бот работает как раньше.' + badText +
+        ' Причину видно на сервере: journalctl --user -u krotov-telegram.service -n 80')
     } else if (report?.kind === 'rollback_failed') {
+      log.error('Update rollback failed', { from: report.from, to: report.to, markedBad: Boolean(bad) })
       notify('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало, и вернуть версию ' + report.from.slice(0, 12) +
-        ' автоматически не удалось. Проверь на сервере git status и bun install.')
+        ' автоматически не удалось.' + badText + ' Проверь на сервере git status и bun install.')
     } else if (report?.kind === 'trial') {
       trialPending = true
       log.info('Trial boot of an update', { from: report.from, to: report.to })
@@ -440,6 +454,12 @@ async function main(): Promise<void> {
       pendingUpdate: () => selfUpdate.pending(),
       codexUpdate: () => readCodexRecord(paths.root),
       stateDir: paths.root, brain: () => brain.status(),
+      updates: async () => {
+        const last = updateAttempts.last()
+        const guard = guardCopyProblem(paths.root)
+        return { auto: autoConfig, bad: await selfUpdate.badCommits(), ...(headCommit ? { commit: headCommit } : {}),
+          ...(last ? { last } : {}), ...(guard ? { guard } : {}) }
+      },
     })
   }
 
@@ -947,6 +967,7 @@ async function main(): Promise<void> {
       onIdle: () => startNext(),
       restart: plannedRestart,
       trialPending: () => trialPending,
+      recordAttempt: recordUpdateAttempt,
       selfUpdate,
       codexUpdate: proxy ? undefined : new CodexUpdate({
         run: runCommand, fetchText: fetchTextOrUndefined, home: process.env.HOME ?? workspace, stateDir: paths.root,
@@ -956,6 +977,26 @@ async function main(): Promise<void> {
       }),
     })
     maintenanceActive = () => updateCommands.maintenance()
+    // R29: the timer (KROT_AUTO_UPDATE=1) and /cc update. Staged check first; the apply waits for an idle bridge.
+    const autoUpdater = new AutoUpdater({
+      config: autoConfig,
+      check: () => selfUpdate.check(),
+      badCommits: () => selfUpdate.badCommits(),
+      stage: to => stageUpdate({ repo: bridgeRepo, stateDir: paths.root, run: runCommand, bun: process.execPath, to }),
+      applyWhenIdle: (plan, trigger) => updateCommands.applyWhenIdle(plan, trigger),
+      send: text => send(text),
+      attempts: { last: () => updateAttempts.last(), record: recordUpdateAttempt },
+      sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    })
+    const runAutoUpdate = (trigger: 'auto' | 'owner'): void => {
+      // The boot after an update proves itself first: no new update before its health mark.
+      if (trigger === 'auto' && trialPending) return
+      void autoUpdater.run(trigger).catch((error: unknown) => warnError(error, 'Automatic update check failed'))
+    }
+    // The timer goes through runAutoUpdate: it skips a trial boot and logs a failed check.
+    if (autoUpdater.start((_tick, ms) => { setInterval(() => runAutoUpdate('auto'), ms).unref() })) {
+      log.info('Automatic update armed', { hours: autoConfig.intervalMs / 3_600_000 })
+    }
     await codex.initialize()
     health.handshake()
     if (brain.enabled) {
@@ -1863,6 +1904,11 @@ async function main(): Promise<void> {
           } })
           return
         }
+        if (action === 'update') {
+          // R29: an automatic-update check now (staged check, idle-only apply), also when the timer is off.
+          runAutoUpdate('owner')
+          return
+        }
         if (action === 'archive') {
           const archive = join(paths.root, 'claude-archive')
           if (!value) {
@@ -1986,9 +2032,33 @@ async function main(): Promise<void> {
         return report
       },
       send, repo: bridgeRepo, selfRestart: selfRestartEnabled, secrets,
+      // R38: /doctor tests. Each check names only what failed; secrets are masked in self-test.ts.
+      selfTest: () => runSelfTests({
+        config: () => {
+          const parsed = RuntimeEnvSchema.safeParse(process.env)
+          if (!parsed.success) throw new Error('не разбираются: ' + parsed.error.issues.map(issue => issue.path.join('.')).join(', '))
+          loadConfig(process.env)
+        },
+        getMe: async () => {
+          const me = await bot.api.getMe()
+          return { id: me.id, username: me.username }
+        },
+        expectedBotId: String(env.TELEGRAM_EXPECTED_BOT_ID),
+        codexHandshake: () => proxy
+          ? codexHandshake(process.env, workspace, ['/usr/bin/sudo', '-n', '--', proxy])
+          : codexHandshake(process.env, workspace),
+        hooks: () => selfTestHooks(process.env.KROT_CODEX_HOOKS === '1',
+          () => checkHooksPack(hookPaths(process.env), () => listHooksViaAppServer(process.env, workspace))),
+        stateDir: paths.root, secrets,
+      }),
     })
 
     async function compact(): Promise<void> {
+      // A compaction is a Codex turn: none starts while /restart or /update holds the maintenance reservation.
+      if (admission.blocker() === 'maintenance') {
+        await send('Сейчас обновляюсь или перезапускаюсь. Сжатие не запускаю: повтори его, когда я вернусь.')
+        return
+      }
       if (task || codex.isRunning) {
         await send('Дождись завершения текущей задачи или отправь /stop.')
         return
@@ -2400,6 +2470,8 @@ async function main(): Promise<void> {
     // Starts a side turn for one message; false leaves it to the usual path.
     // The record stays in the inbox until the side turn finished (see side-recovery.ts).
     function launchSide(message: Message, reuse: string | undefined, provenance: Provenance): boolean {
+      // Under the maintenance reservation the message takes the usual path: it waits in the inbox.
+      if (admission.blocker() === 'maintenance') return false
       const outcome = inbox.beginFollowUp(message, provenance)
       if (outcome === 'duplicate') return true
       if (outcome !== 'accepted') return false
