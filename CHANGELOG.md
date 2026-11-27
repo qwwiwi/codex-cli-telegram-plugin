@@ -3,6 +3,10 @@
 Fork of Krotov-plugin by Pavel Krotov (Apache-2.0, see [NOTICE](NOTICE)); fork point
 upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANGES.md).
 
+## Unreleased
+
+- Codex Brain treats the owner's transcribed voice messages in private chat like typed text when they carry the owner's own words, and only shows save notices with the Forget button when `KROT_BRAIN_SAVE_NOTICE=on`.
+
 ## Install by link and `/doctor tests`
 
 - Added [AGENT_INSTALL.md](AGENT_INSTALL.md): a step-by-step install guide for a Codex agent given the repository link (prerequisites, clone, `./install.sh`, `bun test`, `/doctor tests`, report to the owner). Both READMEs link it.

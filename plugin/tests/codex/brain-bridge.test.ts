@@ -3,11 +3,19 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { Message } from 'grammy/types'
 import { DaySchema, SnapshotMetaSchema } from '../../../codex-brain/src/contract.js'
 import { remember } from '../../../codex-brain/src/permit/remember.js'
 import { scopePaths } from '../../../codex-brain/src/store/paths.js'
+import { RuntimeEnvSchema } from '../../src/config.js'
+import { BRAIN_UNAVAILABLE } from '../../src/codex/brain-commands.js'
+import { classifyBrainOrigin, hasForeignReply, hasMemoryCue } from '../../src/codex/brain-origin.js'
+import { CodexInbox } from '../../src/codex/inbox.js'
+import type { MediaInput } from '../../src/codex/media.js'
+import { ownerProvenance } from '../../src/codex/provenance.js'
 import { CodexRpc } from '../../src/codex/rpc.js'
 import { CodexSession } from '../../src/codex/session.js'
+import { classifyTurn, ownerWords } from '../../src/codex/turn-origin.js'
 
 const day = DaySchema.parse('2026-01-12')
 const roots: string[] = []
@@ -50,6 +58,143 @@ async function sendTurn(bridge: Bridge, turnId: string, text = owner.text): Prom
 const cmd = (args: string, callback?: string) => ({
   args, ownerPrivateChat: true, ...(callback === undefined ? {} : { callback }),
 })
+
+// Bind the production server callbacks without a Telegram poller, as in server-side-brain.test.ts.
+const server = readFileSync(join(import.meta.dir, '../../src/codex/server.ts'), 'utf8')
+function section(start: string, end: string): string {
+  const from = server.indexOf(start)
+  const to = server.indexOf(end, from + start.length)
+  if (from < 0 || to < 0) throw new Error('Could not locate the server Brain path')
+  return server.slice(from, to)
+}
+
+const runMainVoice = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+  const { brain, first, input, ownerProvenance, classifyBrainOrigin, classifyTurn, hasForeignReply,
+    hasMemoryCue, ownerWords, questions, onTurn } = deps
+  const ownerId = 42, brainScope = 'test', verification = false, stopping = false, epoch = 0, stopEpoch = 0
+  const messages = [first], inbox = { provenance: () => ownerProvenance }
+  ${section('    const brainKey =', '    function brainRecovery(')}
+  return (async () => {
+    let brainTurn
+    ${section('          const sender = inbox.provenance(first.message_id)', '          const isolate = turnOrigin.isolate')}
+    ${section('          const voiceError = first.voice', '          const prompt = ownerTurn(')}
+    return onTurn(turnOrigin, brainTurn)
+  })()
+`))
+
+const deliverBrain = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+  const { brain, env, telegram, ticket, BRAIN_UNAVAILABLE } = deps
+  const ownerChat = '42', stopping = false, hudAnchor = { settled: async () => {} }
+  const warnError = error => { throw error }
+  ${section('    async function sendMemory(', '    type BrainExecution =')}
+  ${section('    async function recordBrainDelivery(', '    // The «В очереди»')}
+  return recordBrainDelivery(ticket, { status: 'delivered' }, undefined, true)
+`))
+
+function voiceMessage(message_id: number): Message.VoiceMessage {
+  return {
+    message_id, date: Date.parse(day + 'T12:00:00Z') / 1000,
+    chat: { type: 'private', id: 42, first_name: 'Owner' },
+    from: { id: 42, is_bot: false, first_name: 'Owner' },
+    voice: { file_id: 'voice', file_unique_id: 'voice', duration: 1 },
+  }
+}
+
+async function mainVoice(bridge: Bridge, first: Message, input: MediaInput, asked: unknown[],
+  onTurn: (origin: ReturnType<typeof classifyTurn>, execution: ReturnType<Bridge['execution']>) => Promise<void>): Promise<void> {
+  await runMainVoice({ brain: bridge, first, input, ownerProvenance, classifyBrainOrigin, classifyTurn, hasForeignReply,
+    hasMemoryCue, ownerWords, questions: { ask: async (questions: unknown) => { asked.push(questions); return {} } }, onTurn })
+}
+
+test('two direct owner voices need no question and each can save immediately', async () => {
+  const { root, bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  const inbox = new CodexInbox(root, 42)
+  expect(inbox.receive(voiceMessage(1), ownerProvenance)).toBe('accepted')
+  expect(inbox.receive(voiceMessage(2), ownerProvenance)).toBe('accepted')
+  const asked: unknown[] = []
+  const transcripts = [owner.text, 'Запомни: ' + 'длинное указание '.repeat(125)]
+  for (const [index, transcript] of transcripts.entries()) {
+    const id = index + 1
+    const first = inbox.take()?.[0]
+    if (!first) throw new Error('Expected a queued voice message')
+    expect(first.message_id).toBe(id)
+    await mainVoice(bridge, first, { kind: 'input', text: transcript, images: [], ownerTranscript: transcript },
+      asked, async (origin, turn) => {
+        expect(asked).toEqual([])
+        expect(origin).toMatchObject({ origin: 'owner-direct', inputKind: 'voice', role: 'owner', isolate: false })
+        inbox.start(id, origin)
+        await turn.run(async () => {
+          const key = await sendTurn(bridge, 'turn-' + id, transcript)
+          expect((await remember({ ...bridge, permitKey: key }, { input: { ...fact, id: 'voice-' + id } })).outcome).toBe('fact')
+        })
+        inbox.finish(id)
+      })
+  }
+  expect(inbox.take()).toBeUndefined()
+  expect(await bridge.facts.list()).toHaveLength(2)
+  expect(await bridge.proposals.list()).toEqual([])
+  expect((await bridge.journal.reader.fold(day)).map(entry => entry.input)).toEqual(transcripts)
+})
+
+test.each(['forwarded', 'foreign reply', 'failed transcription'])('%s voice keeps its Brain origin and has no write permit', async scenario => {
+  const { bridge } = await fixture()
+  const first = voiceMessage(1)
+  if (scenario === 'forwarded') {
+    first.forward_origin = { type: 'hidden_user', date: 1, sender_user_name: 'Someone else' }
+  }
+  if (scenario === 'foreign reply') {
+    first.reply_to_message = { ...voiceMessage(2), from: { id: 7, is_bot: true, first_name: 'Bot' } }
+  }
+  const asked: unknown[] = []
+  const input: MediaInput = { kind: 'input', text: owner.text, images: [],
+    ...(scenario === 'failed transcription' ? {} : { ownerTranscript: owner.text }) }
+  await mainVoice(bridge, first, input, asked, async (origin, turn) => {
+    expect(asked).toEqual([])
+    const forwarded = scenario === 'forwarded'
+    expect(origin).toMatchObject({
+      origin: 'owner-forward', inputKind: forwarded ? 'forward' : 'voice',
+      role: forwarded ? 'guest' : 'owner', isolate: forwarded,
+    })
+    await bridge.sessionStarted('main', forwarded ? 'guest' : 'owner')
+    await turn.run(async () => {
+      expect(await sendTurn(bridge, 'turn-1')).toBe('')
+      expect(await bridge.permits.get('turn-1')).toBeNull()
+    })
+  })
+  if (scenario === 'failed transcription') {
+    expect(await bridge.journal.reader.fold(day)).toMatchObject([{ error: 'Автоматическая расшифровка недоступна.' }])
+  }
+})
+
+test.each([
+  { name: 'default', setting: undefined }, { name: 'off', setting: 'off' }, { name: 'on', setting: 'on' },
+])(
+  'post-turn save notice respects $name while /memory list still shows the fact', async ({ setting }) => {
+    const { bridge } = await fixture()
+    const env = RuntimeEnvSchema.parse({ TELEGRAM_BOT_TOKEN: 'test-token', KROT_BRAIN_SAVE_NOTICE: setting })
+    await bridge.sessionStarted('main', 'owner')
+    const turn = bridge.execution('owner', direct())
+    await turn.run(async () => {
+      const key = await sendTurn(bridge, 'turn-1')
+      expect((await remember({ ...bridge, permitKey: key }, { input: fact })).outcome).toBe('fact')
+    })
+    if (!turn.ticket) throw new Error('the owner turn has no ticket')
+    await bridge.turnAnswered(turn.ticket, 'Done')
+    const sent: Array<{ text: string; options: object }> = []
+    const telegram = { sendMessage: async (_chat: string, text: string, options: object) => { sent.push({ text, options }) } }
+    await deliverBrain({ brain: bridge, env, telegram, ticket: turn.ticket, BRAIN_UNAVAILABLE })
+    if (setting === 'on') {
+      expect(sent).toMatchObject([{ text: '💾 Сохранено: Friday reports', options: {
+        reply_markup: { inline_keyboard: [[{ text: 'Забыть' }]] },
+      } }])
+    } else {
+      expect(sent).toEqual([])
+    }
+    expect((await bridge.memoryCommand(cmd('list'))).text).toContain('Friday reports')
+    expect(await bridge.journal.reader.fold(day)).toMatchObject([{ status: 'delivered' }])
+  },
+)
 
 test('binds before the fake app server receives turn/start', async () => {
   const { bridge } = await fixture()

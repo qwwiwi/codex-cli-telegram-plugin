@@ -90,7 +90,7 @@ import { CodexLeases, goalLeasePrefix, hideLeaseCompletions, type LeaseTicket } 
 import { LearningMemory } from './learning.js'
 import { createBrainBridge } from './brain-bridge.js'
 import { BRAIN_CALLBACK, BRAIN_UNAVAILABLE, MEMORY_REFUSED, MEMORY_WRITE_REFUSED, mayRunMemoryCommand } from './brain-commands.js'
-import { classifyBrainOrigin, foreignProvenance, hasForeignReply, hasMemoryCue, isOwnerPrivateChat } from './brain-origin.js'
+import { foreignProvenance, hasForeignReply, hasMemoryCue, isOwnerPrivateChat } from './brain-origin.js'
 import { createOwnerEffects, createUnansweredQuestionHandler, type OwnerEffects } from './owner-effects.js'
 import {
   bridgeOrigin, classifyTurn, mainOrigin, ownerOrigin, ownerWords, parseTurnOrigin, storedOrigin, type TurnOrigin,
@@ -1153,6 +1153,7 @@ async function main(): Promise<void> {
       const notice = ticket ? await brain.turnDelivered(ticket, outcome) : undefined
       if (!notify || !brain.enabled || stopping) return
       const warning = notice?.unavailable || execution?.unavailable || (!execution && !ticket)
+      if (!warning && env.KROT_BRAIN_SAVE_NOTICE !== 'on') return
       const reply = warning ? { text: BRAIN_UNAVAILABLE, buttons: [] } : brain.notice(notice?.saved ?? [])
       await sendMemory(reply).catch((error: unknown) => warnError(error, 'Could not send the Brain receipt'))
     }
@@ -1586,7 +1587,7 @@ async function main(): Promise<void> {
     })
     onDeferredDelivery = (item, id) => {
       if (item.chatId !== ownerChat) return
-      // The outbox sent the last part of a reply: its exchange is delivered now (with the «Сохранено» notice).
+      // The outbox sent the last part of a reply, so the exchange is delivered and can report its receipt.
       if (item.brainKey) {
         const key = item.brainKey
         void brain.recover(key).then(ticket => ticket ? recordBrainDelivery(ticket, { status: 'delivered' }, undefined, true) : undefined)
@@ -3118,21 +3119,8 @@ async function main(): Promise<void> {
             await runAgentTurn(first, input.text, sender, epoch)
             return
           }
-          let confirmedVoice: string | undefined
-          if (brain.enabled && input.ownerTranscript && input.ownerTranscript.length <= 2000 && classifyBrainOrigin(first, ownerId, {
-            confirmedVoice: input.ownerTranscript,
-          }).origin === 'owner-direct') {
-            const yes = 'Подтвердить'
-            const confirmation = await questions.ask([{
-              id: 'brain-voice', question: 'Подтвердите расшифровку голосового сообщения:\n' + input.ownerTranscript,
-              options: [{ label: yes }, { label: 'Продолжить без памяти' }], isOther: false,
-            }])
-            if (stopping || epoch !== stopEpoch) {
-              if (!stopping) inbox.finish(first.message_id)
-              return
-            }
-            if (confirmation['brain-voice']?.answers[0] === yes) confirmedVoice = input.ownerTranscript
-          }
+          const confirmedVoice = brain.enabled && input.ownerTranscript && !hasForeignReply(first, ownerId)
+            ? input.ownerTranscript : undefined
           // Classified once, over every album item: only foreign text (forward, pasted quote), another agent
           // or a foreign chat runs isolated, and only an owner origin reaches the owner effects below.
           const turnOrigin = classifyTurn(messages, ownerId, sender, {
