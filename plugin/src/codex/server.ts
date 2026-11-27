@@ -187,8 +187,8 @@ async function main(): Promise<void> {
   const agentName = codexAgentName(process.env.KROT_CODEX_AGENT_NAME, config.memory.agent_label)
   const agentTitle = agentName === 'Codex' ? agentName : agentName + ' · Codex'
   const configuredOwnerId = config.allowed_user_ids[0]
-  // Throws on an unknown KROT_MULTIUSER / KROT_MEMBER_USER_IDS / KROT_START_ID_REPLY value,
-  // and with the flag on when TELEGRAM_ALLOWED_USER_IDS holds more than the owner.
+  // Throws on an unknown KROT_MULTIUSER value; with the flag on also on an unknown
+  // KROT_MEMBER_USER_IDS / KROT_START_ID_REPLY value and when TELEGRAM_ALLOWED_USER_IDS holds more than the owner.
   const accessEnv = accessSettings(process.env)
   assertSingleOwnerEnv(config.allowed_user_ids, accessEnv.enabled)
   if (config.allowed_user_ids.length !== 1 || config.allowed_chat_ids.length !== 1

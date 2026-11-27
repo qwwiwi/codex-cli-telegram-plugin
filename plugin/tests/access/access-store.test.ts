@@ -132,13 +132,22 @@ test('[S1] invites: single use, expire after 10 minutes, stored only as a SHA-25
   expect(access.list().map(entry => entry.id)).toEqual([OWNER])
 })
 
+test('[S1] env: with the flag off the public settings are ignored, so a stray value never blocks the single-owner start', () => {
+  const off = { enabled: false, envMembers: [], startIdReply: true }
+  expect(accessSettings({ KROT_START_ID_REPLY: 'maybe' })).toEqual(off)
+  expect(accessSettings({ KROT_MEMBER_USER_IDS: '2002,-5' })).toEqual(off)
+  expect(accessSettings({ KROT_MULTIUSER: '0', KROT_START_ID_REPLY: 'maybe', KROT_MEMBER_USER_IDS: 'abc' })).toEqual(off)
+  // A valid member list is not activated by itself either.
+  expect(accessSettings({ KROT_MEMBER_USER_IDS: '2002', KROT_START_ID_REPLY: 'off' })).toEqual(off)
+})
+
 test('[S1] env: flag off by default, member CSV is validated, the owner stays a single env ID', () => {
   expect(accessSettings({})).toEqual({ enabled: false, envMembers: [], startIdReply: true })
   expect(accessSettings({ KROT_MULTIUSER: '1', KROT_MEMBER_USER_IDS: ' 2002, 3003 ', KROT_START_ID_REPLY: 'off' }))
     .toEqual({ enabled: true, envMembers: ['2002', '3003'], startIdReply: false })
   expect(() => accessSettings({ KROT_MULTIUSER: 'yes' })).toThrow('KROT_MULTIUSER')
   expect(() => accessSettings({ KROT_MULTIUSER: '1', KROT_MEMBER_USER_IDS: '2002,-5' })).toThrow('KROT_MEMBER_USER_IDS')
-  expect(() => accessSettings({ KROT_START_ID_REPLY: 'maybe' })).toThrow('KROT_START_ID_REPLY')
+  expect(() => accessSettings({ KROT_MULTIUSER: '1', KROT_START_ID_REPLY: 'maybe' })).toThrow('KROT_START_ID_REPLY')
   expect(() => assertSingleOwnerEnv([1001, 2002], true)).toThrow('KROT_MEMBER_USER_IDS')
   expect(() => assertSingleOwnerEnv([1001], true)).not.toThrow()
   // Flag off: the existing startup check keeps its own message.
