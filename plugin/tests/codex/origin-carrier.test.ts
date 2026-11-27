@@ -40,7 +40,7 @@ test('O1-11 an album of plain captions is owner-direct and its journal text is t
   ]
   const origin = classifyTurn(album, OWNER, ownerProvenance, { brain: true, key: 'test:10' })
   expect(origin).toMatchObject({ origin: 'owner-direct', inputKind: 'media', isolate: false, role: 'owner' })
-  expect(ownerOrigin(origin)).toBe(origin)
+  expect(Object.is(ownerOrigin(origin), origin)).toBe(true)
   expect(ownerWords(album)).toBe('Первый кадр\n\nТретий кадр')
 })
 
@@ -66,7 +66,7 @@ test('an origin is immutable and withTurn binds the thread on a new value', () =
   expect(bound).not.toBe(origin)
   expect(origin.thread).toBeUndefined()
   expect(bound).toMatchObject({ thread: 'main', turn: 'turn-1', role: 'owner' })
-  expect(ownerOrigin(bound)).toBe(bound)
+  expect(Object.is(ownerOrigin(bound), bound)).toBe(true)
 })
 
 test('O1-10 a stored origin reads back with its role; a missing or damaged one reads as guest', () => {
