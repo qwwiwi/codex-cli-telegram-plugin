@@ -63,7 +63,6 @@ type ReplyTextMessage = Message.TextMessage & NonNullable<Message.TextMessage['r
 
 function ownerMessage(message_id: number, text: string): ReplyTextMessage {
   return { message_id, text, date: Math.floor(Date.now() / 1000),
-    reply_to_message: undefined,
     chat: { id: ownerId, type: 'private', first_name: 'Owner' },
     from: { id: ownerId, is_bot: false, first_name: 'Owner' } }
 }
