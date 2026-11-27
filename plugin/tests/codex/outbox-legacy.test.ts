@@ -9,7 +9,9 @@ import { join } from 'node:path'
 import { htmlToPlainText } from '../../src/format/chunk.js'
 import { createLogger } from '../../src/log.js'
 import { Outbox } from '../../src/safety/outbox.js'
-import { bridgeOrigin } from '../../src/codex/turn-origin.js'
+import { bridgeOrigin, parseTurnOrigin } from '../../src/codex/turn-origin.js'
+import { createOwnerEffects } from '../../src/codex/owner-effects.js'
+import { OpenQuestionStore } from '../../src/state/open-question-store.js'
 import { redactOutboundText } from '../../src/safety/safe-telegram-api.js'
 
 const SECRET = 'Synth&Secret<value>"42"'
@@ -96,4 +98,26 @@ test('the Brain key of a deferred reply survives a restart and reaches the deliv
   })
   await restarted.flushDue(10_000)
   expect(delivered).toEqual([[undefined, 61], [`scope:77`, 62]])
+})
+
+test('O1-7 a deferred question saved without an origin is delivered and stays out of the owner questions', async () => {
+  const dir = legacyOutbox([{ id: 'q', chatId: '42', text: 'Жду твоего ответа', opts: {}, notBefore: 1, attempts: 0, v: 2,
+    question: { code: 'OQ_WAIT', snippet: 'Жду твоего ответа' } }])
+  const log = createLogger('test')
+  const leases: number[] = []
+  const questionStore = new OpenQuestionStore(join(dir, 'open-questions.json'), log)
+  const effects = createOwnerEffects({
+    chatId: '42', questionStore, currentThread: () => 'main', warn: () => {},
+    leases: { recordQuestion: async messageId => { leases.push(messageId) } },
+    brain: { openQuestions: async () => {} }, controls: { setPendingOwnerTask: () => {} },
+  })
+  const seen: Array<Promise<void>> = []
+  const outbox = new Outbox({ stateDir: dir, log, now: () => 0, sendFn: async () => ({ message_id: 80 }),
+    onDelivered: (item, id) => { if (item.question) seen.push(effects.questionSeen(parseTurnOrigin(item.origin, id), id, item.question)) } })
+  await outbox.flushDue(10_000)
+  await Promise.all(seen)
+  expect(outbox.size()).toBe(0)
+  expect(questionStore.get('42')?.messageId).toBe(80)
+  expect(parseTurnOrigin(questionStore.get('42')?.origin, 80).role).toBe('guest')
+  expect(leases).toEqual([])
 })
