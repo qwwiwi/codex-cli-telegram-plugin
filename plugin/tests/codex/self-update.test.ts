@@ -475,8 +475,8 @@ test('[A1] eight processes contend on the same old lock inode without overlappin
     const child = worker('race', id)
     return {
       code: await child.exited,
-      stdout: (await child.stdout.text()).trim(),
-      stderr: await child.stderr.text(),
+      stdout: (await new Response(child.stdout).text()).trim(),
+      stderr: await new Response(child.stderr).text(),
     }
   }))
   try {

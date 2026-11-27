@@ -83,7 +83,7 @@ done
 `, { mode: 0o700 })
   box.write('applying', 0)
   const guard = box.start()
-  const stderr = guard.stderr.text()
+  const stderr = new Response(guard.stderr).text()
   try {
     const deadline = Date.now() + 5000
     while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(5)
