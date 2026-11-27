@@ -5,7 +5,8 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 
 ## Unreleased
 
-- Codex Brain treats the owner's transcribed voice messages in private chat like typed text when they carry the owner's own words, and only shows save notices with the Forget button when `KROT_BRAIN_SAVE_NOTICE=on`.
+- Codex Brain saves direct owner instructions from text or transcribed voice in private chat. Optional save notices (`KROT_BRAIN_SAVE_NOTICE=on`) give a `/memory forget <id>` command for each shown entry.
+- `/memory forget <id>` deletes immediately in Brain and legacy learning. Brain keeps its revision check. `/memory pending` shows text commands by default, and `KROT_BRAIN_REVIEW_BUTTONS=on` enables review and page buttons.
 
 ## Install by link and `/doctor tests`
 

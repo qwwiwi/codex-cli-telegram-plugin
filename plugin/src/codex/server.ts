@@ -257,6 +257,7 @@ async function main(): Promise<void> {
   const brainScope = bridgeScope(String(env.TELEGRAM_EXPECTED_BOT_ID), String(ownerId))
   const brain = createBrainBridge({
     brainHome, scope: brainScope,
+    reviewButtons: env.KROT_BRAIN_REVIEW_BUTTONS === 'on',
     // issuedKeys is the same array: every redactSecrets(…, secrets) call also scrubs live turn keys.
     legacyRoot: join(paths.root, 'learning'), secrets, issuedKeys: secrets, warn: text => log.warn(text),
     summarizer: (prompt, schema, signal) => summarizeBrain(prompt, schema, signal),
@@ -2134,14 +2135,12 @@ async function main(): Promise<void> {
       }
     }
 
-    const legacyForget = new Map<string, () => string>()
     async function handleMemory(args: string): Promise<void> {
       const enabled = brain.enabled
       const brainCommand = enabled || /^(?:on|off|status)$/u.test(args) || (!args && !learning)
       if (brainCommand) {
         const result = await brain.memoryCommand({ args, ownerPrivateChat: true })
         if (enabled !== brain.enabled) {
-          legacyForget.clear()
           commands = buildCommands()
           void registerOwnerScopedCommands(bot.api, commands.menu, [ownerId], log)
           if (brain.enabled) void refreshBrainHooks().catch(() => log.warn('Brain hook status could not be checked'))
@@ -2153,16 +2152,6 @@ async function main(): Promise<void> {
       if (args === 'review') {
         await send('Проверю недавний диалог в фоне.')
         runLearning(true)
-        return
-      }
-      const forget = /^forget\s+(\S+)$/u.exec(args)
-      if (forget) {
-        const confirm = learning?.confirmForget(forget[1]!)
-        if (!confirm) return send('Запись не найдена.')
-        const data = 'krot:memory:' + randomUUID()
-        if (legacyForget.size >= 20) legacyForget.delete(legacyForget.keys().next().value!)
-        legacyForget.set(data, confirm)
-        await sendMemory({ text: 'Забыть «' + forget[1] + '»?', buttons: [[{ label: 'Подтвердить удаление', data }]] })
         return
       }
       if (learning) await send(learning.command(args))
@@ -2299,12 +2288,6 @@ async function main(): Promise<void> {
       }
       await ctx.answerCallbackQuery().catch(() => undefined)
       const callback = ctx.callbackQuery.data
-      const legacy = legacyForget.get(callback)
-      legacyForget.delete(callback)
-      if (!brain.enabled && legacy) {
-        await send(legacy())
-        return
-      }
       await sendMemory(await brain.memoryCommand({ args: '', ownerPrivateChat: true, callback }))
     })
     if (access) {
