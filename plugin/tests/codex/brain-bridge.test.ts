@@ -265,12 +265,20 @@ test('resuming an unregistered thread upgrades it to an owner session only for t
 test('ten owner turns add identical empty memory bytes after the boundary', async () => {
   const { bridge } = await fixture()
   await bridge.sessionStarted('main', 'owner')
-  expect(await bridge.firstTurnContext('main')).not.toBe('')
-  const hashes = new Set<string>()
-  for (let i = 0; i < 10; i++) {
-    hashes.add(createHash('sha256').update(await bridge.firstTurnContext('main')).digest('hex'))
+  await bridge.facts.writer({ turnId: 'fixture' }).put({ ...fact, source: 'tg-command' })
+  // What the bridge actually transmits, minus the per-turn key line it appends after the owner's text.
+  const transmitted: string[] = []
+  for (let i = 0; i < 11; i++) {
+    await bridge.execution('owner', direct(i + 1)).run(() => bridge.request(async (_, params) => {
+      const [first] = Array.isArray(params.input) ? params.input : []
+      const text = typeof first === 'object' && first !== null && 'text' in first && typeof first.text === 'string' ? first.text : ''
+      transmitted.push(text.split('\n\nBrain turn key: ')[0] ?? '')
+      return { turn: { id: `turn-${i}` } }
+    }, 'turn/start', { threadId: 'main', input: [{ type: 'text', text: 'run' }] }))
   }
-  expect([...hashes]).toEqual([createHash('sha256').update('').digest('hex')])
+  expect(transmitted[0]).toContain('Friday reports')
+  const hashes = new Set(transmitted.slice(1).map(text => createHash('sha256').update(text).digest('hex')))
+  expect([...hashes]).toEqual([createHash('sha256').update('run').digest('hex')])
 })
 
 test('legacy entries and skill triggers migrate once as proposals and old commands still work', async () => {
