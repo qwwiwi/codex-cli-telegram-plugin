@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { formatSelfTests, runSelfTests, type SelfTestDeps } from '../../src/codex/self-test.js'
+import { formatSelfTests, runSelfTests, selfTestHooks, type SelfTestDeps } from '../../src/codex/self-test.js'
 
 const temporary: string[] = []
 afterEach(() => {
@@ -63,4 +63,14 @@ test('[R38] a failure text never carries a configured secret', async () => {
   const text = formatSelfTests(results, [token])
   expect(text).toContain('❌ Telegram API')
   expect(text).not.toContain('AAA-secret-value')
+})
+
+test('[R38] the hooks check passes when the pack is off by configuration and fails on a warning or an error', async () => {
+  const never = async () => { throw new Error('must not list hooks when the pack is off') }
+  expect(await selfTestHooks(false, never)).toEqual({ ok: true, detail: 'пакет хуков выключен (KROT_CODEX_HOOKS не 1)' })
+  expect(await selfTestHooks(true, async () => [{ status: 'ok', message: 'Хуки зарегистрированы.' }, { status: 'info', message: 'Brain выключен.' }]))
+    .toEqual({ ok: true, detail: 'Хуки зарегистрированы.' })
+  expect(await selfTestHooks(true, async () => [{ status: 'ok', message: 'Хуки зарегистрированы.' }, { status: 'warning', message: 'Codex ещё не доверяет им.' }]))
+    .toEqual({ ok: false, detail: 'Codex ещё не доверяет им.' })
+  expect(await selfTestHooks(true, async () => [])).toEqual({ ok: false, detail: 'статус хуков не получен' })
 })

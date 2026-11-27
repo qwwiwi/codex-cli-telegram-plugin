@@ -104,7 +104,7 @@ import { startupFailureExit } from './startup-failure.js'
 import { TurnAdmission } from './turn-admission.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
 import { AutoUpdater, autoUpdateConfig, stageUpdate, UpdateAttempts, type AttemptInput } from './auto-update.js'
-import { runSelfTests } from './self-test.js'
+import { runSelfTests, selfTestHooks } from './self-test.js'
 import { bootBridge, pollThroughConflicts, SafeMode, SafeModeInbox, safeModeStop, type SafeModeEntry } from './safe-mode.js'
 import { RestartIntents, refusedRestartText, type RestartAdmission, type RestartIntent } from './restart-intent.js'
 import { RestartNotices } from './restart-notice.js'
@@ -1833,10 +1833,8 @@ async function main(): Promise<void> {
         codexHandshake: () => proxy
           ? codexHandshake(process.env, workspace, ['/usr/bin/sudo', '-n', '--', proxy])
           : codexHandshake(process.env, workspace),
-        hooks: async () => {
-          const [first] = await checkHooksPack(hookPaths(process.env), () => listHooksViaAppServer(process.env, workspace))
-          return { ok: first?.status === 'ok', detail: first?.message ?? 'статус хуков не получен' }
-        },
+        hooks: () => selfTestHooks(process.env.KROT_CODEX_HOOKS === '1',
+          () => checkHooksPack(hookPaths(process.env), () => listHooksViaAppServer(process.env, workspace))),
         stateDir: paths.root, secrets,
       }),
     })

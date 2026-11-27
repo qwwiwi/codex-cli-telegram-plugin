@@ -90,6 +90,20 @@ export function runSelfTests(deps: SelfTestDeps): Promise<SelfTestResult[]> {
   ])
 }
 
+/**
+ * The hooks pack as one self-test result, by the doctor script's rule: checked only when KROT_CODEX_HOOKS=1
+ * (an install with --no-hooks passes), and a warning (registered but not trusted) fails like an error.
+ */
+export async function selfTestHooks(enabled: boolean,
+  checks: () => Promise<readonly { status: 'ok' | 'info' | 'warning' | 'error'; message: string }[]>): Promise<{ ok: boolean; detail: string }> {
+  if (!enabled) return { ok: true, detail: 'пакет хуков выключен (KROT_CODEX_HOOKS не 1)' }
+  const list = await checks()
+  const bad = list.find(check => check.status === 'warning' || check.status === 'error')
+  if (bad) return { ok: false, detail: bad.message }
+  const first = list[0]
+  return first ? { ok: true, detail: first.message } : { ok: false, detail: 'статус хуков не получен' }
+}
+
 /** The chat text: a count line, then one ✅/❌ line per check; secrets are masked. */
 export function formatSelfTests(results: readonly SelfTestResult[], secrets: readonly string[]): string {
   const passed = results.filter(result => result.ok).length
