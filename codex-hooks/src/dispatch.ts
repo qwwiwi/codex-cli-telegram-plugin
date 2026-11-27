@@ -106,8 +106,8 @@ export async function dispatch(ctx: HookContext): Promise<Json> {
     const turn = readTurn(ctx)
     const quiet = ctx.input.stop_hook_active === true || turn.stopReturned
     if (!quiet) {
-      const brain = await runBrain(ctx)
-      if (!brain) return {}
+      // A failed Brain step is logged by runBrain; the other steps of the pack still run.
+      const brain = await runBrain(ctx) ?? {}
       const blocks = brain.block || !readTurn(ctx).stopReturned ? await runSteps(ctx, PLAN.Stop) : []
       const reason = join([brain, ...blocks], 'block')
       if (reason) {
@@ -115,12 +115,12 @@ export async function dispatch(ctx: HookContext): Promise<Json> {
         return { decision: 'block', reason }
       }
     }
-    if (!await runBrain(ctx, 'final')) return {}
+    await runBrain(ctx, 'final')
     await runSteps(ctx, [{ id: 'turn-summary', hook: turnSummaryHook }])
     return {}
   }
-  const brain = event === 'SessionStart' || event === 'PreCompact' || event === 'UserPromptSubmit' ? await runBrain(ctx) : {}
-  if (!brain) return {}
+  const brain: BrainHookResult = event === 'SessionStart' || event === 'PreCompact' || event === 'UserPromptSubmit'
+    ? await runBrain(ctx) ?? {} : {}
   const results = [brain, ...await runSteps(ctx, PLAN[event], brain.brainCorrection)]
   const deny = event === 'PreToolUse' ? join(results, 'deny') : undefined
   if (deny && ctx.config.enabled['activity-log']) {

@@ -1,4 +1,8 @@
 import type { BrainOrigin, InputKind } from '../../../codex-brain/src/contract.js'
+import { hasMemoryCue } from '../../../codex-brain/src/cue.js'
+
+// The cue the hook pack uses too (one shared pattern).
+export { hasMemoryCue }
 
 interface MessageOrigin {
   message_id: number
@@ -64,8 +68,4 @@ export function classifyBrainOrigin(message: MessageOrigin, owner: number, optio
     : inputKind === 'text' ? message.text?.trim() : message.caption?.trim()
   // Unconfirmed or untranscribed voice and media without a caption: main thread, no owner rights.
   return { origin: direct ? 'owner-direct' : 'owner-forward', inputKind, isolate: false }
-}
-
-export function hasMemoryCue(text: string): boolean {
-  return /(?:^|[^\p{L}])(?:запомни|поправка|не надо|неправильно|я же просил[аи]?|remember|correction)(?![\p{L}])/iu.test(text)
 }

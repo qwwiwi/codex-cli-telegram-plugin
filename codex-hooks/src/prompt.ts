@@ -1,6 +1,7 @@
 // UserPromptSubmit hooks: 2 recall, 3 correction, 12 subagent nudge (11 lives in briefs.ts).
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { hasMemoryCue } from '../../codex-brain/src/cue.js'
 import { scrub } from './secrets.js'
 import { text, type HookContext, type HookResult } from './types.js'
 
@@ -28,8 +29,8 @@ export function recallQuery(ctx: Pick<HookContext, 'secrets'>, message: string):
 
 const CORRECTION = /не\s+надо|так\s+не\s+работает|неправильно|я\s+же\s+просил[аи]?/i
 
-export const hasMemoryCue = (message: string): boolean => CORRECTION.test(message)
-  || /(?<!\p{L})(?:remember|запомни(?:те)?)(?!\p{L})/iu.test(message)
+// The cue the bridge uses too (one shared pattern); CORRECTION stays the legacy learning/ trigger.
+export { hasMemoryCue }
 
 export function correctionHook(ctx: HookContext, brainCorrection = false): HookResult {
   const message = prompt(ctx)

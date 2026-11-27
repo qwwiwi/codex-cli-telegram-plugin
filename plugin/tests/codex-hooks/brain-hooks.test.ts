@@ -310,3 +310,18 @@ test('the Brain store can be unavailable while guard verdicts remain identical',
   const log = readFileSync(join(stateDir(), 'hooks.log'), 'utf8').trimEnd().split('\n').filter(line => line.includes('Brain '))
   expect(log.map(line => line.match(/Brain (\w+):/)?.[1])).toEqual(['PreCompact', 'SessionStart'])
 })
+
+test('a failing Brain step never skips the other steps of the pack', async () => {
+  const brokenHome = join(root, 'not-a-directory')
+  writeFileSync(brokenHome, 'fixture')
+  const env = { CODEX_HOME: brokenHome }
+  writeFileSync(configFile(), JSON.stringify({ enabled: { ...quietConfig, 'hanging-prs': true } }))
+  const gh: Runner = () => ({ code: 0, stdout: JSON.stringify([{ createdAt: '2000-01-01', title: 'Old PR', url: 'https://example.invalid/pr' }]) })
+  const stop = JSON.parse((await event('Stop', { ...input, ...reply }, 'full', gh, env)).stdout)
+  expect(stop).toMatchObject({ decision: 'block', reason: expect.stringContaining('Old PR') })
+  const prompt = { ...input, turn_id: 'broken-turn', prompt: 'Так не работает, используй другой формат.' }
+  expect(context(await event('UserPromptSubmit', prompt, 'full', run, env))).toContain('learning/')
+  const log = readFileSync(join(stateDir(), 'hooks.log'), 'utf8')
+  expect(log).toContain('Brain Stop:')
+  expect(log).toContain('Brain UserPromptSubmit:')
+})

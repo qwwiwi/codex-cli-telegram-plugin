@@ -439,3 +439,15 @@ test('plain edit and pin address the existing fact through its revision', async 
   expect(await bridge.facts.get('reports')).toMatchObject({ body: 'Revised report rule', kind: 'pinned', revision: 3 })
   expect(await bridge.facts.list()).toHaveLength(1)
 })
+
+test('the bridge and the hook pack flag the same memory cues', async () => {
+  const { hasMemoryCue: bridgeCue } = await import('../../src/codex/brain-origin.js')
+  const { hasMemoryCue: hookCue } = await import('../../../codex-hooks/src/prompt.js')
+  for (const text of ['Поправка: отчёт по пятницам', 'correction: use tabs', 'Так не работает', 'Запомните это', 'remember this',
+    'не надо так', 'я же просила', 'Это неправильно']) {
+    expect([text, bridgeCue(text), hookCue(text)]).toEqual([text, true, true])
+  }
+  for (const text of ['Отчёт готов', 'I remembered it', 'с поправками']) {
+    expect([text, bridgeCue(text), hookCue(text)]).toEqual([text, false, false])
+  }
+})
