@@ -106,3 +106,30 @@ test('an answered card is not recovered as an unanswered question if its edit fa
     expect(reports).toHaveLength(0)
   } finally { rmSync(root, { force: true, recursive: true }) }
 })
+
+test('a question of an isolated turn keeps its thread and role through restart, its report and the reminder store', async () => {
+  const { OpenQuestionStore } = await import('../../src/state/open-question-store.js')
+  const root = mkdtempSync(join(tmpdir(), 'krot-question-origin-'))
+  const { api } = fixture()
+  const reports: UnansweredQuestion[] = []
+  const settings = { timeoutMs: 2000, previewChars: 100, persistence: { root, log: createLogger('test') },
+    onUnanswered: (item: UnansweredQuestion) => { reports.push(item) } }
+  const origin = { thread: 'side-thread', role: 'guest' as const }
+  try {
+    const first = new QuestionCards('111', api, [], settings)
+    const signal = new AbortController()
+    const pending = first.ask(request, signal.signal, origin)
+    await Promise.resolve()
+    first.suspend()
+    signal.abort()
+    expect(await pending).toEqual({})
+    expect(JSON.parse(readFileSync(join(root, 'codex-pending-questions.json'), 'utf8')).entries[0].origin).toEqual(origin)
+    await new QuestionCards('111', api, [], settings).recover()
+    expect(reports).toEqual([expect.objectContaining({ messageId: 17, reason: 'restart', origin })])
+    const file = join(root, 'open-questions.json')
+    new OpenQuestionStore(file, createLogger('test')).set({
+      chatId: '111', messageId: 17, askedAtMs: 1, code: 'AQ_CARD', snippet: 'Forwarded question', remindersSent: 0, origin,
+    })
+    expect(new OpenQuestionStore(file, createLogger('test')).get('111')?.origin).toEqual(origin)
+  } finally { rmSync(root, { force: true, recursive: true }) }
+})

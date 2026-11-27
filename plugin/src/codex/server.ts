@@ -109,7 +109,7 @@ import { QueueNotices } from './queue-notice.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { CodexSession } from './session.js'
-import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
+import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK, type QuestionOrigin } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
 import { object } from './rpc.js'
 import type { TodoItem } from '../schemas.js'
@@ -482,13 +482,14 @@ async function main(): Promise<void> {
   const questions = new QuestionCards(String(ownerId), telegram, secrets, {
     timeoutMs: config.ask_user_question.timeout_ms, previewChars: config.ask_user_question.max_preview_chars,
     persistence: { root: paths.root, log },
-    async onUnanswered({ messageId, askedAtMs, snippet }) {
+    async onUnanswered({ messageId, askedAtMs, snippet, origin }) {
       const chatId = String(ownerId)
       const previous = questionStore.get(chatId)
       if (previous?.messageId !== messageId && (previous?.askedAtMs ?? 0) <= askedAtMs) {
-        questionStore.set({ chatId, messageId, askedAtMs, code: 'AQ_CARD', snippet, remindersSent: 0 })
+        questionStore.set({ chatId, messageId, askedAtMs, code: 'AQ_CARD', snippet, remindersSent: 0, ...(origin ? { origin } : {}) })
       }
-      await leases.recordQuestion(messageId, snippet)
+      // The autonomy question list is exported as the owner's open questions: an isolated turn's question stays out.
+      if (!origin || origin.role === 'owner') await leases.recordQuestion(messageId, snippet)
       syncBrainQuestions()
     },
   }, cards, config.ask_user_question.enabled ? (intent, cardId, messageId) =>
@@ -521,7 +522,9 @@ async function main(): Promise<void> {
   function syncBrainQuestions(): void {
     if (!brain.enabled || !session?.currentThread) return
     const chat = String(ownerId)
-    const snippet = questionStore.get(chat)?.snippet
+    const record = questionStore.get(chat)
+    // Only the owner's own turns feed the owner's open questions (and so his handoff on compaction).
+    const snippet = record && (!record.origin || record.origin.role === 'owner') ? record.snippet : undefined
     const open = loadAutonomyState(paths, chat, log).questions.filter(question => question.status === 'open').map(question => question.summary)
     void brain.openQuestions(session.currentThread, [...new Set([...(snippet ? [snippet] : []), ...open])])
   }
@@ -2160,13 +2163,15 @@ async function main(): Promise<void> {
       }
     }
 
-    async function askWithBrain(raw: unknown, signal?: AbortSignal) {
+    // `origin` names the thread and role of the asking turn; without it the question is the main owner thread's.
+    async function askWithBrain(raw: unknown, signal?: AbortSignal, origin?: QuestionOrigin) {
       const thread = codex.currentThread
-      if (brain.enabled && thread && Array.isArray(raw)) {
+      const from: QuestionOrigin | undefined = origin ?? (thread ? { thread, role: 'owner' } : undefined)
+      if (brain.enabled && from?.role === 'owner' && Array.isArray(raw)) {
         const titles = raw.map(question => object(question).question).filter(title => typeof title === 'string')
-        await brain.openQuestions(thread, titles)
+        await brain.openQuestions(from.thread, titles)
       }
-      try { return await questions.ask(raw, signal) } finally { syncBrainQuestions() }
+      try { return await questions.ask(raw, signal, from) } finally { syncBrainQuestions() }
     }
 
     async function answerAsyncQuestion(thread: string, raw: unknown[], epoch: number): Promise<void> {
@@ -2635,7 +2640,8 @@ async function main(): Promise<void> {
           for (let count = 0; count < 4 && !stopping && epoch === stopEpoch && result.status === 'completed'; count++) {
             const requested = !editTarget && question.take(result.text)
             if (!requested) break
-            const answers = (await askWithBrain(requested)).fallback?.answers
+            const answers = (await askWithBrain(requested, undefined,
+              isolate ? { thread: result.threadId ?? '', role: 'guest' } : undefined)).fallback?.answers
             if (!answers?.length || stopping || epoch !== stopEpoch) {
               if (!stopping) {
                 const text = 'Продолжение ожидает ответа. Уточнение можно отправить новым сообщением.'
