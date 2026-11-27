@@ -14,7 +14,7 @@
 // refreshed only when an update reached its health mark, so the new commit cannot delete or break it.
 // Each trial boot writes how it ended (outcome=…) into the record; the guard decides from that (S9.5).
 import { execFile, spawnSync } from 'node:child_process'
-import { copyFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { updateEnvironment } from './environment.js'
@@ -56,6 +56,13 @@ export const BAD_FILE = 'krotov-update-bad'
 export const PROBATION_MS = 600_000
 /** The copy of plugin/scripts/boot-guard.sh in the state directory that the unit's ExecStartPre runs. */
 export const GUARD_FILE = 'boot-guard.sh'
+/**
+ * The update lock in the state directory (the git directory without one): check, apply and rollback hold
+ * it, so an automatic preflight and an /update never interleave, also across processes. It holds the pid.
+ */
+export const LOCK_FILE = 'self-update.lock'
+/** A lock older than this is stale whatever its pid says (a reused pid): an apply takes minutes, not hours. */
+const lockStaleMs = 3 * 3_600_000
 const sha = /^[0-9a-f]{40}$/
 const maxCommits = 20
 
@@ -129,6 +136,40 @@ export function formatPending(pending: PendingUpdate): string {
 function writeFileAtomic(path: string, text: string): void {
   writeFileSync(path + '.tmp', text, { mode: 0o600 })
   renameSync(path + '.tmp', path)
+}
+
+function errorCode(error: unknown): unknown {
+  return error instanceof Error && 'code' in error ? error.code : undefined
+}
+
+// True while the process that wrote the lock still runs; a lock of this very pid is from an earlier
+// process (this one tracks its own lock in memory), and an unreadable or old lock is stale.
+function lockHolderAlive(path: string): boolean {
+  try {
+    if (Date.now() - statSync(path).mtimeMs > lockStaleMs) return false
+    const pid = Number(readFileSync(path, 'utf8').trim())
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM: the process exists but belongs to another user.
+    return errorCode(error) === 'EPERM'
+  }
+}
+
+/** Creates the lock file with this pid; false when a live process holds it. A stale lock is replaced once. */
+function takeLockFile(path: string): boolean {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(path, `${process.pid}\n`, { flag: 'wx', mode: 0o600 })
+      return true
+    } catch (error) {
+      if (errorCode(error) !== 'EEXIST') throw error
+      if (lockHolderAlive(path)) return false
+      rmSync(path, { force: true })
+    }
+  }
+  return false
 }
 
 function gitSync(repo: string, ...args: string[]): string | undefined {
@@ -210,7 +251,7 @@ export function refreshGuardCopy(repo: string, stateDir: string): void {
 export class SelfUpdate {
   private readonly plugin: string
   private readonly now: () => number
-  private busy = false
+  private locked = false
   private gitDir: string | undefined
 
   constructor(private readonly options: SelfUpdateOptions) {
@@ -234,6 +275,29 @@ export class SelfUpdate {
       this.gitDir = dir
     }
     return join(this.gitDir, name)
+  }
+
+  /**
+   * Takes the update lock: in this process first (synchronously, before any await), then the lock file.
+   * Returns its release, or undefined while another check, apply or rollback holds it.
+   */
+  private async lock(): Promise<(() => void) | undefined> {
+    if (this.locked) return undefined
+    this.locked = true
+    try {
+      const path = this.options.stateDir ? join(this.options.stateDir, LOCK_FILE) : await this.statePath(LOCK_FILE)
+      if (!takeLockFile(path)) {
+        this.locked = false
+        return undefined
+      }
+      return () => {
+        rmSync(path, { force: true })
+        this.locked = false
+      }
+    } catch (error) {
+      this.locked = false
+      throw error
+    }
   }
 
   private async readRecord(name: string): Promise<PendingUpdate | undefined> {
@@ -280,21 +344,30 @@ export class SelfUpdate {
 
   /** Fetches the configured branch and lists what /update would apply. Changes nothing in the tree. */
   async check(): Promise<UpdateCheck> {
-    if (this.busy) return { kind: 'refused', reason: 'busy', text: 'Обновление уже идёт.' }
+    const release = await this.lock()
+    if (!release) return { kind: 'refused', reason: 'busy', text: 'Обновление уже идёт.' }
+    try {
+      return await this.checkLocked()
+    } finally {
+      release()
+    }
+  }
+
+  private async checkLocked(): Promise<UpdateCheck> {
     const files = await this.dirtyFiles()
     if (!files) return { kind: 'refused', reason: 'branch', text: 'Не удалось прочитать git status копии моста.' }
     if (files.length > 0) return { kind: 'refused', reason: 'dirty', text: this.dirtyText(files) }
     const pending = await this.readRecord(PENDING_FILE)
     if (pending?.phase === 'trial' || pending?.phase === 'applying') {
       // Only a live trial of HEAD blocks a new update. Anything else is left over: HEAD moved by hand,
-      // a rollback the guard could not finish (HEAD back on `from`), or an apply that died (this
-      // process is running, so the guard has already had its start). The new apply reinstalls anyway.
+      // a rollback the guard could not finish (HEAD back on `from`), or an apply that died. The check
+      // never deletes it: it did not write it, and the boot guard may still need it to recover. The
+      // next apply writes its own record over it.
       const head = await this.gitText('rev-parse', 'HEAD')
       if (pending.phase === 'trial' && head === pending.to) {
         return { kind: 'refused', reason: 'pending', text: 'Предыдущее обновление ещё проверяется. Подожди пару минут ' +
           'или верни прежнюю версию командой /update rollback.' }
       }
-      await this.removeRecord(PENDING_FILE)
     }
     const branch = await this.gitText('symbolic-ref', '--quiet', '--short', 'HEAD')
     if (!branch) return { kind: 'refused', reason: 'branch', text: 'Копия моста не на ветке (detached HEAD). Переключи её на ветку на сервере.' }
@@ -338,8 +411,8 @@ export class SelfUpdate {
    * the trial record makes the next boot prove the new version. On failure the copy is back on `from`.
    */
   async apply(plan: Extract<UpdateCheck, { kind: 'plan' }>): Promise<ApplyResult> {
-    if (this.busy) return { ok: false, stage: 'state', detail: 'Обновление уже идёт.', restored: true }
-    this.busy = true
+    const release = await this.lock()
+    if (!release) return { ok: false, stage: 'state', detail: 'Обновление уже идёт.', restored: true }
     try {
       const files = await this.dirtyFiles()
       if (!files || files.length > 0 || await this.gitText('rev-parse', 'HEAD') !== plan.from) {
@@ -367,7 +440,7 @@ export class SelfUpdate {
       await this.writeRecord(PENDING_FILE, { ...record, phase: 'trial' })
       return { ok: true, from: plan.from, to: plan.to }
     } finally {
-      this.busy = false
+      release()
     }
   }
 
@@ -407,8 +480,8 @@ export class SelfUpdate {
 
   /** /update rollback: returns the copy to the commit before the last update. The caller exits 75. */
   async rollback(): Promise<RollbackResult> {
-    if (this.busy) return { ok: false, reason: 'failed', text: 'Обновление уже идёт.' }
-    this.busy = true
+    const release = await this.lock()
+    if (!release) return { ok: false, reason: 'failed', text: 'Обновление уже идёт.' }
     try {
       const head = await this.gitText('rev-parse', 'HEAD')
       // A live trial of HEAD (the boot after /update, before its health mark) is rolled back from its own record.
@@ -436,7 +509,7 @@ export class SelfUpdate {
       await this.removeRecord(LAST_FILE)
       return { ok: true, from: last.to, to: last.from }
     } finally {
-      this.busy = false
+      release()
     }
   }
 }

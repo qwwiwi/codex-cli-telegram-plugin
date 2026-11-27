@@ -195,7 +195,8 @@ test('[S9] a trial record left behind after HEAD was moved by hand does not bloc
   writeFileSync(join(repo, '.git', 'krotov-update-pending'), `v=1\nphase=trial\nfrom=${'c'.repeat(40)}\nto=${'d'.repeat(40)}\nboots=1\nat=1\n`)
   const plan = await updater(repo, runner().run).check()
   expect(plan).toMatchObject({ kind: 'plan', from: base, to: target })
-  expect(existsSync(join(repo, '.git', 'krotov-update-pending'))).toBe(false)
+  // The check never deletes a record it did not write; the next apply overwrites it.
+  expect(readFileSync(join(repo, '.git', 'krotov-update-pending'), 'utf8')).toContain('phase=trial')
 })
 
 test('[S9] the fast-forward never overwrites an ignored local file that the target starts tracking', async () => {
@@ -340,4 +341,59 @@ test('[R29] the bad-commit list the boot guard writes is read back, malformed li
   expect(await update.badCommits()).toEqual([])
   writeFileSync(join(repo, '.git', 'krotov-update-bad'), `${'e'.repeat(40)}\nnot a sha\n${'f'.repeat(40)}\n`)
   expect(await update.badCommits()).toEqual(['e'.repeat(40), 'f'.repeat(40)])
+})
+
+test('[S9] check and apply are serialized: an apply while a check runs is refused and changes nothing', async () => {
+  const { author, repo, base } = repos()
+  commit(author, 'b.txt', '2\n', 'Second version')
+  git(author, 'push', '-q', 'origin', 'main')
+  const plan = await updater(repo, runner().run).check()
+  if (plan.kind !== 'plan') throw new Error('no plan')
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let paused = false
+  const { run } = runner()
+  const gated: Runner = async (command, args, options) => {
+    if (command === 'git' && args[0] === 'fetch' && !paused) {
+      paused = true
+      await gate
+    }
+    return run(command, args, options)
+  }
+  const update = updater(repo, gated)
+  const checking = update.check()
+  while (!paused) await new Promise(resolve => setTimeout(resolve, 5))
+  const applied = await update.apply(plan)
+  expect(applied).toMatchObject({ ok: false, stage: 'state' })
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(base)
+  expect(existsSync(join(repo, '.git', 'krotov-update-pending'))).toBe(false)
+  release()
+  expect(await checking).toMatchObject({ kind: 'plan' })
+})
+
+test('[S9] a check never deletes an applying record it did not create, so the boot guard can still recover it', async () => {
+  const { author, repo, base } = repos()
+  const target = commit(author, 'b.txt', '2\n', 'Second version')
+  git(author, 'push', '-q', 'origin', 'main')
+  const record = `v=1\nphase=applying\nfrom=${base}\nto=${target}\nboots=0\nat=1\nfails=0\n`
+  writeFileSync(join(repo, '.git', 'krotov-update-pending'), record)
+  await updater(repo, runner().run).check()
+  expect(readFileSync(join(repo, '.git', 'krotov-update-pending'), 'utf8')).toBe(record)
+})
+
+test('[S9] the update lock file in the state directory keeps out a second process; a stale one is taken over', async () => {
+  const { author, repo } = repos()
+  commit(author, 'b.txt', '2\n', 'Second version')
+  git(author, 'push', '-q', 'origin', 'main')
+  const state = mkdtempSync(join(tmpdir(), 'krot-state-'))
+  temporary.push(state)
+  const lock = join(state, 'self-update.lock')
+  // A live process (the test runner's parent) holds the lock.
+  writeFileSync(lock, `${process.ppid}\n`)
+  expect(await updater(repo, runner().run, { stateDir: state }).check()).toMatchObject({ kind: 'refused', reason: 'busy' })
+  expect(readFileSync(lock, 'utf8')).toBe(`${process.ppid}\n`)
+  // A lock left by a process that no longer exists does not block forever and is gone afterwards.
+  writeFileSync(lock, '2147483646\n')
+  expect(await updater(repo, runner().run, { stateDir: state }).check()).toMatchObject({ kind: 'plan' })
+  expect(existsSync(lock)).toBe(false)
 })
