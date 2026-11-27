@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DaySchema } from '../../../codex-brain/src/contract.js'
@@ -522,4 +522,46 @@ test('the bridge and the hook pack flag the same memory cues', async () => {
   for (const text of ['Отчёт готов', 'I remembered it', 'с поправками']) {
     expect([text, bridgeCue(text), hookCue(text)]).toEqual([text, false, false])
   }
+})
+
+test('O1-12 an owner photo caption gets a write permit only with a memory cue', async () => {
+  const { bridge } = await fixture()
+  const { hasMemoryCue } = await import('../../src/codex/brain-origin.js')
+  await bridge.sessionStarted('main', 'owner')
+  for (const [n, caption] of [[1, 'Логотип слева'], [2, 'Запомни: логотип слева']] as const) {
+    const ticket = (await bridge.turnStarting({ ...direct(n), inputKind: 'media', input: caption, cue: hasMemoryCue(caption) }))!
+    expect(ticket.origin).toBe('owner-direct')
+    await bridge.turnStarted(ticket, 'photo-' + n)
+  }
+  expect(await bridge.permits.get('photo-1')).toBeNull()
+  expect(await bridge.permits.get('photo-2')).toMatchObject({ origin: 'owner-direct', cue: true })
+})
+
+test('O1-13 in degraded mode a rejected turn/start keeps the memory delta for the accepted retry', async () => {
+  const { bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  await bridge.firstTurnContext('main')
+  appendFileSync(bridge.journal.paths.delta,
+    JSON.stringify({ seq: 1, id: 'reports', action: 'changed', at: day + 'T12:00:00Z' }) + '\n')
+  const sent: string[] = []
+  const params = { threadId: 'main', input: [{ type: 'text', text: 'run' }] }
+  await bridge.execution('owner', direct()).run(async () => {
+    await expect(bridge.request(async (_, body) => {
+      sent.push(JSON.stringify(body))
+      throw new Error('fixture rejected the turn')
+    }, 'turn/start', params)).rejects.toThrow('fixture rejected the turn')
+    await bridge.request(async (_, body) => {
+      sent.push(JSON.stringify(body))
+      return { turn: { id: 'turn-2' } }
+    }, 'turn/start', params)
+  })
+  expect(sent).toHaveLength(2)
+  expect(sent[0]).toContain('fact reports changed')
+  expect(sent[1]).toContain('fact reports changed')
+  // Accepted once: the next turn does not repeat it.
+  await bridge.execution('owner', direct(3)).run(() => bridge.request(async (_, body) => {
+    sent.push(JSON.stringify(body))
+    return { turn: { id: 'turn-3' } }
+  }, 'turn/start', params))
+  expect(sent[2]).not.toContain('fact reports changed')
 })

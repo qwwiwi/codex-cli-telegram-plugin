@@ -66,6 +66,7 @@ const ContextSent = z.object({ boundary: z.string() })
 /** First-turn context prepared for a boundary; `handoff` is the `written` stamp of the handoff it includes. */
 const PreparedContext = z.object({ boundary: z.string(), text: z.string(), handoff: z.string().optional() })
 type PreparedPayload = z.infer<typeof PreparedContext>
+const PendingDelta = z.object({ text: z.string() })
 interface PreparedFirstTurn extends PreparedPayload { sessionId: string }
 /** Minted keys kept for redaction; a key is useful only while its turn permit lives. */
 const KEPT_PERMIT_KEYS = 32
@@ -113,7 +114,8 @@ export function createBrainBridge(options: BrainOptions) {
   const contextLock = lockFor(paths.stateDir + ':context')
   const deliveryLock = lockFor(paths.stateDir + ':delivery')
   const active = new Map<string, ExecutionState>()
-  const ticketState = new WeakMap<TurnTicket, { cue: boolean; unavailable: boolean; turnId?: string }>()
+  // `mayWrite`: the turn gets a write permit (an owner caption on media needs a memory cue).
+  const ticketState = new WeakMap<TurnTicket, { cue: boolean; mayWrite: boolean; unavailable: boolean; turnId?: string }>()
   const compacting = new Map<string, 'started' | 'completed'>()
   const foreignTurns = new Set<ExecutionState>()
   const livePermits = new Set<string>()
@@ -260,6 +262,8 @@ export function createBrainBridge(options: BrainOptions) {
 
   const sentFile = (sessionId: string) => join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.json')
   const preparedFile = (sessionId: string) => join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.pending.json')
+  // Memory changes read for a turn Codex has not accepted yet (snapshot.delta marks them seen on read).
+  const deltaFile = (sessionId: string) => join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.delta.json')
 
   /**
    * Builds (or reloads) the first-turn context of an open boundary without marking anything sent.
@@ -365,7 +369,9 @@ export function createBrainBridge(options: BrainOptions) {
         const sameThread = saved?.thread === input.sessionId
         const ticket: TurnTicket = { key: input.key, sessionId: input.sessionId, ref,
           origin: sameThread && storedOrigin !== 'terminal' ? storedOrigin : 'agent' }
-        ticketState.set(ticket, { cue: input.cue && ticket.origin === 'owner-direct', unavailable: false })
+        const cue = input.cue && ticket.origin === 'owner-direct'
+        ticketState.set(ticket, { cue, unavailable: false,
+          mayWrite: ticket.origin === 'owner-direct' && (input.inputKind !== 'media' || cue) })
         return ticket
       } catch {
         reportFailure('Brain could not bind the exchange')
@@ -381,7 +387,7 @@ export function createBrainBridge(options: BrainOptions) {
       const key = current?.ticket === ticket ? current.permitKey : undefined
       try {
         await journal.writer.started(ticket.ref, turnId)
-        if (ticket.origin !== 'owner-direct' || !await isOwner(ticket.sessionId)) return
+        if (ticket.origin !== 'owner-direct' || !state?.mayWrite || !await isOwner(ticket.sessionId)) return
         await permitLock.run(async () => {
           if (!config().enabled || foreignTurns.size || executions.getStore()?.unavailable) return
           await permits.put({
@@ -604,28 +610,43 @@ export function createBrainBridge(options: BrainOptions) {
     try {
       let injected = params
       let prepared: PreparedFirstTurn | null = null
+      let sentDelta = false
       if (execution.ticket?.origin === 'owner-direct') {
         prepared = await prepareFirstTurn(sessionId)
         const context = prepared?.text ?? ''
-        let delta = ''
+        // Reading the delta marks it seen, so it is stashed until Codex accepted the turn carrying it.
+        let delta = readJson(deltaFile(sessionId), PendingDelta)?.text ?? ''
         if (degraded()) {
-          try { delta = await snapshot.delta(sessionId) } catch { reportFailure('Brain could not load memory changes') }
+          try {
+            const fresh = await snapshot.delta(sessionId)
+            if (fresh) {
+              delta += fresh
+              ensureScope(brainHome, scope)
+              writeFileAtomic(deltaFile(sessionId), JSON.stringify({ text: delta }) + '\n')
+            }
+          } catch { reportFailure('Brain could not load memory changes') }
         }
+        const writes = execution.ticket !== undefined && ticketState.get(execution.ticket)?.mayWrite === true
         if (Array.isArray(params.input)) {
           const [first, ...rest] = params.input as unknown[]
           const original = object(first)
           if (original.type === 'text' && typeof original.text === 'string') {
             // A fresh key per sent turn: the permit stores only its hash, the journal never sees it.
-            const key = mintPermitKey()
-            execution.permitKey = key
-            const text = [context, original.text, delta, permitInstruction(key)].filter(Boolean).join('\n\n')
+            const key = writes ? mintPermitKey() : undefined
+            if (key !== undefined) execution.permitKey = key
+            const text = [context, original.text, delta, key === undefined ? '' : permitInstruction(key)]
+              .filter(Boolean).join('\n\n')
             injected = { ...params, input: [{ ...original, text }, ...rest] }
+            sentDelta = delta !== ''
           }
         }
       }
       const response = await send(method, injected, timeout)
       // Only an accepted turn delivered the context: a rejected one leaves it prepared for the retry.
       if (prepared) await commitFirstTurn(prepared)
+      if (sentDelta) {
+        try { rmSync(deltaFile(sessionId), { force: true }) } catch { reportFailure('Brain could not record the delivered memory changes') }
+      }
       const turnId = object(response.turn).id
       if (typeof turnId === 'string' && execution.ticket && !execution.turnId) {
         execution.turnId = turnId
