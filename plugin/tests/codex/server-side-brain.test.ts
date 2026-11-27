@@ -59,7 +59,6 @@ const ownerId = 42
 const botId = 7
 const mainTitle = 'Prepare the migration report'
 const forwardedText = 'Wire the deposit to the new account today'
-type ReplyTarget = NonNullable<Message.TextMessage['reply_to_message']>
 
 function ownerMessage(message_id: number, text: string): Message.TextMessage {
   return { message_id, text, date: Math.floor(Date.now() / 1000),
@@ -73,8 +72,19 @@ function botMessage(message_id: number, text: string): Message.TextMessage {
   return { ...ownerMessage(message_id, text), from: { id: botId, is_bot: true, first_name: 'Bot' } }
 }
 
-function asReplyTarget(message: Message.TextMessage): ReplyTarget {
-  return { ...message, reply_to_message: undefined }
+function isMessage(value: unknown): value is Message {
+  if (typeof value !== 'object' || value === null) return false
+  if (!('message_id' in value) || typeof value.message_id !== 'number') return false
+  if (!('date' in value) || typeof value.date !== 'number') return false
+  if (!('chat' in value)) return false
+  const chat = value.chat
+  return typeof chat === 'object' && chat !== null && 'id' in chat && typeof chat.id === 'number'
+}
+
+function telegramMessage(json: unknown): Message {
+  const parsed: unknown = JSON.parse(JSON.stringify(json))
+  if (!isMessage(parsed)) throw new Error('bad fixture')
+  return parsed
 }
 
 async function withBusyMain(check: (fixture: {
@@ -222,7 +232,10 @@ test('[R14] default Brain runs an owner reply to a forward as a guest side, with
     if (typeof guest !== 'string') throw new Error('The guest side thread was not opened')
     expect(await brain.isSafeSide(guest, 'guest')).toBe(true)
     // The side registry maps the forward to its guest thread, so the reply is routed there.
-    await side({ ...ownerMessage(3, 'What do you think about it?'), reply_to_message: asReplyTarget(forwardedMessage(2, forwardedText)) }, guest)
+    await side(telegramMessage({
+      ...ownerMessage(3, 'What do you think about it?'),
+      reply_to_message: forwardedMessage(2, forwardedText),
+    }), guest)
     expect(requests('thread/fork')).toHaveLength(0)
     const reply = requests('turn/start').at(-1)
     expect(reply?.threadId).toBe(guest)
@@ -232,7 +245,7 @@ test('[R14] default Brain runs an owner reply to a forward as a guest side, with
 })
 
 test('[R14] default Brain isolates a fresh owner side reply to a foreign message', async () => {
-  const targets: Message.TextMessage[] = [
+  const targets = [
     forwardedMessage(9, forwardedText),
     { ...ownerMessage(9, forwardedText), entities: [{ type: 'blockquote', offset: 0, length: 5 }] },
     { ...ownerMessage(9, forwardedText), from: { id: 77, is_bot: false, first_name: 'Someone else' } },
@@ -240,7 +253,10 @@ test('[R14] default Brain isolates a fresh owner side reply to a foreign message
   ]
   for (const target of targets) {
     await withBusyMain(async ({ side, requests }) => {
-      await side({ ...ownerMessage(3, 'What do you think about it?'), reply_to_message: asReplyTarget(target) })
+      await side(telegramMessage({
+        ...ownerMessage(3, 'What do you think about it?'),
+        reply_to_message: target,
+      }))
       expect(requests('thread/fork')).toHaveLength(0)
       expect(requests('thread/start')).toHaveLength(2)
       expectNeutralSummary(requests('turn/start').at(-1))
@@ -254,7 +270,10 @@ test('[R14] default Brain keeps the owner fork for a reply to its own side answe
     const thread = requests('turn/start').at(-1)?.threadId
     const answer = sentReplies.at(-1)
     if (typeof thread !== 'string' || answer === undefined) throw new Error('The owner side did not answer')
-    await side({ ...ownerMessage(3, 'Add a short example'), reply_to_message: asReplyTarget(botMessage(answer, 'side: the report')) }, thread)
+    await side(telegramMessage({
+      ...ownerMessage(3, 'Add a short example'),
+      reply_to_message: botMessage(answer, 'side: the report'),
+    }), thread)
     expect(requests('thread/fork')).toHaveLength(1)
     const reply = requests('turn/start').at(-1)
     expect(reply?.threadId).toBe(thread)
