@@ -8,6 +8,7 @@
 import type { Message } from 'grammy/types'
 
 import type { BrainPort, TurnTicket } from '../../../codex-brain/src/contract.js'
+import { PUBLIC_KEY_SEGMENT } from '../../../codex-brain/src/journal/index.js'
 import type { GateDecision } from '../access/gate.js'
 import { MEMORY_REFUSED } from './brain-commands.js'
 import { parseCodexCommand } from './commands.js'
@@ -35,7 +36,8 @@ const QUEUE_FULL = 'Очередь этого чата заполнена, на�
 
 /** The Brain exchange key of a public message: never the `<scope>:<message_id>` key of an owner message. */
 export function publicBrainKey(scope: string, chatKey: string, messageId: number): string {
-  return scope + ':public:' + chatKey + ':' + messageId
+  // The Brain recent window leaves these keys out of the owner's accounting (isPublicExchange).
+  return scope + PUBLIC_KEY_SEGMENT + chatKey + ':' + messageId
 }
 
 function brainJournal(brain: PublicIntakeDeps['brain'], message: Message, ownerId: number, key: string): PublicJournal {
