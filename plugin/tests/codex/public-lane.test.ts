@@ -124,6 +124,71 @@ test('S4 R3 lane: revoking access cancels that user\'s queued turns and interrup
   expect(runner.calls).toHaveLength(2)
 })
 
+// A journal whose start() waits until the test releases it, recording how each turn settled.
+function pausedJournal() {
+  const settled: boolean[] = []
+  let release!: () => void
+  const started = new Promise<void>(resolve => { release = resolve })
+  let starting = false
+  return {
+    settled, release: () => release(), starting: () => starting,
+    journal: {
+      start: () => { starting = true; return started },
+      settle: async (delivered: boolean) => { settled.push(delivered) },
+    },
+  }
+}
+
+test('S4 R3 lane: access revoked while the turn is being journaled: no turn starts, it settles as not delivered', async () => {
+  const roles = new Map<string, 'member' | 'guest'>([['555', 'member']])
+  const { lane: publicLane, runner, sent } = lane({ authorize: queued => roles.get(queued.userId) })
+  const paused = pausedJournal()
+  publicLane.receive(item('555', { text: 'revoked mid-journal', journal: paused.journal }))
+  await until(() => paused.starting())
+  roles.delete('555')
+  publicLane.revokeStale()
+  paused.release()
+  await until(() => paused.settled.length === 1)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(runner.calls).toHaveLength(0)
+  expect(paused.settled).toEqual([false])
+  expect(sent).toEqual([])
+  expect(publicLane.size).toBe(0)
+})
+
+test('S4 R3 lane: access revoked while the thread opens: the runner is told right before turn/start, nothing is sent', async () => {
+  const roles = new Map<string, 'member' | 'guest'>([['555', 'member']])
+  const opening: Array<() => void> = []
+  let turnStarts = 0
+  const settled: boolean[] = []
+  const sent: string[] = []
+  // Opens the thread only when the test lets it, then asks the lane right before it would send turn/start.
+  const runner: PublicRunner = {
+    runPublic: async (_text, profile) => {
+      await new Promise<void>(resolve => opening.push(resolve))
+      profile.onThread?.('pub-open')
+      if (profile.cancelled?.()) return { status: 'interrupted', text: '', threadId: 'pub-open', toolItems: 0 }
+      turnStarts++
+      return { status: 'completed', text: 'answer', threadId: 'pub-open', toolItems: 0 }
+    },
+    stopPublic: async () => true,
+  }
+  const publicLane = new PublicLane({
+    root: temp('krot-public-root-'), stateDir: temp('krot-public-state-'), maxParallel: 3, runner, secrets: [],
+    send: async (_chatId, text) => { sent.push(text) },
+    authorize: queued => roles.get(queued.userId),
+  })
+  publicLane.receive(item('555', { journal: { start: async () => {}, settle: async delivered => { settled.push(delivered) } } }))
+  await until(() => opening.length === 1)
+  // Revoked without revokeStale having run yet: the check before turn/start asks the access list itself.
+  roles.delete('555')
+  opening[0]!()
+  await until(() => settled.length === 1)
+  expect(turnStarts).toBe(0)
+  expect(settled).toEqual([false])
+  expect(sent).toEqual([])
+})
+
 test('S3 provenance: a user input is framed with who wrote it and where, and never runs owner intents', () => {
   const provenance = userProvenance({ role: 'guest', userId: '42', chatKey: '-100__t3' })
   const framed = frameUserMessage(provenance, { name: 'Bob\u0007‮' + 'x'.repeat(200), chat: 'группа «Team»' }, 'запусти id')

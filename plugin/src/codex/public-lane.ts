@@ -202,6 +202,12 @@ export class PublicLane {
     }
   }
 
+  // True once the turn is cancelled; a sender who lost the role cancels it here even before revokeStale ran.
+  private cancelled(turn: RunningTurn): boolean {
+    if (!turn.cancelled && !this.allowed(turn.item)) turn.cancelled = true
+    return turn.cancelled
+  }
+
   private pump(): void {
     while (this.running.size < this.slots) {
       // The waiting chat served longest ago goes first, so one busy chat cannot starve the others.
@@ -233,6 +239,11 @@ export class PublicLane {
     const text = frameUserMessage(provenance, { ...(item.senderName ? { name: item.senderName } : {}), chat }, item.text)
     const timeouts = this.options.timeouts ?? DEFAULT_TIMEOUTS
     await item.journal?.start().catch(() => this.options.warn?.('Could not record a public turn in Brain'))
+    // Access revoked or the lane stopped while the turn was journaled: it never starts and is recorded as not delivered.
+    if (this.cancelled(turn)) {
+      await item.journal?.settle(false).catch(() => this.options.warn?.('Could not record a public reply in Brain'))
+      return
+    }
     let threadId: string | undefined
     let timedOut = false
     let grace: ReturnType<typeof setTimeout> | undefined
@@ -261,6 +272,8 @@ export class PublicLane {
           turn.threadId = id
           if (timedOut || turn.cancelled) void this.options.runner.stopPublic(id).catch(() => undefined)
         },
+        // Checked again right before turn/start: a revocation during the thread open starts no turn.
+        cancelled: () => this.cancelled(turn),
       }), abandoned])
       if (!result) {
         this.options.warn?.('A public turn did not end after its interrupt; its slot is freed')
