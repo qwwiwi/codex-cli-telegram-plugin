@@ -15,6 +15,7 @@ import { prepareInbound } from '../../src/codex/media.js'
 import { hideLeaseCompletions } from '../../src/codex/lease.js'
 import { SideRegistry, sideInstructions, taskTitle } from '../../src/codex/parallel.js'
 import { agentBody, ownerProvenance } from '../../src/codex/provenance.js'
+import { RenderEyes, renderNote } from '../../src/codex/render-eyes.js'
 import { object } from '../../src/codex/rpc.js'
 import { CodexSession } from '../../src/codex/session.js'
 import { SideDeliveries, sideEndNotice } from '../../src/codex/side-delivery.js'
@@ -34,7 +35,7 @@ function section(start: string, end: string): string {
 const bindSide = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
   const { brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, ownerOrigin, redactSecrets, taskTitle,
     agentBody, SideStatusCard, sideFirstStage, sideThinking, sideInstructions, sideOwnerTurn, hasMemoryCue,
-    hideLeaseCompletions, sideEndNotice, warnError, sideDone, prepareMessages, sentReplies, formatReminderOn } = deps
+    hideLeaseCompletions, sideEndNotice, warnError, sideDone, prepareMessages, sentReplies, formatReminderOn, renderEyes } = deps
   const brainScope = 'test', stopEpoch = 0, stopping = false, hudReady = false, goalActive = false
   const secrets = [], mainStartedAt = Date.now() - 180_000, ownerChat = String(ownerId)
   const plans = [{ content: 'Check the migration', status: 'in_progress' }]
@@ -93,6 +94,7 @@ async function withBusyMain(check: (fixture: {
   mainThread: string | null
   brain: ReturnType<typeof createBrainBridge>
   sentReplies: readonly number[]
+  renderEyes: RenderEyes
 }) => Promise<void>, mainMessage: Message = ownerMessage(1, mainTitle), formatReminderOn = true): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'server-side-brain-'))
   const rpcLog = join(root, 'rpc.jsonl')
@@ -107,6 +109,8 @@ async function withBusyMain(check: (fixture: {
   const telegram = fakeTelegramChat().raw
   const sideDeliveries = new SideDeliveries()
   const sentReplies: number[] = []
+  // The server's R42 eyes: the side path takes their pending note into an owner side turn.
+  const renderEyes = new RenderEyes({ secrets: [] })
   // The production Telegram preparation: it embeds a reply target into the turn text.
   const mediaDeps = {
     botApi: { api: { getFile: async () => { throw new Error('No downloads in this test') } } },
@@ -135,7 +139,7 @@ async function withBusyMain(check: (fixture: {
           brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, ownerOrigin, redactSecrets,
           taskTitle, agentBody, SideStatusCard, sideFirstStage, sideThinking, sideInstructions, sideOwnerTurn,
           hasMemoryCue, hideLeaseCompletions, sideEndNotice, sideDone: done.resolve, prepareMessages, sentReplies,
-          formatReminderOn,
+          formatReminderOn, renderEyes,
           warnError: (error: unknown, text: string) => { errors.push(`${text}: ${String(error)}`) },
         })
         if (typeof launch !== 'function') throw new Error('Could not bind the server side callback')
@@ -145,7 +149,7 @@ async function withBusyMain(check: (fixture: {
       }
       const requests = (method: string) => readFileSync(rpcLog, 'utf8').trim().split('\n')
         .map(line => object(JSON.parse(line))).filter(entry => entry.method === method).map(entry => object(entry.params))
-      await check({ side, requests, mainThread: codex.currentThread, brain, sentReplies })
+      await check({ side, requests, mainThread: codex.currentThread, brain, sentReplies, renderEyes })
     } finally {
       await codex.stop()
       await main
@@ -370,4 +374,16 @@ test('[R14] one provenance rule isolates every foreign marker on an incoming mes
       expectNeutralSummary(requests('turn/start').at(-1))
     })
   }
+})
+
+test('[R42] an owner side turn carries the pending render note once', async () => {
+  await withBusyMain(async ({ side, requests, renderEyes }) => {
+    // A previous reply whose HTML Telegram refused: it went out as plain text.
+    renderEyes.record({ source: 'Итог **важно**', parts: [{ format: 'plain', text: 'Итог **важно**', messageId: 90 }], brokenHtml: 1 })
+    const note = renderNote([{ kind: 'broken_tags', shown: 'простой текст', expected: 'форматирования: HTML-теги не сошлись', literal: false }])
+    await side(ownerMessage(2, 'How far along is the report?'))
+    expect(prompt(requests('turn/start').at(-1))).toContain(note)
+    // Once: the side turn took the note.
+    expect(renderEyes.takeNote()).toBe('')
+  })
 })

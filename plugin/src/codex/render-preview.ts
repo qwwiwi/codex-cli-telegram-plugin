@@ -40,16 +40,18 @@ export function isRenderPreviewTool(name: unknown): name is typeof renderPreview
   return name === renderPreviewTool.name
 }
 
-interface TextItem {
+// Type aliases, not interfaces: the result goes back to Codex as an RPC `Json` value (Record<string, unknown>),
+// and only an object type alias gets the implicit index signature that assignment needs.
+type TextItem = {
   type: 'inputText'
   text: string
 }
-interface ImageItem {
+type ImageItem = {
   type: 'inputImage'
   imageUrl: string
 }
 /** The tool result: the facts as JSON text, then the PNG as a data URL when there is a picture. */
-export interface PreviewToolResult {
+export type PreviewToolResult = {
   success: boolean
   contentItems: [TextItem, ...ImageItem[]]
 }
