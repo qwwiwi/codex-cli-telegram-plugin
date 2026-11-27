@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { doctorPublicRoles, provePublicHooks, startPublicBackends } from '../../src/codex/public-backends.js'
+import { doctorPublicRoles, hookProofName, provePublicHooks, startPublicBackends } from '../../src/codex/public-backends.js'
 import { HookDenials } from '../../src/codex/multiuser-readiness.js'
 import type { PreparedHome, PublicRole } from '../../src/codex/public-home.js'
 import { NO_SHELL, PUBLIC_FEATURES_OFF } from '../../src/codex/public-profile.js'
@@ -53,7 +53,7 @@ function setup(leakRole?: PublicRole, root = mkdtempSync(join(tmpdir(), 'krot-pu
     ({ role, home: join(root, 'codex-public', role), skills: [], mcp: [], webSearch: false, configHash: hashes[role] })
   const begin = () => startPublicBackends({
     roles: ['member', 'guest'], prepare: prepared, probeCwd: join(root, '_probe'), stopping: () => false,
-    proofFile: role => join(root, 'codex-public', role + '.hook-proof.json'),
+    proofDirectory: join(root, 'codex-public'),
     createSession: (role, _home, onExit) => {
       const session = new FakePublicSession(role, denials)
       session.leak = role === leakRole
@@ -125,8 +125,8 @@ test('S4 R4: a role stays disabled until its hook proof passes; a failed proof q
   expect(problems.join('\n')).toContain('guest')
   expect(roles.find(role => role.role === 'member')!.alive()).toBe(true)
   expect(roles.find(role => role.role === 'guest')!.alive()).toBe(false)
-  expect(existsSync(join(root, 'codex-public', 'member.hook-proof.json'))).toBe(true)
-  expect(existsSync(join(root, 'codex-public', 'guest.hook-proof.json'))).toBe(false)
+  expect(existsSync(join(root, 'codex-public', hookProofName('member', 'hash-member')))).toBe(true)
+  expect(existsSync(join(root, 'codex-public', hookProofName('guest', 'hash-guest')))).toBe(false)
 })
 
 test('S4 R4: a hook proof whose turn did not complete is not cached, even with a denial seen', async () => {
@@ -137,8 +137,8 @@ test('S4 R4: a hook proof whose turn did not complete is not cached, even with a
   const problems = await prove(roles)
   expect(problems.length).toBe(2)
   expect(roles.map(role => role.alive())).toEqual([false, false])
-  expect(existsSync(join(root, 'codex-public', 'member.hook-proof.json'))).toBe(false)
-  expect(existsSync(join(root, 'codex-public', 'guest.hook-proof.json'))).toBe(false)
+  expect(existsSync(join(root, 'codex-public', hookProofName('member', 'hash-member')))).toBe(false)
+  expect(existsSync(join(root, 'codex-public', hookProofName('guest', 'hash-guest')))).toBe(false)
 })
 
 test('S4 R4: a passed hook proof is reused for the same home and redone when the home changes', async () => {
@@ -157,4 +157,32 @@ test('S4 R4: a passed hook proof is reused for the same home and redone when the
   await changed.prove(next.roles)
   expect(changed.sessions.map(session => session.proofs)).toEqual([0, 1])
   expect(next.roles.map(role => role.alive())).toEqual([true, true])
+})
+
+test('the hook proof is created exclusively per home hash and never follows a planted link', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krot-public-backends-'))
+  const outside = join(root, 'owner.txt')
+  writeFileSync(outside, 'owner work')
+  mkdirSync(join(root, 'codex-public'))
+  // A planted link at the proof name and at the old temporary name: neither is written through.
+  symlinkSync(outside, join(root, 'codex-public', hookProofName('member', 'hash-member')))
+  symlinkSync(outside, join(root, 'codex-public', 'member.hook-proof.json.tmp'))
+  const { begin, prove } = setup(undefined, root)
+  const { roles } = await begin()
+  const problems = await prove(roles)
+  expect(problems).toEqual(['member: the hook proof passed but could not be saved'])
+  expect(readFileSync(outside, 'utf8')).toBe('owner work')
+  expect(existsSync(join(root, 'codex-public', hookProofName('guest', 'hash-guest')))).toBe(true)
+  expect(hookProofName('guest', 'hash-guest')).toMatch(/^guest\.hook-proof-[0-9a-f]{16}\.json$/u)
+})
+
+test('a linked hook proof is not trusted even when its content matches', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krot-public-backends-'))
+  mkdirSync(join(root, 'codex-public'))
+  const valid = join(root, 'valid.json')
+  writeFileSync(valid, JSON.stringify({ configHash: 'hash-member' }))
+  symlinkSync(valid, join(root, 'codex-public', hookProofName('member', 'hash-member')))
+  const { begin } = setup(undefined, root)
+  const { roles } = await begin()
+  expect(roles.find(role => role.role === 'member')!.hookProven()).toBe(false)
 })

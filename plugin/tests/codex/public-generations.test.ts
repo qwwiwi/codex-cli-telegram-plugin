@@ -1,16 +1,27 @@
 import { afterEach, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { assertPublicHomesSafe, loadPublicPolicy, PUBLIC_ROLES } from '../../src/codex/public-home.js'
 import { createPublicGeneration, GENERATION_ID, openPublicGenerations } from '../../src/codex/public-generations.js'
-import { runPublicGc } from '../../src/codex/public-gc.js'
+import { planPublicGc, runPublicGc } from '../../src/codex/public-gc.js'
 import { CodexRpc, type Json } from '../../src/codex/rpc.js'
 import { CodexSession, readSavedMainThread } from '../../src/codex/session.js'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+
+// The token lock as the bridge holds it: bot.pid in the state directory names this process.
+function lockFile(store: ReturnType<typeof openPublicGenerations>): string {
+  const file = join(dirname(store.root), 'bot.pid')
+  writeFileSync(file, String(process.pid))
+  return file
+}
+
+function gc(store: ReturnType<typeof openPublicGenerations>, keep: string[]) {
+  return runPublicGc(store, { keep, lockFile: lockFile(store) })
+}
 
 function fixture(stateAlias = false) {
   const base = mkdtempSync(join(tmpdir(), 'krot-generations-'))
@@ -79,7 +90,7 @@ test('A1 preserves configured HOME and CODEX_HOME links in previous role homes',
     const first = f.start(paths)
     const second = f.start(paths)
     expect(second.id).not.toBe(first.id)
-    expect(runPublicGc(openPublicGenerations(f.homesRoot), second.id).problems).toEqual([])
+    expect(gc(openPublicGenerations(f.homesRoot), [second.id]).problems).toEqual([])
     expect(existsSync(join(second.path, 'guest', name))).toBe(false)
     expectPreserved(before, f.base, excluded)
     expect(readlinkSync(link)).toBe(target)
@@ -96,7 +107,7 @@ test('A2 preserves pre-existing files when the parent state directory is aliased
   const before = snapshot(f.base, excluded)
   const first = f.start()
   const second = f.start()
-  expect(runPublicGc(openPublicGenerations(f.homesRoot), second.id).problems).toEqual([])
+  expect(gc(openPublicGenerations(f.homesRoot), [second.id]).problems).toEqual([])
   expect(existsSync(first.path)).toBe(false)
   expectPreserved(before, f.base, excluded)
 })
@@ -258,7 +269,7 @@ test('A1 GC quarantines old generations holding either configured owner alias', 
     const excluded = join(f.homesRoot, 'generations')
     const before = snapshot(f.base, excluded)
     const second = f.start({ ...f.protectedPaths, [name]: link })
-    expect(runPublicGc(openPublicGenerations(f.homesRoot), second.id).problems).toEqual([first.path])
+    expect(gc(openPublicGenerations(f.homesRoot), [second.id]).problems).toEqual([first.path])
     expect(readlinkSync(link)).toBe(target)
     expect(existsSync(join(second.path, 'guest', name))).toBe(false)
     expectPreserved(before, f.base, excluded)
@@ -281,18 +292,18 @@ test('A3 the GC child stops when a role or nested directory is substituted befor
       const [module, request, previous, outside] = process.argv.slice(1);
       const { collectPublicHomes } = await import(module);
       let swapped = false;
-      const result = collectPublicHomes(JSON.parse(request), path => {
+      const result = collectPublicHomes(JSON.parse(request), { before: path => {
         if (swapped || !path.startsWith(previous + '/')) return;
         swapped = true;
         renameSync(previous, previous + '-displaced');
         symlinkSync(outside, previous);
-      });
+      } });
       console.log(JSON.stringify({ ...result, swapped }));
     `
     const child = Bun.spawnSync([
       process.execPath, '--no-env-file', '-e', childSource,
       join(import.meta.dir, '../../src/codex/public-gc.ts'),
-      JSON.stringify({ root: store.root, identities: store.identities, keep: held.id }),
+      JSON.stringify(planPublicGc(store, { keep: [held.id], lockFile: lockFile(store) })),
       previous, f.ownerWorkspace,
     ], { cwd: dirname(store.root), env: {}, stdout: 'pipe' })
     expect(child.exitCode).toBe(0)
@@ -301,4 +312,28 @@ test('A3 the GC child stops when a role or nested directory is substituted befor
     expectPreserved(before, f.base, store.directory)
     expect(existsSync(held.path)).toBe(true)
   }
+})
+
+test('an unreadable history file fails the import: the source is kept and the import is retried next start', () => {
+  const f = fixture()
+  const first = f.start()
+  const history = join(first.path, 'guest', 'sessions', 'rollout.jsonl')
+  mkdirSync(dirname(history))
+  writeFileSync(history, 'previous history')
+  chmodSync(history, 0)
+  const second = f.start()
+  expect(second.importFailures()).toEqual([first.path])
+  expect(second.keep()).toEqual([second.id, first.id])
+  expect(f.warnings.join('\n')).toContain('retried at the next start')
+  // The second collection of the start (server.ts) keeps the failed source.
+  expect(gc(openPublicGenerations(f.homesRoot), second.keep()).problems).toEqual([])
+  expect(existsSync(history)).toBe(true)
+  chmodSync(history, 0o600)
+  const store = openPublicGenerations(f.homesRoot)
+  expect(store.keep).toEqual([second.id, first.id])
+  const third = f.start()
+  expect(third.importFailures()).toEqual([])
+  expect(readFileSync(join(third.path, 'guest', 'sessions', 'rollout.jsonl'), 'utf8')).toBe('previous history')
+  expect(gc(openPublicGenerations(f.homesRoot), third.keep()).problems).toEqual([])
+  expect(readdirSync(store.directory)).toEqual([third.id])
 })

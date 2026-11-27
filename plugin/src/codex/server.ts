@@ -131,10 +131,10 @@ import { CodexMirror } from './mirror.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
 import { startupErrorMessage } from './startup-error.js'
 import {
-  assertPublicHomesSafe, loadPublicPolicy, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary, PUBLIC_ROLES,
-  type HookRuntime, type PublicPolicy,
+  assertPublicHomesSafe, hookProofName, loadPublicPolicy, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary,
+  PUBLIC_ROLES, type HookRuntime, type PublicPolicy,
 } from './public-home.js'
-import { runPublicGc } from './public-gc.js'
+import { runPublicGc, type GcOptions } from './public-gc.js'
 import { createPublicGeneration, openPublicGenerations } from './public-generations.js'
 import { publicIntake } from './public-intake.js'
 import { PublicLane, PublicRouter } from './public-lane.js'
@@ -1021,6 +1021,8 @@ async function main(): Promise<void> {
     let publicRoles: StartedPublicRole<CodexSession>[] = []
     const publicGcProblems = new Set<string>()
     const legacyPublicHomes = new Set<string>()
+    const quarantinedPublicHomes = new Set<string>()
+    const publicImportFailures = new Set<string>()
     // Thread-role denials the loopback endpoint answered; the hook proof of each role reads them.
     const hookDenials = new HookDenials()
     let publicRouter: PublicRouter | undefined
@@ -1028,23 +1030,26 @@ async function main(): Promise<void> {
       const policy = publicPolicy
       const runtime = publicRuntime
       const generations = openPublicGenerations(publicHomesRoot)
-      const collect = (keep?: string, retireImportAuth = false) => {
-        const gc = runPublicGc(generations, keep, retireImportAuth)
+      // Under the token lock: the parent fixes the candidates, the child removes only those and
+      // stops once this bridge is gone or no longer owns bot.pid (public-gc.ts).
+      const collect = (options: Omit<GcOptions, 'lockFile'>) => {
+        const gc = runPublicGc(generations, { ...options, lockFile: paths.pid })
         for (const path of gc.problems) {
           if (!publicGcProblems.has(path)) log.warn('Public home cleanup skipped an unsafe or inaccessible path', { path })
           publicGcProblems.add(path)
         }
+        for (const path of gc.quarantined) quarantinedPublicHomes.add(path)
         for (const path of gc.legacy) legacyPublicHomes.add(path)
       }
-      collect(generations.importId, true)
+      collect({ keep: generations.keep, retire: generations.keep })
       const generation = createPublicGeneration(generations, message => log.warn(message))
       const started = await startPublicBackends({
         roles: PUBLIC_ROLES,
         prepare: role => generation.prepare({ role, policy, ownerCodexHome, runtime }),
         probeCwd: join(publicRoot, '_probe'),
         stopping: () => stopping,
-        // The proof stays outside the generations and is valid while the home hash matches.
-        proofFile: role => join(publicHomesRoot, role + '.hook-proof.json'),
+        // The proof stays outside the generations, one exclusive entry per role and home hash.
+        proofDirectory: publicHomesRoot,
         createSession: (role, prepared, onExit) => {
           const publicSession = new CodexSession({
             cwd: publicRoot,
@@ -1068,7 +1073,10 @@ async function main(): Promise<void> {
         },
       })
       generation.publish()
-      collect(generation.id)
+      // A failed import source stays (it is retried next start); proofs for another home hash go.
+      for (const path of generation.importFailures()) publicImportFailures.add(path)
+      collect({ keep: generation.keep(),
+        keepProofs: started.roles.map(role => hookProofName(role.role, role.prepared.configHash)) })
       publicRoles = started.roles
       publicRouter = started.router
     }
@@ -2051,6 +2059,13 @@ async function main(): Promise<void> {
             ...publicRolesSummary(publicRoles.map(role => role.prepared)).map(line => 'ℹ️ ' + line), ...roles.passes,
             ...[...legacyPublicHomes].map(path => 'ℹ️ Устаревшую папку роли можно удалить вручную: ' + path)]
           report.problems.push(...roles.problems,
+            ...[...publicImportFailures].map(path => ({
+              text: 'История гостевых чатов не прочиталась при переносе из ' + path + '. Папка сохранена, перенос повторится при следующем запуске.',
+              fix: 'Проверьте права на файлы в этой папке (владелец — пользователь моста, чтение разрешено) и перезапустите мост.',
+            })),
+            ...(quarantinedPublicHomes.size > 0
+              ? [{ text: 'Папок Codex на карантине (не удалены из-за ссылок или чужих файлов): ' + quarantinedPublicHomes.size }]
+              : []),
             ...[...publicGcProblems].map(path => ({ text: 'Пропущена очистка папки Codex: ' + path })))
         }
         return report

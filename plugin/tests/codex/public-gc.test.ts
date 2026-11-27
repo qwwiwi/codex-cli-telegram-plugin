@@ -1,14 +1,20 @@
 import { afterEach, expect, test } from 'bun:test'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
-import { runPublicGc } from '../../src/codex/public-gc.js'
+import { collectPublicHomes, planPublicGc, runPublicGc, type GcHooks, type GcInput } from '../../src/codex/public-gc.js'
 import { createPublicGeneration, openPublicGenerations } from '../../src/codex/public-generations.js'
-import { loadPublicPolicy, PUBLIC_ROLES } from '../../src/codex/public-home.js'
+import { hookProofName, loadPublicPolicy, PUBLIC_ROLES } from '../../src/codex/public-home.js'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+
+type Store = ReturnType<typeof openPublicGenerations>
 
 function fixture() {
   const base = mkdtempSync(join(tmpdir(), 'krot-public-gc-'))
@@ -24,11 +30,39 @@ function fixture() {
   return { base, root, ownerCodexHome, policy, runtime }
 }
 
+// The token lock as the bridge holds it: bot.pid in the state directory names the given process.
+function lockFile(store: Store, pid = process.pid): string {
+  const file = join(dirname(store.root), 'bot.pid')
+  writeFileSync(file, String(pid))
+  return file
+}
+
+function gc(store: Store, keep: string[] = [], retire: string[] = [], keepProofs?: string[]) {
+  return runPublicGc(store, { keep, retire, lockFile: lockFile(store), ...(keepProofs ? { keepProofs } : {}) })
+}
+
+// The collector in this process, as the child runs it: anchored at the state directory, parent = our parent.
+function collectHere(store: Store, input: GcInput, hooks?: GcHooks) {
+  const cwd = process.cwd()
+  process.chdir(dirname(store.root))
+  try {
+    return collectPublicHomes(input, hooks)
+  } finally {
+    process.chdir(cwd)
+  }
+}
+
+function planHere(store: Store, keep: string[] = []): GcInput {
+  return { ...planPublicGc(store, { keep, lockFile: lockFile(store, process.ppid) }), parentPid: process.ppid }
+}
+
+const clean = { problems: [], legacy: [], quarantined: [] }
+
 test('A4 the child keeps retention bounded across 20 starts with five interrupted builds', () => {
   const { root, policy, runtime, ownerCodexHome } = fixture()
   for (let attempt = 0; attempt < 20; attempt++) {
     const store = openPublicGenerations(root)
-    expect(runPublicGc(store, store.importId, true)).toEqual({ problems: [], legacy: [] })
+    expect(gc(store, store.keep, store.keep)).toEqual(clean)
     if (store.importId) {
       const oldState = join(store.directory, store.importId, 'guest', 'bridge-thread.json')
       expect(readFileSync(oldState, 'utf8')).toBe('"saved"')
@@ -43,7 +77,7 @@ test('A4 the child keeps retention bounded across 20 starts with five interrupte
       for (const role of PUBLIC_ROLES) generation.prepare({ role, policy, runtime, ownerCodexHome })
       if (attempt === 0) writeFileSync(join(generation.path, 'guest', 'bridge-thread.json'), '"saved"')
       generation.publish()
-      expect(runPublicGc(store, generation.id)).toEqual({ problems: [], legacy: [] })
+      expect(gc(store, generation.keep())).toEqual(clean)
     }
     const ids = readdirSync(store.directory)
     expect(ids.length).toBeLessThanOrEqual(interrupted ? 2 : 1)
@@ -78,8 +112,9 @@ test('GC pre-walk preserves whole unsafe generations and removes only legacy aut
   writeFileSync(join(collected.path, 'normal.txt'), 'normal')
   const unrelated = join(store.directory, 'unmanaged')
   mkdirSync(unrelated)
-  const result = runPublicGc(store, kept.id)
+  const result = gc(store, [kept.id])
   expect(result.problems.sort()).toEqual([...bad, guest].sort())
+  expect(result.quarantined.sort()).toEqual([...bad].sort())
   expect(result.legacy.sort()).toEqual([guest, legacy].sort())
   for (const path of bad) expect(readFileSync(join(path, 'a.txt'), 'utf8')).toBe('preserve')
   expect(existsSync(kept.path)).toBe(true)
@@ -98,7 +133,8 @@ test('GC reports a stale store identity without collecting from its replacement'
   const other = fixture()
   const otherStore = openPublicGenerations(other.root)
   mkdirSync(replacement)
-  expect(runPublicGc({ ...store, identities: otherStore.identities }).problems).toEqual([root])
+  const input = { ...planPublicGc(store, { keep: [], lockFile: lockFile(store) }), identities: otherStore.identities }
+  expect(collectHere(store, { ...input, parentPid: process.ppid }, {}).problems).toEqual([root])
   expect(existsSync(replacement)).toBe(true)
 })
 
@@ -113,13 +149,140 @@ test('GC preserves login files if the import source identity changes', () => {
   const replacement = join(generation.path, 'guest')
   mkdirSync(replacement, { recursive: true })
   writeFileSync(join(replacement, 'auth.json'), '{}')
-  expect(runPublicGc(store, generation.id, true).problems).toEqual([generation.path])
+  expect(gc(store, [generation.id], [generation.id]).problems).toEqual([generation.path])
   expect(existsSync(join(replacement, 'auth.json'))).toBe(true)
   expect(existsSync(join(displaced, 'guest', 'auth.json'))).toBe(true)
 })
 
+test('GC deletes only the candidates fixed under the lock, never a home published after the plan', () => {
+  const { root, policy, runtime, ownerCodexHome } = fixture()
+  const retired = createPublicGeneration(openPublicGenerations(root), () => {})
+  const store = openPublicGenerations(root)
+  const input = planHere(store)
+  // A replacement bridge builds and publishes its active home while the old child is paused.
+  const active = createPublicGeneration(openPublicGenerations(root), () => {})
+  for (const role of PUBLIC_ROLES) active.prepare({ role, policy, runtime, ownerCodexHome })
+  active.publish()
+  expect(collectHere(store, input)).toEqual(clean)
+  expect(existsSync(retired.path)).toBe(false)
+  expect(existsSync(join(active.path, 'guest', 'auth.json'))).toBe(true)
+})
+
+test('GC child whose bridge is gone or lost the token lock deletes nothing', () => {
+  for (const lost of ['parent', 'lock']) {
+    const { root } = fixture()
+    const retired = createPublicGeneration(openPublicGenerations(root), () => {})
+    writeFileSync(join(retired.path, 'a.txt'), 'old')
+    const store = openPublicGenerations(root)
+    const input = planHere(store)
+    if (lost === 'lock') writeFileSync(input.lockFile, String(process.ppid + 1))
+    const stale = lost === 'parent' ? { ...input, parentPid: process.ppid + 1 } : input
+    expect(collectHere(store, stale).problems).toEqual([root])
+    expect(readFileSync(join(retired.path, 'a.txt'), 'utf8')).toBe('old')
+  }
+})
+
+test('GC re-checks identity right before each removal; a swap after the check removes at most the swapped-in link', () => {
+  const { base, root } = fixture()
+  const outsideDir = join(base, 'owner-dir')
+  mkdirSync(outsideDir)
+  writeFileSync(join(outsideDir, 'keep.txt'), 'owner work')
+  const outsideFile = join(base, 'owner', 'keep.txt')
+  writeFileSync(outsideFile, 'owner file')
+  const retired = createPublicGeneration(openPublicGenerations(root), () => {})
+  writeFileSync(join(retired.path, 'a.txt'), 'old')
+  const withDirectory = createPublicGeneration(openPublicGenerations(root), () => {})
+  mkdirSync(join(withDirectory.path, 'd'))
+  const store = openPublicGenerations(root)
+  const swapped: string[] = []
+  const result = collectHere(store, planHere(store), {
+    afterCheck: path => {
+      if (path.endsWith('/a.txt')) {
+        renameSync(path, join(base, 'moved.txt'))
+        symlinkSync(outsideFile, path)
+        swapped.push(path)
+      } else if (path.endsWith('/d')) {
+        rmdirSync(path)
+        symlinkSync(outsideDir, path)
+        swapped.push(path)
+      }
+    },
+  })
+  expect(swapped).toHaveLength(2)
+  // The file link itself was removed, the directory link was refused (rmdir never follows it).
+  expect(existsSync(retired.path)).toBe(false)
+  expect(lstatSync(join(withDirectory.path, 'd')).isSymbolicLink()).toBe(true)
+  expect(result.problems).toEqual([withDirectory.path])
+  expect(readFileSync(outsideFile, 'utf8')).toBe('owner file')
+  expect(readFileSync(join(outsideDir, 'keep.txt'), 'utf8')).toBe('owner work')
+  expect(readFileSync(join(base, 'moved.txt'), 'utf8')).toBe('old')
+})
+
+async function socketAt(path: string, scratch: string): Promise<Server> {
+  // Unix socket paths are short; bind nearby and move the socket inode into place.
+  const server = createServer()
+  await new Promise<void>(resolve => server.listen(scratch, resolve))
+  renameSync(scratch, path)
+  return server
+}
+
+test('GC removes the Codex runtime links and sockets, and retires the login of a quarantined generation', async () => {
+  const { base, root, policy, runtime, ownerCodexHome } = fixture()
+  const retired = createPublicGeneration(openPublicGenerations(root), () => {})
+  for (const role of PUBLIC_ROLES) retired.prepare({ role, policy, runtime, ownerCodexHome })
+  retired.publish()
+  const servers: Server[] = []
+  for (const role of PUBLIC_ROLES) {
+    const home = join(retired.path, role)
+    const arg0 = join(home, 'tmp', 'arg0-linux', 'codex-arg0Ab12Cd')
+    mkdirSync(arg0, { recursive: true })
+    for (const name of ['codex-linux-sandbox', 'applypatch', 'apply_patch']) symlinkSync('/opt/codex', join(arg0, name))
+    mkdirSync(join(home, 'packages', 'app-server-daemon'), { recursive: true })
+    symlinkSync('0.1.0', join(home, 'packages', 'app-server-daemon', 'current'))
+    mkdirSync(join(home, 'app-server-daemon'))
+    mkdirSync(join(home, 'app-server-control'))
+    servers.push(await socketAt(join(home, 'app-server-daemon', 'daemon-updater.sock'), join(base, role + '1.sock')))
+    servers.push(await socketAt(join(home, 'app-server-control', 'app-server-control.sock'), join(base, role + '2.sock')))
+  }
+  const odd = createPublicGeneration(openPublicGenerations(root), () => {})
+  for (const role of PUBLIC_ROLES) odd.prepare({ role, policy, runtime, ownerCodexHome })
+  odd.publish()
+  // An unknown link (not on the Codex list) still quarantines its generation.
+  symlinkSync(ownerCodexHome, join(odd.path, 'member', 'packages-current'))
+  const store = openPublicGenerations(root)
+  try {
+    const result = gc(store)
+    expect(result.quarantined).toEqual([odd.path])
+    expect(result.problems).toEqual([odd.path])
+  } finally {
+    for (const server of servers) server.close()
+  }
+  expect(existsSync(retired.path)).toBe(false)
+  for (const role of PUBLIC_ROLES) expect(existsSync(join(odd.path, role, 'auth.json'))).toBe(false)
+  expect(lstatSync(join(odd.path, 'member', 'packages-current')).isSymbolicLink()).toBe(true)
+  expect(readdirSync(ownerCodexHome).sort()).toEqual(['auth.json', 'config.toml'])
+})
+
+test('GC removes hook proofs of another home hash only when they are regular own files', () => {
+  const { base, root } = fixture()
+  const store = openPublicGenerations(root)
+  const current = hookProofName('member', 'hash-now')
+  const stale = hookProofName('member', 'hash-old')
+  const linked = hookProofName('guest', 'hash-old')
+  const outside = join(base, 'owner', 'keep.txt')
+  writeFileSync(outside, 'owner work')
+  for (const name of [current, stale, 'member.hook-proof.json']) writeFileSync(join(root, name), '{}')
+  symlinkSync(outside, join(root, linked))
+  expect(gc(store, [], [], [current])).toEqual(clean)
+  expect(existsSync(join(root, current))).toBe(true)
+  expect(existsSync(join(root, stale))).toBe(false)
+  expect(lstatSync(join(root, linked)).isSymbolicLink()).toBe(true)
+  expect(existsSync(join(root, 'member.hook-proof.json'))).toBe(true)
+  expect(readFileSync(outside, 'utf8')).toBe('owner work')
+})
+
 test('A5 public home construction has no deletion, replacement or truncation primitives', () => {
-  for (const file of ['public-home.ts', 'public-generations.ts']) {
+  for (const file of ['public-home.ts', 'public-generations.ts', 'public-backends.ts']) {
     const source = readFileSync(join(import.meta.dir, '../../src/codex', file), 'utf8')
     expect(source).not.toMatch(/\b(?:rmSync|unlinkSync|rmdirSync|renameSync|truncateSync)\b/u)
   }

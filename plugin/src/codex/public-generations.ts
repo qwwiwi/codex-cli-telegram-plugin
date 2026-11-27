@@ -8,8 +8,18 @@ import { join, resolve } from 'node:path'
 import {
   isPublicOwner, ownedPublicDirectory, preparePublicHome, PublicHomeError, PUBLIC_ROLES, samePublicObject, type PublicRole,
 } from './public-home.js'
+import { object } from './rpc.js'
 
 export const GENERATION_ID = /^\d{12}-[a-f0-9]{16}$/u
+// The legacy <codex-public>/<role> source in a retry list.
+const LEGACY = 'legacy'
+
+/** Where history is imported from: a published generation, or the legacy role folders (no id). */
+export interface ImportSource {
+  id: string | undefined
+  path: string
+  identity: BigIntStats
+}
 
 function entryAt(path: string): BigIntStats | undefined {
   return lstatSync(path, { bigint: true, throwIfNoEntry: false })
@@ -33,6 +43,22 @@ function ensureDirectory(path: string): BigIntStats {
   return ownedPublicDirectory(path)
 }
 
+// The import sources a published generation could not read; they are imported again next start.
+function retryList(marker: string): string[] {
+  try {
+    const fd = openSync(marker, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      if (!isPrivateFile(fstatSync(fd, { bigint: true }))) return []
+      const retry = object(JSON.parse(readFileSync(fd, 'utf8'))).retry
+      return Array.isArray(retry) ? retry.filter((id): id is string => typeof id === 'string') : []
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return []
+  }
+}
+
 /** Open the store under the token lock. The state directory already exists. */
 export function openPublicGenerations(homesRoot: string, before: BeforeStep = () => {}) {
   const root = resolve(homesRoot)
@@ -47,42 +73,67 @@ export function openPublicGenerations(homesRoot: string, before: BeforeStep = ()
     ownedPublicDirectory(directory, generationsIdentity)
   }
   const ids = readdirSync(directory).filter(id => GENERATION_ID.test(id)).sort().reverse()
-  let importId: string | undefined
-  let source = root
-  let sourceIdentity = rootIdentity
-  for (const id of ids) {
+  const published = (id: string): BigIntStats | undefined => {
     check()
     const path = join(directory, id)
     const stat = entryAt(path)
-    if (stat?.isDirectory() && stat.dev === generationsIdentity.dev && isPublicOwner(stat) &&
-        isPrivateFile(entryAt(join(path, 'complete.json')))) {
-      importId = id
-      source = path
-      sourceIdentity = stat
-      break
-    }
+    return stat?.isDirectory() && stat.dev === generationsIdentity.dev && isPublicOwner(stat) &&
+      isPrivateFile(entryAt(join(path, 'complete.json'))) ? stat : undefined
   }
+  const legacy: ImportSource = { id: undefined, path: root, identity: rootIdentity }
+  const sources: ImportSource[] = []
+  for (const id of ids) {
+    const stat = published(id)
+    if (!stat) continue
+    sources.push({ id, path: join(directory, id), identity: stat })
+    for (const retry of retryList(join(directory, id, 'complete.json'))) {
+      if (retry === LEGACY) {
+        sources.push(legacy)
+        continue
+      }
+      const retried = GENERATION_ID.test(retry) && retry !== id ? published(retry) : undefined
+      if (retried) sources.push({ id: retry, path: join(directory, retry), identity: retried })
+    }
+    break
+  }
+  if (sources.length === 0) sources.push(legacy)
+  const importId = sources[0]?.id
+  // Generation ids the collection before the build keeps: every import source.
+  const keep = sources.flatMap(source => source.id === undefined ? [] : [source.id])
   const identities = [rootIdentity, generationsIdentity].map(stat => ({ dev: String(stat.dev), ino: String(stat.ino) }))
-  return { root, directory, identities, importId, ids, check, source, sourceIdentity }
+  return { root, directory, identities, importId, ids, check, sources, keep }
 }
 
 type GenerationStore = ReturnType<typeof openPublicGenerations>
 type PrepareInput = Omit<Parameters<typeof preparePublicHome>[0], 'home' | 'beforeCreate' | 'checkParents'>
 type BeforeStep = (path: string) => void
 
+// A read error of eligible history (EACCES, EIO, EMFILE, ...) fails the import so its source is
+// kept; a substituted link (ELOOP) or a changed object is unsafe and skipped.
+function readFailed(error: unknown): boolean {
+  const code = errorCode(error)
+  return code !== undefined && code !== 'ELOOP'
+}
+
+// Copies sessions/** and bridge-thread.json into the new role home. Entries already present
+// (imported from a newer source) are kept: a retried older source only fills what is missing.
 function importHistory(input: {
   source: string; target: string; checkSourceParent: () => BigIntStats; checkTarget: () => void
-  before: BeforeStep; warn: () => void
+  before: BeforeStep; warn: () => void; fail: () => void
 }): void {
-  const { source, target, checkSourceParent, checkTarget, before, warn } = input
+  const { source, target, checkSourceParent, checkTarget, before, warn, fail } = input
+  const skip = (error: unknown) => {
+    if (readFailed(error)) fail()
+    else warn()
+  }
   let role: BigIntStats
   try {
     const parent = checkSourceParent()
     if (!entryAt(source)) return
     role = ownedPublicDirectory(source)
     if (role.dev !== parent.dev) throw new Error('Source directory device changed')
-  } catch {
-    warn()
+  } catch (error) {
+    skip(error)
     return
   }
   const checkSource = () => {
@@ -100,8 +151,8 @@ function importHistory(input: {
         if (kind === 'any') warn()
         return
       }
-    } catch {
-      warn()
+    } catch (error) {
+      skip(error)
       return
     }
     if (stat.isDirectory() && kind !== 'file' && isPublicOwner(stat) && stat.dev === role.dev) {
@@ -116,20 +167,30 @@ function importHistory(input: {
         checkDir()
         names = readdirSync(path)
         checkDir()
-      } catch {
-        warn()
+      } catch (error) {
+        skip(error)
         return
       }
       before(dest)
       checkDest()
       try {
         checkDir()
-      } catch {
-        warn()
+      } catch (error) {
+        skip(error)
         return
       }
-      mkdirSync(dest, { mode: 0o700 })
-      const destIdentity = ownedPublicDirectory(dest)
+      const existing = entryAt(dest)
+      let destIdentity: BigIntStats
+      if (existing) {
+        if (!existing.isDirectory() || !isPublicOwner(existing)) {
+          warn()
+          return
+        }
+        destIdentity = existing
+      } else {
+        mkdirSync(dest, { mode: 0o700 })
+        destIdentity = ownedPublicDirectory(dest)
+      }
       const checkNewDir = () => {
         checkDest()
         ownedPublicDirectory(dest, destIdentity)
@@ -151,11 +212,13 @@ function importHistory(input: {
         } finally {
           closeSync(fd)
         }
-      } catch {
-        warn()
+      } catch (error) {
+        skip(error)
         return
       }
       checkDest()
+      // A newer source already provided this file.
+      if (entryAt(dest)) return
       writeFileSync(dest, content, { flag: 'wx', mode: 0o600 })
     } else {
       warn()
@@ -163,6 +226,10 @@ function importHistory(input: {
   }
   copy(join(source, 'sessions'), join(target, 'sessions'), 'directory', checkSource, checkTarget)
   copy(join(source, 'bridge-thread.json'), join(target, 'bridge-thread.json'), 'file', checkSource, checkTarget)
+}
+
+function oneLine(path: string): string {
+  return path.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
 }
 
 export function createPublicGeneration(store: GenerationStore, warn: (message: string) => void, before: BeforeStep = () => {}) {
@@ -187,18 +254,9 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
     store.check()
     ownedPublicDirectory(path, generation)
   }
-  const { source, sourceIdentity } = store
-  const checkSource = () => {
-    store.check()
-    return ownedPublicDirectory(source, sourceIdentity)
-  }
   const prepared = new Map<PublicRole, () => void>()
-  let warned = false
-  const warnImport = () => {
-    if (warned) return
-    warned = true
-    warn('Skipped unsafe or unreadable public Codex history while importing from ' + source.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' '))
-  }
+  const warned = new Set<ImportSource>()
+  const failed = new Set<ImportSource>()
 
   return {
     id,
@@ -213,11 +271,37 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
         checkGeneration()
         ownedPublicDirectory(home, role)
       }
-      importHistory({ source: join(source, input.role), target: home, checkSourceParent: checkSource,
-        checkTarget: checkRole, before, warn: warnImport })
+      for (const source of store.sources) {
+        const checkSource = () => {
+          store.check()
+          return ownedPublicDirectory(source.path, source.identity)
+        }
+        importHistory({
+          source: join(source.path, input.role), target: home, checkSourceParent: checkSource, checkTarget: checkRole, before,
+          warn: () => {
+            if (warned.has(source)) return
+            warned.add(source)
+            warn('Skipped unsafe or unreadable public Codex history while importing from ' + oneLine(source.path))
+          },
+          fail: () => {
+            if (failed.has(source)) return
+            failed.add(source)
+            warn('Could not read public Codex history in ' + oneLine(source.path) +
+              '; the folder is kept and the import is retried at the next start')
+          },
+        })
+      }
       const result = preparePublicHome({ ...input, home, beforeCreate: before, checkParents: checkRole })
       prepared.set(input.role, checkRole)
       return result
+    },
+    /** Paths of the import sources whose history could not be read; each is kept and retried. */
+    importFailures(): string[] {
+      return [...failed].map(source => source.path)
+    },
+    /** Generation ids the collection after the start keeps: this one and every failed import source. */
+    keep(): string[] {
+      return [id, ...[...failed].flatMap(source => source.id === undefined ? [] : [source.id])]
     },
     publish() {
       const marker = join(path, 'complete.json')
@@ -228,7 +312,8 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
         if (!check) throw new PublicHomeError('Cannot publish the public generation before both roles are built')
         check()
       }
-      writeFileSync(marker, JSON.stringify({ id }) + '\n', { flag: 'wx', mode: 0o600 })
+      const retry = [...failed].map(source => source.id ?? LEGACY)
+      writeFileSync(marker, JSON.stringify(retry.length > 0 ? { id, retry } : { id }) + '\n', { flag: 'wx', mode: 0o600 })
     },
   }
 }

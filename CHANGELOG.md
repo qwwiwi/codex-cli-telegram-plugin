@@ -6,6 +6,11 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 ## Unreleased
 
 - Multi-user Codex starts in fresh, private role-home generations and carries over eligible thread history. A separate Bun process retires old login copies and generations. `/doctor` lists generations it could not safely remove.
+  - History that cannot be read (for example a file without read permission) no longer gets lost: the old folder is kept, the import is retried at the next start, and `/doctor` names the folder.
+  - The cleanup process removes only the old folders its bridge listed under the token lock and stops if that bridge is gone, so it can never touch a home built by a newer bridge.
+  - The links and sockets Codex itself creates in a home on each start are removed, so old generations no longer pile up in quarantine with extra login copies. `/doctor` shows how many folders are in quarantine.
+  - The hook proof is saved as one exclusive file per home hash (`<role>.hook-proof-<hash>.json`) and is never written through a planted link.
+  - Rollback to v0.5: chats created after the upgrade live in `codex-public/generations/` and v0.5 does not see them; upgrading again does not import what v0.5 wrote during the rollback.
 - Codex Brain saves direct owner instructions from text or transcribed voice in private chat. Optional save notices (`KROT_BRAIN_SAVE_NOTICE=on`) give a `/memory forget <id>` command for each shown entry.
 - `/memory forget <id>` deletes immediately in Brain and legacy learning. Brain keeps its revision check. `/memory pending` shows text commands by default, and `KROT_BRAIN_REVIEW_BUTTONS=on` enables review and page buttons.
 - Text `/memory approve <id>` refuses updates to facts whose revision changed after the proposal was created.

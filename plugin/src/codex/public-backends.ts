@@ -7,14 +7,14 @@
 // canary, and a role that fails either is quarantined: its messages get «временно недоступно»
 // until a restart, never the owner's app-server.
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 import {
   checkPublicProfile, proveHookDenial, runPublicCanary, type HookDenials, type HookProofRunner,
 } from './multiuser-readiness.js'
 import { PublicRouter, type PublicRunner } from './public-lane.js'
-import type { PreparedHome, PublicRole } from './public-home.js'
+import { hookProofName, isPublicOwner, type PreparedHome, type PublicRole } from './public-home.js'
 import { object } from './rpc.js'
 import type { PublicProbe } from './session.js'
 
@@ -36,21 +36,31 @@ export interface StartedPublicRole<S extends PublicSessionLike = PublicSessionLi
   quarantine(): void
 }
 
-// The cached hook proof of a public home: valid only for the exact home hash it was made for.
+// One proof entry per role and home hash (hookProofName): created once with 'wx', never renamed
+// over or rewritten. An entry for another hash is collected by public-gc.ts.
+export { hookProofName }
+
+// The cached hook proof of a public home: a regular bridge-owned file (opened without following a
+// link) whose content names the exact home hash it was made for.
 function cachedProof(file: string, hash: string): boolean {
   try {
-    const saved: unknown = JSON.parse(readFileSync(file, 'utf8'))
-    return object(saved).configHash === hash
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const stat = fstatSync(fd, { bigint: true })
+      if (!stat.isFile() || !isPublicOwner(stat) || stat.nlink !== 1n) return false
+      return object(JSON.parse(readFileSync(fd, 'utf8'))).configHash === hash
+    } finally {
+      closeSync(fd)
+    }
   } catch {
     return false
   }
 }
 
-function saveProof(file: string, hash: string): void {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-  const temp = file + '.tmp'
-  writeFileSync(temp, JSON.stringify({ configHash: hash, provenAt: new Date().toISOString() }) + '\n', { mode: 0o600 })
-  renameSync(temp, file)
+function saveProof(directory: string, file: string, hash: string): void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  // 'wx' fails on any existing entry, a planted link included; a proof is never replaced.
+  writeFileSync(file, JSON.stringify({ configHash: hash, provenAt: new Date().toISOString() }) + '\n', { flag: 'wx', mode: 0o600 })
 }
 
 /** Starts and probes one app-server per role; throws (multi-user mode does not start) on the first problem. */
@@ -62,8 +72,8 @@ export async function startPublicBackends<S extends PublicSessionLike>(input: {
   createSession: (role: PublicRole, prepared: PreparedHome, onExit: () => void) => S
   probeCwd: string
   stopping: () => boolean
-  /** Where the hook proof of a role's home is cached (outside the generations). */
-  proofFile: (role: PublicRole) => string
+  /** Where the hook proofs are cached (outside the generations), one entry per role and home hash. */
+  proofDirectory: string
 }): Promise<{ roles: StartedPublicRole<S>[]; router: PublicRouter }> {
   const roles: StartedPublicRole<S>[] = []
   for (const role of input.roles) {
@@ -74,14 +84,14 @@ export async function startPublicBackends<S extends PublicSessionLike>(input: {
     await session.initialize()
     const problem = await checkPublicProfile(session, input.probeCwd, prepared)
     if (problem) throw new Error('Multi-user mode cannot start (' + role + '): ' + problem)
-    const proofFile = input.proofFile(role)
+    const proofFile = join(input.proofDirectory, hookProofName(role, prepared.configHash))
     let proven = cachedProof(proofFile, prepared.configHash)
     roles.push({
       role, prepared, session,
       alive: () => proven && !exited && !quarantined && !input.stopping(),
       hookProven: () => proven,
       proveHook: () => {
-        saveProof(proofFile, prepared.configHash)
+        saveProof(input.proofDirectory, proofFile, prepared.configHash)
         proven = true
       },
       quarantine: () => { quarantined = true },

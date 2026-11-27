@@ -164,3 +164,18 @@ All use one helper: snapshot every pre-existing path under the test base (type, 
 - 22:39 UTC ran the primitive experiment in the job `tmp/exp` (exclusive creates, `O_NOFOLLOW`, `chdir` identity)
 - 22:40 UTC checked the thread-file write, tests that assert cleanup, existing Python scripts; updated `PROGRESS.md`
 - 22:41 UTC wrote the report
+
+## Amendments after review (fix loop 1)
+
+These replace the matching lines of the recommended design above.
+
+- **Failed import keeps its source (line 7, 9).** A history entry that is eligible (regular file or directory, bridge uid, same device, nlink 1) but cannot be read (EACCES, EIO, EMFILE, ...) is a failed import, not a skip. The source generation is kept by the collection after the start, its id is written to the new generation's `complete.json` as `retry`, and the next start imports from the newest generation first and then fills in what is missing from each retried source. `/doctor` names the folder. A substituted link (ELOOP) or a changed object is still a skip with a warning.
+- **Fixed candidate list (line 12, 16).** The parent computes, under the token lock, the exact list of retired generations (name + dev + ino), the kept import sources whose login is retired, and the stale hook proofs. The child never enumerates; it removes only those identities and aborts as soon as its parent is gone (`process.ppid` changed) or `bot.pid` no longer names the parent. A paused child from an old bridge therefore cannot reach a home a replacement bridge built later. No pidfile lock was added.
+- **Codex runtime artifacts (line 13, 14).** Codex creates per start, inside each role home: links `tmp/arg0-linux/codex-arg0XXXXXX/{codex-linux-sandbox,applypatch,apply_patch}` and `packages/app-server-daemon/current`, sockets `app-server-daemon/daemon-updater.sock` and `app-server-control/app-server-control.sock`. Exactly these paths, of exactly that type, owned by the bridge uid, are removed with `unlink` (removes the link or socket itself, never follows it). Anything else odd still quarantines the generation; a quarantined generation still loses its regular own-uid `auth.json` (by identity), and `/doctor` shows the quarantine count.
+- **Hook proof (line 18).** `codex-public/<role>.hook-proof-<sha256(home hash) first 16 hex>.json`, created with `wx`, read with `O_NOFOLLOW` and accepted only as a regular own-uid file with the matching hash; it is never renamed over. A proof for another hash is collected only as a regular own-uid file; the old `<role>.hook-proof.json` is left alone.
+- **Swap residual (accepted).** The identity re-walk runs immediately before every `unlink`/`rmdir`. A same-user process that swaps an entry after that check can make `unlink` remove the swapped-in name itself (a link, never its target), and `rmdir` refuses a link or a non-empty directory, so nothing outside the candidate is removed. This holds because no live process writes into a candidate: with the fixed list, candidates are only generations retired by a previous bridge whose app-servers are gone. The test seam `afterCheck` in `public-gc.ts` proves it.
+
+### Rollback to v0.5
+
+- v0.5 reads only the legacy `codex-public/<role>` folders. History of chats created after the upgrade lives in `codex-public/generations/` and is not seen by v0.5; those chats start fresh there.
+- Upgrading again imports from the newest published generation, not from the legacy folders, so anything v0.5 wrote to the legacy folders during the rollback is not imported. Copy it by hand if it matters.

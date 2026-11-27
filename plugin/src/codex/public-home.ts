@@ -242,6 +242,13 @@ export function isPublicOwner(stat: BigIntStats): boolean {
   return stat.uid === BigInt(process.getuid?.() ?? -1)
 }
 
+/** Hook proof entries in codex-public: one per role and home hash, see public-backends.ts. */
+export const HOOK_PROOF_NAME = /^(?:member|guest)\.hook-proof-[0-9a-f]{16}\.json$/u
+
+export function hookProofName(role: PublicRole, hash: string): string {
+  return role + '.hook-proof-' + createHash('sha256').update(hash).digest('hex').slice(0, 16) + '.json'
+}
+
 export function ownedPublicDirectory(path: string, expected?: BigIntStats): BigIntStats {
   const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false })
   if (!stat?.isDirectory() || !isPublicOwner(stat) || (expected && !samePublicObject(stat, expected))) {
