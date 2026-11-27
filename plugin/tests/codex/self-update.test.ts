@@ -388,6 +388,7 @@ test('[S9] the update lock file in the state directory keeps out a second proces
   git(author, 'push', '-q', 'origin', 'main')
   const state = mkdtempSync(join(tmpdir(), 'krot-state-'))
   temporary.push(state)
+  writeFileSync(join(state, 'boot-guard.sh'), `# krotov-boot-guard-version: ${GUARD_VERSION}\n`)
   const lock = join(state, 'self-update.lock')
   // A live process (the test runner's parent) holds the lock.
   writeFileSync(lock, `${process.ppid}\n`)
