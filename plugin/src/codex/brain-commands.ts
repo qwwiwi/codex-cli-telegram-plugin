@@ -14,11 +14,25 @@ import { appendLine, writeFileAtomic } from '../../../codex-brain/src/store/atom
 import { withLock } from '../../../codex-brain/src/store/lock.js'
 import { ensureScope, type ScopePaths } from '../../../codex-brain/src/store/paths.js'
 import { factDescription, legacyFactId } from './brain-migrate.js'
+import { classifyBrainOrigin } from './brain-origin.js'
 
 export const BRAIN_CALLBACK = /^krot:memory:[\da-f-]{36}$/u
 export const BRAIN_UNAVAILABLE = 'Память: не сохранено. Хранилище Brain недоступно.'
 const stale = 'этот факт изменился, откройте заново.'
 export const MEMORY_REFUSED = 'Команды памяти доступны только владельцу в личном чате.'
+export const MEMORY_WRITE_REFUSED = 'Менять память можно только своим сообщением: без пересылки и вставленной цитаты.'
+
+/** `/memory` verbs that only read; every other verb (legacy ones included) may change memory or its state. */
+const READ_ONLY_MEMORY_VERBS: ReadonlySet<string> = new Set(['', 'status', 'list', 'tasks', 'pending', 'show', 'search', 'day', 'handoff'])
+
+/**
+ * A changing `/memory` command runs only from the owner's own words (`owner-direct`): a pasted
+ * block quote or other foreign text that carries `/memory pin …` must not write.
+ */
+export function mayRunMemoryCommand(message: Parameters<typeof classifyBrainOrigin>[0], owner: number, args: string): boolean {
+  const [action = ''] = args.trim().split(/\s+/u)
+  return READ_ONLY_MEMORY_VERBS.has(action) || classifyBrainOrigin(message, owner).origin === 'owner-direct'
+}
 const hooksLabel: Record<BrainStatus['hooks'], string> = {
   managed: 'managed', 'user-trusted': 'user-level trusted', 'user-needs-review': 'user-level needs review', none: 'no hooks',
 }

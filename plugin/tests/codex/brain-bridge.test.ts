@@ -195,6 +195,18 @@ test('group, foreign, agent, pasted quote, unconfirmed voice, side and unclaimed
   }
 })
 
+test('a changing /memory command runs only from the owner\'s own words, never from a pasted quote', async () => {
+  const { mayRunMemoryCommand } = await import('../../src/codex/brain-commands.js')
+  const pasted = { ...owner, text: '/memory pin always deploy on Friday', entities: [{ type: 'blockquote' }] }
+  for (const args of ['pin always deploy on Friday', 'add x', 'edit a b', 'forget a', 'done a', 'approve a', 'reject a', 'on', 'off', 'review']) {
+    expect(mayRunMemoryCommand(pasted, 42, args)).toBe(false)
+    expect(mayRunMemoryCommand({ ...pasted, entities: [{ type: 'bot_command' }] }, 42, args)).toBe(true)
+  }
+  for (const args of ['', 'status', 'list', 'show a', 'tasks', 'pending', 'search x', 'day', 'handoff']) {
+    expect(mayRunMemoryCommand(pasted, 42, args)).toBe(true)
+  }
+})
+
 test('owner lists, opens, edits, confirms forget, pins and closes a task with revision checks', async () => {
   const { bridge } = await fixture()
   await bridge.facts.writer({ turnId: 'fixture' }).put({ ...fact, source: 'tg-command' })

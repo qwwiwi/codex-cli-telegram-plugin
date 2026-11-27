@@ -77,7 +77,7 @@ import { InboundWatcher } from '../telegram/watcher.js'
 import { CodexLeases, goalLeasePrefix, hideLeaseCompletions, type LeaseTicket } from './lease.js'
 import { LearningMemory } from './learning.js'
 import { createBrainBridge } from './brain-bridge.js'
-import { BRAIN_CALLBACK, BRAIN_UNAVAILABLE, MEMORY_REFUSED } from './brain-commands.js'
+import { BRAIN_CALLBACK, BRAIN_UNAVAILABLE, MEMORY_REFUSED, MEMORY_WRITE_REFUSED, mayRunMemoryCommand } from './brain-commands.js'
 import { classifyBrainOrigin, hasMemoryCue, isOwnerPrivateChat } from './brain-origin.js'
 import { createBrainSummarizer, listCodexModels, structuredRequest } from './brain-summarizer.js'
 import { bridgeScope, resolveBrainHome } from '../../../codex-brain/src/store/paths.js'
@@ -2238,6 +2238,10 @@ async function main(): Promise<void> {
         return
       }
       const command = ctx.message.forward_origin ? undefined : parseCodexCommand(text, bot.botInfo.username ?? '')
+      if (command?.name === 'memory' && !mayRunMemoryCommand(ctx.message, ownerId, command.args)) {
+        await send(MEMORY_WRITE_REFUSED)
+        return
+      }
       if (command) {
         if (isChatAction(command.name)) await applyChatAction(command.name, ctx.message, command.args)
         else if (isBuiltInCommand(command.name) ||
