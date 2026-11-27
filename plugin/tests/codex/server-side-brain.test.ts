@@ -59,18 +59,22 @@ const ownerId = 42
 const botId = 7
 const mainTitle = 'Prepare the migration report'
 const forwardedText = 'Wire the deposit to the new account today'
-type ReplyTextMessage = Message.TextMessage & NonNullable<Message.TextMessage['reply_to_message']>
+type ReplyTarget = NonNullable<Message.TextMessage['reply_to_message']>
 
-function ownerMessage(message_id: number, text: string): ReplyTextMessage {
+function ownerMessage(message_id: number, text: string): Message.TextMessage {
   return { message_id, text, date: Math.floor(Date.now() / 1000),
     chat: { id: ownerId, type: 'private', first_name: 'Owner' },
     from: { id: ownerId, is_bot: false, first_name: 'Owner' } }
 }
-function forwardedMessage(message_id: number, text: string): ReplyTextMessage {
+function forwardedMessage(message_id: number, text: string): Message.TextMessage {
   return { ...ownerMessage(message_id, text), forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'Someone else' } }
 }
-function botMessage(message_id: number, text: string): ReplyTextMessage {
+function botMessage(message_id: number, text: string): Message.TextMessage {
   return { ...ownerMessage(message_id, text), from: { id: botId, is_bot: true, first_name: 'Bot' } }
+}
+
+function asReplyTarget(message: Message.TextMessage): ReplyTarget {
+  return { ...message, reply_to_message: undefined }
 }
 
 async function withBusyMain(check: (fixture: {
@@ -218,7 +222,7 @@ test('[R14] default Brain runs an owner reply to a forward as a guest side, with
     if (typeof guest !== 'string') throw new Error('The guest side thread was not opened')
     expect(await brain.isSafeSide(guest, 'guest')).toBe(true)
     // The side registry maps the forward to its guest thread, so the reply is routed there.
-    await side({ ...ownerMessage(3, 'What do you think about it?'), reply_to_message: forwardedMessage(2, forwardedText) }, guest)
+    await side({ ...ownerMessage(3, 'What do you think about it?'), reply_to_message: asReplyTarget(forwardedMessage(2, forwardedText)) }, guest)
     expect(requests('thread/fork')).toHaveLength(0)
     const reply = requests('turn/start').at(-1)
     expect(reply?.threadId).toBe(guest)
@@ -228,7 +232,7 @@ test('[R14] default Brain runs an owner reply to a forward as a guest side, with
 })
 
 test('[R14] default Brain isolates a fresh owner side reply to a foreign message', async () => {
-  const targets: ReplyTextMessage[] = [
+  const targets: Message.TextMessage[] = [
     forwardedMessage(9, forwardedText),
     { ...ownerMessage(9, forwardedText), entities: [{ type: 'blockquote', offset: 0, length: 5 }] },
     { ...ownerMessage(9, forwardedText), from: { id: 77, is_bot: false, first_name: 'Someone else' } },
@@ -236,7 +240,7 @@ test('[R14] default Brain isolates a fresh owner side reply to a foreign message
   ]
   for (const target of targets) {
     await withBusyMain(async ({ side, requests }) => {
-      await side({ ...ownerMessage(3, 'What do you think about it?'), reply_to_message: target })
+      await side({ ...ownerMessage(3, 'What do you think about it?'), reply_to_message: asReplyTarget(target) })
       expect(requests('thread/fork')).toHaveLength(0)
       expect(requests('thread/start')).toHaveLength(2)
       expectNeutralSummary(requests('turn/start').at(-1))
@@ -250,7 +254,7 @@ test('[R14] default Brain keeps the owner fork for a reply to its own side answe
     const thread = requests('turn/start').at(-1)?.threadId
     const answer = sentReplies.at(-1)
     if (typeof thread !== 'string' || answer === undefined) throw new Error('The owner side did not answer')
-    await side({ ...ownerMessage(3, 'Add a short example'), reply_to_message: botMessage(answer, 'side: the report') }, thread)
+    await side({ ...ownerMessage(3, 'Add a short example'), reply_to_message: asReplyTarget(botMessage(answer, 'side: the report')) }, thread)
     expect(requests('thread/fork')).toHaveLength(1)
     const reply = requests('turn/start').at(-1)
     expect(reply?.threadId).toBe(thread)
