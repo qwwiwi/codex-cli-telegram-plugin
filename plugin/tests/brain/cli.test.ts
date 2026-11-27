@@ -14,6 +14,8 @@ import { ensureScope, scopePaths } from '../../../codex-brain/src/store/paths.js
 const BIN = resolve(import.meta.dir, '../../../codex-brain/bin/brain.ts')
 const NOW = new Date('2026-11-26T10:00:00.000Z')
 const SCOPE = 'local'
+// The key the bridge would give the turn's model; the helper presents it through BRAIN_PERMIT.
+const TURN_KEY = 'fixture-turn-key-0001'
 
 let home = ''
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'brain-cli-')) })
@@ -22,10 +24,14 @@ afterEach(() => { rmSync(home, { recursive: true, force: true }) })
 interface Run { code: number; out: string; err: string }
 
 async function brain(...argv: string[]): Promise<Run> {
+  return brainWith({ BRAIN_PERMIT: TURN_KEY }, ...argv)
+}
+
+async function brainWith(extra: Record<string, string>, ...argv: string[]): Promise<Run> {
   let out = ''
   let err = ''
   const code = await runCli(argv, {
-    env: { CODEX_BRAIN_HOME: home, HOME: '/nonexistent' },
+    env: { CODEX_BRAIN_HOME: home, HOME: '/nonexistent', ...extra },
     now: () => new Date(NOW),
     stdout: text => { out += text },
     stderr: text => { err += text },
@@ -40,6 +46,7 @@ async function json(...argv: string[]): Promise<{ code: number; value: Record<st
 
 const ownerPermit = (turn = 'turn-1', origin: Permit['origin'] = 'owner-direct'): Permit => ({
   scope: SCOPE, session_id: 's1', turn_id: turn, origin, journal_ref: 'j:2026-11-26#2', expires: '2026-11-26T11:00:00.000Z', cue: true,
+  key_hash: createHash('sha256').update(TURN_KEY).digest('hex'),
 })
 
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex')
@@ -57,6 +64,22 @@ test('remember with an owner-direct permit saves a fact that list and show retur
   expect((await brain('show', 'nope')).code).toBe(1)
   expect((await brain('remember', 'Again', '--id', 'report-day')).code).toBe(1)
   expect((await json('remember', 'Report is due on Thursdays', '--kind', 'correction', '--id', 'report-day', '--revision', '1')).value).toMatchObject({ outcome: 'fact', fact: { revision: 2 } })
+})
+
+test('a live owner-direct permit grants owner rights only to a caller with its turn key', async () => {
+  await new FilePermitStore(home, SCOPE).put(ownerPermit())
+  for (const env of [{}, { BRAIN_PERMIT: 'another-turn-key-0002' }]) {
+    const run = await brainWith(env, 'remember', 'Borrowed rule', '--id', 'borrowed', '--json')
+    expect(run.code).toBe(0)
+    expect(JSON.parse(run.out)).toMatchObject({ outcome: 'proposal', proposal: { reason: 'no-permit' } })
+    expect(JSON.parse(run.out).proposal.origin).toBeUndefined()
+  }
+  expect((await brain('list')).out).toBe('')
+  const flagged = await brainWith({ BRAIN_PERMIT: 'another-turn-key-0002' }, 'remember', 'Own rule', '--id', 'own', '--permit', TURN_KEY, '--json')
+  expect(JSON.parse(flagged.out)).toMatchObject({ outcome: 'fact', fact: { id: 'own' } })
+  expect(flagged.out).not.toContain(TURN_KEY)
+  expect((await brainWith({}, 'forget', 'own', '--revision', '1')).code).toBe(1)
+  expect(JSON.parse((await brain('show', 'own', '--json')).out)).toMatchObject({ ok: true })
 })
 
 test('remember without an owner permit leaves a proposal, not a fact', async () => {

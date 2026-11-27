@@ -291,8 +291,14 @@ export const PermitSchema = z.object({
   expires: TimestampSchema,
   /** The bridge saw explicit "remember / correction" wording (spec §7.3). */
   cue: z.boolean(),
+  /**
+   * sha256 (hex) of the random key the bridge gave only to this turn's model (`brain … --permit <key>`).
+   * An owner-direct permit grants owner rights only to a caller that presents the key, so a process
+   * outside the turn (another session, a terminal, a scheduled job) cannot borrow the live permit.
+   */
+  key_hash: Sha256Schema.optional(),
 }).strict()
-export type Permit = z.infer<typeof PermitSchema>
+export type Permit =z.infer<typeof PermitSchema>
 
 export const ReceiptWriteSchema = z.object({
   id: FactIdSchema,

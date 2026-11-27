@@ -21,6 +21,8 @@ export interface GateContext {
   facts: FactStore
   permits: FilePermitStore
   proposals: FileProposalStore
+  /** The key the caller presents (`--permit`, `BRAIN_PERMIT`); an owner-direct permit needs it. */
+  permitKey?: string
 }
 
 /** A fact as the agent states it; the source comes from the permit. */
@@ -46,7 +48,7 @@ export type GateOutcome =
   | { outcome: 'error'; error: FactWriteError; message: string; current?: number }
 
 async function right(ctx: GateContext): Promise<WriteRight> {
-  return decideWriteRight(await ctx.permits.all(), ctx.facts.scope, ctx.clock.now())
+  return decideWriteRight(await ctx.permits.all(), ctx.facts.scope, ctx.clock.now(), ctx.permitKey)
 }
 
 function fromWrite(result: FactWriteResult, turnId: string): GateOutcome {

@@ -41,6 +41,12 @@ agent, a side thread) `remember`, `pin` and `task` save a **proposal** that the 
 `/memory`; that is the expected result, not an error. `done` and `forget` are refused there.
 Every write is recorded with the turn that made it.
 
+In a turn of the owner's own Telegram message the bridge adds a line `Brain turn key: <key>` to
+the message. Add `--permit <key>` to every `remember`, `pin`, `task`, `done`, `forget` and `note`
+call of that turn (or set `BRAIN_PERMIT=<key>`). Without the key, or with a key of another turn,
+the write becomes a proposal. The key is valid only for that turn; never repeat it in a reply or
+store it anywhere.
+
 ## Long tasks
 
 Keep the next step current, so it survives a context compaction:

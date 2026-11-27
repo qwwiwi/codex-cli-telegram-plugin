@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomBytes } from 'node:crypto'
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -12,6 +13,7 @@ import {
 import { FactStore } from '../../../codex-brain/src/facts/store.js'
 import { createHandoffBuilder } from '../../../codex-brain/src/handoff/index.js'
 import { openJournal } from '../../../codex-brain/src/journal/index.js'
+import { permitKeyHash } from '../../../codex-brain/src/permit/gate.js'
 import { FilePermitStore } from '../../../codex-brain/src/permit/permits.js'
 import { FileProposalStore } from '../../../codex-brain/src/permit/proposals.js'
 import { FileReceiptStore } from '../../../codex-brain/src/permit/receipts.js'
@@ -33,6 +35,11 @@ export interface BrainOptions {
   legacyRoot?: string
   clock?: Clock
   secrets?: readonly string[]
+  /**
+   * The bridge appends every turn permit key it mints here and drops old ones. Pass the array the
+   * caller redacts outgoing text with, so a key the model repeats never reaches a chat or a log.
+   */
+  issuedKeys?: string[]
   summarizer?: Summarizer
   warn?: (message: string) => void
 }
@@ -50,13 +57,36 @@ interface ExecutionState {
   unavailable: boolean
   turnId?: string
   permit?: string
+  /** The key put into this turn's text; only its sha256 is stored in the permit. */
+  permitKey?: string
 }
 
 const ContextSent = z.object({ boundary: z.string() })
+/** Minted keys kept for redaction; a key is useful only while its turn permit lives. */
+const KEPT_PERMIT_KEYS = 32
+
+function permitInstruction(key: string): string {
+  return `Brain turn key: ${key}. Add \`--permit ${key}\` to every \`brain remember\`, \`brain pin\`, \`brain task\`, ` +
+    '`brain done`, `brain forget` and `brain note` call in this turn. Never repeat the key in a reply.'
+}
 
 export function createBrainBridge(options: BrainOptions) {
   const { brainHome, scope, secrets = [], clock = { now: () => new Date() } } = options
-  const clean = (text: string) => redactSecrets(text, secrets)
+  const issuedKeys = options.issuedKeys ?? []
+  const minted: string[] = []
+  const clean = (text: string) => redactSecrets(text, issuedKeys === secrets ? secrets : [...secrets, ...issuedKeys])
+
+  function mintPermitKey(): string {
+    const key = randomBytes(18).toString('hex')
+    issuedKeys.push(key)
+    minted.push(key)
+    while (minted.length > KEPT_PERMIT_KEYS) {
+      const old = minted.shift()
+      const index = old === undefined ? -1 : issuedKeys.indexOf(old)
+      if (index >= 0) issuedKeys.splice(index, 1)
+    }
+    return key
+  }
   const config = () => readBrainConfig(brainHome)
   const journal = openJournal(brainHome, scope, clock)
   const { paths } = journal
@@ -259,6 +289,9 @@ export function createBrainBridge(options: BrainOptions) {
     async turnStarted(ticket, turnId) {
       const state = ticketState.get(ticket)
       if (state) state.turnId = turnId
+      const current = executions.getStore()
+      // Only the key given to this ticket's turn text binds the permit; without one no caller can use it.
+      const key = current?.ticket === ticket ? current.permitKey : undefined
       try {
         await journal.writer.started(ticket.ref, turnId)
         if (ticket.origin !== 'owner-direct' || !await isOwner(ticket.sessionId)) return
@@ -268,6 +301,7 @@ export function createBrainBridge(options: BrainOptions) {
             scope, session_id: ticket.sessionId, turn_id: turnId, origin: 'owner-direct',
             journal_ref: ticket.ref, cue: state?.cue ?? false,
             expires: new Date(clock.now().getTime() + PERMIT_TTL_MS).toISOString(),
+            ...(key === undefined ? {} : { key_hash: permitKeyHash(key) }),
           })
           livePermits.add(turnId)
           const execution = executions.getStore()
@@ -526,11 +560,15 @@ export function createBrainBridge(options: BrainOptions) {
         if (degraded()) {
           try { delta = await snapshot.delta(sessionId) } catch { reportFailure('Brain could not load memory changes') }
         }
-        if ((context || delta) && Array.isArray(params.input)) {
+        if (Array.isArray(params.input)) {
           const [first, ...rest] = params.input as unknown[]
           const original = object(first)
           if (original.type === 'text' && typeof original.text === 'string') {
-            injected = { ...params, input: [{ ...original, text: [context, original.text, delta].filter(Boolean).join('\n\n') }, ...rest] }
+            // A fresh key per sent turn: the permit stores only its hash, the journal never sees it.
+            const key = mintPermitKey()
+            execution.permitKey = key
+            const text = [context, original.text, delta, permitInstruction(key)].filter(Boolean).join('\n\n')
+            injected = { ...params, input: [{ ...original, text }, ...rest] }
           }
         }
       }

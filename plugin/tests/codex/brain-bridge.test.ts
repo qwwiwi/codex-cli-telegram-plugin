@@ -30,6 +30,19 @@ const direct = (n = 1) => ({
   input: owner.text, cue: true, sessionId: 'main',
 })
 const fact = { id: 'reports', kind: 'correction' as const, description: 'Friday reports', body: owner.text }
+type Bridge = Awaited<ReturnType<typeof fixture>>['bridge']
+const KEY_LINE = /--permit ([0-9a-f]+)/
+
+/** Sends one owner turn through the RPC adapter and returns the turn key put into its text. */
+async function sendTurn(bridge: Bridge, turnId: string, text = owner.text): Promise<string> {
+  let key = ''
+  await bridge.request(async (_, params) => {
+    key = KEY_LINE.exec(JSON.stringify(params))?.[1] ?? ''
+    return { turn: { id: turnId } }
+  }, 'turn/start', { threadId: 'main', input: [{ type: 'text', text }] })
+  return key
+}
+
 const cmd = (args: string, callback?: string) => ({
   args, ownerPrivateChat: true, ...(callback === undefined ? {} : { callback }),
 })
@@ -78,10 +91,14 @@ test('typed correction saves a fact and receipt, forwarded correction becomes a 
   await bridge.sessionStarted('main', 'owner')
   expect(hasMemoryCue(owner.text)).toBe(true)
   const typed = classifyBrainOrigin(owner, 42)
-  const ticket = (await bridge.turnStarting({ ...direct(), ...typed }))!
-  await bridge.turnStarted(ticket, 'turn-1')
-  expect((await remember(bridge, { input: fact })).outcome).toBe('fact')
-  await bridge.turnAnswered(ticket, 'Done')
+  const turn = bridge.execution('owner', { ...direct(), ...typed })
+  const ticket = await turn.run(async () => {
+    const key = await sendTurn(bridge, 'turn-1')
+    expect((await remember({ ...bridge, permitKey: key }, { input: fact })).outcome).toBe('fact')
+    if (!turn.ticket) throw new Error('the owner turn has no ticket')
+    await bridge.turnAnswered(turn.ticket, 'Done')
+    return turn.ticket
+  })
   const notice = await bridge.turnDelivered(ticket, { status: 'delivered' })
   expect(notice.saved).toMatchObject([{ id: 'reports', revision: 1 }])
   expect(bridge.notice(notice.saved)).toMatchObject({ text: '💾 Сохранено: Friday reports', buttons: [[{ label: 'Забыть' }]] })
@@ -93,6 +110,42 @@ test('typed correction saves a fact and receipt, forwarded correction becomes a 
   expect((await remember(bridge, { input: { ...fact, id: 'forwarded' } })).outcome).toBe('proposal')
   expect(await bridge.facts.get('forwarded')).toBeNull()
   expect(await bridge.proposals.list()).toHaveLength(1)
+})
+
+test('each owner turn gets a fresh key: only its hash is stored, no caller without it writes, replies are scrubbed', async () => {
+  const { root } = await fixture()
+  const { createBrainBridge } = await import('../../src/codex/brain-bridge.js')
+  const shared = ['fixture-env-secret']
+  const bridge = createBrainBridge({
+    brainHome: join(root, 'keyed'), scope: 'test', secrets: shared, issuedKeys: shared,
+    clock: { now: () => new Date(day + 'T12:00:00Z') },
+  })
+  await bridge.sessionStarted('main', 'owner')
+  const keys: string[] = []
+  for (const n of [1, 2]) {
+    const turn = bridge.execution('owner', direct(n))
+    await turn.run(async () => {
+      const key = await sendTurn(bridge, `turn-${n}`)
+      keys.push(key)
+      const permit = await bridge.permits.get(`turn-${n}`)
+      expect(permit?.key_hash).toBe(createHash('sha256').update(key).digest('hex'))
+      expect(JSON.stringify(permit)).not.toContain(key)
+      expect((await remember(bridge, { input: { ...fact, id: `borrowed-${n}` } })).outcome).toBe('proposal')
+      expect((await remember({ ...bridge, permitKey: 'f'.repeat(36) }, { input: { ...fact, id: `wrong-${n}` } })).outcome).toBe('proposal')
+      if (turn.ticket) await bridge.turnAnswered(turn.ticket, `Saved with ${key}`)
+    })
+  }
+  expect(keys[0]).toMatch(/^[0-9a-f]{36}$/)
+  expect(keys[1]).toMatch(/^[0-9a-f]{36}$/)
+  expect(keys[1]).not.toBe(keys[0])
+  expect(await bridge.facts.list()).toEqual([])
+  const journalText = JSON.stringify(await bridge.journal.reader.fold(day))
+  for (const key of keys) {
+    expect(journalText).not.toContain(key)
+    expect(shared).toContain(key)
+  }
+  expect(journalText).toContain('Saved with [REDACTED]')
+  expect(shared).toContain('fixture-env-secret')
 })
 
 test('group, foreign, agent, quote, unconfirmed voice, side and unclaimed guest get no owner rights', async () => {

@@ -45,7 +45,7 @@ export interface CliIo {
   stderr(text: string): void
 }
 
-const USAGE = `usage: brain <verb> [args] [--json] [--scope <scope>]
+const USAGE = `usage: brain <verb> [args] [--json] [--scope <scope>] [--permit <key>]
   remember <description> [--kind user|correction|decision|project|reference|pinned|task] [--id <id>] [--body <text>] [--revision <n>]
   pin <description> [--id <id>] [--body <text>] [--revision <n>]
   task <description> [--id <id>] [--body <text>] [--owner-message <id>] [--revision <n>]
@@ -72,6 +72,7 @@ const OPTIONS = {
   'owner-message': { type: 'string' },
   task: { type: 'string' },
   dropped: { type: 'boolean' },
+  permit: { type: 'string' },
 } as const
 
 type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>['values']
@@ -187,12 +188,20 @@ export function deriveFactId(description: string): string {
   return slug.length >= 3 ? `${slug}-${hash}` : `f-${hash}`
 }
 
+// The turn key the bridge gave the model: the flag wins over the environment.
+function permitKey(ctx: Context): string | undefined {
+  const key = ctx.values.permit ?? ctx.io.env.BRAIN_PERMIT
+  return key === undefined || key === '' ? undefined : key
+}
+
 function stores(ctx: Context): GateContext {
+  const key = permitKey(ctx)
   return {
     clock: ctx.clock,
     facts: new FactStore(ctx.brainHome, ctx.scope, { clock: ctx.clock, lock: CLI_LOCK }),
     permits: new FilePermitStore(ctx.brainHome, ctx.scope),
     proposals: new FileProposalStore(ctx.brainHome, ctx.scope),
+    ...(key === undefined ? {} : { permitKey: key }),
   }
 }
 
@@ -268,7 +277,7 @@ async function note(ctx: Context): Promise<Reply> {
   const candidate: Note = { text: value, updated: ctx.clock.now().toISOString() }
   // Bind the note to the turn that wrote it: the session and origin of the single live permit.
   // With none (or several), it is bound to no session and no handoff shows it.
-  const right = decideWriteRight(await stores(ctx).permits.live(ctx.clock.now()), ctx.scope, ctx.clock.now())
+  const right = decideWriteRight(await stores(ctx).permits.live(ctx.clock.now()), ctx.scope, ctx.clock.now(), permitKey(ctx))
   const permit = right.permit
   if (permit !== undefined) {
     candidate.session_id = permit.session_id

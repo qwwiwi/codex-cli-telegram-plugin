@@ -9,7 +9,7 @@ import { type BrainOrigin, ManifestSchema, type Permit, type Proposal, SESSION_I
 import { serializeFact } from '../../../codex-brain/src/facts/format.js'
 import { FactStore } from '../../../codex-brain/src/facts/store.js'
 import { auditFactWrites } from '../../../codex-brain/src/permit/audit.js'
-import { decideWriteRight } from '../../../codex-brain/src/permit/gate.js'
+import { decideWriteRight, permitKeyHash } from '../../../codex-brain/src/permit/gate.js'
 import { FilePermitStore } from '../../../codex-brain/src/permit/permits.js'
 import { FileProposalStore } from '../../../codex-brain/src/permit/proposals.js'
 import { FileReceiptStore } from '../../../codex-brain/src/permit/receipts.js'
@@ -27,8 +27,10 @@ let home = ''
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'brain-permit-')) })
 afterEach(() => { rmSync(home, { recursive: true, force: true }) })
 
+const KEY = 'fixture-turn-key-0001'
 const permit = (turn: string, origin: BrainOrigin, expires = '2026-11-26T11:00:00.000Z', n = 4): Permit => ({
   scope: SCOPE, session_id: 'sess-1', turn_id: turn, origin, journal_ref: `j:2026-11-26#${n}`, expires, cue: true,
+  key_hash: permitKeyHash(KEY),
 })
 
 function context(clockIso = NOW) {
@@ -38,6 +40,7 @@ function context(clockIso = NOW) {
     facts: new FactStore(home, SCOPE, { clock }),
     permits: new FilePermitStore(home, SCOPE),
     proposals: new FileProposalStore(home, SCOPE),
+    permitKey: KEY,
   }
 }
 
@@ -116,7 +119,7 @@ test('session registry: register / resolve; claim follows intents (none → loca
 
 test('decideWriteRight grants only exactly one live trusted permit of the scope', () => {
   const now = new Date(NOW)
-  expect(decideWriteRight([permit('t1', 'owner-direct')], SCOPE, now)).toMatchObject({ ok: true, permit: { turn_id: 't1' } })
+  expect(decideWriteRight([permit('t1', 'owner-direct')], SCOPE, now, KEY)).toMatchObject({ ok: true, permit: { turn_id: 't1' } })
   expect(decideWriteRight([permit('t1', 'terminal')], SCOPE, now)).toMatchObject({ ok: true })
   expect(decideWriteRight([permit('t1', 'owner-forward')], SCOPE, now)).toMatchObject({ ok: false, reason: 'not-owner-direct' })
   expect(decideWriteRight([permit('t1', 'agent')], SCOPE, now)).toMatchObject({ ok: false, reason: 'not-owner-direct' })
@@ -124,6 +127,30 @@ test('decideWriteRight grants only exactly one live trusted permit of the scope'
   expect(decideWriteRight([permit('t1', 'owner-direct', '2026-11-26T09:00:00.000Z')], SCOPE, now)).toEqual({ ok: false, reason: 'expired-permit' })
   expect(decideWriteRight([permit('t1', 'owner-direct'), permit('t2', 'owner-direct')], SCOPE, now)).toEqual({ ok: false, reason: 'several-permits' })
   expect(decideWriteRight([{ ...permit('t1', 'owner-direct'), scope: 'local' }], SCOPE, now)).toEqual({ ok: false, reason: 'no-permit' })
+})
+
+test('an owner-direct permit grants rights only to the caller presenting its turn key', () => {
+  const now = new Date(NOW)
+  const { key_hash: _, ...unbound } = permit('t1', 'owner-direct')
+  const cases: Array<[Permit, string | undefined]> = [
+    [permit('t1', 'owner-direct'), undefined],
+    [permit('t1', 'owner-direct'), ''],
+    [permit('t1', 'owner-direct'), 'another-turn-key-0002'],
+    [unbound, KEY],
+    [unbound, undefined],
+  ]
+  for (const [one, key] of cases) expect(decideWriteRight([one], SCOPE, now, key)).toEqual({ ok: false, reason: 'no-permit' })
+  expect(decideWriteRight([permit('t1', 'terminal')], SCOPE, now)).toMatchObject({ ok: true })
+})
+
+test('remember without the turn key leaves a proposal without the permit provenance', async () => {
+  const ctx = context()
+  await ctx.permits.put(permit('turn-7', 'owner-direct'))
+  const { permitKey: _, ...keyless } = ctx
+  const result = await remember(keyless, { input: correction })
+  expect(result).toMatchObject({ outcome: 'proposal', proposal: { reason: 'no-permit' } })
+  expect(result.outcome === 'proposal' ? result.proposal.origin : 'fact').toBeUndefined()
+  expect(await ctx.facts.list()).toEqual([])
 })
 
 test('remember with exactly one live owner-direct permit writes a fact sourced from the permit journal ref, with a receipt for its turn', async () => {
