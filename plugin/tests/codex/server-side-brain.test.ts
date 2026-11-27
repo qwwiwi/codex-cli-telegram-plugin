@@ -398,7 +398,9 @@ test('[R42] with Brain off a forwarded or foreign-reply side turn neither sees n
   for (const message of foreign) {
     await withBusyMain(async ({ side, requests, brain, renderEyes }) => {
       // Brain off: the classification never isolates, so the note must be gated on provenance alone.
-      await brain.setEnabled(false)
+      // The owner's `/memory off`: the bridge exposes no direct switch.
+      expect((await brain.memoryCommand({ args: 'off', ownerPrivateChat: true })).text).toBe('Brain выключен.')
+      expect(brain.enabled).toBe(false)
       renderEyes.record({ source: 'Итог **важно**', parts: [{ format: 'plain', text: 'Итог **важно**', messageId: 90 }], brokenHtml: 1 })
       await side(message)
       const text = prompt(requests('turn/start').at(-1))

@@ -435,7 +435,9 @@ test('[R42] a reply deferred by a flood wait is recorded when the outbox deliver
   await outbox.flushDue(5_000)
   expect(flushed).toHaveLength(1)
   expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [77], formats: ['HTML'], degradations: [] })])
-  expect(eyes.shown(77)).toEqual({ format: 'HTML', text: flushed[0], messageId: 77 })
+  const [sentText] = flushed
+  if (typeof sentText !== 'string') throw new Error('The outbox did not send the deferred reply')
+  expect(eyes.shown(77)).toEqual({ format: 'HTML', text: sentText, messageId: 77 })
 })
 
 test('[R42] a transport rejection reaches the caller before the eyes write their journal line and history', async () => {
