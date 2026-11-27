@@ -143,11 +143,12 @@ export function createBrainCommands(options: CommandOptions) {
         return reply('Предложение принято.')
       }
       const factId = proposal.fact.id ?? ('proposal-' + sha256(proposal.id).slice(0, 32))
-      const current = revision === undefined ? (await facts.get(factId))?.revision : revision ?? undefined
+      // Text approval uses the proposal's revision. A legacy proposal can only create an absent fact.
+      const expectedRevision = revision === undefined ? proposal.target_revision : revision ?? undefined
       const result = await facts.writer({ turnId: operation }).put({
         ...proposal.fact, id: factId, source: proposal.source ?? (proposal.from === 'migration' ? SOURCE_MIGRATION : SOURCE_TG_COMMAND),
         ...(proposal.fact.kind === 'task' ? { status: 'open' as const } : {}),
-      }, current)
+      }, expectedRevision)
       const response = await writeResult(result, 'Предложение принято.')
       if (result.ok) await proposals.remove(id)
       return response

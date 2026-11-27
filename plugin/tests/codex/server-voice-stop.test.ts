@@ -31,7 +31,7 @@ const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transform
     take: () => ready.shift(), cancelContinuation: noop, provenance: () => ({ origin: 'owner' }),
     start: noop, finish: finishInbox,
   }
-  const hasForeignReply = () => false
+  const bot = { botInfo: { id: 7 } }
   const classifyTurn = () => ({ origin: 'owner-direct', role: 'owner', isolate: false })
   const ownerOrigin = origin => origin, turnIntent = () => ({}), questionFallback = () => ({})
   const brainKey = noop, brainInput = noop, ownerWords = noop

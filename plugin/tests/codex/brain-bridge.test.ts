@@ -9,7 +9,7 @@ import { remember } from '../../../codex-brain/src/permit/remember.js'
 import { scopePaths } from '../../../codex-brain/src/store/paths.js'
 import { RuntimeEnvSchema } from '../../src/config.js'
 import { BRAIN_UNAVAILABLE } from '../../src/codex/brain-commands.js'
-import { classifyBrainOrigin, hasForeignReply, hasMemoryCue } from '../../src/codex/brain-origin.js'
+import { hasMemoryCue } from '../../src/codex/brain-origin.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { LearningMemory } from '../../src/codex/learning.js'
 import type { MediaInput } from '../../src/codex/media.js'
@@ -70,10 +70,10 @@ function section(start: string, end: string): string {
   return server.slice(from, to)
 }
 
-const runMainVoice = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
-  const { brain, first, input, ownerProvenance, classifyBrainOrigin, classifyTurn, hasForeignReply,
-    hasMemoryCue, ownerWords, questions, onTurn } = deps
+const runMainInput = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+  const { brain, first, input, ownerProvenance, classifyTurn, hasMemoryCue, ownerWords, questions, onTurn } = deps
   const ownerId = 42, brainScope = 'test', verification = false, stopping = false, epoch = 0, stopEpoch = 0
+  const bot = { botInfo: { id: 7 } }
   const messages = [first], inbox = { provenance: () => ownerProvenance }
   ${section('    const brainKey =', '    function brainRecovery(')}
   return (async () => {
@@ -117,9 +117,9 @@ function isMessage(value: unknown): value is Message {
   return typeof chat === 'object' && chat !== null && 'id' in chat && typeof chat.id === 'number'
 }
 
-async function mainVoice(bridge: Bridge, first: Message, input: MediaInput, asked: unknown[],
+async function mainInput(bridge: Bridge, first: Message, input: MediaInput, asked: unknown[],
   onTurn: (origin: ReturnType<typeof classifyTurn>, execution: ReturnType<Bridge['execution']>) => Promise<void>): Promise<void> {
-  await runMainVoice({ brain: bridge, first, input, ownerProvenance, classifyBrainOrigin, classifyTurn, hasForeignReply,
+  await runMainInput({ brain: bridge, first, input, ownerProvenance, classifyTurn,
     hasMemoryCue, ownerWords, questions: { ask: async (questions: unknown) => { asked.push(questions); return {} } }, onTurn })
 }
 
@@ -136,7 +136,7 @@ test('two direct owner voices need no question and each can save immediately', a
     const first = inbox.take()?.[0]
     if (!first) throw new Error('Expected a queued voice message')
     expect(first.message_id).toBe(id)
-    await mainVoice(bridge, first, { kind: 'input', text: transcript, images: [], ownerTranscript: transcript },
+    await mainInput(bridge, first, { kind: 'input', text: transcript, images: [], ownerTranscript: transcript },
       asked, async (origin, turn) => {
         expect(asked).toEqual([])
         expect(origin).toMatchObject({ origin: 'owner-direct', inputKind: 'voice', role: 'owner', isolate: false })
@@ -154,6 +154,49 @@ test('two direct owner voices need no question and each can save immediately', a
   expect((await bridge.journal.reader.fold(day)).map(entry => entry.input)).toEqual(transcripts)
 })
 
+const botReply: Message.TextMessage = {
+  message_id: 2, date: 1, chat: voiceMessage(1).chat,
+  from: { id: 7, is_bot: true, first_name: 'Bridge bot' }, text: 'Previous answer',
+}
+const foreignOrigin: NonNullable<Message['forward_origin']> = { type: 'hidden_user', date: 1, sender_user_name: 'Someone else' }
+const replyCases: { name: string; direct: boolean; reply: Pick<Message, 'reply_to_message' | 'external_reply' | 'quote'> }[] = [
+  { name: 'this bot', direct: true, reply: { reply_to_message: botReply } },
+  { name: 'this bot forwarding a message', direct: false, reply: { reply_to_message: { ...botReply, forward_origin: foreignOrigin } } },
+  { name: 'an external reply', direct: false, reply: { external_reply: { origin: foreignOrigin } } },
+  { name: 'a quote of foreign content', direct: false, reply: {
+    reply_to_message: { ...botReply, entities: [{ type: 'blockquote', offset: 0, length: botReply.text.length }] },
+    quote: { text: botReply.text, position: 0 },
+  } },
+  { name: 'a quote without a reply target', direct: false, reply: { quote: { text: 'Unknown source', position: 0 } } },
+  { name: 'another user', direct: false, reply: {
+    reply_to_message: { ...botReply, from: { id: 8, is_bot: false, first_name: 'Another user' } },
+  } },
+  { name: 'another bot', direct: false, reply: {
+    reply_to_message: { ...botReply, from: { id: 9, is_bot: true, first_name: 'Another bot' } },
+  } },
+]
+
+for (const { name, direct, reply } of replyCases) {
+  for (const inputKind of ['text', 'voice']) {
+    test(`owner ${inputKind} reply to ${name} is ${direct ? 'direct' : 'non-direct'}`, async () => {
+      const { bridge } = await fixture()
+      const { message_id, date, chat, from, voice } = voiceMessage(1)
+      const incoming: Message = { message_id, date, chat, from, ...reply,
+        ...(inputKind === 'voice' ? { voice } : { text: owner.text }) }
+      const input: MediaInput = { kind: 'input', text: owner.text, images: [],
+        ...(inputKind === 'voice' ? { ownerTranscript: owner.text } : {}) }
+      await bridge.sessionStarted('main', 'owner')
+      await mainInput(bridge, incoming, input, [], async (origin, turn) => {
+        expect(origin).toMatchObject({ origin: direct ? 'owner-direct' : 'owner-forward', inputKind })
+        await turn.run(async () => {
+          const permit = await sendTurn(bridge, 'reply-turn')
+          expect(permit.length > 0).toBe(direct)
+        })
+      })
+    })
+  }
+}
+
 test.each(['forwarded', 'foreign reply', 'failed transcription'])('%s voice keeps its Brain origin and has no write permit', async scenario => {
   const { bridge } = await fixture()
   let first: Message = voiceMessage(1)
@@ -162,7 +205,7 @@ test.each(['forwarded', 'foreign reply', 'failed transcription'])('%s voice keep
   }
   if (scenario === 'foreign reply') {
     const parsed: unknown = JSON.parse(JSON.stringify({
-      ...first, reply_to_message: { ...voiceMessage(2), from: { id: 7, is_bot: true, first_name: 'Bot' } },
+      ...first, reply_to_message: { ...voiceMessage(2), from: { id: 9, is_bot: true, first_name: 'Bot' } },
     }))
     if (!isMessage(parsed)) throw new Error('Expected a Telegram reply message fixture')
     first = parsed
@@ -170,7 +213,7 @@ test.each(['forwarded', 'foreign reply', 'failed transcription'])('%s voice keep
   const asked: unknown[] = []
   const input: MediaInput = { kind: 'input', text: owner.text, images: [],
     ...(scenario === 'failed transcription' ? {} : { ownerTranscript: owner.text }) }
-  await mainVoice(bridge, first, input, asked, async (origin, turn) => {
+  await mainInput(bridge, first, input, asked, async (origin, turn) => {
     expect(asked).toEqual([])
     const forwarded = scenario === 'forwarded'
     expect(origin).toMatchObject({
@@ -318,11 +361,8 @@ test('each owner turn gets a fresh key: only its hash is stored, no caller witho
   expect(shared).toContain('fixture-env-secret')
 })
 
-test("a reply keeps the owner's words, pasted quotes and forwards stay isolated, captions count, unclear voice stays in the main thread", async () => {
+test('pasted quotes and forwards stay isolated, captions count, unclear voice stays in the main thread', async () => {
   const { classifyBrainOrigin } = await import('../../src/codex/brain-origin.js')
-  for (const message of [{ ...owner, reply_to_message: { text: 'An older bot answer' } }, { ...owner, quote: {} }, { ...owner, external_reply: {} }]) {
-    expect(classifyBrainOrigin(message, 42)).toEqual({ origin: 'owner-direct', inputKind: 'text', isolate: false })
-  }
   for (const message of [{ ...owner, forward_origin: {} }, { ...owner, is_automatic_forward: true }, { ...owner, entities: [{ type: 'blockquote' }] }]) {
     expect(classifyBrainOrigin(message, 42)).toEqual({ origin: 'owner-forward', inputKind: 'forward', isolate: true })
   }
@@ -416,6 +456,54 @@ test('forget keeps a fact edited between lookup and deletion', async () => {
     expect(await bridge.memoryCommand(cmd('forget reports'))).toEqual({ text: 'этот факт изменился, откройте заново.', buttons: [] })
     expect(await bridge.facts.get('reports')).toMatchObject({ body: 'Concurrent edit', revision: 2 })
   } finally { lookup.mockRestore() }
+})
+
+test('text approval refuses a proposal after a same-day owner edit', async () => {
+  const { bridge } = await fixture()
+  const writer = bridge.facts.writer({ turnId: 'fixture' })
+  await writer.put({ ...fact, source: 'tg-command' })
+  const result = await remember(bridge, { input: { ...fact, body: 'Proposed update' } })
+  if (result.outcome !== 'proposal') throw new Error('Expected a proposal')
+  const { id } = result.proposal
+  expect((await bridge.memoryCommand(cmd('pending'))).text).toContain(id)
+  expect((await bridge.memoryCommand(cmd('edit reports r1 Owner edit'))).text).toBe('Запись изменена.')
+
+  expect((await bridge.memoryCommand(cmd('approve ' + id))).text).toBe('этот факт изменился, откройте заново.')
+  expect(await bridge.facts.get(fact.id)).toMatchObject({ body: 'Owner edit', revision: 2 })
+  expect(await bridge.proposals.get(id)).not.toBeNull()
+})
+
+test('text approval updates a fact when the proposed revision is current', async () => {
+  const { bridge } = await fixture()
+  await bridge.facts.writer({ turnId: 'fixture' }).put({ ...fact, source: 'tg-command' })
+  const result = await remember(bridge, { input: { ...fact, body: 'Proposed update' } })
+  if (result.outcome !== 'proposal') throw new Error('Expected a proposal')
+
+  expect((await bridge.memoryCommand(cmd('approve ' + result.proposal.id))).text).toBe('Предложение принято.')
+  expect(await bridge.facts.get(fact.id)).toMatchObject({ body: 'Proposed update', revision: 2 })
+})
+
+test('text approval keeps existing facts when a legacy proposal has no pinned revision', async () => {
+  const { bridge } = await fixture()
+  await bridge.facts.writer({ turnId: 'fixture' }).put({ ...fact, source: 'tg-command' })
+  await bridge.proposals.add({ id: 'legacy-update', fact: { ...fact, body: 'Proposed update' },
+    from: 'remember', reason: 'no-permit', created: day + 'T12:00:00Z' })
+
+  expect((await bridge.memoryCommand(cmd('approve legacy-update'))).text).toBe('этот факт изменился, откройте заново.')
+  expect(await bridge.facts.get(fact.id)).toMatchObject({ body: fact.body, revision: 1 })
+})
+
+test('button approval still checks the revision shown on the pending page', async () => {
+  const { bridge } = await fixture({ reviewButtons: true })
+  await bridge.facts.writer({ turnId: 'fixture' }).put({ ...fact, source: 'tg-command' })
+  const result = await remember(bridge, { input: { ...fact, body: 'Proposed update' } })
+  if (result.outcome !== 'proposal') throw new Error('Expected a proposal')
+  expect((await bridge.memoryCommand(cmd('edit reports r1 Owner edit'))).text).toBe('Запись изменена.')
+  const accept = (await bridge.memoryCommand(cmd('pending'))).buttons[0]?.[0]
+  if (!accept) throw new Error('Expected an accept button')
+
+  expect((await bridge.memoryCommand(cmd('', accept.data))).text).toBe('Предложение принято.')
+  expect(await bridge.facts.get(fact.id)).toMatchObject({ body: 'Proposed update', revision: 3 })
 })
 
 test.each([{ name: 'default', setting: undefined }, { name: 'off', setting: 'off' }, { name: 'on', setting: 'on' }])(

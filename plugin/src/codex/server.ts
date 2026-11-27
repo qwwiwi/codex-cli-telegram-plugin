@@ -3102,12 +3102,11 @@ async function main(): Promise<void> {
             await runAgentTurn(first, input.text, sender, epoch)
             return
           }
-          const confirmedVoice = brain.enabled && input.ownerTranscript && !hasForeignReply(first, ownerId)
-            ? input.ownerTranscript : undefined
+          const confirmedVoice = brain.enabled ? input.ownerTranscript : undefined
           // Classified once, over every album item: only foreign text (forward, pasted quote), another agent
           // or a foreign chat runs isolated, and only an owner origin reaches the owner effects below.
           const turnOrigin = classifyTurn(messages, ownerId, sender, {
-            brain: brain.enabled, key: brainKey(first), confirmedVoice, continuation: verification,
+            brain: brain.enabled, key: brainKey(first), confirmedVoice, continuation: verification, replyBotId: bot.botInfo.id,
           })
           const isolate = turnOrigin.isolate
           const ownerTurnOrigin = ownerOrigin(turnOrigin)
