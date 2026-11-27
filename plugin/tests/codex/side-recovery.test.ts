@@ -172,3 +172,25 @@ test('a lost worker delivery is reported under its real sender, not the recipien
   expect(notices[0]!.text.startsWith('Сообщение от агента ' + workerSender + ' (')).toBe(true)
   expect(letters[0]!.agent).toBe(workerSender)
 })
+
+test('an isolated turn survives a restart with its side thread and is recovered only from that thread', async () => {
+  const { recoveredTurn } = await import('../../src/codex/inbox.js')
+  const { inbox } = crashedInbox(inbox => {
+    inbox.receive({ ...message(11, 'переслано'), forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'X' } }, ownerProvenance)
+    inbox.take()
+    inbox.start(11)
+    inbox.assignTurn(11, 'side-turn', 'side-thread')
+  })
+  expect(inbox.active?.outcome).toEqual({ stage: 'running', turnId: 'side-turn', thread: 'side-thread' })
+  const asked: string[] = []
+  const history = {
+    main: async () => { asked.push('main'); return [{ id: 'side-turn', status: 'completed', items: [] }] },
+    side: async (thread: string) => { asked.push(thread); return [{ id: 'side-turn', status: 'completed', items: [{ text: 'Side answer' }] }] },
+  }
+  expect(await recoveredTurn('side-turn', 'side-thread', history)).toMatchObject({ items: [{ text: 'Side answer' }] })
+  expect(asked).toEqual(['side-thread'])
+  expect(await recoveredTurn('side-turn', 'side-thread', { ...history, side: async () => { throw new Error('gone') } })).toBeUndefined()
+  expect(asked).toEqual(['side-thread'])
+  expect(await recoveredTurn('main-turn', undefined, history)).toBeUndefined()
+  expect(asked).toEqual(['side-thread', 'main'])
+})

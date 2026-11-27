@@ -53,7 +53,7 @@ import { ControlState } from './control-state.js'
 import { MODEL_MENU_CALLBACK, ModelMenu } from './model-menu.js'
 import { claudeArchiveContext, claudeArchiveDates, claudeArchiveSessions, formatConversation,
   readClaudeArchive, sendConversation } from './conversation-export.js'
-import { CodexInbox, type InboxReply } from './inbox.js'
+import { CodexInbox, recoveredTurn, type InboxReply } from './inbox.js'
 import { startExternalTasks } from './external.js'
 import { agentWebhookSettings, routeAgentMessage, startAgentWebhook, type AgentDelivery,
   type DeliverOutcome } from './agent-webhook.js'
@@ -2633,8 +2633,12 @@ async function main(): Promise<void> {
               !editTarget && question.instructions].filter(Boolean).join(' '), input.text,
             ...(editTarget ? ['Для редактирования верни только готовый новый текст цитируемого сообщения в нужном формате.'] : []),
           ])
+          // An isolated turn runs on a side thread: restart recovery must find it there, not in the main history.
+          const saveSideTurn = (thread: string, turnId: string) => {
+            try { inbox.assignTurn(first.message_id, turnId, thread) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
+          }
           let result: Awaited<ReturnType<CodexSession['run']>> & { threadId?: string } = await brainTurn.run(() => isolate
-            ? codex.runSide(prompt, input.images, undefined, undefined, { untrusted: true })
+            ? codex.runSide(prompt, input.images, undefined, saveSideTurn, { untrusted: true })
             : codex.run(prompt, input.images, saveTurn))
           await agentChat.flush()
           for (let count = 0; count < 4 && !stopping && epoch === stopEpoch && result.status === 'completed'; count++) {
@@ -2655,7 +2659,7 @@ async function main(): Promise<void> {
             const followUp = questionFollowUpTurn(formatReminderOn, isolate ? '' : leases.instructions(), answers)
             result = await brain.execution(isolate ? 'guest' : 'owner').run(() => isolate
               ? codex.runSide(followUp, [], result.threadId,
-                undefined, { untrusted: true })
+                saveSideTurn, { untrusted: true })
               : codex.run(followUp, [], saveTurn))
           }
           await agentChat.flush()
@@ -2801,8 +2805,10 @@ async function main(): Promise<void> {
         }
         if (await codex.previousTurnIdle()) {
           if (active?.outcome.stage === 'running') {
-            const id = active.outcome.turnId
-            const turn = id ? (await codex.recentTurns()).turns.map(object).find(item => item.id === id) : undefined
+            const turn = await recoveredTurn(active.outcome.turnId, active.outcome.thread, {
+              main: async () => (await codex.recentTurns()).turns,
+              side: thread => codex.sideTurns(thread),
+            })
             const answer = savedTurnAnswer(turn)
             if (typeof answer === 'string') {
               for (const message of active.messages) acknowledge(message)

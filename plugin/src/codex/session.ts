@@ -355,6 +355,17 @@ export class CodexSession {
     }
   }
 
+  /** The latest turns of a side thread, oldest first; the main thread and its busy state are untouched. */
+  async sideTurns(threadId: string): Promise<unknown[]> {
+    if (!threadId || threadId === this.threadId) throw new Error('Not a side thread')
+    // The exact shape the root relay admits for thread/turns/list.
+    const result = await this.rpc.request('thread/turns/list', {
+      threadId, limit: 10, itemsView: 'full', sortDirection: 'desc',
+    })
+    if (!Array.isArray(result.data)) throw new Error('Codex did not return conversation history')
+    return [...result.data].reverse()
+  }
+
   reset(): void {
     if (this.busy) throw new Error('A Codex turn is running')
     this.saveThread(null)
@@ -431,7 +442,7 @@ export class CodexSession {
   // thread and an untrusted (agent) side starts a fresh one.
   // `onStarted` fires once Codex accepted the turn.
   async runSide(text: string, imagePaths: readonly string[] = [], reuse?: string,
-    onStarted?: (threadId: string) => void, options: TurnOptions = {}): Promise<Result & { threadId: string; turnId?: string }> {
+    onStarted?: (threadId: string, turnId: string) => void, options: TurnOptions = {}): Promise<Result & { threadId: string; turnId?: string }> {
     if (reuse !== undefined && (!this.sideThreads.has(reuse) || this.sides.has(reuse))) {
       throw new Error('This side thread is not available')
     }
@@ -472,7 +483,7 @@ export class CodexSession {
       if (typeof id !== 'string') throw new Error('Codex did not return a side turn ID')
       if (sendModel && this.sideThreads.has(threadId)) this.sideThreads.set(threadId, model)
       if (!turn.id) this.setTurnId(turn, id)
-      onStarted?.(threadId)
+      onStarted?.(threadId, id)
       return { ...await completed, threadId, turnId: id }
     } finally {
       if (this.sides.get(threadId) === turn) this.sides.delete(threadId)

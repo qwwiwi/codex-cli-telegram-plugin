@@ -6,13 +6,15 @@ import type { ContinuationContext } from './continuation.js'
 import type { LeaseTicket } from './lease.js'
 import type { PartStatus } from './reply-delivery.js'
 import { agentFramePrefix, agentProvenance, isProvenance, ownerProvenance, type Provenance } from './provenance.js'
+import { object } from './rpc.js'
 
 const filename = 'codex-inbox.json'
 const limit = 16
 export type InboxReply = { text: string; files: string[]; replyTo?: number }
 type Work = { continuation?: ContinuationContext; lease?: LeaseTicket; mayRestartBridge?: true;
   verificationEligible?: true; voiceTaskText?: string }
-type Outcome = { stage: 'claimed' } | { stage: 'running'; turnId?: string } |
+// `thread`: the side thread of an isolated turn (forward, another agent); its turn lives only there.
+type Outcome = { stage: 'claimed' } | { stage: 'running'; turnId?: string; thread?: string } |
   { stage: 'ready'; reply: InboxReply; continueGoal?: true; restartBridge?: true; restartVerification?: true;
     delivery?: Record<string, PartStatus>;
     // The Telegram HTML chunks the `text:N` receipts refer to, saved before the first text part is sent.
@@ -204,8 +206,8 @@ export class CodexInbox {
     this.updateActive(id, { stage: 'running' }, work)
   }
 
-  assignTurn(id: number, turnId: string): void {
-    this.updateActive(id, { stage: 'running', turnId })
+  assignTurn(id: number, turnId: string, thread?: string): void {
+    this.updateActive(id, { stage: 'running', turnId, ...(thread === undefined ? {} : { thread }) })
   }
 
   complete(id: number, reply: InboxReply, continueGoal?: boolean, restartBridge?: boolean, restartVerification?: boolean): void {
@@ -314,4 +316,21 @@ function withoutOwnerMetadata(active: Active): Active {
 function groups(state: Pending): Message[][] {
   return [...state.ready, ...Object.values(state.albums), ...(state.active ? [state.active.messages] : []),
     ...(state.followUp ? [state.followUp] : []), ...Object.values(state.sides ?? {}).map(side => side.messages)]
+}
+
+/** Where restart recovery reads a running turn from: the main thread's history or one side thread's turns. */
+export interface TurnHistory {
+  main(): Promise<unknown[]>
+  side(thread: string): Promise<unknown[]>
+}
+
+/**
+ * The saved Codex turn of a recovered running task. An isolated turn is looked up only on its own
+ * side thread, never in the main thread's history; an unreadable side thread gives no turn.
+ */
+export async function recoveredTurn(turnId: string | undefined, thread: string | undefined,
+  history: TurnHistory): Promise<Record<string, unknown> | undefined> {
+  if (!turnId) return undefined
+  const turns = thread === undefined ? await history.main() : await history.side(thread).catch(() => [])
+  return turns.map(object).find(turn => turn.id === turnId)
 }
