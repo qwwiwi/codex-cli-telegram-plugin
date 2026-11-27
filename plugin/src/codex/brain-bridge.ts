@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
+import { rmSync } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -62,6 +63,10 @@ interface ExecutionState {
 }
 
 const ContextSent = z.object({ boundary: z.string() })
+/** First-turn context prepared for a boundary; `handoff` is the `written` stamp of the handoff it includes. */
+const PreparedContext = z.object({ boundary: z.string(), text: z.string(), handoff: z.string().optional() })
+type PreparedPayload = z.infer<typeof PreparedContext>
+interface PreparedFirstTurn extends PreparedPayload { sessionId: string }
 /** Minted keys kept for redaction; a key is useful only while its turn permit lives. */
 const KEPT_PERMIT_KEYS = 32
 
@@ -239,6 +244,75 @@ export function createBrainBridge(options: BrainOptions) {
     return bytes
   }
 
+  const sentFile = (sessionId: string) => join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.json')
+  const preparedFile = (sessionId: string) => join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.pending.json')
+
+  /**
+   * Builds (or reloads) the first-turn context of an open boundary without marking anything sent.
+   * The payload is persisted, so a turn/start that Codex rejects is retried with the same bytes.
+   */
+  async function prepareFirstTurn(sessionId: string): Promise<PreparedFirstTurn | null> {
+    if (!config().enabled) return null
+    try {
+      return await contextLock.run(async () => {
+        if (!await isOwner(sessionId)) return null
+        let open = await snapshot.openBoundary(sessionId)
+        // Working hooks own an open boundary. No boundary means the SessionStart hook gave nothing
+        // (the thread was not registered yet when it started), so the bridge injects first-turn HOT.
+        if (open && !degraded()) return null
+        if (!open) {
+          await snapshot.beginBoundary(sessionId, 'startup')
+          open = await snapshot.openBoundary(sessionId)
+        }
+        if (!open || readJson(sentFile(sessionId), ContextSent)?.boundary === open.boundary) return null
+        const existing = readStoredSnapshot(paths, sessionId)
+        if (existing?.meta.boundary === open.boundary &&
+            (hookState.hooks === 'managed' || hookState.hooks === 'user-trusted') && !compacting.has(sessionId)) return null
+        const saved = readJson(preparedFile(sessionId), PreparedContext)
+        if (saved?.boundary === open.boundary) return { sessionId, ...saved }
+        const hot = await snapshot.build({ sessionId, source: open.source, boundary: open.boundary })
+        const current = await handoff.current()
+        const fresh = current?.session_id === sessionId && current.delivered === undefined ? current : null
+        const payload: PreparedPayload = {
+          boundary: open.boundary, text: clean([hot, fresh ? handoff.render(fresh) : ''].filter(Boolean).join('\n\n')),
+          ...(fresh ? { handoff: fresh.written } : {}),
+        }
+        ensureScope(brainHome, scope)
+        writeFileAtomic(preparedFile(sessionId), JSON.stringify(payload) + '\n')
+        return { sessionId, ...payload }
+      })
+    } catch {
+      reportFailure('Brain could not load first-turn context')
+      return null
+    }
+  }
+
+  /** After Codex accepted the turn carrying it: the boundary counts as sent and its handoff as delivered. */
+  async function commitFirstTurn(prepared: PreparedFirstTurn): Promise<boolean> {
+    const { sessionId } = prepared
+    try {
+      await contextLock.run(async () => {
+        const current = await handoff.current()
+        if (prepared.handoff !== undefined && current?.session_id === sessionId && current.written === prepared.handoff &&
+            current.delivered === undefined) {
+          await handoff.take(sessionId)
+          const delivered = await handoff.current()
+          if (delivered?.session_id === sessionId && delivered.delivered) {
+            writeFileAtomic(lastDeliveryPath, JSON.stringify(delivered) + '\n')
+          }
+        }
+        writeFileAtomic(sentFile(sessionId), JSON.stringify({ boundary: prepared.boundary }) + '\n')
+        rmSync(preparedFile(sessionId), { force: true })
+        compacting.delete(sessionId)
+      })
+      scheduleJobs(true)
+      return true
+    } catch {
+      reportFailure('Brain could not record the delivered first-turn context')
+      return false
+    }
+  }
+
   const port: BrainPort = {
     async sessionStarting(role) {
       if (!config().enabled) return null
@@ -405,40 +479,9 @@ export function createBrainBridge(options: BrainOptions) {
     },
 
     async firstTurnContext(sessionId) {
-      if (!config().enabled) return ''
-      try {
-        return await contextLock.run(async () => {
-          if (!await isOwner(sessionId)) return ''
-          let open = await snapshot.openBoundary(sessionId)
-          // Working hooks own an open boundary. No boundary means the SessionStart hook gave nothing
-          // (the thread was not registered yet when it started), so the bridge injects first-turn HOT.
-          if (open && !degraded()) return ''
-          const sentFile = join(paths.snapshotDir, safeSegment(sessionId) + '.bridge.json')
-          if (!open) {
-            await snapshot.beginBoundary(sessionId, 'startup')
-            open = await snapshot.openBoundary(sessionId)
-          }
-          if (!open || readJson(sentFile, ContextSent)?.boundary === open.boundary) return ''
-          const existing = readStoredSnapshot(paths, sessionId)
-          if (existing?.meta.boundary === open.boundary &&
-              (hookState.hooks === 'managed' || hookState.hooks === 'user-trusted') && !compacting.has(sessionId)) return ''
-          const hot = await snapshot.build({ sessionId, source: open.source, boundary: open.boundary })
-          const next = await handoff.take(sessionId)
-          if (next) {
-            const current = await handoff.current()
-            if (current?.session_id === sessionId && current.delivered) {
-              writeFileAtomic(lastDeliveryPath, JSON.stringify(current) + '\n')
-            }
-          }
-          writeFileAtomic(sentFile, JSON.stringify({ boundary: open.boundary }) + '\n')
-          compacting.delete(sessionId)
-          scheduleJobs(true)
-          return clean([hot, next].filter(Boolean).join('\n\n'))
-        })
-      } catch {
-        reportFailure('Brain could not load first-turn context')
-        return ''
-      }
+      const prepared = await prepareFirstTurn(sessionId)
+      if (!prepared) return ''
+      return await commitFirstTurn(prepared) ? prepared.text : ''
     },
 
     async status() {
@@ -556,8 +599,10 @@ export function createBrainBridge(options: BrainOptions) {
     active.set(sessionId, execution)
     try {
       let injected = params
+      let prepared: PreparedFirstTurn | null = null
       if (execution.ticket?.origin === 'owner-direct') {
-        const context = await port.firstTurnContext(sessionId)
+        prepared = await prepareFirstTurn(sessionId)
+        const context = prepared?.text ?? ''
         let delta = ''
         if (degraded()) {
           try { delta = await snapshot.delta(sessionId) } catch { reportFailure('Brain could not load memory changes') }
@@ -575,6 +620,8 @@ export function createBrainBridge(options: BrainOptions) {
         }
       }
       const response = await send(method, injected, timeout)
+      // Only an accepted turn delivered the context: a rejected one leaves it prepared for the retry.
+      if (prepared) await commitFirstTurn(prepared)
       const turnId = object(response.turn).id
       if (typeof turnId === 'string' && execution.ticket && !execution.turnId) {
         execution.turnId = turnId

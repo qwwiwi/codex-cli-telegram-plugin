@@ -344,6 +344,34 @@ test('the latest completed compaction exports a fresh handoff for the next owner
   expect((await bridge.memoryCommand(cmd('handoff'))).text).toContain('Replacement question')
 })
 
+test('a rejected first turn/start keeps the degraded handoff and the retry delivers the same payload', async () => {
+  const { bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  await bridge.firstTurnContext('main')
+  await bridge.openQuestions('main', ['Pending question'])
+  await bridge.compactionSeen({ sessionId: 'main', phase: 'started' })
+  await bridge.compactionSeen({ sessionId: 'main', phase: 'completed' })
+  const sent: string[] = []
+  const params = { threadId: 'main', input: [{ type: 'text', text: 'run' }] }
+  await bridge.execution('owner', direct()).run(async () => {
+    await expect(bridge.request(async (_, body) => {
+      sent.push(JSON.stringify(body))
+      throw new Error('fixture rejected the turn')
+    }, 'turn/start', params)).rejects.toThrow('fixture rejected the turn')
+    expect((await bridge.status()).last_handoff_delivery).toBeNull()
+    await bridge.request(async (_, body) => {
+      sent.push(JSON.stringify(body))
+      return { turn: { id: 'turn-2' } }
+    }, 'turn/start', params)
+  })
+  const withoutKey = sent.map(text => text.replace(/[0-9a-f]{36}/g, 'KEY'))
+  expect(withoutKey).toHaveLength(2)
+  expect(withoutKey[0]).toContain('Pending question')
+  expect(withoutKey[1]).toBe(withoutKey[0])
+  expect((await bridge.status()).last_handoff_delivery).not.toBeNull()
+  expect(await bridge.firstTurnContext('main')).toBe('')
+})
+
 test('a concurrent guest turn cannot borrow the live owner permit', async () => {
   const { bridge } = await fixture()
   await bridge.sessionStarted('main', 'owner')
