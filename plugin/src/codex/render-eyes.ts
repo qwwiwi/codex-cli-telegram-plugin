@@ -8,7 +8,8 @@
 // never the reply's text. The offending markup itself (at most 24 characters, masked like the journal) stays in
 // memory for the pending note only, and the sent parts stay in memory for render_preview.
 
-import { readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { readFileSync, renameSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import { z } from 'zod'
 
@@ -17,6 +18,7 @@ import { htmlToPlainText } from '../format/chunk.js'
 import { markdownToTelegramHtml } from '../format/html.js'
 import type { Logger } from '../log.js'
 import { errorDetail, maskDiagnostic } from './error-log.js'
+import { object } from './rpc.js'
 
 /** How a part reached the owner: Telegram HTML, plain text, a .txt document or a Rich Message (Markdown). */
 export type ShownFormat = 'HTML' | 'plain' | 'document' | 'rich'
@@ -204,8 +206,8 @@ export interface WaitingSend {
   source: string
   parts: ShownPart[]
   brokenHtml: number
-  /** Indexes of the parts still queued, in delivery (FIFO) order. */
-  queued: number[]
+  /** The UUID of each part still queued and its index in the send. */
+  queued: Map<string, number>
 }
 
 // Sends parked for the outbox; an older one past this (its parts dropped by the outbox) is forgotten.
@@ -214,7 +216,7 @@ const keptWaiting = 20
 /** Collects the parts of one send; `finish` records them. Never throws. */
 export class RenderView {
   private readonly parts: ShownPart[] = []
-  private readonly queued: number[] = []
+  private readonly queued = new Map<string, number>()
   private broken = 0
 
   constructor(private readonly eyes: RenderEyes, private readonly source: string) {}
@@ -223,9 +225,9 @@ export class RenderView {
     this.parts.push(messageId === undefined ? { format, text } : { format, text, messageId })
   }
 
-  /** A part the outbox queued (flood wait) with exactly this text: its message ID comes with RenderEyes.delivered. */
-  deferred(format: ShownFormat, text: string): void {
-    this.queued.push(this.parts.length)
+  /** A part the outbox queued (flood wait): its message ID comes with RenderEyes.delivered. */
+  deferred(outboxId: string, format: ShownFormat, text: string): void {
+    this.queued.set(outboxId, this.parts.length)
     this.parts.push({ format, text })
   }
 
@@ -238,8 +240,8 @@ export class RenderView {
   finish(): RenderDiff | undefined {
     if (this.parts.length === 0 && this.broken === 0) return undefined
     const send = { source: this.source, parts: [...this.parts], brokenHtml: this.broken }
-    if (this.queued.length === 0) return this.eyes.record(send)
-    this.eyes.wait({ ...send, queued: [...this.queued] })
+    if (this.queued.size === 0) return this.eyes.record(send)
+    this.eyes.wait({ ...send, queued: new Map(this.queued) })
     return undefined
   }
 }
@@ -256,16 +258,37 @@ export class RenderEyes {
   constructor(private readonly options: RenderEyesOptions) {
     this.secrets = options.secrets ?? []
     this.now = options.now ?? Date.now
-    if (!options.file) return
+    if (options.file) this.load(options.file)
+  }
+
+  private load(file: string): void {
+    let body: string
     try {
-      const parsed = FileSchema.safeParse(JSON.parse(readFileSync(options.file, 'utf8')))
-      if (parsed.success) {
-        this.diffs = parsed.data.diffs.flatMap(entry => {
-          const diff = DiffSchema.safeParse(entry)
-          return diff.success ? [diff.data] : []
-        }).slice(-keptDiffs)
+      body = readFileSync(file, 'utf8')
+    } catch (error) {
+      if (object(error).code !== 'ENOENT') this.warnFailure('Could not read the render history', error)
+      return
+    }
+    let raw: unknown
+    try {
+      raw = JSON.parse(body)
+    } catch { /* The parser's error can quote history contents. */ }
+    const parsed = FileSchema.safeParse(raw)
+    if (!parsed.success) {
+      try {
+        renameSync(file, file + '.corrupt-' + randomUUID())
+      } catch (error) {
+        this.warnFailure('Could not move aside corrupt render history', error)
+        return
       }
-    } catch { /* No diffs yet or an unreadable file: start empty. */ }
+      this.warnFailure('Moved aside corrupt render history')
+      return
+    }
+    this.diffs = parsed.data.diffs.flatMap(entry => {
+      const diff = DiffSchema.safeParse(entry)
+      return diff.success ? [diff.data] : []
+    }).slice(-keptDiffs)
+    if (this.diffs.length !== parsed.data.diffs.length) this.save()
   }
 
   /** Starts recording one send of `source` (the model's text with secrets masked). */
@@ -323,9 +346,10 @@ export class RenderEyes {
     })
   }
 
-  private warnFailure(message: string, error: unknown): void {
+  private warnFailure(message: string, error?: unknown): void {
     try {
-      this.options.log?.warn(message, { area: 'render', error: errorDetail(error, this.secrets) })
+      this.options.log?.warn(message, { area: 'render',
+        ...(error === undefined ? {} : { error: errorDetail(error, this.secrets) }) })
     } catch { /* A broken logger never breaks a send. */ }
   }
 
@@ -336,22 +360,19 @@ export class RenderEyes {
   }
 
   /**
-   * The outbox delivered an owner part with this text as `messageId`. The part goes to the oldest parked send whose
-   * next queued part it is (the outbox keeps per-chat FIFO); a send whose queued parts all arrived is recorded.
+   * The outbox delivered a part identified by its UUID. Record the parked send after all its queued parts arrive.
    * A part of no parked send (one queued by an earlier bridge run) is ignored. Never throws.
    */
-  delivered(text: string, messageId: number): RenderDiff | undefined {
+  delivered(outboxId: string, messageId: number): RenderDiff | undefined {
     try {
-      const at = this.waiting.findIndex(({ parts, queued }) => {
-        const next = queued[0]
-        return next !== undefined && parts[next]?.text === text
-      })
+      const at = this.waiting.findIndex(({ queued }) => queued.has(outboxId))
       const waiting = this.waiting[at]
-      const index = waiting?.queued.shift()
+      const index = waiting?.queued.get(outboxId)
       if (!waiting || index === undefined) return undefined
+      waiting.queued.delete(outboxId)
       const part = waiting.parts[index]
       if (part) waiting.parts[index] = { ...part, messageId }
-      if (waiting.queued.length > 0) return undefined
+      if (waiting.queued.size > 0) return undefined
       this.waiting.splice(at, 1)
       return this.record({ source: waiting.source, parts: waiting.parts, brokenHtml: waiting.brokenHtml })
     } catch {

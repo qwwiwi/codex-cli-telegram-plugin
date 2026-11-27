@@ -11,6 +11,7 @@ import { ErrorJournal } from '../../src/codex/error-log.js'
 import { ownerTurn, stableTurnPrefix } from '../../src/codex/format-reminder.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { RenderEyes } from '../../src/codex/render-eyes.js'
+import { renderPreview } from '../../src/codex/render-preview.js'
 import type { PartStatus } from '../../src/codex/reply-delivery.js'
 import { bridgeOrigin, mainOrigin, storedOrigin, type TurnOrigin } from '../../src/codex/turn-origin.js'
 import * as chunk from '../../src/format/chunk.js'
@@ -319,6 +320,38 @@ test('an unpartitionable interim reply sends the redacted text document and retu
     options: { filename: 'reply.txt', ownerReply: true, reply_to_message_id: id } }])
 })
 
+test('[R42] an interim document preview uses the uploaded body when rendering exposes a token', async () => {
+  const { eyes, journaled, cleanup } = eyesFixture()
+  try {
+    const value = 'mock-value-123'
+    const source = 'Bearer **' + value + '**\n\n```\nx' + ' '.repeat(8100) + 'end\n```'
+    const { inbox } = readyReply(source, {})
+    const uploads: string[] = []
+    const { messageId } = await delivery(inbox, [], {
+      async sendMessage() { throw new Error('Expected document delivery') },
+      async sendDocument(_chat, file) {
+        uploads.push(readFileSync(file, 'utf8'))
+        return { message_id: 51 }
+      },
+    }, undefined, undefined, eyes).sendReply(source)
+    expect(uploads.map(body => body.startsWith('Bearer [REDACTED]'))).toEqual([true])
+    const [upload] = uploads
+    if (upload === undefined) throw new Error('Missing document upload')
+    const shown = eyes.shown(messageId)
+    expect(shown?.format).toBe('document')
+    const preview = renderPreview({ message_id: messageId }, { shown: id => eyes.shown(id), secrets: [] })
+    const expected = renderPreview({ message_id: messageId }, {
+      shown: () => ({ format: 'document', text: upload, messageId }), secrets: [],
+    })
+    expect(preview.success).toBe(true)
+    expect(preview.contentItems[1]?.imageUrl === expected.contentItems[1]?.imageUrl).toBe(true)
+    expect(shown?.text === upload).toBe(true)
+    await diagnosticsWritten()
+    expect(journaled()).toEqual([expect.objectContaining({ area: 'render', status: 'dropped_markup', messageId })])
+    expect(JSON.stringify(journaled()).includes(value)).toBe(false)
+  } finally { cleanup() }
+})
+
 test('a whitespace-only code block within the interim reply input limit is delivered as a document', async () => {
   const spaces = ' '.repeat(3800)
   const source = '```\n' + spaces + '\n```'
@@ -438,6 +471,34 @@ test('[R42] a reply deferred by a flood wait is recorded when the outbox deliver
   const [sentText] = flushed
   if (typeof sentText !== 'string') throw new Error('The outbox did not send the deferred reply')
   expect(eyes.shown(77)).toEqual({ format: 'HTML', text: sentText, messageId: 77 })
+})
+
+test('[R42] identical queued replies keep their own diff when the degraded item is dropped', async () => {
+  const eyes = new RenderEyes({})
+  const source = 'Same reply'
+  const { dir, inbox } = readyReply(source, {})
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  let replies: ReplyCallbacks | undefined
+  const outbox = new Outbox({ stateDir: dir, log: createLogger('test', { stream: quiet }),
+    now: () => 0, maxItems: 1, sendFn: async () => ({ message_id: 78 }),
+    onDelivered: (item, messageId) => replies?.onDeferredDelivery(item, messageId) })
+  let refuseHtml = true
+  replies = delivery(inbox, [], { async sendMessage(_chat, _text, options) {
+    if (refuseHtml && options.parse_mode === 'HTML') throw new Error("can't parse entities")
+    throw { error_code: 429, parameters: { retry_after: 5 } }
+  } }, undefined, outbox, eyes)
+  expect(await replies.sendFinalText(source, origin, false, id)).toBe(true)
+  expect(outbox.snapshot()).toMatchObject([{ text: source }])
+  expect(outbox.snapshot()[0]?.opts.parse_mode).toBeUndefined()
+  const firstId = outbox.snapshot()[0]?.id
+  refuseHtml = false
+  expect(await replies.sendFinalText(source, origin, false, id)).toBe(true)
+  expect(outbox.snapshot()).toMatchObject([{ text: source, opts: { parse_mode: 'HTML' } }])
+  expect(outbox.snapshot()[0]?.id).not.toBe(firstId)
+  await outbox.flushDue(5_000)
+  expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [78], formats: ['HTML'], degradations: [] })])
+  expect(eyes.shown(78)).toEqual({ format: 'HTML', text: source, messageId: 78 })
+  expect(eyes.takeNote()).toBe('')
 })
 
 test('[R42] a transport rejection reaches the caller before the eyes write their journal line and history', async () => {

@@ -75,7 +75,7 @@ export function draftSend(text: string, secrets: readonly string[]): RenderSend 
     planned = splitMessage(html)
   } catch (error) {
     if (!(error instanceof PreformattedDocumentError)) throw error
-    return { source, parts: [{ format: 'document', text: plainTextWithLinks(error.html, Infinity) }] }
+    return { source, parts: [{ format: 'document', text: redactSecrets(plainTextWithLinks(error.html, Infinity), secrets) }] }
   }
   const parts: ShownPart[] = []
   let brokenHtml = 0

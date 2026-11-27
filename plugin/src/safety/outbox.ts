@@ -169,15 +169,16 @@ export class Outbox {
 
   // Append an undelivered reply. `retryAfterSec` is the ban's cooldown (from
   // the 429) — the item won't be re-sent before now()+retryAfterSec. Persists
-  // synchronously so a crash right after enqueue can't lose the reply.
+  // synchronously so a crash right after enqueue can't lose the reply. Return the item's UUID for delivery tracking.
   // A reply of a turn passes `reply`: its origin is required, so a deferred question keeps whose question it is.
-  enqueue(chatId: string, text: string, opts: SendMessageOpts, retryAfterSec: number, reply?: OutboxReply): void {
+  enqueue(chatId: string, text: string, opts: SendMessageOpts, retryAfterSec: number, reply?: OutboxReply): string {
     const origin = reply?.origin
     const question = reply?.question
     const brainKey = reply?.brainKey
     const wait = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : 0
+    const id = randomUUID()
     this.items.push({
-      id: randomUUID(),
+      id,
       chatId,
       text,
       opts,
@@ -200,6 +201,7 @@ export class Outbox {
       })
     }
     this.persist()
+    return id
   }
 
   // Re-send every DUE item, per-chat in FIFO order. NEVER throws — a broken

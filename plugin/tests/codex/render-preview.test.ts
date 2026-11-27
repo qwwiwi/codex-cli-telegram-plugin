@@ -44,6 +44,16 @@ test('[R42] render_preview is offered to trusted threads next to the component t
   expect(agentTools.map(tool => tool.name)).toContain('render_preview')
 })
 
+test('[R42] a draft document body masks a token exposed by plain conversion', () => {
+  // The blank pre falls back to a file. Plain conversion includes the link destination and decodes its colon.
+  const draft = '<pre><a href="https://example.invalid/123456789&#58;' + 'sample-'.repeat(5) + '"> </a></pre>'
+  const options = { shown: () => undefined, secrets: [] }
+  const preview = renderPreview({ text: draft }, options)
+  const masked = renderPreview({ text: '<pre><a href="https://example.invalid/[REDACTED]"> </a></pre>' }, options)
+  expect(JSON.parse(preview.contentItems[0].text)).toMatchObject({ formats: ['document'] })
+  expect(png(preview).equals(png(masked))).toBe(true)
+})
+
 test('[R42] render_preview returns a Telegram-like PNG of a draft and of a sent message', () => {
   const eyes = new RenderEyes({})
   const options = { shown: (id: number) => eyes.shown(id), secrets: [] }

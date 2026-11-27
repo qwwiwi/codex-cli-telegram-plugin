@@ -273,10 +273,12 @@ async function main(): Promise<void> {
     const dir = await mkdtemp(join(tmpdir(), 'krot-codex-reply-'))
     const file = join(dir, 'reply.txt')
     try {
-      await writeFile(file, redactSecrets(body, secrets), { flag: 'wx', mode: 0o600 })
+      const redactedBody = redactSecrets(body, secrets)
+      await writeFile(file, redactedBody, { flag: 'wx', mode: 0o600 })
       const options = { filename: 'reply.txt', ownerReply: true,
         ...(id === undefined ? {} : { reply_to_message_id: id }) }
-      return await api.sendDocument(chat, file, options)
+      const result = await api.sendDocument(chat, file, options)
+      return { ...result, body: redactedBody }
     } finally {
       await unlink(file).catch(() => undefined)
       await rmdir(dir).catch(() => undefined)
@@ -1378,7 +1380,7 @@ async function main(): Promise<void> {
           const result = await deliver(documentKey, () =>
             withoutDeletedQuote(id => sendTextDocument(telegram, ownerChat, document, id), replyTo))
           if (result.value) {
-            view.shown('document', document, result.value.message_id)
+            view.shown('document', result.value.body, result.value.message_id)
             agentChat.remember(result.value.message_id, true, true)
             await recordQuestion(result.value.message_id)
           }
@@ -1454,15 +1456,15 @@ async function main(): Promise<void> {
         const queue = (pending: Outbox, wait: number): true => {
           const queuedText = redactSecrets(part, secrets)
           // Per-chat FIFO: only the last piece of the final part completes the exchange.
-          pending.enqueue(ownerChat, queuedText, options, wait, { origin,
+          const outboxId = pending.enqueue(ownerChat, queuedText, options, wait, { origin,
             question: first ? question : undefined, brainKey: last ? brainKey : undefined, document: format === 'document' })
           // Shown later, in this format: the send is recorded once the outbox delivered it (onDeferredDelivery).
-          view.deferred(format, queuedText)
+          view.deferred(outboxId, format, queuedText)
           queued = true
           return true
         }
         if (retryAfter !== undefined && outbox) return queue(outbox, retryAfter)
-        let sent: { message_id: number } | { fallback: true }
+        let sent: { message_id: number; body?: string } | { fallback: true }
         try {
           switch (format) {
             case 'HTML': sent = await tryHtml(part, target); break
@@ -1478,7 +1480,7 @@ async function main(): Promise<void> {
           return queue(outbox, retryAfter)
         }
         if ('fallback' in sent) return false
-        view.shown(format, part, sent.message_id)
+        view.shown(format, sent.body ?? part, sent.message_id)
         agentChat.remember(sent.message_id, true, true)
         onSent?.(sent.message_id)
         if (first) await recordQuestion(sent.message_id)
@@ -1544,7 +1546,7 @@ async function main(): Promise<void> {
           if (!(error instanceof PreformattedDocumentError)) throw error
           const document = plainTextWithLinks(error.html, Infinity)
           const result = await sendTextDocument(telegram, ownerChat, document, id)
-          view.shown('document', document, result.message_id)
+          view.shown('document', result.body, result.message_id)
           view.finish()
           return { messageId: result.message_id }
         }
@@ -1597,7 +1599,7 @@ async function main(): Promise<void> {
       work.repost(id)
       agentChat.remember(id, true, true)
       // R42: a deferred part is shown now, under this message ID; its send is recorded once all its parts are.
-      renderEyes.delivered(item.text, id)
+      renderEyes.delivered(item.id, id)
       // An item saved without an origin is a guest's: its question never becomes the owner's.
       if (questionConfig.enabled && item.question) {
         void ownerEffects.questionSeen(parseTurnOrigin(item.origin, id), id, item.question)
