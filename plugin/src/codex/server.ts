@@ -2158,8 +2158,8 @@ async function main(): Promise<void> {
       const id = message.message_id
       const epoch = stopEpoch
       const agent = provenance.origin === 'agent'
-      // Classified once: an agent's turn is a guest's, the owner's parallel turn a side one.
-      const sideOrigin = classifyTurn([message], ownerId, provenance, { brain: brain.enabled, key: brainKey(message), side: true })
+      const brainEnabled = brain.enabled
+      const sideOrigin = classifyTurn([message], ownerId, provenance, { brain: brainEnabled, key: brainKey(message), side: true })
       sides.begin(id, redactSecrets(taskTitle(agentBody(message.text) ?? message.caption), secrets), reuse)
       const settleSide = () => {
         try { inbox.finishSide(id) } catch (error) { warnError(error, 'Could not clear a finished parallel turn') }
@@ -2198,14 +2198,14 @@ async function main(): Promise<void> {
             await send(input.text)
             return
           }
-          const isolated = brain.enabled
+          const isolated = sideOrigin.isolate
           const summary = isolated ? { title: 'основная задача', elapsedMs: 0 } : mainSummary()
           const prompt = agent
             ? [sideInstructions(summary, provenance), input.text].filter(Boolean).join('\n\n')
             : sideOwnerTurn(formatReminderOn,
-              [sideInstructions(summary, provenance), ...(isolated ? [] : [agentChatInstructions]), chatContext([message]), input.text])
+              [sideInstructions(summary, provenance), ...(brainEnabled ? [] : [agentChatInstructions]), chatContext([message]), input.text])
           card?.show(sideThinking)
-          const safeReuse = !isolated || !reuse || await brain.isSafeSide(reuse) ? reuse : undefined
+          const safeReuse = !brainEnabled || !reuse || await brain.isSafeSide(reuse, isolated ? 'guest' : 'side') ? reuse : undefined
           brainTurn = brain.execution(sideOrigin.role, brainInput(message, sideOrigin, input.text))
           const result = await brainTurn.run(() => codex.runSide(prompt, agent ? [] : input.images, safeReuse, thread => {
             sides.attach(id, thread)

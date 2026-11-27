@@ -115,9 +115,8 @@ export function classifyTurn(messages: readonly Message[], ownerId: number, send
   const chosen = leastTrusted(items)
   const isolate = options.brain && chosen.isolate
   const fields: Fields = { key: options.key, messageId: first.message_id, origin: chosen.origin, inputKind: chosen.inputKind }
-  if (agent) return foreign(fields, 'guest', isolate)
+  if (agent || isolate) return foreign(fields, 'guest', isolate)
   if (options.side) return foreign(fields, 'side', isolate)
-  if (isolate) return foreign(fields, 'guest', true)
   return owner(fields)
 }
 

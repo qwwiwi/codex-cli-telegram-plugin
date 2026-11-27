@@ -59,9 +59,11 @@ export function classifyBrainOrigin(message: MessageOrigin, owner: number, optio
   const forwarded = hasForeignText(message)
   const inputKind = forwarded ? 'forward' : message.voice ? 'voice' : message.text?.trim() ? 'text' : 'media'
   if (options.continuation || message.message_id <= 0 && !options.agent) return { origin: 'continuation', inputKind, isolate: false }
-  if (options.agent || options.side || options.guest || !isOwnerPrivateChat(owner, message.from, message.chat) ||
+  if (options.agent || options.guest || !isOwnerPrivateChat(owner, message.from, message.chat) ||
       message.sender_chat || message.via_bot || message.sender_business_bot || message.business_connection_id ||
       message.message_thread_id !== undefined) return { origin: 'agent', inputKind, isolate: true }
+  // Owner side turns keep their non-writing Brain origin. Only foreign text requires isolation.
+  if (options.side) return { origin: 'agent', inputKind, isolate: forwarded }
   if (forwarded) return { origin: 'owner-forward', inputKind, isolate: true }
   // His typed text, his confirmed voice transcript, or his caption on his own photo or document.
   const direct = inputKind === 'voice' ? options.confirmedVoice?.trim()
