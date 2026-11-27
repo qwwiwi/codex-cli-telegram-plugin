@@ -4,16 +4,19 @@
 // a bridge-owned folder under the state directory (mode 700). Its config.toml
 // is written from scratch at every start from an explicit allowlist: the
 // skills listed for the role (copied read-only from the owner-chosen
-// public-skills folder), the MCP servers listed for the role (copied from
-// the owner's config.toml; URL servers only, a local stdio process would run as
+// public-skills folder), the MCP servers listed for the role (defined in the
+// public allowlist itself under [mcp_servers.<name>], never read from the
+// owner's Codex config; URL servers only, a local stdio process would run as
 // the bridge user) and one PreToolUse entry the bridge writes itself for the
 // permission hook (--thread-role, the second layer; only the validated command
 // is taken from the owner's config, with features.hooks forced on). Nothing else
-// of the owner's Codex config reaches it, no other owner hook either; only
-// auth.json (the ChatGPT login) is copied. The owner's own servers (gbrain,
-// GitHub, anything with credentials) are never copied unless listed, and a
-// listed entry that carries credentials (in keys, args or the url) needs
-// `public_safe = true`. A rebuild clears the home but for the thread history.
+// of the owner's Codex config reaches it, no owner MCP server and no other owner
+// hook either; only auth.json (the ChatGPT login) is copied. A listed public
+// server that carries credentials (in keys, args or the url) needs
+// `public_safe = true`, and the environment variables it reads must be named
+// KROT_PUBLIC_MCP_*, so an owner credential (GBRAIN_BEARER and the like) is
+// never passed to a public app-server. A rebuild clears the home but for the
+// thread history.
 //
 // Allowlist file: KROT_PUBLIC_CONFIG or <state>/public-access.toml
 //   skills_dir = "public-skills"           # default; relative to the state directory
@@ -24,6 +27,11 @@
 //   [guest]
 //   skills = "all"
 //   mcp = []
+//   [mcp_servers.docs]                      # the public servers, defined here only
+//   url = "https://docs.example/mcp"
+//   [mcp_servers.search]
+//   url = "https://search.example/mcp"
+//   bearer_token_env_var = "KROT_PUBLIC_MCP_SEARCH_TOKEN"
 
 import {
   accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync,
@@ -52,7 +60,12 @@ export const PUBLIC_ROLES: readonly PublicRole[] = ['member', 'guest']
 
 export interface McpAllow { name: string; publicSafe: boolean }
 export interface RolePolicy { skills: 'all' | string[]; mcp: McpAllow[]; webSearch: boolean }
-export interface PublicPolicy { skillsDir: string; roles: Record<PublicRole, RolePolicy> }
+export interface PublicPolicy {
+  skillsDir: string
+  roles: Record<PublicRole, RolePolicy>
+  /** The public MCP server definitions ([mcp_servers.<name>] of the allowlist), independent of the owner config. */
+  servers: Record<string, Record<string, unknown>>
+}
 
 /** What one public home was built with; /doctor and the startup probe compare against it. */
 export interface PreparedHome {
@@ -79,6 +92,7 @@ const fileSchema = z.object({
   skills_dir: z.string().min(1).optional(),
   member: roleSchema.default({}),
   guest: roleSchema.default({}),
+  mcp_servers: z.record(name, z.record(z.string(), z.unknown())).default({}),
 }).strict()
 
 // Keys of an MCP entry that carry or point at a credential.
@@ -141,6 +155,7 @@ export function loadPublicPolicy(stateRoot: string, env: Record<string, string |
   return {
     skillsDir: resolve(stateRoot, parsed.data.skills_dir ?? 'public-skills'),
     roles: { member: role(parsed.data.member), guest: role(parsed.data.guest) },
+    servers: parsed.data.mcp_servers,
   }
 }
 
@@ -331,6 +346,9 @@ function publicHooks(command: string): Record<string, unknown> {
   return { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: HOOK_TIMEOUT_SEC }] }] }
 }
 
+// The only environment variables a public MCP server may read: credentials the owner set up for public roles.
+const PUBLIC_MCP_VAR = /^KROT_PUBLIC_MCP_[A-Z0-9_]+$/u
+
 // Variable names a copied server reads from the environment (public_safe entries only).
 function envVarNames(entry: Record<string, unknown>): string[] {
   const names: string[] = []
@@ -378,7 +396,7 @@ export function preparePublicHome(input: {
   for (const skill of skills) {
     if (!available.includes(skill)) throw new PublicHomeError('Public skill "' + skill + '" for ' + role + ' is not in ' + policy.skillsDir)
   }
-  // MCP: only listed servers of the owner's config.toml, credentials only when marked public_safe.
+  // The owner's config.toml is read for the permission hook command only, never for MCP servers.
   const ownerConfigPath = join(ownerCodexHome, 'config.toml')
   let ownerConfig: Record<string, unknown> = {}
   if (existsSync(ownerConfigPath)) {
@@ -388,16 +406,16 @@ export function preparePublicHome(input: {
       throw new PublicHomeError('Cannot read the owner Codex config ' + ownerConfigPath)
     }
   }
-  const ownerServers = record(ownerConfig.mcp_servers)
   const hookCommand = trustedHookCommand(ownerHookCommand(ownerCodexHome, ownerConfig), input.runtime)
+  // MCP: only listed servers defined in the public allowlist, credentials only when marked public_safe.
   const mcpLines: string[] = []
   const envVars: string[] = []
   for (const allow of rolePolicy.mcp) {
-    const entry = ownerServers[allow.name]
-    if (entry === undefined || Object.keys(record(entry)).length === 0) {
-      throw new PublicHomeError('MCP server "' + allow.name + '" for ' + role + ' is not defined in ' + ownerConfigPath)
+    const server = Object.hasOwn(policy.servers, allow.name) ? policy.servers[allow.name] : undefined
+    if (server === undefined || Object.keys(server).length === 0) {
+      throw new PublicHomeError('MCP server "' + allow.name + '" for ' + role + ' is not defined in the public allowlist; ' +
+        'define it as [mcp_servers.' + allow.name + '] there (the owner Codex config is never copied)')
     }
-    const server = record(entry)
     // A local (stdio) server runs as the bridge user and could read every owner file; public roles get URL servers only.
     let url: URL | undefined
     try {
@@ -412,6 +430,11 @@ export function preparePublicHome(input: {
     if (carriesCredentials(server, url) && !allow.publicSafe) {
       throw new PublicHomeError('MCP server "' + allow.name + '" carries credentials (env, headers, a bearer token, a key in args or the url); ' +
         'mark it { name = "' + allow.name + '", public_safe = true } in the public allowlist to give it to ' + role)
+    }
+    const foreignVar = envVarNames(server).find(variable => !PUBLIC_MCP_VAR.test(variable))
+    if (foreignVar !== undefined) {
+      throw new PublicHomeError('MCP server "' + allow.name + '" for ' + role + ' reads an environment variable that is not named ' +
+        'KROT_PUBLIC_MCP_<NAME>; give public servers their own credentials, never an owner one')
     }
     envVars.push(...envVarNames(server))
     mcpLines.push('', '[mcp_servers.' + tomlKey(allow.name) + ']',

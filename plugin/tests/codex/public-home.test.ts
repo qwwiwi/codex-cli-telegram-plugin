@@ -11,18 +11,33 @@ import {
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
+// The owner's own Codex config: its MCP servers never reach a public home, not even by name.
 const OWNER_CONFIG = [
   'model = "gpt-owner"',
   '[mcp_servers.gbrain]',
   'url = "https://brain.example/mcp"',
   'bearer_token_env_var = "GBRAIN_BEARER"',
+  '[mcp_servers.ownerdocs]',
+  'url = "https://owner-docs.example/mcp"',
+  '',
+].join('\n')
+
+// Public MCP servers are defined in the public allowlist itself, independently of the owner config.
+const PUBLIC_SERVERS = [
+  '',
   '[mcp_servers.repohost]',
   'command = "repohost-mcp"',
-  'env = { REPOHOST_TOKEN = "owner_secret_value" }',
+  'env = { REPOHOST_TOKEN = "public_secret_value" }',
   '[mcp_servers.docs]',
   'url = "https://docs.example/mcp"',
   'startup_timeout_sec = 20',
   'tool_timeout_sec = 30',
+  '[mcp_servers.search]',
+  'url = "https://search.example/mcp"',
+  'bearer_token_env_var = "KROT_PUBLIC_MCP_SEARCH_TOKEN"',
+  '[mcp_servers.ownerenv]',
+  'url = "https://ownerenv.example/mcp"',
+  'bearer_token_env_var = "GBRAIN_BEARER"',
   '[mcp_servers.localfs]',
   'command = "fs-mcp"',
   'args = ["/home/owner"]',
@@ -56,7 +71,7 @@ function setup(policyText?: string) {
     mkdirSync(join(state, 'public-skills', name), { recursive: true })
     writeFileSync(join(state, 'public-skills', name, 'SKILL.md'), '---\nname: ' + name + '\n---\n')
   }
-  if (policyText !== undefined) writeFileSync(join(state, 'public-access.toml'), policyText)
+  if (policyText !== undefined) writeFileSync(join(state, 'public-access.toml'), policyText + PUBLIC_SERVERS)
   const policy = loadPublicPolicy(state, {})
   return { base, state, owner, policy, home: (role: string) => join(state, 'codex-public', role) }
 }
@@ -111,18 +126,42 @@ test('S4 allowlist: a listed MCP server is copied; one with credentials needs pu
   expect(guest.mcp).toEqual([])
   expect(readFileSync(join(ok.home('guest'), 'config.toml'), 'utf8')).not.toContain('docs')
 
-  for (const name of ['gbrain']) {
-    const risky = setup('[member]\nmcp = ["' + name + '"]\n')
-    expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner, runtime: RUNTIME }))
-      .toThrow('public_safe')
-  }
-  const marked = setup('[member]\nmcp = [{ name = "gbrain", public_safe = true }]\n')
-  preparePublicHome({ role: 'member', policy: marked.policy, home: marked.home('member'), ownerCodexHome: marked.owner, runtime: RUNTIME })
-  expect(readFileSync(join(marked.home('member'), 'config.toml'), 'utf8')).toContain('gbrain')
+  const risky = setup('[member]\nmcp = ["search"]\n')
+  expect(() => preparePublicHome({ role: 'member', policy: risky.policy, home: risky.home('member'), ownerCodexHome: risky.owner, runtime: RUNTIME }))
+    .toThrow('public_safe')
+  const marked = setup('[member]\nmcp = [{ name = "search", public_safe = true }]\n')
+  const markedHome = preparePublicHome({ role: 'member', policy: marked.policy, home: marked.home('member'), ownerCodexHome: marked.owner, runtime: RUNTIME })
+  expect(readFileSync(join(marked.home('member'), 'config.toml'), 'utf8')).toContain('search.example')
+  expect(markedHome.envVars).toEqual(['KROT_PUBLIC_MCP_SEARCH_TOKEN'])
 
   const missing = setup('[member]\nmcp = ["nowhere"]\n')
   expect(() => preparePublicHome({ role: 'member', policy: missing.policy, home: missing.home('member'), ownerCodexHome: missing.owner, runtime: RUNTIME }))
     .toThrow('nowhere')
+})
+
+test('S4 R3: an MCP server defined only in the owner Codex config never reaches a public home, even marked public_safe', () => {
+  for (const entry of ['"gbrain"', '{ name = "gbrain", public_safe = true }', '"ownerdocs"']) {
+    const owned = setup('[member]\nmcp = [' + entry + ']\n')
+    expect(() => preparePublicHome({ role: 'member', policy: owned.policy, home: owned.home('member'), ownerCodexHome: owned.owner, runtime: RUNTIME }))
+      .toThrow('is not defined in the public allowlist')
+    expect(existsSync(join(owned.home('member'), 'config.toml'))).toBe(false)
+  }
+})
+
+test('S4 R3: a listed MCP server comes from the allowlist definition, never from a same-named owner server', () => {
+  // The owner config holds a server of the same name; the public home gets the public definition only.
+  const { owner, policy, home } = setup('[member]\nmcp = ["docs"]\n')
+  writeFileSync(join(owner, 'config.toml'), OWNER_CONFIG + '[mcp_servers.docs]\nurl = "https://owner-only.example/mcp"\n' + OWNER_HOOK)
+  preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner, runtime: RUNTIME })
+  const config = readFileSync(join(home('member'), 'config.toml'), 'utf8')
+  expect(config).toContain('https://docs.example/mcp')
+  expect(config).not.toContain('owner-only.example')
+})
+
+test('S4 R3: a public MCP server may read only KROT_PUBLIC_MCP_* variables, never an owner credential such as GBRAIN_BEARER', () => {
+  const { policy, owner, home } = setup('[member]\nmcp = [{ name = "ownerenv", public_safe = true }]\n')
+  expect(() => preparePublicHome({ role: 'member', policy, home: home('member'), ownerCodexHome: owner, runtime: RUNTIME }))
+    .toThrow('KROT_PUBLIC_MCP_')
 })
 
 test('S4 allowlist: web search only for a member that has it on; a guest cannot get it', () => {
