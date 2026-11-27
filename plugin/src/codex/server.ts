@@ -86,7 +86,7 @@ import { CodexLeases, goalLeasePrefix, hideLeaseCompletions, type LeaseTicket } 
 import { LearningMemory } from './learning.js'
 import { createBrainBridge } from './brain-bridge.js'
 import { BRAIN_CALLBACK, BRAIN_UNAVAILABLE, MEMORY_REFUSED, MEMORY_WRITE_REFUSED, mayRunMemoryCommand } from './brain-commands.js'
-import { classifyBrainOrigin, hasMemoryCue, isOwnerPrivateChat } from './brain-origin.js'
+import { classifyBrainOrigin, foreignProvenance, hasForeignReply, hasMemoryCue, isOwnerPrivateChat } from './brain-origin.js'
 import { createOwnerEffects, createUnansweredQuestionHandler, type OwnerEffects } from './owner-effects.js'
 import {
   bridgeOrigin, classifyTurn, mainOrigin, ownerOrigin, ownerWords, parseTurnOrigin, storedOrigin, type TurnOrigin,
@@ -2256,10 +2256,13 @@ async function main(): Promise<void> {
           }
           const isolated = sideOrigin.isolate
           const summary = isolated ? { title: 'основная задача', elapsedMs: 0 } : mainSummary()
+          // R42: the render note belongs to the owner's own words. Provenance decides, with Brain on or off (off,
+          // nothing isolates): a forwarded or foreign-reply side turn neither sees nor takes the pending note.
+          const ownWords = !isolated && !foreignProvenance(message, ownerId) && !hasForeignReply(message, ownerId, trustedReply)
           const prompt = agent
             ? [sideInstructions(summary, provenance), input.text].filter(Boolean).join('\n\n')
             : sideOwnerTurn(formatReminderOn,
-              [sideInstructions(summary, provenance), chatContext([message]), isolated ? '' : renderEyes.takeNote(), input.text],
+              [sideInstructions(summary, provenance), chatContext([message]), ownWords ? renderEyes.takeNote() : '', input.text],
               brainEnabled ? '' : agentChatInstructions)
           card?.show(sideThinking)
           const safeReuse = !brainEnabled || !reuse || await brain.isSafeSide(reuse, isolated ? 'guest' : 'side') ? reuse : undefined
