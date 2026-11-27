@@ -85,13 +85,13 @@ function guardFileVersion(path: string): number | undefined {
   }
 }
 
-/** For /doctor: why the guard copy in the state directory keeps updates out, undefined when it is current. Read-only. */
+/**
+ * For /doctor: why an installed guard copy older than GUARD_VERSION keeps updates out; undefined when it is
+ * current or absent (a missing copy is the `no-guard` refusal of check(), shown as the last attempt). Read-only.
+ */
 export function guardCopyProblem(stateDir: string): string | undefined {
   const installed = guardFileVersion(join(stateDir, GUARD_FILE))
-  if (installed === undefined) {
-    return `Проверка запуска boot-guard.sh не установлена в каталоге состояния: /update и автообновление не ставят новые версии.`
-  }
-  if (installed >= GUARD_VERSION) return undefined
+  if (installed === undefined || installed >= GUARD_VERSION) return undefined
   return `Проверка запуска boot-guard.sh в каталоге состояния устарела (версия ${installed}, нужна ${GUARD_VERSION}): ` +
     'перед установкой мост заменит её сам, а если не сможет, не поставит новую версию.'
 }

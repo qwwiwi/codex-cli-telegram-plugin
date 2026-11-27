@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { GUARD_VERSION, guardVersion, INSTALL_ARGS, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor, type Runner } from '../../src/codex/self-update.js'
+import { GUARD_VERSION, guardCopyProblem, guardVersion, INSTALL_ARGS, recordTrialOutcome, runCommand, SelfUpdate, trialOutcomeFor, type Runner } from '../../src/codex/self-update.js'
 
 const temporary: string[] = []
 afterEach(() => { for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -418,8 +418,10 @@ test('[R29] an installed guard copy older than the bridge needs is refreshed fro
   temporary.push(state)
   // The guard copy an install of an earlier release left: it exists, but it does not mark bad commits.
   writeFileSync(join(state, 'boot-guard.sh'), '#!/usr/bin/env bash\n# old guard\n')
+  expect(guardCopyProblem(state)).toContain(`версия 0, нужна ${GUARD_VERSION}`)
   expect(await updater(repo, runner().run, { stateDir: state }).check()).toMatchObject({ kind: 'plan' })
   expect(readFileSync(join(state, 'boot-guard.sh'), 'utf8')).toBe(current)
+  expect(guardCopyProblem(state)).toBeUndefined()
 })
 
 test('[R29] without a compatible guard copy the update is refused with the reason, and nothing is applied', async () => {
