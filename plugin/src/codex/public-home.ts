@@ -211,13 +211,29 @@ function strictlyInside(parent: string, child: string): boolean {
   return rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..'
 }
 
+// True when a and b are the same folder or one lies inside the other.
+function overlaps(a: string, b: string): boolean {
+  return a === b || strictlyInside(a, b) || strictlyInside(b, a)
+}
+
+/** The owner folders a public-home cleanup must never delete or reach into. */
+export interface ProtectedPaths {
+  /** The owner Codex workspace (the cwd the owner thread runs in). */
+  ownerWorkspace: string
+  /** The owner CODEX_HOME. */
+  ownerCodexHome: string
+  /** The bridge user's HOME; folders under it are fine, HOME itself or a folder holding it is not. */
+  userHome: string
+}
+
 /**
  * Makes sure the role home is a real folder the bridge owns before anything in it is deleted:
  * exactly <public-homes root>/<role>, neither it nor the root a symlink, not overlapping the
- * owner Codex home in any direction, and neither HOME nor a folder containing it. Creates the
- * root and the home (mode 700) when missing; throws, and nothing is cleaned, otherwise.
+ * owner Codex home or the owner workspace in any direction, and neither HOME nor a folder
+ * containing it. Creates the root and the home (mode 700) when missing; throws, and nothing is
+ * cleaned, otherwise.
  */
-function assertSafeRoleHome(input: { role: PublicRole; home: string; homesRoot: string; ownerCodexHome: string; userHome: string }): void {
+function assertSafeRoleHome(input: { role: PublicRole; home: string; homesRoot: string } & ProtectedPaths): void {
   const { role, home, homesRoot } = input
   if (resolve(home) !== join(resolve(homesRoot), role)) {
     throw new PublicHomeError('The ' + role + ' home ' + home + ' is not <public-homes root>/' + role + ' (' + homesRoot + '); refusing to clean it')
@@ -238,6 +254,12 @@ function assertSafeRoleHome(input: { role: PublicRole; home: string; homesRoot: 
   if (real === ownerCodex || strictlyInside(real, ownerCodex) || strictlyInside(ownerCodex, real)) {
     throw new PublicHomeError('The ' + role + ' home ' + home + ' overlaps the owner Codex home ' + input.ownerCodexHome + '; refusing to clean it')
   }
+  if (!isAbsolute(input.ownerWorkspace)) {
+    throw new PublicHomeError('The owner workspace ' + input.ownerWorkspace + ' is not an absolute path; refusing to clean the ' + role + ' home')
+  }
+  if (overlaps(real, realOrResolved(input.ownerWorkspace))) {
+    throw new PublicHomeError('The ' + role + ' home ' + home + ' overlaps the owner workspace ' + input.ownerWorkspace + '; refusing to clean it')
+  }
   // Under HOME is the default state directory; HOME itself or a folder holding it never is a role home.
   if (isAbsolute(input.userHome)) {
     const userHome = realOrResolved(input.userHome)
@@ -247,11 +269,35 @@ function assertSafeRoleHome(input: { role: PublicRole; home: string; homesRoot: 
   }
 }
 
-function clearHome(home: string): void {
+/**
+ * Every public role home checked before any of them is cleaned (startup): throws on the first
+ * role home that fails assertSafeRoleHome, so nothing is deleted when one overlaps an owner folder.
+ */
+export function assertPublicHomesSafe(input: { homesRoot: string } & ProtectedPaths): void {
+  for (const role of PUBLIC_ROLES) assertSafeRoleHome({ ...input, role, home: join(input.homesRoot, role) })
+}
+
+/**
+ * Deletes everything in a role home but the kept thread history. Each target is checked again
+ * right before it is removed: it must not be, contain or lie inside the owner workspace or the
+ * owner Codex home, and must not be or contain HOME; otherwise it throws and the target stays.
+ */
+export function clearRoleHome(home: string, protectedPaths: ProtectedPaths): void {
+  const parent = realpathSync(home)
+  const ownerWorkspace = realOrResolved(protectedPaths.ownerWorkspace)
+  const ownerCodexHome = realOrResolved(protectedPaths.ownerCodexHome)
+  const userHome = isAbsolute(protectedPaths.userHome) ? realOrResolved(protectedPaths.userHome) : undefined
   for (const entry of readdirSync(home)) {
     const path = join(home, entry)
     if (KEPT_IN_HOME.has(entry) && !lstatSync(path).isSymbolicLink()) continue
-    rmSync(path, { recursive: true, force: true })
+    // The entry itself is never followed: rmSync removes a symlink, not what it points at.
+    const target = join(parent, entry)
+    if (overlaps(target, ownerWorkspace) || overlaps(target, ownerCodexHome) ||
+        (userHome !== undefined && (target === userHome || strictlyInside(target, userHome)))) {
+      throw new PublicHomeError('Refusing to delete ' + path + ': it is, holds or lies inside the owner workspace, ' +
+        'the owner Codex home or HOME')
+    }
+    rmSync(target, { recursive: true, force: true })
   }
 }
 
@@ -442,6 +488,8 @@ export function preparePublicHome(input: {
   homesRoot: string
   /** The bridge user's HOME; a role home is never HOME or a folder containing it. */
   userHome: string
+  /** The owner Codex workspace (canonical path); a role home never overlaps it in any direction. */
+  ownerWorkspace: string
 }): PreparedHome {
   const { role, policy, home, ownerCodexHome } = input
   const rolePolicy = policy.roles[role]
@@ -498,9 +546,10 @@ export function preparePublicHome(input: {
   const auth = join(ownerCodexHome, 'auth.json')
   if (!existsSync(auth)) throw new PublicHomeError('The owner CODEX_HOME has no auth.json (the ChatGPT login file); the public Codex cannot log in')
 
-  assertSafeRoleHome({ role, home, homesRoot: input.homesRoot, ownerCodexHome, userHome: input.userHome })
+  const protectedPaths: ProtectedPaths = { ownerWorkspace: input.ownerWorkspace, ownerCodexHome, userHome: input.userHome }
+  assertSafeRoleHome({ role, home, homesRoot: input.homesRoot, ...protectedPaths })
   chmodSync(home, 0o700)
-  clearHome(home)
+  clearRoleHome(home, protectedPaths)
   const skillsRoot = join(home, 'skills')
   mkdirSync(skillsRoot, { mode: 0o700 })
   for (const skill of skills) copySkill(join(policy.skillsDir, skill), join(skillsRoot, skill))

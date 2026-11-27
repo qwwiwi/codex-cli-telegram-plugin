@@ -69,6 +69,8 @@ export interface PublicTurnProfile {
   role?: 'member' | 'guest'
   // Called once the thread is open, before the turn starts (a timeout can then interrupt it).
   onThread?: (threadId: string) => void
+  // Asked right before turn/start: true (access revoked, lane stopped) ends it interrupted without a turn.
+  cancelled?: () => boolean
 }
 
 /** What the startup probe read from a fresh public thread. */
@@ -584,7 +586,7 @@ export class CodexSession {
   async runPublic(text: string, profile: PublicTurnProfile):
     Promise<Result & { threadId: string; toolItems: number }> {
     const threadId = await this.openPublicThread(profile)
-    return this.runPublicTurn(threadId, text, profile.cwd, profile.onThread)
+    return this.runPublicTurn(threadId, text, profile.cwd, profile.onThread, undefined, profile.cancelled)
   }
 
   /**
@@ -609,7 +611,7 @@ export class CodexSession {
   }
 
   private async runPublicTurn(threadId: string, text: string, cwd: string, onThread?: (threadId: string) => void,
-    onCommandRan?: () => void): Promise<Result & { threadId: string; toolItems: number }> {
+    onCommandRan?: () => void, cancelled?: () => boolean): Promise<Result & { threadId: string; toolItems: number }> {
     if (this.publicTurns.has(threadId)) throw new Error('This public thread is busy')
     let finish!: Turn['finish']
     const completed = new Promise<Result>(resolve => { finish = resolve })
@@ -621,6 +623,8 @@ export class CodexSession {
     this.publicTurns.set(threadId, turn)
     onThread?.(threadId)
     try {
+      // Stopped or cancelled while the thread opened: no turn starts at all.
+      if (turn.stop || cancelled?.()) return { status: 'interrupted', text: '', threadId, toolItems: 0 }
       const response = await this.rpc.request('turn/start', {
         threadId,
         ...publicTurnParams(cwd),

@@ -150,6 +150,22 @@ test('S3: a policy request from a public thread whose turn already ended never r
   expect(approvals).toEqual([])
 })
 
+test('S4 R3: a public turn cancelled while its thread opens never reaches turn/start', async () => {
+  const rpc = new FakeRpc()
+  const { session, publicDir } = fixture(rpc)
+  let cancelled = false
+  const run = session.runPublic('a', {
+    cwd: publicDir, instructions: 'x', threadId: 'saved-1',
+    // Revoked while thread/resume was in flight: true by the time the turn would start.
+    onThread: () => { cancelled = true },
+    cancelled: () => cancelled,
+  })
+  await until(() => rpc.of('thread/resume').length === 1)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(rpc.of('turn/start')).toEqual([])
+  expect(await run).toMatchObject({ status: 'interrupted', text: '', threadId: 'saved-1', toolItems: 0 })
+})
+
 test('S3: a saved public thread is resumed with the same profile; a lost one starts fresh', async () => {
   const rpc = new FakeRpc()
   const { session, complete, publicDir } = fixture(rpc)
