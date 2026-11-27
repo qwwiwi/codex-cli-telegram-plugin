@@ -167,7 +167,11 @@ export function formatProbation(probation: Probation): string {
 }
 
 function parseProbation(text: string): Probation | undefined {
-  const fields = new Map(text.split('\n').map(line => line.split('=', 2) as [string, string]).filter(pair => pair.length === 2))
+  const fields = new Map<string, string>()
+  for (const line of text.split('\n')) {
+    const at = line.indexOf('=')
+    if (at > 0) fields.set(line.slice(0, at), line.slice(at + 1))
+  }
   const from = fields.get('from') ?? ''
   const to = fields.get('to') ?? ''
   const until = Number(fields.get('until'))
