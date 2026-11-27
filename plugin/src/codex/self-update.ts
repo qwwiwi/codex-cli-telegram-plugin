@@ -15,7 +15,7 @@
 // Each trial boot writes how it ended (outcome=…) into the record; the guard decides from that (S9.5).
 import { execFile, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, copyFileSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { updateEnvironment } from './environment.js'
@@ -65,10 +65,10 @@ export const PROBATION_MS = 600_000
 export const GUARD_FILE = 'boot-guard.sh'
 /**
  * The boot-guard.sh behaviour this bridge relies on, the `# krotov-boot-guard-version:` line of
- * plugin/scripts/boot-guard.sh. 2 = R29: a rolled-back commit is recorded in krotov-update-bad, and probation.
- * An older copy would roll a broken commit back without marking it bad, so the next automatic run retries it.
+ * plugin/scripts/boot-guard.sh. Version 2 added probation and marking bad commits (R29).
+ * Version 3 makes boot recovery take the same checkout lock as the updater.
  */
-export const GUARD_VERSION = 2
+export const GUARD_VERSION = 3
 const guardMarker = /^# krotov-boot-guard-version: (\d+)$/m
 
 /** The version a boot-guard.sh text declares; 0 for a guard from before the marker. */
@@ -121,17 +121,6 @@ export function ensureGuardCopy(repo: string, stateDir: string): string | undefi
   return now >= GUARD_VERSION ? undefined : refused('после замены версия всё ещё старая')
 }
 
-/**
- * The update lock in the state directory (the git directory without one): check, apply and rollback hold
- * it, so an automatic preflight and an /update never interleave, also across processes. It holds one JSON
- * line {pid, startedAt, token}, written in full to a temporary file before it is linked into place, so no
- * contender ever sees a lock without its holder.
- */
-export const LOCK_FILE = 'self-update.lock'
-/** A lock older than this is stale whatever its pid says (a reused pid): an apply takes minutes, not hours. */
-const lockStaleMs = 3 * 3_600_000
-/** A lock younger than this is held whatever it says (empty, unreadable, dead pid): it is never taken over. */
-const lockGraceMs = 60_000
 const sha = /^[0-9a-f]{40}$/
 const maxCommits = 20
 
@@ -210,111 +199,6 @@ export function formatPending(pending: PendingUpdate): string {
 function writeFileAtomic(path: string, text: string): void {
   writeFileSync(path + '.tmp', text, { mode: 0o600 })
   renameSync(path + '.tmp', path)
-}
-
-function errorCode(error: unknown): unknown {
-  return error instanceof Error && 'code' in error ? error.code : undefined
-}
-
-interface LockHolder { pid: number; startedAt: number; token: string }
-
-/** The tokens of the update locks this process holds now. */
-const heldLockTokens = new Set<string>()
-
-function parseLockHolder(text: string): LockHolder | undefined {
-  let value: unknown
-  try {
-    value = JSON.parse(text)
-  } catch {
-    return undefined
-  }
-  if (typeof value !== 'object' || value === null) return undefined
-  const pid = 'pid' in value ? value.pid : undefined
-  const startedAt = 'startedAt' in value ? value.startedAt : undefined
-  const token = 'token' in value ? value.token : undefined
-  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return undefined
-  if (typeof startedAt !== 'number' || typeof token !== 'string' || !token) return undefined
-  return { pid, startedAt, token }
-}
-
-/**
- * The text of the lock when it is stale, undefined while it is held. A lock younger than lockGraceMs is
- * always held. After that it is stale when it has no readable holder, is older than lockStaleMs, or its
- * process is gone (a lock of this pid counts as gone unless this process holds its token).
- */
-function staleLockText(path: string): string | undefined {
-  try {
-    const age = Date.now() - statSync(path).mtimeMs
-    const text = readFileSync(path, 'utf8')
-    if (age < lockGraceMs) return undefined
-    const holder = parseLockHolder(text)
-    if (!holder || age > lockStaleMs) return text
-    if (holder.pid === process.pid) return heldLockTokens.has(holder.token) ? undefined : text
-    try {
-      process.kill(holder.pid, 0)
-      return undefined
-    } catch (error) {
-      // EPERM: the process exists but belongs to another user.
-      return errorCode(error) === 'EPERM' ? undefined : text
-    }
-  } catch {
-    // Gone or unreadable right now: treated as held this round.
-    return undefined
-  }
-}
-
-/**
- * Moves a stale lock out of the way: renamed aside first, so of two contenders taking over the same stale
- * lock only the one that moved exactly that lock goes on. A lock that changed in between is put back.
- */
-function removeStaleLock(path: string, stale: string, token: string): boolean {
-  const aside = `${path}.${token}.stale`
-  try {
-    renameSync(path, aside)
-  } catch {
-    return false
-  }
-  try {
-    if (readFileSync(aside, 'utf8') === stale) return true
-    try {
-      linkSync(aside, path)
-    } catch { /* another contender took the path meanwhile */ }
-    return false
-  } finally {
-    rmSync(aside, { force: true })
-  }
-}
-
-/**
- * Takes the lock file atomically: the full holder line goes into a private temporary file that is then
- * hard-linked to the lock path (EEXIST = held). False when the lock is held. A stale lock is replaced once.
- */
-function takeLockFile(path: string, token: string): boolean {
-  const temp = `${path}.${token}.tmp`
-  const holder: LockHolder = { pid: process.pid, startedAt: Date.now(), token }
-  writeFileSync(temp, JSON.stringify(holder) + '\n', { flag: 'wx', mode: 0o600 })
-  try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        linkSync(temp, path)
-        return true
-      } catch (error) {
-        if (errorCode(error) !== 'EEXIST') throw error
-      }
-      const stale = staleLockText(path)
-      if (stale === undefined || !removeStaleLock(path, stale, token)) return false
-    }
-    return false
-  } finally {
-    rmSync(temp, { force: true })
-  }
-}
-
-/** Removes the lock file only while it is still the one this token took. */
-function releaseLockFile(path: string, token: string): void {
-  try {
-    if (parseLockHolder(readFileSync(path, 'utf8'))?.token === token) rmSync(path, { force: true })
-  } catch { /* already gone */ }
 }
 
 function gitSync(repo: string, ...args: string[]): string | undefined {
@@ -423,29 +307,31 @@ export class SelfUpdate {
   }
 
   /**
-   * Takes the update lock: in this process first (synchronously, before any await), then the lock file.
-   * Returns its release, or undefined while another check, apply or rollback holds it.
+   * Excludes concurrent calls on this instance before resolving the per-checkout lock path.
+   * flock locks the shared open file description, so the bridge keeps the lock after the helper exits.
+   * Leave the inode in place so every updater and boot guard locks the same file.
    */
   private async lock(): Promise<(() => void) | undefined> {
     if (this.locked) return undefined
     this.locked = true
+    let fd: number | undefined
+    let acquired = false
     try {
-      const path = this.options.stateDir ? join(this.options.stateDir, LOCK_FILE) : await this.statePath(LOCK_FILE)
-      const token = randomUUID()
-      heldLockTokens.add(token)
-      if (!takeLockFile(path, token)) {
-        heldLockTokens.delete(token)
-        this.locked = false
-        return undefined
-      }
+      const lockFd = openSync(await this.statePath('krotov-update.lock'), 'a', 0o600)
+      fd = lockFd
+      acquired = spawnSync('flock', ['-n', '0'], {
+        stdio: [lockFd, 'ignore', 'ignore'], timeout: 5000, env: updateChildEnv(),
+      }).status === 0
+      if (!acquired) return undefined
       return () => {
-        releaseLockFile(path, token)
-        heldLockTokens.delete(token)
         this.locked = false
+        closeSync(lockFd)
       }
-    } catch (error) {
-      this.locked = false
-      throw error
+    } finally {
+      if (!acquired) {
+        this.locked = false
+        if (fd !== undefined) closeSync(fd)
+      }
     }
   }
 
@@ -545,7 +431,7 @@ export class SelfUpdate {
       return { kind: 'refused', reason: 'no-guard', text: 'Не обновляюсь: служба не запускает проверку запуска (boot-guard.sh) из каталога состояния, без неё неудачную версию нельзя откатить автоматически. ' +
         'На сервере выполни ./update.sh, затем ./install.sh --start (он обновит файл службы), и /update заработает из чата.' }
     }
-    // R29: the installed copy must be the guard that marks a rolled-back commit bad; an older one is replaced first.
+    // Refresh an older guard before proceeding so recovery uses the same lock as the updater.
     const guard = this.options.stateDir ? ensureGuardCopy(this.options.repo, this.options.stateDir) : undefined
     if (guard) return { kind: 'refused', reason: 'old-guard', text: guard }
     const total = Number(await this.gitText('rev-list', '--count', `${from}..${to}`) ?? 0)

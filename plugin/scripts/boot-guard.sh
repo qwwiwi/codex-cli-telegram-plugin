@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# krotov-boot-guard-version: 2
+# krotov-boot-guard-version: 3
 # The bridge refuses to update while the installed copy carries an older version (GUARD_VERSION in
 # plugin/src/codex/self-update.ts): bump both together whenever the bridge starts relying on new behaviour.
 # Boot guard (docs/design/self-update-spec.md, S9): ExecStartPre=- of krotov-telegram.service.
@@ -8,6 +8,9 @@
 # or breaks plugin/scripts/boot-guard.sh can still be rolled back. It runs in the unit's
 # WorkingDirectory (the plugin directory), in bash only, so it works even when the new TypeScript
 # cannot be loaded at all.
+#
+# Recovery takes the checkout's update lock. If another instance is updating this checkout,
+# recovery waits for the next start.
 #
 # It reads <git-dir>/krotov-update-pending, written by /update (plugin/src/codex/self-update.ts):
 #   phase=trial, boots=0        -> the trial boot of the new commit: count it and start.
@@ -37,6 +40,22 @@ top=$(git rev-parse --show-toplevel 2>/dev/null) || { log 'not a git checkout, n
 pending=$(git rev-parse --path-format=absolute --git-path krotov-update-pending 2>/dev/null) || exit 0
 bad=$(git rev-parse --path-format=absolute --git-path krotov-update-bad 2>/dev/null) || exit 0
 probation=$(git rev-parse --path-format=absolute --git-path krotov-update-probation 2>/dev/null) || exit 0
+lock=$(git rev-parse --path-format=absolute --git-path krotov-update.lock 2>/dev/null) || exit 0
+if command -v flock >/dev/null 2>&1; then
+  lock_umask=$(umask)
+  umask 077
+  if ! exec 9>>"$lock"; then
+    log 'could not open update lock, recovery left for the next start'
+    exit 0
+  fi
+  umask "$lock_umask"
+  if ! flock -n 9; then
+    log 'update lock held, recovery left for the next start'
+    exit 0
+  fi
+else
+  log 'flock missing, recovering without the update lock'
+fi
 sha='^[0-9a-f]{40}$'
 
 # mark_bad SHA: listed once; a failure to write is logged, the rollback still goes on.
