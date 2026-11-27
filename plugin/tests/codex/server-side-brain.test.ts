@@ -296,3 +296,59 @@ test('[R14] default Brain gives a forked owner side no write permit and clears t
     expect(await brain.permits.all()).toEqual([])
   })
 })
+
+test('[R14] default Brain keeps an owner reply to his inline-bot message in its guest side, without a fork or the main summary', async () => {
+  await withBusyMain(async ({ side, requests, brain }) => {
+    const inline = telegramMessage({ ...ownerMessage(2, forwardedText), via_bot: { id: 99, is_bot: true, first_name: 'Inline' } })
+    await side(inline)
+    expect(requests('thread/fork')).toHaveLength(0)
+    const guest = requests('turn/start').at(-1)?.threadId
+    if (typeof guest !== 'string') throw new Error('The guest side thread was not opened')
+    expect(await brain.isSafeSide(guest, 'guest')).toBe(true)
+    // The side registry maps the inline-bot message to its guest thread, so the reply is routed there.
+    await side(telegramMessage({
+      ...ownerMessage(3, 'What do you think about it?'),
+      reply_to_message: inline,
+    }), guest)
+    expect(requests('thread/fork')).toHaveLength(0)
+    const reply = requests('turn/start').at(-1)
+    expect(reply?.threadId).toBe(guest)
+    expect(prompt(reply)).toContain('What do you think about it?')
+    expectNeutralSummary(reply)
+  })
+})
+
+test('[R14] one provenance rule isolates every foreign marker on an incoming message and on a side reply target', async () => {
+  // Loaded at run time so that a missing export fails this test alone, not the whole file.
+  const { classifyBrainOrigin, foreignProvenance } = await import('../../src/codex/brain-origin.js')
+  const plain = ownerMessage(9, forwardedText)
+  expect(foreignProvenance(telegramMessage(plain), ownerId)).toBe(false)
+  const markers: Record<string, unknown> = {
+    forward: { ...plain, forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'Someone else' } },
+    automaticForward: { ...plain, is_automatic_forward: true },
+    blockquote: { ...plain, entities: [{ type: 'blockquote', offset: 0, length: 5 }] },
+    expandableBlockquote: { ...plain, entities: [{ type: 'expandable_blockquote', offset: 0, length: 5 }] },
+    otherSender: { ...plain, from: { id: 77, is_bot: false, first_name: 'Someone else' } },
+    botSender: { ...plain, from: { id: botId, is_bot: true, first_name: 'Bot' } },
+    otherChat: { ...plain, chat: { id: -100, type: 'supergroup', title: 'Group' } },
+    senderChat: { ...plain, sender_chat: { id: -100, type: 'channel', title: 'Channel' } },
+    viaBot: { ...plain, via_bot: { id: 99, is_bot: true, first_name: 'Inline' } },
+    businessBot: { ...plain, sender_business_bot: { id: 98, is_bot: true, first_name: 'Business' } },
+    businessConnection: { ...plain, business_connection_id: 'connection' },
+    topic: { ...plain, message_thread_id: 5 },
+  }
+  for (const [marker, target] of Object.entries(markers)) {
+    const incoming = telegramMessage(target)
+    const reply = telegramMessage({ ...ownerMessage(3, 'What do you think about it?'), reply_to_message: target })
+    expect([marker, foreignProvenance(incoming, ownerId)]).toEqual([marker, true])
+    expect([marker, classifyBrainOrigin(incoming, ownerId).isolate]).toEqual([marker, true])
+    expect([marker, classifyBrainOrigin(reply, ownerId, { side: true }).isolate]).toEqual([marker, true])
+    // The real side path: a fresh guest thread, no fork of the main thread, no main summary.
+    await withBusyMain(async ({ side, requests }) => {
+      await side(reply)
+      expect([marker, requests('thread/fork').length]).toEqual([marker, 0])
+      expect(requests('thread/start')).toHaveLength(2)
+      expectNeutralSummary(requests('turn/start').at(-1))
+    })
+  }
+})
