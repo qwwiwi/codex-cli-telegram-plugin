@@ -115,6 +115,8 @@ test('[S1/S4] a multi-user configuration error is fatal (78), never a crash loop
   const home = new PublicHomeError('MCP server "gbrain" carries credentials; mark it public_safe')
   expect(exitCodeFor(home)).toBe(EXIT.fatalConfig)
   expect(fatalReason(home)).toBe(PUBLIC_HOME_FATAL)
+  // A live probe of a role's app-server may fail for a passing reason: a spaced restart, as for any crash.
+  expect(exitCodeFor(new Error('Multi-user mode cannot start (guest): Codex did not answer skills/list'))).toBe(EXIT.crash)
 })
 
 test('[S9] exit 78 on the trial boot of an /update becomes 1, so systemd starts again and the guard rolls back', () => {

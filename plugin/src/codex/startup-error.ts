@@ -2,6 +2,7 @@
 // (they may carry validation payloads or dependency output with secrets); the bridge's own
 // startup messages and typed public-home errors (public-home.ts) do, sanitized.
 
+import { isKnownStartupError } from './exit-codes.js'
 import { PublicHomeError } from './public-home.js'
 
 const GENERIC = 'Krot Codex pilot could not start'
@@ -18,6 +19,7 @@ function sanitize(text: string): string {
 /** The console line for a startup failure. */
 export function startupErrorMessage(error: unknown): string {
   if (error instanceof PublicHomeError) return sanitize('Multi-user mode cannot start: ' + error.message)
-  if (error instanceof Error && KNOWN.test(error.message)) return error.message
+  // The exit-code list too (exit-codes.ts): its fatal configuration messages are safe to print.
+  if (error instanceof Error && (KNOWN.test(error.message) || isKnownStartupError(error))) return error.message
   return GENERIC
 }
