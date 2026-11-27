@@ -36,7 +36,7 @@ import { resolveApprovalSetup, sessionApprovalOptions } from './approval-mode.js
 import { removeOwnPinService } from './pin-service.js'
 import { HudAnchor } from './hud-anchor.js'
 import { CardCleanup } from './card-cleanup.js'
-import { extractAttachments, sendAttachment } from './attachments.js'
+import { sendAttachment } from './attachments.js'
 import { formatReminderEnabled, ownerTurn, questionFollowUpTurn, sideOwnerTurn } from './format-reminder.js'
 import { codexAgentName, codexCommandSet, isBuiltInCommand, isStatusQuestion, parseCodexCommand } from './commands.js'
 import { brainHookStatus, chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
@@ -45,8 +45,8 @@ import { startupSandbox } from './full-access.js'
 import { ETC_CODEX, defaultPaths as hookPaths, fullAccessGuards, listedHooks } from '../../../codex-hooks/src/install.js'
 import { listHooksViaAppServer } from '../../scripts/doctor.js'
 import {
-  directOwnerTask, followUpInstructions, hideContinuationMarker, normalizeChatReply, ownerExecutionTask,
-  ownerTaskBlocked, ownerTaskWithdrawn, publicProgress,
+  directOwnerTask, followUpInstructions, hideContinuationMarker, normalizeChatReply,
+  ownerTaskWithdrawn, publicProgress,
   takeContinuation, unfinishedOwnerTask, type ContinuationContext,
 } from './continuation.js'
 import { ControlState } from './control-state.js'
@@ -79,6 +79,10 @@ import { LearningMemory } from './learning.js'
 import { createBrainBridge } from './brain-bridge.js'
 import { BRAIN_CALLBACK, BRAIN_UNAVAILABLE, MEMORY_REFUSED, MEMORY_WRITE_REFUSED, mayRunMemoryCommand } from './brain-commands.js'
 import { classifyBrainOrigin, hasMemoryCue, isOwnerPrivateChat } from './brain-origin.js'
+import { createOwnerEffects, type OwnerEffects } from './owner-effects.js'
+import {
+  bridgeOrigin, classifyTurn, mainOrigin, ownerOrigin, ownerWords, parseTurnOrigin, storedOrigin, type TurnOrigin,
+} from './turn-origin.js'
 import { createBrainSummarizer, listCodexModels, structuredRequest } from './brain-summarizer.js'
 import { bridgeScope, resolveBrainHome } from '../../../codex-brain/src/store/paths.js'
 import type { MemoryReply, TurnOutcome, TurnTicket } from '../../../codex-brain/src/contract.js'
@@ -109,7 +113,7 @@ import { QueueNotices } from './queue-notice.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { CodexSession } from './session.js'
-import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK, type QuestionOrigin } from './questions.js'
+import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
 import { object } from './rpc.js'
 import type { TodoItem } from '../schemas.js'
@@ -479,6 +483,8 @@ async function main(): Promise<void> {
     : undefined
   const leases = new CodexLeases(paths, String(ownerId), log)
   const questionStore = new OpenQuestionStore(paths.openQuestions, log)
+  // The only route to owner memory and owner work (see owner-effects.ts); set once the control state exists.
+  let effects: OwnerEffects | undefined
   const questions = new QuestionCards(String(ownerId), telegram, secrets, {
     timeoutMs: config.ask_user_question.timeout_ms, previewChars: config.ask_user_question.max_preview_chars,
     persistence: { root: paths.root, log },
@@ -488,8 +494,12 @@ async function main(): Promise<void> {
       if (previous?.messageId !== messageId && (previous?.askedAtMs ?? 0) <= askedAtMs) {
         questionStore.set({ chatId, messageId, askedAtMs, code: 'AQ_CARD', snippet, remindersSent: 0, ...(origin ? { origin } : {}) })
       }
-      // The autonomy question list is exported as the owner's open questions: an isolated turn's question stays out.
-      if (!origin || origin.role === 'owner') await leases.recordQuestion(messageId, snippet)
+      // The autonomy question list is exported as the owner's open questions: only an owner turn's question joins it.
+      const by = ownerOrigin(parseTurnOrigin(origin, messageId))
+      if (by) {
+        if (effects) await effects.recordQuestion(by, messageId, snippet)
+        else log.warn('An unanswered owner question arrived before the bridge was ready')
+      }
       syncBrainQuestions()
     },
   }, cards, config.ask_user_question.enabled ? (intent, cardId, messageId) =>
@@ -520,13 +530,12 @@ async function main(): Promise<void> {
   let session: CodexSession | undefined
   let task: Promise<void> | undefined
   function syncBrainQuestions(): void {
-    if (!brain.enabled || !session?.currentThread) return
-    const chat = String(ownerId)
-    const record = questionStore.get(chat)
+    const thread = session?.currentThread
+    if (!brain.enabled || !thread || !effects) return
+    const open = loadAutonomyState(paths, String(ownerId), log).questions.filter(question => question.status === 'open')
+      .map(question => question.summary)
     // Only the owner's own turns feed the owner's open questions (and so his handoff on compaction).
-    const snippet = record && (!record.origin || record.origin.role === 'owner') ? record.snippet : undefined
-    const open = loadAutonomyState(paths, chat, log).questions.filter(question => question.status === 'open').map(question => question.summary)
-    void brain.openQuestions(session.currentThread, [...new Set([...(snippet ? [snippet] : []), ...open])])
+    effects.exportOpenQuestions(mainOrigin(thread), open)
   }
   let externalTasks: Awaited<ReturnType<typeof startExternalTasks>> | undefined
   let agentWebhook: ReturnType<typeof startAgentWebhook> | undefined
@@ -589,6 +598,13 @@ async function main(): Promise<void> {
     let deliveryRetryAt = 0
     let recoveringGoal: string | undefined
     const controls = new ControlState(paths.root, config.tmux_mirror.enabled)
+    const ownerEffects: OwnerEffects = createOwnerEffects({
+      chatId: ownerChat, leases, brain, controls, questionStore,
+      currentThread: () => session?.currentThread ?? null,
+      onQuestionsChanged: () => syncBrainQuestions(),
+      warn: (error, message) => warnError(error, message),
+    })
+    effects = ownerEffects
     const codexEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => codexEnvironment.test(name)))
     if (riskyApprovals) codexEnv.KROT_CODEX_APPROVAL_MODE = 'risky'
     const modelCommand = proxy ? ['/usr/bin/sudo', '-n', '--', proxy] as const : undefined
@@ -685,6 +701,9 @@ async function main(): Promise<void> {
       // server's own Codex config decides whether summaries stream.
       reasoningSummary: !proxy && config.status.thoughts?.enabled === true,
       onWarning: message => log.warn(message),
+      // The one registration point of the owner's main thread (A1, N2): resume, start, fork and archive.
+      onMain: id => brain.registerOwnerMain(id),
+      aroundMainOpen: open => brain.mainOpen(open),
       onThread: id => {
         try { controls.remember(id) } catch (error) { warnError(error, 'Could not remember the Codex conversation') }
       },
@@ -789,7 +808,7 @@ async function main(): Promise<void> {
               plans = [...plans.slice(-9), { content, status: 'completed' }]
               void hud.updateNow(ownerChat)
             }
-            void sendFinalText(progress.text, false).catch(() => undefined)
+            void sendFinalText(progress.text, bridgeOrigin(session?.currentThread ?? null), false).catch(() => undefined)
           }
         }
       },
@@ -953,11 +972,11 @@ async function main(): Promise<void> {
     type BrainExecution = ReturnType<typeof brain.execution>
     const brainKey = (message: Message) => brainScope + ':' + message.message_id
     const brainDate = (message: Message) => new Date(message.date * 1000).toISOString()
-    function brainInput(message: Message, classified: ReturnType<typeof classifyBrainOrigin>, input?: string, error?: string) {
-      const { isolate: _isolate, ...origin } = classified
+    // The Brain input of a turn: its key and classification come from the turn origin.
+    function brainInput(message: Message, turn: TurnOrigin, input?: string, error?: string) {
       return {
-        ...origin, key: brainKey(message), sessionId: '', tsIn: brainDate(message),
-        cue: origin.origin === 'owner-direct' && hasMemoryCue(input ?? ''),
+        origin: turn.origin, inputKind: turn.inputKind, key: turn.key, sessionId: '', tsIn: brainDate(message),
+        cue: turn.origin === 'owner-direct' && hasMemoryCue(input ?? ''),
         ...(input === undefined ? {} : { input }), ...(error === undefined ? {} : { error }),
       }
     }
@@ -1012,8 +1031,9 @@ async function main(): Promise<void> {
     }
 
     // True when a part went to the outbox: its later delivery, not this call, completes `brainKey`'s exchange.
-    async function sendFinalText(text: string, containsFiles: boolean, replyTo?: number, messageId?: number,
-      onSent?: (id: number) => void, brainKey?: string): Promise<boolean> {
+    // `origin`: the turn the text answers; a question in it is the owner's only for an owner turn.
+    async function sendFinalText(text: string, origin: TurnOrigin, containsFiles: boolean, replyTo?: number,
+      messageId?: number, onSent?: (id: number) => void, brainKey?: string): Promise<boolean> {
       // Secrets are masked in the source: HTML rendering escapes `&`, `<`, `>` and quotes past exact matching.
       const normalized = normalizeChatReply(redactSecrets(text, secrets))
       text = splitLongBlock(normalized)
@@ -1022,15 +1042,8 @@ async function main(): Promise<void> {
       // ownerReply: the reply's own send queue and the reserved slots of the minute budget (rate-limited layer).
       const quote = { ownerReply: true, ...(replyTo === undefined ? {} : { reply_to_message_id: replyTo }) }
       const question = questionConfig.enabled ? detectOpenQuestion(redactSecrets(text, secrets)) : undefined
-      async function recordQuestion(messageId: number): Promise<void> {
-        if (question) {
-          questionStore.set({ chatId: ownerChat, messageId, askedAtMs: Date.now(),
-            code: question.code, snippet: question.snippet, remindersSent: 0 })
-          await leases.recordQuestion(messageId, question.snippet).catch((error: unknown) => warnError(error, 'Could not save an open question'))
-        }
-        else if (questionStore.get(ownerChat)?.code !== 'AQ_CARD') questionStore.clear(ownerChat)
-        syncBrainQuestions()
-      }
+      // The same helper serves the outbox's deferred delivery, so both paths keep the turn's origin.
+      const recordQuestion = (messageId: number): Promise<void> => ownerEffects.questionSeen(origin, messageId, question)
       if (messageId !== undefined) {
         const richEligible = sendsAsRich(text, ownerChat, config.richMessages, containsFiles)
         const richState = inbox.replyPart(messageId, 'rich')
@@ -1087,8 +1100,8 @@ async function main(): Promise<void> {
       // Per-chat FIFO: the last part's delivery means the whole reply arrived.
       const queue = (part: string, index: number, options: SendMessageOpts, wait: number) => {
         queued = true
-        outbox?.enqueue(ownerChat, redactSecrets(part, secrets), options, wait, index === 0 ? question : undefined,
-          index === parts.length - 1 ? brainKey : undefined)
+        outbox?.enqueue(ownerChat, redactSecrets(part, secrets), options, wait, { origin,
+          question: index === 0 ? question : undefined, brainKey: index === parts.length - 1 ? brainKey : undefined })
       }
       for (const [index, part] of parts.entries()) {
         const options = { parse_mode: 'HTML' as const, ownerReply: true, ...(index === 0 ? quote : {}) }
@@ -1182,11 +1195,10 @@ async function main(): Promise<void> {
       }
       work.repost(id)
       agentChat.remember(id, true, true)
+      // An item saved without an origin is a guest's: its question never becomes the owner's.
       if (questionConfig.enabled && item.question) {
-        const { code, snippet } = item.question
-        questionStore.set({ chatId: ownerChat, messageId: id, askedAtMs: Date.now(), code, snippet, remindersSent: 0 })
-        syncBrainQuestions()
-        void leases.recordQuestion(id, snippet).catch((error: unknown) => warnError(error, 'Could not save an open question'))
+        void ownerEffects.questionSeen(parseTurnOrigin(item.origin, id), id, item.question)
+          .catch((error: unknown) => warnError(error, 'Could not save an open question'))
       }
     }
     function chatContext(messages: readonly Message[]): string {
@@ -1266,17 +1278,19 @@ async function main(): Promise<void> {
     async function deliverGoalOutcome(thread: string, goal: Record<string, unknown> | null, text: string): Promise<void> {
       const completed = goal?.status === 'complete'
       const ticket = completed ? controls.goalLease(thread) : undefined
-      const reply = extractAttachments(ticket
+      // The goal result of the owner's main thread is his.
+      const origin = mainOrigin(thread)
+      const reply = ownerEffects.attachments(origin, ticket
         ? await leases.completion(ticket).complete(text) : hideLeaseCompletions(text))
       const headline = completed ? '🎯 Цель завершена.' : 'Работа над целью остановилась' +
         (goal?.status ? ' (' + String(goal.status) + ').' : '.')
       const body = [headline, leases.finalReply(reply.text, resolveAskGuardMode(config, log))].filter(Boolean).join('\n\n')
-      if (!completed) await sendFinalText(body, reply.files.length > 0)
+      if (!completed) await sendFinalText(body, origin, reply.files.length > 0)
       else if (controls.goalTextDelivery !== 'sent') {
         if (controls.goalTextDelivery !== 'sending') {
           controls.setGoalTextDelivery(thread, 'sending')
           try {
-            await sendFinalText(body, reply.files.length > 0)
+            await sendFinalText(body, origin, reply.files.length > 0)
             controls.setGoalTextDelivery(thread, 'sent')
           } catch (error) {
             const outcome = classifySendError(error, 30_000).kind
@@ -1397,7 +1411,7 @@ async function main(): Promise<void> {
         }
         if (mode === 'pause' || mode === 'cancel') {
           stopEpoch++
-          controls.setPendingOwnerTask(codex.currentThread)
+          ownerEffects.withdrawPendingTask(codex.currentThread)
           await goalStarting?.catch(() => undefined)
           if (controls.goalThread !== codex.currentThread || !controls.goalThread) {
             await send('В этом диалоге нет цели агента.')
@@ -1509,7 +1523,7 @@ async function main(): Promise<void> {
             await sendFinalText(sessions.length
               ? ['Сессии Claude за ' + date, ...sessions.map(([id, count]) =>
                 id + ' · записей ' + count), 'Продолжение /cc archive ' + date + ' resume <ID>'].join('\n')
-              : 'В архиве за эту дату нет идентификаторов сессий.', false)
+              : 'В архиве за эту дату нет идентификаторов сессий.', bridgeOrigin(codex.currentThread), false)
           } else if (rest[1] === 'resume' && rest[0] && rest.length <= 3) {
             if (task || recoveringInbox || recoveringGoal || deliveringGoal || codex.isRunning || goalActive) {
               await send('Дождись завершения текущей задачи или останови её через /stop.')
@@ -1643,7 +1657,7 @@ async function main(): Promise<void> {
       stopEpoch++
       cancelPendingBridgeRestart()
       inbox.cancelContinuation()
-      controls.setPendingOwnerTask(codex.currentThread)
+      ownerEffects.withdrawPendingTask(codex.currentThread)
       approvals?.cancelAll()
       questions.cancel()
       await goalStarting?.catch(() => undefined)
@@ -1945,7 +1959,8 @@ async function main(): Promise<void> {
               AbortSignal.any([learningAbort.signal, AbortSignal.timeout(25_000)])))
           if (reply && current()) {
             try {
-              await sendFinalText(reply, false, id)
+              // A separate quick answer, not the owner's main turn: a question in it is not his.
+              await sendFinalText(reply, bridgeOrigin(codex.currentThread), false, id)
               consumed = true
             } catch (error) {
               consumed = classifySendError(error, 30_000).kind === 'ambiguous'
@@ -1991,6 +2006,8 @@ async function main(): Promise<void> {
       const id = message.message_id
       const epoch = stopEpoch
       const agent = provenance.origin === 'agent'
+      // Classified once: an agent's turn is a guest's, the owner's parallel turn a side one.
+      const sideOrigin = classifyTurn([message], ownerId, provenance, { brain: brain.enabled, key: brainKey(message), side: true })
       sides.begin(id, redactSecrets(taskTitle(agentBody(message.text) ?? message.caption), secrets), reuse)
       const settleSide = () => {
         try { inbox.finishSide(id) } catch (error) { warnError(error, 'Could not clear a finished parallel turn') }
@@ -2009,7 +2026,7 @@ async function main(): Promise<void> {
           if (started) return
           started = true
           if (inbox.uncertainFollowUp?.message_id === id) {
-            if (thread) inbox.startSide(id, thread)
+            if (thread) inbox.startSide(id, thread, sideOrigin)
             else inbox.finishFollowUp(id, false)
           }
           startNext()
@@ -2022,10 +2039,9 @@ async function main(): Promise<void> {
             release()
             return
           }
-          const origin = classifyBrainOrigin(message, ownerId, { agent, side: true })
           if (input.kind === 'error') {
             release()
-            const ticket = await brain.turnStarting({ ...brainInput(message, origin, undefined, input.text), sessionId: 'unbound' })
+            const ticket = await brain.turnStarting({ ...brainInput(message, sideOrigin, undefined, input.text), sessionId: 'unbound' })
             if (ticket) await brain.turnDelivered(ticket, { status: 'failed', error: input.text })
             await send(input.text)
             return
@@ -2038,7 +2054,7 @@ async function main(): Promise<void> {
               [sideInstructions(summary, provenance), ...(isolated ? [] : [agentChatInstructions]), chatContext([message]), input.text])
           card?.show(sideThinking)
           const safeReuse = !isolated || !reuse || await brain.isSafeSide(reuse) ? reuse : undefined
-          brainTurn = brain.execution(agent ? 'guest' : 'side', brainInput(message, origin, input.text))
+          brainTurn = brain.execution(sideOrigin.role, brainInput(message, sideOrigin, input.text))
           const result = await brainTurn.run(() => codex.runSide(prompt, agent ? [] : input.images, safeReuse, thread => {
             sides.attach(id, thread)
             if (card) {
@@ -2055,7 +2071,7 @@ async function main(): Promise<void> {
             const text = redactSecrets(hideLeaseCompletions(result.text), secrets)
             if (brainTurn.ticket) await brain.turnAnswered(brainTurn.ticket, text)
             let sent = false
-            const queued = await sendFinalText(text, false, id > 0 ? id : undefined, undefined, messageId => {
+            const queued = await sendFinalText(text, sideOrigin, false, id > 0 ? id : undefined, undefined, messageId => {
               sent = true
               sides.remember(messageId, result.threadId)
             }, brainTurn.ticket?.key)
@@ -2182,15 +2198,16 @@ async function main(): Promise<void> {
       }
     }
 
-    // `origin` names the thread and role of the asking turn; without it the question is the main owner thread's.
-    async function askWithBrain(raw: unknown, signal?: AbortSignal, origin?: QuestionOrigin) {
+    // `origin`: the asking turn; without it the question is the owner's main thread's.
+    async function askWithBrain(raw: unknown, signal?: AbortSignal, origin?: TurnOrigin) {
       const thread = codex.currentThread
-      const from: QuestionOrigin | undefined = origin ?? (thread ? { thread, role: 'owner' } : undefined)
-      if (brain.enabled && from?.role === 'owner' && Array.isArray(raw)) {
+      const from: TurnOrigin | undefined = origin ?? (thread ? mainOrigin(thread) : undefined)
+      const by = ownerOrigin(from)
+      if (brain.enabled && by && Array.isArray(raw)) {
         const titles = raw.map(question => object(question).question).filter(title => typeof title === 'string')
-        await brain.openQuestions(from.thread, titles)
+        await ownerEffects.exportQuestions(by, titles)
       }
-      try { return await questions.ask(raw, signal, from) } finally { syncBrainQuestions() }
+      try { return await questions.ask(raw, signal, from ? storedOrigin(from) : undefined) } finally { syncBrainQuestions() }
     }
 
     async function answerAsyncQuestion(thread: string, raw: unknown[], epoch: number): Promise<void> {
@@ -2364,10 +2381,10 @@ async function main(): Promise<void> {
       }
     }
 
-    async function deliverReply(reply: InboxReply, messageId: number): Promise<boolean> {
+    async function deliverReply(reply: InboxReply, messageId: number, origin: TurnOrigin): Promise<boolean> {
       // A file-only reply skips sendFinalText's wait, so wait here as well.
       await hudAnchor.settled()
-      await sendFinalText(reply.text, reply.files.length > 0, reply.replyTo, messageId)
+      await sendFinalText(reply.text, origin, reply.files.length > 0, reply.replyTo, messageId)
       for (const [index, file] of reply.files.entries()) {
         const key = 'file:' + index
         await deliverReplyPart(inbox.replyPart(messageId, key), state => inbox.setReplyPart(messageId, key, state),
@@ -2432,9 +2449,10 @@ async function main(): Promise<void> {
       const id = first.message_id
       // A sender name only the message text claims stays marked wherever it is shown.
       const agent = agentLabel(sender)
-      inbox.start(id)
+      const origin = classifyTurn([first], ownerId, agentProvenance(sender.agent), { brain: brain.enabled, key: brainKey(first) })
+      inbox.start(id, origin)
       const prompt = [agentTurnInstructions(sender), text].join('\n\n')
-      const brainTurn = brain.execution('guest', brainInput(first, classifyBrainOrigin(first, ownerId, { agent: true }), text))
+      const brainTurn = brain.execution(origin.role, brainInput(first, origin, text))
       const save = (turnId: string) => {
         try { inbox.assignTurn(id, turnId) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
       }
@@ -2455,28 +2473,24 @@ async function main(): Promise<void> {
       log.info('Codex answered an agent message', { agent })
     }
 
-    function rememberBlocker(message: Message, objective: string | undefined, report: string, epoch: number): void {
-      if (message.message_id > 0 && objective && ownerExecutionTask(objective) &&
-          objective.length <= 4000 && ownerTaskBlocked(report) && !stopping && epoch === stopEpoch) {
-        controls.setPendingOwnerTask(codex.currentThread, objective)
-      }
-    }
-
     async function finishOrdinaryReply(epoch: number, recovering = false, brainTurn?: BrainExecution): Promise<void> {
       const active = inbox.active
       if (active?.outcome.stage !== 'ready') return
       const id = active.messages[0]!.message_id
-      // Continuation and restart act for the owner: never for an agent's or an unknown record.
+      // Continuation and restart act for the owner: only for an owner turn origin with owner provenance,
+      // never for an agent's, an isolated forward's or an unknown record.
       const fromOwner = inbox.provenance(id).origin === 'owner'
+      const origin = inbox.activeOrigin ?? parseTurnOrigin(undefined, id)
+      const by = fromOwner ? ownerOrigin(origin) : undefined
       const { reply } = active.outcome
-      const continueGoal = fromOwner && active.outcome.continueGoal === true
-      const restartBridge = fromOwner && active.outcome.restartBridge === true
-      const restartVerification = fromOwner && active.outcome.restartVerification === true
+      const continueGoal = by !== undefined && active.outcome.continueGoal === true
+      const restartBridge = by !== undefined && active.outcome.restartBridge === true
+      const restartVerification = by !== undefined && active.outcome.restartVerification === true
       const ticket = brainTurn ? brainTurn.ticket : (await brainRecovery(active.messages[0]!)) ?? undefined
       if (ticket) await brain.turnAnswered(ticket, reply.text)
       let delivered: boolean
       try {
-        delivered = await deliverReply(reply, id)
+        delivered = await deliverReply(reply, id, origin)
         deliveryRetryAt = 0
       } catch (error) {
         const limited = parse429(error)
@@ -2487,12 +2501,12 @@ async function main(): Promise<void> {
       await recordBrainDelivery(ticket, delivered ? { status: 'delivered' } :
         { status: 'failed', error: 'Telegram delivery could not be confirmed' }, brainTurn, fromOwner)
       if (stopping) return
-      if (continueGoal && active.work?.continuation) {
+      if (by && continueGoal && active.work?.continuation) {
         const thread = codex.currentThread
         const { objective } = active.work.continuation
         await continueAutomatically(objective, epoch, active.work.lease, recovering)
         if (epoch === stopEpoch && controls.pendingOwnerTask?.objective === objective) {
-          controls.setPendingOwnerTask(thread)
+          ownerEffects.settlePendingTask(by, thread)
         }
       }
       let shouldRestart = selfRestartEnabled && delivered && restartBridge && !continueGoal && epoch === stopEpoch
@@ -2557,9 +2571,8 @@ async function main(): Promise<void> {
             return
           }
           if (input.kind === 'error') {
-            const failed = brainInput(first, classifyBrainOrigin(first, ownerId, {
-              agent: inbox.provenance(first.message_id).origin === 'agent',
-            }), undefined, input.text)
+            const failed = brainInput(first, classifyTurn(messages, ownerId, inbox.provenance(first.message_id),
+              { brain: brain.enabled, key: brainKey(first) }), undefined, input.text)
             const ticket = await brain.turnStarting({ ...failed, sessionId: codex.currentThread ?? 'unbound' })
             if (ticket) await brain.turnDelivered(ticket, { status: 'failed', error: input.text })
             await send(input.text)
@@ -2586,24 +2599,28 @@ async function main(): Promise<void> {
             }
             if (confirmation['brain-voice']?.answers[0] === yes) confirmedVoice = input.ownerTranscript
           }
-          const brainOrigin = classifyBrainOrigin(first, ownerId, { confirmedVoice, continuation: verification })
-          // Only foreign text (forward, pasted quote), another agent or a foreign chat runs isolated.
-          const isolate = brain.enabled && brainOrigin.isolate
+          // Classified once, over every album item: only foreign text (forward, pasted quote), another agent
+          // or a foreign chat runs isolated, and only an owner origin reaches the owner effects below.
+          const turnOrigin = classifyTurn(messages, ownerId, sender, {
+            brain: brain.enabled, key: brainKey(first), confirmedVoice, continuation: verification,
+          })
+          const isolate = turnOrigin.isolate
+          const ownerTurnOrigin = ownerOrigin(turnOrigin)
           const editTarget = first.text && first.reply_to_message && !first.forward_origin &&
             requestedChatAction(first.text, agentName) === 'edit' ? first.reply_to_message : undefined
           const ownerText = !editTarget && !first.forward_origin ? (first.text ?? first.caption)?.trim() : undefined
-          const intent = turnIntent(sender, {
+          const intent = turnIntent(turnOrigin, {
             message: first, transcript: input.ownerTranscript, editing: !!editTarget, verification,
             selfRestart: selfRestartEnabled, directBackend: !proxy, restartHandoff: !!restartHandoff,
             thread: codex.currentThread, pending: controls.pendingOwnerTask,
           })
           const { taskText, mayRestartBridge, verificationEligible, continuation } = intent
-          if (intent.clearPendingOwnerTask) controls.setPendingOwnerTask(codex.currentThread)
+          if (intent.clearPendingOwnerTask && ownerTurnOrigin) ownerEffects.settlePendingTask(ownerTurnOrigin, codex.currentThread)
           const sameTaskStatus = intent.statusCheck
-          const leaseCompletion = ownerText && first.message_id > 0 ? leases.completion() : undefined
+          const leaseCompletion = ownerTurnOrigin && ownerText && first.message_id > 0 ? leases.completion() : undefined
           const question = questionFallback()
           const began = Date.now()
-          inbox.start(first.message_id, {
+          inbox.start(first.message_id, turnOrigin, {
             ...(continuation ? { continuation: continuation.context } : {}),
             ...(leaseCompletion ? { lease: leaseCompletion.ticket } : {}),
             ...(mayRestartBridge ? { mayRestartBridge: true } : {}),
@@ -2633,9 +2650,10 @@ async function main(): Promise<void> {
             }
           }
           const voiceError = first.voice && !input.ownerTranscript ? 'Автоматическая расшифровка недоступна.' : undefined
-          const journalInput = voiceError ? undefined : brainOrigin.origin === 'owner-direct'
-            ? (confirmedVoice ?? first.text ?? first.caption ?? input.text) : input.text
-          brainTurn = brain.execution(isolate ? 'guest' : 'owner', brainInput(first, brainOrigin, journalInput, voiceError))
+          // The owner's own words only: an album's joined captions, never the prepared input.
+          const journalInput = voiceError ? undefined : turnOrigin.origin === 'owner-direct'
+            ? (ownerWords(messages, confirmedVoice) ?? input.text) : input.text
+          brainTurn = brain.execution(turnOrigin.role, brainInput(first, turnOrigin, journalInput, voiceError))
           const prompt = ownerTurn(formatReminderOn, [
             ...(isolate ? [] : [leases.instructions(), agentChatInstructions]),
             chatContext(messages), handoff,
@@ -2663,8 +2681,7 @@ async function main(): Promise<void> {
           for (let count = 0; count < 4 && !stopping && epoch === stopEpoch && result.status === 'completed'; count++) {
             const requested = !editTarget && question.take(result.text)
             if (!requested) break
-            const answers = (await askWithBrain(requested, undefined,
-              isolate ? { thread: result.threadId ?? '', role: 'guest' } : undefined)).fallback?.answers
+            const answers = (await askWithBrain(requested, undefined, turnOrigin)).fallback?.answers
             if (!answers?.length || stopping || epoch !== stopEpoch) {
               if (!stopping) {
                 const text = 'Продолжение ожидает ответа. Уточнение можно отправить новым сообщением.'
@@ -2676,7 +2693,7 @@ async function main(): Promise<void> {
               return
             }
             const followUp = questionFollowUpTurn(formatReminderOn, isolate ? '' : leases.instructions(), answers)
-            result = await brain.execution(isolate ? 'guest' : 'owner').run(() => isolate
+            result = await brain.execution(turnOrigin.role).run(() => isolate
               ? codex.runSide(followUp, [], result.threadId,
                 saveSideTurn, { untrusted: true })
               : codex.run(followUp, [], saveTurn))
@@ -2710,12 +2727,14 @@ async function main(): Promise<void> {
           const requestedRestart = bridgeRestartReply(result.text, mayRestartBridge, false, verificationEligible).requested
           const interim = question.take(result.text) || requestedRestart ? undefined
             : await continuationReply(continuation?.context, result.text, epoch, planPending)
-          if (interim === undefined) rememberBlocker(first, taskText, result.text, epoch)
+          if (interim === undefined && ownerTurnOrigin) {
+            ownerEffects.rememberBlocker(ownerTurnOrigin, taskText, result.text, !stopping && epoch === stopEpoch)
+          }
           const completed = interim === undefined && leaseCompletion
             ? await leaseCompletion.complete(result.text) : hideLeaseCompletions(interim ?? result.text)
           const restart = bridgeRestartReply(completed, mayRestartBridge, interim !== undefined, verificationEligible)
           const targetId = first.reply_to_message?.message_id
-          const shown = extractAttachments(hideQuestionMarker(hideContinuationMarker(restart.text)))
+          const shown = ownerEffects.replyAttachments(turnOrigin, hideQuestionMarker(hideContinuationMarker(restart.text)))
           // After a component fell back to text, a final repeating that text would be a second message with nothing new.
           const dropNote = !editTarget && interim === undefined && !restart.requested && shown.files.length === 0 &&
             finalAfterComponents(shown.text, componentDelivery, componentTexts) === 'drop'
@@ -2833,8 +2852,11 @@ async function main(): Promise<void> {
               for (const message of active.messages) acknowledge(message)
               const targetId = active.messages[0]?.reply_to_message?.message_id
               const original = active.messages[0]!
-              // Every saved owner capability below needs a saved owner origin; no origin means an agent.
-              const fromOwner = inbox.provenance(original.message_id).origin === 'owner'
+              // Every saved owner capability below needs a saved owner provenance and an owner turn origin;
+              // an agent's, an isolated forward's or an unknown record gets none of them.
+              const by = inbox.provenance(original.message_id).origin === 'owner'
+                ? ownerOrigin(inbox.activeOrigin) : undefined
+              const fromOwner = by !== undefined
               const work = fromOwner ? active.work : undefined
               const context = work?.continuation
               const mayRestart = selfRestartEnabled && work?.mayRestartBridge === true
@@ -2843,15 +2865,15 @@ async function main(): Promise<void> {
               const interim = requestedRestart ? undefined : await continuationReply(context, answer, epoch)
               const ownerTaskText = !fromOwner || isRestartVerificationMessage(original.message_id) ? undefined
                 : work?.voiceTaskText ?? directOwnerTask(original)
-              if (fromOwner && interim === undefined && !context?.statusQuestion) {
-                rememberBlocker(original, ownerTaskText, answer, epoch)
+              if (by && interim === undefined && !context?.statusQuestion) {
+                ownerEffects.rememberBlocker(by, ownerTaskText, answer, !stopping && epoch === stopEpoch)
               }
               const completed = interim === undefined && work?.lease
                 ? await leases.completion(work.lease).complete(answer) : hideLeaseCompletions(interim ?? answer)
               const restart = bridgeRestartReply(completed, mayRestart, interim !== undefined, mayVerify)
               const visible = hideQuestionMarker(hideContinuationMarker(restart.text))
               // An agent turn never sends workspace files.
-              const extracted = fromOwner ? extractAttachments(visible) : { text: visible, files: [] }
+              const extracted = by ? ownerEffects.attachments(by, visible) : { text: visible, files: [] }
               const reply = { ...extracted, text: leases.finalReply(extracted.text, resolveAskGuardMode(config, log)),
                 ...(targetId === undefined ? {} : { replyTo: targetId }) }
               inbox.complete(original.message_id, { ...reply, text: redactSecrets(reply.text, secrets) },

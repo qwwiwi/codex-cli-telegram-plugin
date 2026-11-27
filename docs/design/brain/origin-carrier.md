@@ -390,3 +390,36 @@ Inferred, not run: that a direct (non-relay) app server needs or tolerates `thre
 thread with the configured `approvalPolicy` / `sandbox` has no effect until a turn starts there
 (no turn is started in recovery); the line counts of section 4. No test was run and no fake app
 server was exercised for this note.
+
+---
+
+## 8. Deviations made while implementing O1
+
+Each one is a small change from sections 3.1–3.4; the reason is given next to it.
+
+- **`goalOrigin` is `mainOrigin(thread)`.** The same owner origin of the main thread serves the goal result
+  and the export of the owner's open questions (`syncBrainQuestions`, cards asked with no turn), so one
+  name covers both. Also added: `storedOrigin` (plain persisted copy), `legacyOwnerOrigin` (the pre-M5
+  inbox rule of 3.1) and `ownerWords` (the journal text of an owner-direct turn).
+- **Album rule.** A media item without a caption carries no text, so it does not lower an album whose
+  other items carry the owner's own words. Otherwise an ordinary album with one caption (Telegram puts it
+  on the first item only) would become `owner-forward` and lose the owner rights it has today.
+- **`onMain` resolves `boolean`.** `false` means nothing was registered (Brain is off). The session then
+  tries again on the next turn, so turning Brain on later still registers the main thread.
+- **`brain.execution(role, input)` keeps its signature.** server.ts passes `origin.role`, so the three
+  role expressions are gone without rewriting every bridge test. The role is still derived only in
+  `classifyTurn`.
+- **owner-effects API.** No `work(by, active)`: `turnIntent(origin, …)` already removes continuation,
+  restart, lease and task text from a foreign turn. Added `settlePendingTask(by, thread)`, and
+  `withdrawPendingTask(thread)` for owner commands (/stop, /goal pause): it only clears owner state, so it
+  needs no turn. Added helpers that take a `TurnOrigin` and narrow inside (`questionSeen`,
+  `replyAttachments`, `exportOpenQuestions`), so tests can check the foreign behaviour. The census allows
+  `extractAttachments` in `conversation-export.ts`: it only renders history and sends nothing.
+- **`sendFinalText(text, origin, …)`.** The origin is a required second positional parameter, not an
+  options object. That is a smaller diff with the same compile-time guarantee.
+- **Old question records read as guest.** A reminder record or card with the old `{thread, role}`
+  shape, or with no origin, reads as a guest's, which fails closed. Cards asked without a turn origin
+  are also no longer the owner's autonomy questions: the voice-transcript confirmation and the
+  external-service `ask`.
+- **Media without a cue gets no permit key in its text either.** A key without a permit would only
+  produce refused writes.
