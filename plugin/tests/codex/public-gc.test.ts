@@ -286,6 +286,10 @@ test('A5 public home construction has no deletion, replacement or truncation pri
     const source = readFileSync(join(import.meta.dir, '../../src/codex', file), 'utf8')
     expect(source).not.toMatch(/\b(?:rmSync|unlinkSync|rmdirSync|renameSync|truncateSync)\b/u)
   }
+  // The publish primitive removes only its own temporary name, once, and never renames over a final.
+  const publish = readFileSync(join(import.meta.dir, '../../src/codex/public-publish.ts'), 'utf8')
+  expect(publish.match(/\bunlinkSync\(/gu) ?? []).toHaveLength(1)
+  expect(publish).not.toMatch(/\b(?:rmSync|rmdirSync|renameSync|truncateSync)\b/u)
   const gc = readFileSync(join(import.meta.dir, '../../src/codex/public-gc.ts'), 'utf8')
   expect(gc).not.toContain('recursive')
 })
