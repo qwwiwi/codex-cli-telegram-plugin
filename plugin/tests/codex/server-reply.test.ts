@@ -20,7 +20,7 @@ import { splitLongBlock, splitLongBlockLegacy } from '../../src/format/paragraph
 import { createLogger } from '../../src/log.js'
 import { validateTelegramHtml } from '../../src/safety/html-validator.js'
 import { detectOpenQuestion } from '../../src/safety/open-question.js'
-import { Outbox } from '../../src/safety/outbox.js'
+import { Outbox, type OutboxItem } from '../../src/safety/outbox.js'
 import { parse429 } from '../../src/safety/rate-limited-telegram-api.js'
 import { redactSecrets } from '../../src/safety/redact.js'
 import { classifySendError } from '../../src/safety/reliable-telegram-api.js'
@@ -85,7 +85,15 @@ const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 't
   const { sendReply } = {
     ${section(server, '      sendReply: (source, target)', '      autonomy:')}
   }
-  return { sendFinalText, sendReply, sendTextDocument }
+  // The outbox's delivery callback, with its Brain, status and question effects stubbed.
+  const brain = { recover: async () => null }
+  const recordBrainDelivery = async () => {}
+  const warnError = () => {}
+  const work = { repost: () => {} }
+  const parseTurnOrigin = () => undefined
+  let onDeferredDelivery
+  ${section(server, '    onDeferredDelivery = (item, id) => {', '    function chatContext(')}
+  return { sendFinalText, sendReply, sendTextDocument, onDeferredDelivery }
 `))
 
 interface ReplyCallbacks {
@@ -93,13 +101,15 @@ interface ReplyCallbacks {
     onSent?: (id: number) => void, brainKey?: string): Promise<boolean>
   sendReply(source: string, target?: number): Promise<{ messageId: number }>
   sendTextDocument(api: Pick<TelegramApi, 'sendDocument'>, chat: string, body: string, target?: number): Promise<unknown>
+  onDeferredDelivery(item: Readonly<OutboxItem>, messageId: number): void
 }
 
 function hasReplyCallbacks(value: unknown): value is ReplyCallbacks {
   return typeof value === 'object' && value !== null &&
     'sendFinalText' in value && typeof value.sendFinalText === 'function' &&
     'sendReply' in value && typeof value.sendReply === 'function' &&
-    'sendTextDocument' in value && typeof value.sendTextDocument === 'function'
+    'sendTextDocument' in value && typeof value.sendTextDocument === 'function' &&
+    'onDeferredDelivery' in value && typeof value.onDeferredDelivery === 'function'
 }
 
 function delivery(inbox: CodexInbox, secrets: readonly string[], telegram: Partial<TelegramApi>,
@@ -405,6 +415,27 @@ test('[R42] an interim reply is recorded in the format and text the outbound san
   expect(eyes.shown(messageId)).toEqual({ format: 'plain', text: 'Example', messageId })
   expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [messageId], formats: ['plain'],
     degradations: [{ kind: 'broken_tags', code: 'html_refused' }] })])
+})
+
+test('[R42] a reply deferred by a flood wait is recorded when the outbox delivers it, with its message ID', async () => {
+  const eyes = new RenderEyes({ secrets: [] })
+  const source = 'Итог: **готово**.'
+  const { dir, inbox } = readyReply(source, {})
+  const flushed: string[] = []
+  let replies: ReplyCallbacks | undefined
+  const outbox = new Outbox({ stateDir: dir, log: createLogger('test'), now: () => 0,
+    sendFn: async (_chat, text) => { flushed.push(text); return { message_id: 77 } },
+    // The production wiring: Outbox.onDelivered -> onDeferredDelivery.
+    onDelivered: (item, messageId) => replies?.onDeferredDelivery(item, messageId) })
+  replies = delivery(inbox, [], { async sendMessage() { throw { error_code: 429, parameters: { retry_after: 5 } } } },
+    undefined, outbox, eyes)
+  expect(await replies.sendFinalText(source, origin, false, id)).toBe(true)
+  // Queued, not shown: nothing is recorded before Telegram took the reply.
+  expect(eyes.recent()).toEqual([])
+  await outbox.flushDue(5_000)
+  expect(flushed).toHaveLength(1)
+  expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [77], formats: ['HTML'], degradations: [] })])
+  expect(eyes.shown(77)).toEqual({ format: 'HTML', text: flushed[0], messageId: 77 })
 })
 
 test('[R42] a transport rejection reaches the caller before the eyes write their journal line and history', async () => {

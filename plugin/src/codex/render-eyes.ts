@@ -199,9 +199,22 @@ export interface RenderEyesOptions {
   now?: () => number
 }
 
+/** A send with parts the outbox still holds: recorded once the outbox delivered every one of them. */
+export interface WaitingSend {
+  source: string
+  parts: ShownPart[]
+  brokenHtml: number
+  /** Indexes of the parts still queued, in delivery (FIFO) order. */
+  queued: number[]
+}
+
+// Sends parked for the outbox; an older one past this (its parts dropped by the outbox) is forgotten.
+const keptWaiting = 20
+
 /** Collects the parts of one send; `finish` records them. Never throws. */
 export class RenderView {
   private readonly parts: ShownPart[] = []
+  private readonly queued: number[] = []
   private broken = 0
 
   constructor(private readonly eyes: RenderEyes, private readonly source: string) {}
@@ -210,14 +223,24 @@ export class RenderView {
     this.parts.push(messageId === undefined ? { format, text } : { format, text, messageId })
   }
 
+  /** A part the outbox queued (flood wait) with exactly this text: its message ID comes with RenderEyes.delivered. */
+  deferred(format: ShownFormat, text: string): void {
+    this.queued.push(this.parts.length)
+    this.parts.push({ format, text })
+  }
+
   /** An HTML part Telegram or the pre-send validator refused: it went as plain text. */
   brokenHtml(): void {
     this.broken += 1
   }
 
+  /** Records the send now, or, with queued parts, once the outbox delivered them (undefined until then). */
   finish(): RenderDiff | undefined {
     if (this.parts.length === 0 && this.broken === 0) return undefined
-    return this.eyes.record({ source: this.source, parts: this.parts, brokenHtml: this.broken })
+    const send = { source: this.source, parts: [...this.parts], brokenHtml: this.broken }
+    if (this.queued.length === 0) return this.eyes.record(send)
+    this.eyes.wait({ ...send, queued: [...this.queued] })
+    return undefined
   }
 }
 
@@ -226,6 +249,7 @@ export class RenderEyes {
   private diffs: RenderDiff[] = []
   private readonly pending = new Map<RenderDegradationKind, RenderDegradation>()
   private readonly messages = new Map<number, ShownPart>()
+  private readonly waiting: WaitingSend[] = []
   private readonly secrets: readonly string[]
   private readonly now: () => number
 
@@ -303,6 +327,36 @@ export class RenderEyes {
     try {
       this.options.log?.warn(message, { area: 'render', error: errorDetail(error, this.secrets) })
     } catch { /* A broken logger never breaks a send. */ }
+  }
+
+  /** Parks a send whose parts the outbox holds (RenderView.finish). */
+  wait(waiting: WaitingSend): void {
+    this.waiting.push(waiting)
+    if (this.waiting.length > keptWaiting) this.waiting.shift()
+  }
+
+  /**
+   * The outbox delivered an owner part with this text as `messageId`. The part goes to the oldest parked send whose
+   * next queued part it is (the outbox keeps per-chat FIFO); a send whose queued parts all arrived is recorded.
+   * A part of no parked send (one queued by an earlier bridge run) is ignored. Never throws.
+   */
+  delivered(text: string, messageId: number): RenderDiff | undefined {
+    try {
+      const at = this.waiting.findIndex(({ parts, queued }) => {
+        const next = queued[0]
+        return next !== undefined && parts[next]?.text === text
+      })
+      const waiting = this.waiting[at]
+      const index = waiting?.queued.shift()
+      if (!waiting || index === undefined) return undefined
+      const part = waiting.parts[index]
+      if (part) waiting.parts[index] = { ...part, messageId }
+      if (waiting.queued.length > 0) return undefined
+      this.waiting.splice(at, 1)
+      return this.record({ source: waiting.source, parts: waiting.parts, brokenHtml: waiting.brokenHtml })
+    } catch {
+      return undefined
+    }
   }
 
   /** The note for the next turn, once: each degradation kind seen since the last call, then nothing. */

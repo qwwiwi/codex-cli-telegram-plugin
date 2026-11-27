@@ -1258,11 +1258,12 @@ async function main(): Promise<void> {
         if (format === 'HTML') options.parse_mode = 'HTML'
         const target = first ? replyTo : undefined
         const queue = (pending: Outbox, wait: number): true => {
+          const queuedText = redactSecrets(part, secrets)
           // Per-chat FIFO: only the last piece of the final part completes the exchange.
-          pending.enqueue(ownerChat, redactSecrets(part, secrets), options, wait, { origin,
+          pending.enqueue(ownerChat, queuedText, options, wait, { origin,
             question: first ? question : undefined, brainKey: last ? brainKey : undefined, document: format === 'document' })
-          // Shown later, in this format: the outbox sends it as queued.
-          view.shown(format, redactSecrets(part, secrets))
+          // Shown later, in this format: the send is recorded once the outbox delivered it (onDeferredDelivery).
+          view.deferred(format, queuedText)
           queued = true
           return true
         }
@@ -1401,6 +1402,8 @@ async function main(): Promise<void> {
       }
       work.repost(id)
       agentChat.remember(id, true, true)
+      // R42: a deferred part is shown now, under this message ID; its send is recorded once all its parts are.
+      renderEyes.delivered(item.text, id)
       // An item saved without an origin is a guest's: its question never becomes the owner's.
       if (questionConfig.enabled && item.question) {
         void ownerEffects.questionSeen(parseTurnOrigin(item.origin, id), id, item.question)
