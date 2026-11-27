@@ -143,7 +143,7 @@ export function createBrainBridge(options: BrainOptions) {
 
   async function migrate() {
     if (!config().enabled || !options.legacyRoot) return { facts: 0, proposals: 0, exchanges: 0 }
-    return migrateLearning({ root: options.legacyRoot, paths, facts, proposals, writer: journal.writer, clock, secrets })
+    return migrateLearning({ root: options.legacyRoot, paths, facts, proposals, writer: journal.writer, clock, secrets, warn })
   }
 
   async function migrateIfPossible(): Promise<void> {

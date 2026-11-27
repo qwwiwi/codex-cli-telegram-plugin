@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { DESCRIPTION_MAX, SOURCE_MIGRATION, TimestampSchema, type Clock, type FactKind, type JournalWriter, type ProposalStore } from '../../../codex-brain/src/contract.js'
+import { DESCRIPTION_MAX, ProposalSchema, TimestampSchema, type Clock, type FactKind, type JournalWriter, type ProposalStore } from '../../../codex-brain/src/contract.js'
 import type { FactStore } from '../../../codex-brain/src/facts/store.js'
 import { writeFileAtomic } from '../../../codex-brain/src/store/atomic.js'
 import { withLock } from '../../../codex-brain/src/store/lock.js'
@@ -42,6 +42,7 @@ interface MigrationOptions {
   writer: JournalWriter
   clock: Clock
   secrets: readonly string[]
+  warn?: (message: string) => void
 }
 
 export async function migrateLearning(options: MigrationOptions): Promise<{ facts: number; proposals: number; exchanges: number }> {
@@ -74,17 +75,20 @@ export async function migrateLearning(options: MigrationOptions): Promise<{ fact
       body: clean(entry.text + (entry.triggers.length ? '\n\nTriggers: ' + entry.triggers.join(', ') : '')),
     })
     const manifest = await facts.manifest()
-    for (const entry of legacy.data.approved) {
+    // A legacy "approved" entry carries no durable evidence that the owner approved it: with
+    // auto-save on, the learning reviewer (model output) wrote it there itself. So every legacy
+    // entry becomes a proposal the owner confirms in /memory, never a fact (`counts.facts` stays 0).
+    // A fact imported by an earlier version, or removed since, is left as it is.
+    for (const entry of [...legacy.data.approved, ...legacy.data.pending]) {
       const fact = toFact(entry)
-      if (manifest.facts[fact.id] || manifest.removed?.[fact.id]) continue
-      const result = await facts.writer({ turnId: 'migration-' + fact.id }).put({ ...fact, source: SOURCE_MIGRATION })
-      if (result.ok) counts.facts++
-      else if (result.error !== 'conflict') throw new Error('Could not migrate a legacy fact')
-    }
-    for (const entry of legacy.data.pending) {
-      const fact = toFact(entry)
-      if (await proposals.get(fact.id)) continue
-      await proposals.add({ id: fact.id, fact, from: 'migration', reason: 'migration', created: state.started })
+      if (manifest.facts[fact.id] || manifest.removed?.[fact.id] || await proposals.get(fact.id)) continue
+      const candidate = { id: fact.id, fact, from: 'migration' as const, reason: 'migration' as const, created: state.started }
+      // An entry the store cannot hold is skipped with a warning: throwing here would fail every start.
+      if (!ProposalSchema.safeParse(candidate).success) {
+        options.warn?.(`Brain skipped the legacy learning entry ${entry.kind}/${entry.key}: it is not a valid proposal`)
+        continue
+      }
+      await proposals.add(candidate)
       counts.proposals++
     }
     for (const [i, exchange] of legacy.data.exchanges.entries()) {

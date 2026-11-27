@@ -273,7 +273,7 @@ test('ten owner turns add identical empty memory bytes after the boundary', asyn
   expect([...hashes]).toEqual([createHash('sha256').update('').digest('hex')])
 })
 
-test('legacy entries and skill triggers migrate once and old commands still work', async () => {
+test('legacy entries and skill triggers migrate once as proposals and old commands still work', async () => {
   const { bridge, root } = await fixture()
   mkdirSync(join(root, 'learning'))
   writeFileSync(join(root, 'learning', 'learning.json'), JSON.stringify({
@@ -281,9 +281,13 @@ test('legacy entries and skill triggers migrate once and old commands still work
     pending: [{ kind: 'user', key: 'reports', text: 'Sunday reports', triggers: [] }],
     approved: [{ kind: 'skill', key: 'weekly', text: 'Make a chart', triggers: ['weekly checklist'] }],
   }))
-  expect(await bridge.migrate()).toEqual({ facts: 1, proposals: 1, exchanges: 1 })
-  expect((await bridge.facts.get('legacy-skill-weekly'))?.body).toContain('weekly checklist')
+  // A legacy "approved" entry may be auto-saved model output: it waits for the owner like any proposal.
+  expect(await bridge.migrate()).toEqual({ facts: 0, proposals: 2, exchanges: 1 })
+  expect(await bridge.facts.get('legacy-skill-weekly')).toBeNull()
+  expect(await bridge.facts.list()).toEqual([])
   expect(await bridge.migrate()).toEqual({ facts: 0, proposals: 0, exchanges: 0 })
+  await bridge.memoryCommand(cmd('approve skill/weekly'))
+  expect((await bridge.facts.get('legacy-skill-weekly'))?.body).toContain('weekly checklist')
   expect((await bridge.memoryCommand(cmd('pending'))).text).toContain('Sunday reports')
   await bridge.memoryCommand(cmd('approve user/reports'))
   expect(await bridge.facts.get('legacy-user-reports')).toMatchObject({ body: 'Sunday reports' })
