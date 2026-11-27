@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative } from 'node:path'
 import { Bot } from 'grammy'
 import type { Message } from 'grammy/types'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
-import type { TelegramApi } from '../channel/tools.js'
+import type { SendMessageOpts, TelegramApi } from '../channel/tools.js'
 import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
 import { plainTextWithLinks, splitMessage } from '../format/chunk.js'
 import { splitLongBlock } from '../format/paragraphs.js'
@@ -1011,12 +1011,13 @@ async function main(): Promise<void> {
       } catch (error) { warnError(error, 'Could not write agent memory') }
     }
 
+    // True when a part went to the outbox: its later delivery, not this call, completes `brainKey`'s exchange.
     async function sendFinalText(text: string, containsFiles: boolean, replyTo?: number, messageId?: number,
-      onSent?: (id: number) => void): Promise<void> {
+      onSent?: (id: number) => void, brainKey?: string): Promise<boolean> {
       // Secrets are masked in the source: HTML rendering escapes `&`, `<`, `>` and quotes past exact matching.
       const normalized = normalizeChatReply(redactSecrets(text, secrets))
       text = splitLongBlock(normalized)
-      if (!text) return
+      if (!text) return false
       await hudAnchor.settled()
       // ownerReply: the reply's own send queue and the reserved slots of the minute budget (rate-limited layer).
       const quote = { ownerReply: true, ...(replyTo === undefined ? {} : { reply_to_message_id: replyTo }) }
@@ -1042,7 +1043,7 @@ async function main(): Promise<void> {
             agentChat.remember(result.value.message_id, true, true, true)
             await recordQuestion(result.value.message_id)
           }
-          if (result.state !== 'fallback') return
+          if (result.state !== 'fallback') return false
         } else inbox.setReplyPart(messageId, 'rich', 'fallback')
         // The saved chunk plan keeps `text:N` receipts pointing at the chunks they were counted for.
         for (const [index, part] of plannedTextParts(inbox, messageId, normalized, source => redactSecrets(source, secrets)).entries()) {
@@ -1062,7 +1063,7 @@ async function main(): Promise<void> {
             if (index === 0) await recordQuestion(result.value.message_id)
           }
         }
-        return
+        return false
       }
       let rich
       let retryAfter: number | undefined
@@ -1079,12 +1080,20 @@ async function main(): Promise<void> {
         agentChat.remember(rich.message_id, true, true, true)
         onSent?.(rich.message_id)
         await recordQuestion(rich.message_id)
-        return
+        return false
       }
-      for (const [index, part] of splitMessage(markdownToTelegramHtml(text)).entries()) {
+      const parts = splitMessage(markdownToTelegramHtml(text))
+      let queued = false
+      // Per-chat FIFO: the last part's delivery means the whole reply arrived.
+      const queue = (part: string, index: number, options: SendMessageOpts, wait: number) => {
+        queued = true
+        outbox?.enqueue(ownerChat, redactSecrets(part, secrets), options, wait, index === 0 ? question : undefined,
+          index === parts.length - 1 ? brainKey : undefined)
+      }
+      for (const [index, part] of parts.entries()) {
         const options = { parse_mode: 'HTML' as const, ownerReply: true, ...(index === 0 ? quote : {}) }
         if (retryAfter !== undefined && outbox) {
-          outbox.enqueue(ownerChat, redactSecrets(part, secrets), options, retryAfter, index === 0 ? question : undefined)
+          queue(part, index, options, retryAfter)
           continue
         }
         try {
@@ -1096,7 +1105,7 @@ async function main(): Promise<void> {
           const flood = parse429(error)
           if (flood && outbox) {
             retryAfter = flood.retryAfter
-            outbox.enqueue(ownerChat, redactSecrets(part, secrets), options, retryAfter, index === 0 ? question : undefined)
+            queue(part, index, options, retryAfter)
           } else {
             if (!isTelegramHtmlParseError(error)) throw error
             const sent = await telegram.sendMessage(ownerChat, plainTextWithLinks(part),
@@ -1107,6 +1116,7 @@ async function main(): Promise<void> {
           }
         }
       }
+      return queued
     }
     const actionApi = {
       ...telegram,
@@ -1164,6 +1174,12 @@ async function main(): Promise<void> {
     })
     onDeferredDelivery = (item, id) => {
       if (item.chatId !== ownerChat) return
+      // The outbox sent the last part of a reply: its exchange is delivered now (with the «Сохранено» notice).
+      if (item.brainKey) {
+        const key = item.brainKey
+        void brain.recover(key).then(ticket => ticket ? recordBrainDelivery(ticket, { status: 'delivered' }, undefined, true) : undefined)
+          .catch((error: unknown) => warnError(error, 'Could not record an outbox-delivered Brain reply'))
+      }
       work.repost(id)
       agentChat.remember(id, true, true)
       if (questionConfig.enabled && item.question) {
@@ -2039,12 +2055,15 @@ async function main(): Promise<void> {
             const text = redactSecrets(hideLeaseCompletions(result.text), secrets)
             if (brainTurn.ticket) await brain.turnAnswered(brainTurn.ticket, text)
             let sent = false
-            await sendFinalText(text, false, id > 0 ? id : undefined, undefined, messageId => {
+            const queued = await sendFinalText(text, false, id > 0 ? id : undefined, undefined, messageId => {
               sent = true
               sides.remember(messageId, result.threadId)
-            })
-            await recordBrainDelivery(brainTurn.ticket, sent ? { status: 'delivered' } :
-              { status: 'failed', error: 'Side reply delivery could not be confirmed' }, brainTurn, !agent)
+            }, brainTurn.ticket?.key)
+            // A reply waiting in the outbox is recorded when the outbox delivers it.
+            if (!queued) {
+              await recordBrainDelivery(brainTurn.ticket, sent ? { status: 'delivered' } :
+                { status: 'failed', error: 'Side reply delivery could not be confirmed' }, brainTurn, !agent)
+            }
             settleSide()
             log.info('Codex side reply delivered')
           } else {

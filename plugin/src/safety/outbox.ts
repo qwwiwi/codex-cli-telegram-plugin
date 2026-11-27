@@ -54,6 +54,8 @@ export interface OutboxItem {
   /** Send attempts so far (429 reschedules and non-flood failures both bump). */
   attempts: number
   question?: OpenQuestionDetection
+  /** The Brain exchange key of the reply whose last part this is: its delivery completes that exchange. */
+  brainKey?: string
   /**
    * 2: enqueued by a bridge that masks secrets in the source text before rendering and splitting. An item without
    * it was saved before: its parts were redacted one by one (see migrateLegacy).
@@ -147,7 +149,8 @@ export class Outbox {
   // Append an undelivered reply. `retryAfterSec` is the ban's cooldown (from
   // the 429) — the item won't be re-sent before now()+retryAfterSec. Persists
   // synchronously so a crash right after enqueue can't lose the reply.
-  enqueue(chatId: string, text: string, opts: SendMessageOpts, retryAfterSec: number, question?: OpenQuestionDetection): void {
+  enqueue(chatId: string, text: string, opts: SendMessageOpts, retryAfterSec: number, question?: OpenQuestionDetection,
+    brainKey?: string): void {
     const wait = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : 0
     this.items.push({
       id: randomUUID(),
@@ -158,6 +161,7 @@ export class Outbox {
       attempts: 0,
       v: 2,
       ...(question ? { question } : {}),
+      ...(brainKey ? { brainKey } : {}),
     })
     // Bounded: never grow without limit. Drop the OLDEST (front) so the most
     // recent replies survive — and NEVER silently (warn on every drop).
@@ -359,6 +363,7 @@ export class Outbox {
             ...(e.v === 2 ? { v: 2 as const } : {}),
             ...(e.question && typeof e.question.code === 'string' && typeof e.question.snippet === 'string'
               ? { question: e.question } : {}),
+            ...(typeof e.brainKey === 'string' && e.brainKey ? { brainKey: e.brainKey } : {}),
           })
         }
       }

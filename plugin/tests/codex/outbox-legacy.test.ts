@@ -78,3 +78,21 @@ test('the upgrade rewrites a legacy queue once and leaves a run without a hit as
   expect(open(dir, []).snapshot()).toEqual(first)
   expect(readFileSync(join(dir, 'outbox.json'), 'utf8')).toBe(after)
 })
+
+test('the Brain key of a deferred reply survives a restart and reaches the delivery callback of its last part', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'krot-outbox-brain-'))
+  dirs.push(dir)
+  const log = createLogger('test')
+  const first = new Outbox({ stateDir: dir, log, now: () => 0, sendFn: async () => ({ message_id: 1 }) })
+  first.enqueue('1', 'Part one', { parse_mode: 'HTML' }, 5)
+  first.enqueue('1', 'Part two', { parse_mode: 'HTML' }, 5, undefined, 'scope:77')
+  expect(JSON.parse(readFileSync(join(dir, 'outbox.json'), 'utf8')).map((item: { brainKey?: string }) => item.brainKey))
+    .toEqual([undefined, 'scope:77'])
+  const delivered: Array<[string | undefined, number]> = []
+  const restarted = new Outbox({
+    stateDir: dir, log, now: () => 0, sendFn: async (_chat, text) => ({ message_id: text === 'Part one' ? 61 : 62 }),
+    onDelivered: (item, id) => { delivered.push([item.brainKey, id]) },
+  })
+  await restarted.flushDue(10_000)
+  expect(delivered).toEqual([[undefined, 61], [`scope:77`, 62]])
+})
