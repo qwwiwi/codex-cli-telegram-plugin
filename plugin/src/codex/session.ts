@@ -527,7 +527,9 @@ export class CodexSession {
       cwd: this.settings.cwd,
       ...this.permissions(),
       ...(model ? { model } : {}),
-      ...(this.settings.chatAction ? { dynamicTools: agentTools } : {}),
+      // A guest (untrusted) thread gets no client tool catalog: it could never call them (requestApproval refuses
+      // untrusted turns), and a tool it is not offered is a tool it cannot even try.
+      ...(this.settings.chatAction && !untrusted ? { dynamicTools: agentTools } : {}),
     })
     const id = object(reply.thread).id
     if (typeof id !== 'string' || !id || id === this.threadId) throw new Error('Codex did not return a side thread ID')
