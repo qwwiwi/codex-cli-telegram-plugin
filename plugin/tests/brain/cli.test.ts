@@ -68,7 +68,8 @@ test('remember with an owner-direct permit saves a fact that list and show retur
 
 test('a live owner-direct permit grants owner rights only to a caller with its turn key', async () => {
   await new FilePermitStore(home, SCOPE).put(ownerPermit())
-  for (const env of [{}, { BRAIN_PERMIT: 'another-turn-key-0002' }]) {
+  const envs: Record<string, string>[] = [{}, { BRAIN_PERMIT: 'another-turn-key-0002' }]
+  for (const env of envs) {
     const run = await brainWith(env, 'remember', 'Borrowed rule', '--id', 'borrowed', '--json')
     expect(run.code).toBe(0)
     expect(JSON.parse(run.out)).toMatchObject({ outcome: 'proposal', proposal: { reason: 'no-permit' } })
