@@ -378,7 +378,7 @@ After every send to the owner (final, side and interim replies) the bridge recor
 
 - Each degradation is a `warn` in area `render` (kind and message ID only, no text), so it lands in the error journal.
 - The next owner or side turn gets one short note, «в прошлом ответе Telegram показал X вместо Y», once per kind, after the stable prefix (so the prompt-cache prefix stays byte-identical). Guest-isolated turns get none.
-- `/doctor` lists the last 5 diffs; `<state dir>/render-diffs.json` keeps the last 20 with only the offending markup (at most 24 characters, masked like the journal). Sent parts stay in memory for `render_preview` and are never written to disk.
+- `/doctor` lists the last 5 diffs; `<state dir>/render-diffs.json` keeps the last 20 as metadata only: formats, message IDs, collapsed blank lines and per degradation its kind and a fixed code from a closed list (`tag:b`, `entity:amp`, `bold`, `split:code`, an unknown tag as bare `tag`), never the reply's text. The offending markup (at most 24 characters, masked like the journal) stays in memory for the next-turn note; sent parts stay in memory for `render_preview`. Neither is written to disk.
 
 `render_preview` (`codex/render-preview.ts`) is a fourth client-owned tool of trusted threads: with `message_id` (a reply this bridge run sent) or `text` (a draft, rendered through the same renderer, chunker and validator as a final reply) it returns the facts as JSON plus a Telegram-like PNG (`format/render-png.ts`: a 5×7 bitmap font for ASCII and Cyrillic, any other character drawn as a box, a PNG written with `node:zlib`; no image dependency). It sends nothing to Telegram. The root relay admits its result only as text plus one `data:image/png;base64` URL.
 

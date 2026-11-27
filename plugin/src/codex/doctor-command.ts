@@ -431,8 +431,8 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
 }
 
 /**
- * R42: the render diffs as /doctor fact lines. The markup they quote comes from the model's text, so it is data:
- * quoted like journal text.
+ * R42: the render diffs as /doctor fact lines: kinds, message IDs and fixed codes (render-eyes.ts renderCodes),
+ * never the reply's text.
  */
 export function renderDiffLines(diffs: readonly RenderDiff[]): string {
   if (diffs.length === 0) return 'Показ ответов в Telegram: записей пока нет.'
@@ -441,11 +441,11 @@ export function renderDiffLines(diffs: readonly RenderDiff[]): string {
     for (const format of diff.formats) counts.set(format, (counts.get(format) ?? 0) + 1)
     const parts = [...counts].map(([format, count]) => `${format} ×${count}`).join(', ')
     const ids = diff.messageIds.length ? diff.messageIds.map(id => '#' + id).join(', ') : 'в очереди'
-    const found = diff.degradations.map(item => `${item.kind} ${quoted(item.shown, 40)} вместо ${quoted(item.expected, 40)}`)
+    const found = diff.degradations.map(item => `${item.kind} ${item.code}`)
     if (diff.collapsedBlankLines > 0) found.push(`пустых строк пропало: ${diff.collapsedBlankLines}`)
     return `   – ${utcMinute(diff.ts)} · ${ids} · ${parts}: ${found.length ? found.join('; ') : 'без искажений'}`
   }
-  return `Показ ответов в Telegram (последние ${diffs.length}, новые сверху; текст в кавычках – данные):\n` +
+  return `Показ ответов в Telegram (последние ${diffs.length}, новые сверху):\n` +
     diffs.map(line).join('\n')
 }
 

@@ -3,9 +3,10 @@
 // A degradation (markup shown raw, broken tags that sent a part as plain text, a reply turned into a file, a block
 // cut between two messages) is logged as a warn, so it lands in the error journal, and is told to the model once,
 // as one short note in the volatile part of its next turn. /doctor shows the last 5 diffs.
-// Owner sends only. The journal line carries the kind and the message ID, never text; the kept diff carries only
-// the offending markup (at most 24 characters, masked like the journal). Sent parts stay in memory for
-// render_preview and are never written to disk.
+// Owner sends only. The journal line carries the kind and the message ID, never text; the kept diff (the history
+// file and /doctor) carries the kind, the message IDs and a fixed code from a closed list (`tag:b`, `entity:amp`),
+// never the reply's text. The offending markup itself (at most 24 characters, masked like the journal) stays in
+// memory for the pending note only, and the sent parts stay in memory for render_preview.
 
 import { readFileSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
@@ -37,12 +38,22 @@ export interface RenderSend {
 export const renderDegradationKinds = ['raw_markup', 'broken_tags', 'dropped_markup', 'split_mid_block'] as const
 export type RenderDegradationKind = typeof renderDegradationKinds[number]
 
-/** What the owner saw instead of what the model meant; `literal`: `expected` is the exact text that should show. */
+/**
+ * What the owner saw instead of what the model meant; `literal`: `expected` is the exact text that should show.
+ * `shown` and `expected` may quote the reply: they stay in memory. `code` is the fixed form the history keeps.
+ */
 export interface RenderDegradation {
   kind: RenderDegradationKind
   shown: string
   expected: string
   literal: boolean
+  code: RenderCode
+}
+
+/** A degradation as the history file and /doctor keep it: its kind and a fixed code, never the reply's text. */
+export interface RenderDegradationRecord {
+  kind: RenderDegradationKind
+  code: RenderCode
 }
 
 export interface RenderDiff {
@@ -52,8 +63,27 @@ export interface RenderDiff {
   /** Blank-line separators of the model's text the owner does not see. */
   collapsedBlankLines: number
   /** At most one per kind. */
-  degradations: RenderDegradation[]
+  degradations: RenderDegradationRecord[]
 }
+
+// The codes are a closed list, so a code can never carry the reply's own words.
+export const renderCodes = [
+  'entity', 'entity:num', 'entity:amp', 'entity:apos', 'entity:gt', 'entity:lt', 'entity:nbsp', 'entity:quot',
+  'tag', 'tag:a', 'tag:b', 'tag:blockquote', 'tag:br', 'tag:code', 'tag:del', 'tag:div', 'tag:em', 'tag:i', 'tag:ins',
+  'tag:p', 'tag:pre', 'tag:s', 'tag:span', 'tag:strike', 'tag:strong', 'tag:tg-emoji', 'tag:tg-spoiler', 'tag:u',
+  'bold', 'strike', 'escape', 'html_refused', 'document', 'plain', 'split:code', 'split:quote', 'split:line',
+] as const
+export type RenderCode = typeof renderCodes[number]
+
+const isRenderCode = (value: string): value is RenderCode => renderCodes.some(code => code === value)
+// An entity or a tag the bridge does not know is kept as the bare `entity` or `tag`.
+function knownCode(prefix: 'entity' | 'tag', name: string | undefined): RenderCode {
+  const code = `${prefix}:${name ?? ''}`
+  return isRenderCode(code) ? code : prefix
+}
+
+type SplitBlock = 'code' | 'quote' | 'line'
+const splitCodes: Readonly<Record<SplitBlock, RenderCode>> = { code: 'split:code', quote: 'split:quote', line: 'split:line' }
 
 const excerptMax = 24
 const keptDiffs = 20
@@ -64,22 +94,29 @@ const DiffSchema = z.object({
   messageIds: z.array(z.number().int().positive()),
   formats: z.array(z.enum(['HTML', 'plain', 'document', 'rich'])),
   collapsedBlankLines: z.number().int().nonnegative(),
-  degradations: z.array(z.object({
-    kind: z.enum(renderDegradationKinds), shown: z.string(), expected: z.string(), literal: z.boolean(),
-  })),
+  // Only the kind and the fixed code: an entry that carries anything else (an older file's excerpts) is dropped.
+  degradations: z.array(z.object({ kind: z.enum(renderDegradationKinds), code: z.enum(renderCodes) }).strict()),
 })
-const FileSchema = z.object({ diffs: z.array(DiffSchema) })
+const FileSchema = z.object({ diffs: z.array(z.unknown()) })
+
+interface RawMeaning {
+  expected: string
+  literal: boolean
+  code: RenderCode
+}
 
 // Markup the owner sees as characters. Code is left out first: it shows its content literally on purpose.
-const rawMarkup: ReadonlyArray<{ re: RegExp; expected: (match: string) => { expected: string; literal: boolean } }> = [
-  { re: /&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,7});/u, expected: match => {
+const rawMarkup: ReadonlyArray<{ re: RegExp; meaning: (match: string) => RawMeaning }> = [
+  { re: /&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,7});/u, meaning: match => {
     const decoded = match === '&nbsp;' ? ' ' : htmlToPlainText(match)
-    return decoded === match ? { expected: 'символа', literal: false } : { expected: decoded, literal: true }
+    const code = match.startsWith('&#') ? 'entity:num' : knownCode('entity', match.slice(1, -1).toLowerCase())
+    return decoded === match ? { expected: 'символа', literal: false, code } : { expected: decoded, literal: true, code }
   } },
-  { re: /<\/?[a-zA-Z][\w-]*(?:\s[^<>\n]*)?>/u, expected: () => ({ expected: 'форматирования', literal: false }) },
-  { re: /\*\*/u, expected: () => ({ expected: 'жирного текста', literal: false }) },
-  { re: /~~/u, expected: () => ({ expected: 'зачёркнутого текста', literal: false }) },
-  { re: /\\[_*[\]()~`>#+\-=|{}.!]/u, expected: match => ({ expected: match.slice(1), literal: true }) },
+  { re: /<\/?[a-zA-Z][\w-]*(?:\s[^<>\n]*)?>/u, meaning: match => ({ expected: 'форматирования', literal: false,
+    code: knownCode('tag', /^<\/?([a-zA-Z][\w-]*)/u.exec(match)?.[1]?.toLowerCase()) }) },
+  { re: /\*\*/u, meaning: () => ({ expected: 'жирного текста', literal: false, code: 'bold' }) },
+  { re: /~~/u, meaning: () => ({ expected: 'зачёркнутого текста', literal: false, code: 'strike' }) },
+  { re: /\\[_*[\]()~`>#+\-=|{}.!]/u, meaning: match => ({ expected: match.slice(1), literal: true, code: 'escape' }) },
 ]
 
 const withoutCode = (html: string): string =>
@@ -87,53 +124,54 @@ const withoutCode = (html: string): string =>
 // Runs of blank lines (a paragraph break counts once, however many empty lines it has).
 const blankRuns = (text: string): number => (text.match(/\n(?:[^\S\n]*\n)+/gu) ?? []).length
 const fencesOut = (markdown: string): string => markdown.replace(/```[\s\S]*?```/gu, 'x')
-// The block a cut split, in the genitive of «разрез …».
-const blockTags: Readonly<Record<string, string>> = { pre: 'блока кода', code: 'блока кода', blockquote: 'цитаты' }
+// The block a cut split, and its name in the genitive of «разрез …».
+const blockTags: Readonly<Record<string, SplitBlock>> = { pre: 'code', code: 'code', blockquote: 'quote' }
+const blockNames: Readonly<Record<SplitBlock, string>> = { code: 'блока кода', quote: 'цитаты', line: 'абзаца' }
 
 function shownText(part: ShownPart): string {
   return part.format === 'HTML' ? htmlToPlainText(withoutCode(part.text)) : part.text
 }
 
 // A cut that the chunker closed and reopened: the left part ends with closers, the right one reopens a block.
-function splitBlock(left: string, right: string): string | undefined {
+function splitBlock(left: string, right: string): SplitBlock | undefined {
   const closers = /(?:<\/[a-z][\w-]*>)+$/iu.exec(left)?.[0].toLowerCase()
   const reopened = /^<(pre|code|blockquote)\b/iu.exec(right)?.[1]?.toLowerCase()
   if (closers && reopened && closers.includes(`</${reopened}>`)) return blockTags[reopened]
   // A hard cut inside a line: neither side of the seam is a line break.
-  if (!/\n\s*$/u.test(htmlToPlainText(left)) && !/^\s*\n/u.test(htmlToPlainText(right))) return 'абзаца'
+  if (!/\n\s*$/u.test(htmlToPlainText(left)) && !/^\s*\n/u.test(htmlToPlainText(right))) return 'line'
   return undefined
 }
 
 /** Compares the model's text with what the owner was shown. Pure; at most one degradation per kind. */
-export function diffRender(send: RenderSend): Pick<RenderDiff, 'collapsedBlankLines' | 'degradations'> {
+export function diffRender(send: RenderSend): { collapsedBlankLines: number; degradations: RenderDegradation[] } {
   const found = new Map<RenderDegradationKind, Omit<RenderDegradation, 'kind'>>()
-  const add = (kind: RenderDegradationKind, shown: string, expected: string, literal = false): void => {
-    if (!found.has(kind)) found.set(kind, { shown, expected, literal })
+  const add = (kind: RenderDegradationKind, shown: string, expected: string, code: RenderCode, literal = false): void => {
+    if (!found.has(kind)) found.set(kind, { shown, expected, literal, code })
   }
   const broken = send.brokenHtml ?? 0
-  if (broken > 0) add('broken_tags', 'простой текст', 'форматирования: HTML-теги не сошлись')
+  if (broken > 0) add('broken_tags', 'простой текст', 'форматирования: HTML-теги не сошлись', 'html_refused')
   for (const part of send.parts) {
-    if (part.format === 'document') add('dropped_markup', 'файл .txt', 'сообщения')
+    if (part.format === 'document') add('dropped_markup', 'файл .txt', 'сообщения', 'document')
     if (part.format === 'rich' || part.format === 'document' || (part.format === 'plain' && broken > 0)) continue
     const text = shownText(part)
-    for (const { re, expected } of rawMarkup) {
+    for (const { re, meaning } of rawMarkup) {
       const match = re.exec(text)?.[0]
       if (match === undefined) continue
-      const meant = expected(match)
-      add('raw_markup', match, meant.expected, meant.literal)
+      const meant = meaning(match)
+      add('raw_markup', match, meant.expected, meant.code, meant.literal)
       break
     }
   }
   // Plain parts that are no fallback: the reply went without its formatting.
   if (broken === 0 && send.parts.some(part => part.format === 'plain') &&
       /<(?:b|i|s|u|a|code|pre|blockquote)\b/u.test(markdownToTelegramHtml(send.source))) {
-    add('dropped_markup', 'простой текст', 'форматирования')
+    add('dropped_markup', 'простой текст', 'форматирования', 'plain')
   }
   for (let index = 0; index + 1 < send.parts.length; index++) {
     const [left, right] = [send.parts[index]!, send.parts[index + 1]!]
     if (left.format !== 'HTML' || right.format !== 'HTML') continue
     const block = splitBlock(left.text, right.text)
-    if (block) add('split_mid_block', `разрез ${block} между сообщениями`, 'целого блока')
+    if (block) add('split_mid_block', `разрез ${blockNames[block]} между сообщениями`, 'целого блока', splitCodes[block])
   }
   const shownBreaks = send.parts.reduce((sum, part) => sum + (part.format === 'rich' ? 0 : blankRuns(shownText(part))), 0) +
     Math.max(0, send.parts.length - 1)
@@ -144,7 +182,7 @@ export function diffRender(send: RenderSend): Pick<RenderDiff, 'collapsedBlankLi
 }
 
 /** The next-turn note about `degradations` (one per kind), or '' when the owner saw the replies as meant. */
-export function renderNote(degradations: readonly RenderDegradation[]): string {
+export function renderNote(degradations: readonly Omit<RenderDegradation, 'code'>[]): string {
   if (degradations.length === 0) return ''
   const items = degradations.map(({ kind, shown, expected, literal }) => kind === 'raw_markup'
     ? `«${shown}» вместо ${literal ? `«${expected}»` : expected}` : `${shown} вместо ${expected}`)
@@ -197,7 +235,12 @@ export class RenderEyes {
     if (!options.file) return
     try {
       const parsed = FileSchema.safeParse(JSON.parse(readFileSync(options.file, 'utf8')))
-      if (parsed.success) this.diffs = parsed.data.diffs.slice(-keptDiffs)
+      if (parsed.success) {
+        this.diffs = parsed.data.diffs.flatMap(entry => {
+          const diff = DiffSchema.safeParse(entry)
+          return diff.success ? [diff.data] : []
+        }).slice(-keptDiffs)
+      }
     } catch { /* No diffs yet or an unreadable file: start empty. */ }
   }
 
@@ -214,8 +257,10 @@ export class RenderEyes {
       const masked = degradations.map(item => item.kind !== 'raw_markup' ? item
         : { ...item, shown: this.excerpt(item.shown), expected: this.excerpt(item.expected) })
       const messageIds = send.parts.flatMap(part => part.messageId === undefined ? [] : [part.messageId])
+      // The kept diff (file and /doctor) carries metadata only; the excerpts live on in the pending note alone.
       const diff: RenderDiff = { ts: new Date(this.now()).toISOString(), messageIds,
-        formats: send.parts.map(part => part.format), collapsedBlankLines, degradations: masked }
+        formats: send.parts.map(part => part.format), collapsedBlankLines,
+        degradations: degradations.map(({ kind, code }) => ({ kind, code })) }
       for (const part of send.parts) {
         if (part.messageId === undefined) continue
         this.messages.delete(part.messageId)
