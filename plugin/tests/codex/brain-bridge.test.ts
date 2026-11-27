@@ -154,10 +154,10 @@ test('two direct owner voices need no question and each can save immediately', a
   expect((await bridge.journal.reader.fold(day)).map(entry => entry.input)).toEqual(transcripts)
 })
 
-const botReply: Message.TextMessage = {
+const botReply = {
   message_id: 2, date: 1, chat: voiceMessage(1).chat,
   from: { id: 7, is_bot: true, first_name: 'Bridge bot' }, text: 'Previous answer',
-}
+} satisfies NonNullable<Message['reply_to_message']>
 const foreignOrigin: NonNullable<Message['forward_origin']> = { type: 'hidden_user', date: 1, sender_user_name: 'Someone else' }
 const replyCases: { name: string; direct: boolean; reply: Pick<Message, 'reply_to_message' | 'external_reply' | 'quote'> }[] = [
   { name: 'this bot', direct: true, reply: { reply_to_message: botReply } },
