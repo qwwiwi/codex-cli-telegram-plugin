@@ -34,7 +34,7 @@ test('[R38] a healthy bridge passes all five self-test checks in a fixed order',
   expect(results.map(result => [result.name, result.ok])).toEqual([
     ['Настройки', true], ['Telegram API', true], ['Codex App Server', true], ['Хуки Codex', true], ['Каталог состояния', true],
   ])
-  expect(results[1]!.detail).toBe('бот @example_bot (id 42)')
+  expect(results[1]?.detail).toBe('бот @example_bot (id 42)')
   // The writability probe leaves nothing behind.
   expect(readdirSync(input.stateDir)).toEqual([])
   expect(formatSelfTests(results, [])).toContain('Прошло 5 из 5')
@@ -51,10 +51,10 @@ test('[R38] each failing check fails on its own: config, another bot, handshake,
   chmodSync(input.stateDir, 0o500)
   const results = await runSelfTests(input)
   expect(results.map(result => result.ok)).toEqual([false, false, false, false, process.getuid?.() === 0])
-  expect(results[0]!.detail).toContain('TELEGRAM_ALLOWED_CHAT_IDS')
-  expect(results[1]!.detail).toBe('токен принадлежит боту id 7, а TELEGRAM_EXPECTED_BOT_ID = 42')
-  expect(results[2]!.detail).toBe('нет ответа за 1 с')
-  expect(results[3]!.detail).toContain('./install.sh --hooks')
+  expect(results[0]?.detail).toContain('TELEGRAM_ALLOWED_CHAT_IDS')
+  expect(results[1]?.detail).toBe('токен принадлежит боту id 7, а TELEGRAM_EXPECTED_BOT_ID = 42')
+  expect(results[2]?.detail).toBe('нет ответа за 1 с')
+  expect(results[3]?.detail).toContain('./install.sh --hooks')
 })
 
 test('[R38] a failure text never carries a configured secret', async () => {
