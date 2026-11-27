@@ -7,7 +7,7 @@ import { Bot } from 'grammy'
 import type { Message } from 'grammy/types'
 import {
   ACCESS_CALLBACK, accessCommand, AccessController, accessSettings, AccessStore, assertSingleOwnerEnv, CHAT_CALLBACK,
-  gateInbound, GroupController,
+  currentPublicRole, gateInbound, GroupController,
 } from '../access/index.js'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
 import type { SendMessageOpts, TelegramApi } from '../channel/tools.js'
@@ -1109,10 +1109,14 @@ async function main(): Promise<void> {
       remove: id => telegram.deleteMessage(ownerChat, id),
       onError: error => warnError(error, 'Could not remove a queue notice'),
     })
+    // Assigned below once the access list exists; an access change rechecks its queued and running work.
+    let publicLane: PublicLane | undefined
     // KROT_MULTIUSER=1: the access list, /users and the /start ID reply. Non-owner
     // messages reach Codex only through the public lane below.
     const accessStore = accessEnv.enabled ? new AccessStore({
       stateDir: paths.root, ownerId: ownerChat, envMembers: accessEnv.envMembers, warn: message => log.warn(message),
+      // A removed user, a changed role or a dropped group: their queued public turns are cancelled, running ones interrupted.
+      onChange: () => publicLane?.revokeStale(),
     }) : undefined
     const access = accessStore ? new AccessController({
       store: accessStore,
@@ -1147,8 +1151,12 @@ async function main(): Promise<void> {
     }
     // KROT_MULTIUSER=1: member and guest messages run here, apart from the owner's inbox,
     // on read-only no-shell threads of the role's own app-server; replies are plain text into the origin chat.
-    const publicLane = publicRoot ? new PublicLane({
+    publicLane = publicRoot ? new PublicLane({
       root: publicRoot, stateDir: paths.root, maxParallel: parallel.maxParallel, runner: publicRouter ?? new PublicRouter({}), secrets,
+      // Rechecked at dispatch: a sender who lost access (or whose role changed) while queued never runs.
+      authorize: item => accessStore ? currentPublicRole(item, {
+        ownerId: ownerChat, roleOf: id => accessStore.roleOf(id), chat: id => accessStore.chat(id),
+      }) : undefined,
       warn: message => log.warn(message),
       async send(chat, text, opts) { await telegram.sendMessage(chat, text, opts) },
     }) : undefined

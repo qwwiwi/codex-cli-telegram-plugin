@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { chatKeyOf, gateInbound, isAddressed, type GateChat, type GateMessage } from '../../src/access/gate.js'
+import { chatKeyOf, currentPublicRole, gateInbound, isAddressed, type GateChat, type GateMessage } from '../../src/access/gate.js'
 import type { AccessRole } from '../../src/access/store.js'
 
 const OWNER = 1001
@@ -117,4 +117,18 @@ test('[S2] /chats is an owner access command only with the flag on', async () =>
   const { accessCommand } = await import('../../src/access/routing.js')
   expect(accessCommand('chats', true)).toBe('chats')
   expect(accessCommand('chats', false)).toBeUndefined()
+})
+
+test('S4 R3 gate: the role a queued public item may still use is recomputed from the current access list and groups', () => {
+  // Private chat: the listed role; a removed user or the owner gets none.
+  expect(currentPublicRole({ chatType: 'private', chatId: MEMBER, userId: String(MEMBER) }, context)).toBe('member')
+  expect(currentPublicRole({ chatType: 'private', chatId: GUEST, userId: String(GUEST) }, context)).toBe('guest')
+  expect(currentPublicRole({ chatType: 'private', chatId: STRANGER, userId: String(STRANGER) }, context)).toBeUndefined()
+  expect(currentPublicRole({ chatType: 'private', chatId: OWNER, userId: String(OWNER) }, context)).toBeUndefined()
+  // Group: only an approved group; the owner gets the member ceiling; an open group gives strangers the guest role.
+  expect(currentPublicRole({ chatType: 'supergroup', chatId: GROUP, userId: String(OWNER) }, context)).toBe('member')
+  expect(currentPublicRole({ chatType: 'supergroup', chatId: GROUP, userId: String(STRANGER) }, context)).toBeUndefined()
+  expect(currentPublicRole({ chatType: 'supergroup', chatId: OPEN_GROUP, userId: String(STRANGER) }, context)).toBe('guest')
+  expect(currentPublicRole({ chatType: 'supergroup', chatId: UNAPPROVED, userId: String(MEMBER) }, context)).toBeUndefined()
+  expect(currentPublicRole({ chatType: 'channel', chatId: GROUP, userId: String(MEMBER) }, context)).toBeUndefined()
 })

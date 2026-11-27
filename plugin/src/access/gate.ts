@@ -126,6 +126,25 @@ export function gateInbound(message: GateMessage, context: GateContext): GateDec
   }
 }
 
+/**
+ * The role a public item accepted earlier may use now, by the same rules as gateInbound: a private
+ * chat needs a listed member or guest, a group needs its approval (the owner gets the member ceiling,
+ * an open group gives the unlisted the guest role). Undefined when that access is gone.
+ */
+export function currentPublicRole(item: { chatType: string; chatId: number; userId: string },
+  context: Pick<GateContext, 'ownerId' | 'roleOf' | 'chat'>): StoredRole | undefined {
+  if (item.chatType === 'private') {
+    if (item.userId === context.ownerId || String(item.chatId) !== item.userId) return undefined
+    const role = context.roleOf(item.userId)
+    return role === 'owner' ? undefined : role
+  }
+  if (item.chatType !== 'group' && item.chatType !== 'supergroup') return undefined
+  const chat = context.chat(String(item.chatId))
+  if (!chat) return undefined
+  const listed = context.roleOf(item.userId)
+  return listed === 'owner' ? 'member' : listed ?? (chat.mode === 'open' ? 'guest' : undefined)
+}
+
 /** Sent instead of a Codex answer to every non-owner thread until isolated sessions exist. */
 export const PLACEHOLDER_TEXT = 'Скоро: ответы здесь появятся в следующем обновлении. Пока я отвечаю только владельцу в личном чате.'
 

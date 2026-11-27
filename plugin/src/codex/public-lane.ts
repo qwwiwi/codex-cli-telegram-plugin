@@ -88,8 +88,17 @@ export interface PublicLaneOptions {
   timeouts?: { member: number; guest: number }
   /** After a timeout, how long the interrupted turn may take to end before its slot is freed anyway. */
   graceMs?: number
+  /**
+   * The role this item's sender may use in its chat right now (the access list and the group approval),
+   * or undefined when access is gone. Checked at dispatch and by revokeStale(); a queued item whose
+   * role no longer matches never runs. Without it every accepted item keeps its role.
+   */
+  authorize?: (item: PublicItem) => 'member' | 'guest' | undefined
   warn?: (message: string) => void
 }
+
+// A turn in flight: its item, its thread once known, and whether access was revoked while it ran.
+interface RunningTurn { item: PublicItem; threadId?: string; revoked: boolean }
 
 export type PublicReceive = 'accepted' | 'full' | 'refused' | 'stopping'
 
@@ -129,7 +138,7 @@ function readThreads(path: string, warn?: (message: string) => void): Map<string
 
 export class PublicLane {
   private readonly queues = new Map<string, PublicItem[]>()
-  private readonly running = new Set<string>()
+  private readonly running = new Map<string, RunningTurn>()
   // Turn counter at the last turn each chat got (scheduling order).
   private readonly served = new Map<string, number>()
   private turns = 0
@@ -168,6 +177,30 @@ export class PublicLane {
     this.queues.clear()
   }
 
+  // True while the item's sender still has exactly the role the item was accepted with.
+  private allowed(item: PublicItem): boolean {
+    return !this.options.authorize || this.options.authorize(item) === item.role
+  }
+
+  /**
+   * After an access change: drops every queued item whose sender lost its role, and interrupts
+   * every running turn of such a sender. An interrupted turn sends no reply.
+   */
+  revokeStale(): void {
+    for (const [chatKey, queue] of this.queues) {
+      const kept = queue.filter(queued => this.allowed(queued))
+      if (kept.length) this.queues.set(chatKey, kept)
+      else this.queues.delete(chatKey)
+    }
+    for (const turn of this.running.values()) {
+      if (turn.revoked || this.allowed(turn.item)) continue
+      turn.revoked = true
+      if (turn.threadId) {
+        void this.options.runner.stopPublic(turn.threadId).catch(() => this.options.warn?.('Could not stop a revoked public turn'))
+      }
+    }
+  }
+
   private pump(): void {
     while (this.running.size < this.slots) {
       // The waiting chat served longest ago goes first, so one busy chat cannot starve the others.
@@ -177,17 +210,20 @@ export class PublicLane {
       const queue = this.queues.get(chatKey)!
       const item = queue.shift()!
       if (queue.length === 0) this.queues.delete(chatKey)
+      // Access is checked again at dispatch: a sender removed or re-roled while queued never runs.
+      if (!this.allowed(item)) continue
       this.served.set(chatKey, ++this.turns)
       if (this.served.size > 4096) this.served.delete(this.served.keys().next().value!)
-      this.running.add(chatKey)
-      void this.run(item).catch(() => this.options.warn?.('A public turn failed')).finally(() => {
+      const turn: RunningTurn = { item, revoked: false }
+      this.running.set(chatKey, turn)
+      void this.run(item, turn).catch(() => this.options.warn?.('A public turn failed')).finally(() => {
         this.running.delete(chatKey)
         this.pump()
       })
     }
   }
 
-  private async run(item: PublicItem): Promise<void> {
+  private async run(item: PublicItem, turn: RunningTurn): Promise<void> {
     const cwd = join(this.options.root, item.chatKey)
     mkdirSync(cwd, { recursive: true, mode: 0o700 })
     const saved = this.threads.get(item.chatKey)
@@ -219,7 +255,11 @@ export class PublicLane {
         cwd, instructions: publicRoleInstructions(item.role), role: item.role,
         // A thread of another role is never continued: a role change starts fresh.
         ...(saved && saved.role === item.role ? { threadId: saved.thread_id } : {}),
-        onThread: id => { threadId = id; if (timedOut) void this.options.runner.stopPublic(id).catch(() => undefined) },
+        onThread: id => {
+          threadId = id
+          turn.threadId = id
+          if (timedOut || turn.revoked) void this.options.runner.stopPublic(id).catch(() => undefined)
+        },
       }), abandoned])
       if (!result) {
         this.options.warn?.('A public turn did not end after its interrupt; its slot is freed')
@@ -232,6 +272,11 @@ export class PublicLane {
       answer = timedOut ? APOLOGY_TIMEOUT : error instanceof PublicUnavailableError ? APOLOGY_UNAVAILABLE : APOLOGY_FAILED
     } finally {
       clearTimeout(grace)
+    }
+    // Access was revoked while the turn ran: no reply, the journal records it as not delivered.
+    if (turn.revoked) {
+      await item.journal?.settle(false).catch(() => this.options.warn?.('Could not record a public reply in Brain'))
+      return
     }
     const safe = redactSecrets(answer, this.options.secrets)
     const reply = safe.length > REPLY_CHARS ? safe.slice(0, REPLY_CHARS - 1) + '…' : safe

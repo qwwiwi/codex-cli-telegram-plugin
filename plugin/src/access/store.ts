@@ -90,6 +90,8 @@ export interface AccessStoreOptions {
   envMembers: readonly string[]
   now?: () => number
   warn?: (message: string) => void
+  /** Called after every saved change (users, roles, groups), so queued public work can be rechecked. */
+  onChange?: () => void
 }
 
 export function isUserId(value: string): boolean {
@@ -318,6 +320,11 @@ export class AccessStore {
       return { ok: false, reason: 'write_failed' }
     }
     this.data = next
+    try {
+      this.options.onChange?.()
+    } catch {
+      this.options.warn?.('Could not recheck queued public work after an access change')
+    }
     return { ok: true, ...ok }
   }
 

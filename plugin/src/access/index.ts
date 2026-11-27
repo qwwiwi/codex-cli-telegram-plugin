@@ -9,7 +9,7 @@ export {
 } from './store.js'
 export { accessCommand, inboundRoute, type InboundRoute } from './routing.js'
 export {
-  chatKeyOf, gateInbound, isAddressed, PLACEHOLDER_TEXT, placeholderReply,
+  chatKeyOf, currentPublicRole, gateInbound, isAddressed, PLACEHOLDER_TEXT, placeholderReply,
   type GateChat, type GateContext, type GateDecision, type GateDropReason, type GateEntity, type GateMessage,
 } from './gate.js'
 export { CHAT_CALLBACK, GroupController, type ChatMemberEvent, type GroupControllerOptions } from './groups.js'

@@ -153,3 +153,17 @@ test('[S1] env: flag off by default, member CSV is validated, the owner stays a 
   // Flag off: the existing startup check keeps its own message.
   expect(() => assertSingleOwnerEnv([1001, 2002], false)).not.toThrow()
 })
+
+test('S4 R3: every saved access change is reported, so the public lane can drop work of a removed user', () => {
+  const dir = stateDir()
+  let changes = 0
+  const access = new AccessStore({ stateDir: dir, ownerId: OWNER, envMembers: [], onChange: () => { changes++ } })
+  expect(access.add('2002', 'member', OWNER).ok).toBe(true)
+  expect(changes).toBe(1)
+  expect(access.setRole('2002', 'guest').ok).toBe(true)
+  expect(access.remove('2002').ok).toBe(true)
+  expect(changes).toBe(3)
+  // A refused change is not one.
+  expect(access.remove('2002').ok).toBe(false)
+  expect(changes).toBe(3)
+})

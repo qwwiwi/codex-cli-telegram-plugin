@@ -56,7 +56,7 @@ function item(chatKey: string, overrides: Partial<PublicItem> = {}): PublicItem 
   }
 }
 
-function lane(options: { maxParallel?: number; timeoutMs?: number } = {}) {
+function lane(options: { maxParallel?: number; timeoutMs?: number; authorize?: (item: PublicItem) => 'member' | 'guest' | undefined } = {}) {
   const root = temp('krot-public-root-')
   const stateDir = temp('krot-public-state-')
   const runner = new FakeRunner()
@@ -65,9 +65,50 @@ function lane(options: { maxParallel?: number; timeoutMs?: number } = {}) {
     root, stateDir, maxParallel: options.maxParallel ?? 3, runner, secrets: ['sk-secret-value'],
     send: async (chatId, text, opts) => { sent.push({ chatId, text, opts }) },
     ...(options.timeoutMs ? { timeouts: { member: options.timeoutMs, guest: options.timeoutMs } } : {}),
+    ...(options.authorize ? { authorize: options.authorize } : {}),
   })
   return { lane, runner, sent, root, stateDir }
 }
+
+const lastLine = (call: Call) => call.text.split('\n\n').at(-1)
+
+test('S4 R3 lane: access is rechecked at dispatch; a user removed or demoted while queued never runs with the old role', async () => {
+  const roles = new Map<string, 'member' | 'guest'>([['555', 'member'], ['777', 'member'], ['888', 'member']])
+  // KROT_CODEX_MAX_PARALLEL 2: one public slot, so the others wait in the queue.
+  const { lane: publicLane, runner, sent } = lane({ maxParallel: 2, authorize: queued => roles.get(queued.userId) })
+  publicLane.receive(item('777', { userId: '777', text: 'first' }))
+  publicLane.receive(item('555', { text: 'removed' }))
+  publicLane.receive(item('888', { userId: '888', text: 'demoted' }))
+  await until(() => runner.calls.length === 1)
+  roles.delete('555')
+  roles.set('888', 'guest')
+  runner.calls[0]!.finish('ответ')
+  await until(() => sent.length === 1)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(runner.calls.map(lastLine)).toEqual(['first'])
+  expect(sent.map(reply => reply.chatId)).toEqual(['777'])
+  expect(publicLane.size).toBe(0)
+})
+
+test('S4 R3 lane: revoking access cancels that user\'s queued turns and interrupts the running one, silently; others keep theirs', async () => {
+  const roles = new Map<string, 'member' | 'guest'>([['555', 'member'], ['777', 'member']])
+  const { lane: publicLane, runner, sent } = lane({ maxParallel: 2, authorize: queued => roles.get(queued.userId) })
+  publicLane.receive(item('555', { text: 'one' }))
+  publicLane.receive(item('555', { text: 'two' }))
+  publicLane.receive(item('777', { userId: '777', text: 'three' }))
+  await until(() => runner.calls.length === 1)
+  roles.delete('555')
+  publicLane.revokeStale()
+  expect(runner.stopped).toEqual(['pub-1'])
+  await until(() => runner.calls.length === 2)
+  expect(runner.calls.map(lastLine)).toEqual(['one', 'three'])
+  runner.calls[1]!.finish('ответ')
+  await until(() => sent.length === 1)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  // The removed user gets no apology for the interrupted turn and their queued one never runs.
+  expect(sent.map(reply => [reply.chatId, reply.text])).toEqual([['777', 'ответ']])
+  expect(runner.calls).toHaveLength(2)
+})
 
 test('S3 provenance: a user input is framed with who wrote it and where, and never runs owner intents', () => {
   const provenance = userProvenance({ role: 'guest', userId: '42', chatKey: '-100__t3' })
