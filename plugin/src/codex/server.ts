@@ -1362,7 +1362,16 @@ async function main(): Promise<void> {
             })
           : { ...await telegram.sendMessage(ownerChat, text, quote), format: 'plain' as const }
         const messageId = sent.message_id
-        view.shown(sent.format, sent.format === 'HTML' ? html : text, messageId)
+        if (sent.format === 'HTML') {
+          // The safe wrapper redacts the HTML and sends a part its validator refuses as plain text without
+          // parse_mode: record that effective payload and format, the way the wrapper computes them.
+          const checked = validateTelegramHtml(redactOutboundText(html, 'HTML', secrets))
+          if (checked.downgraded) view.brokenHtml()
+          view.shown(checked.downgraded ? 'plain' : 'HTML', checked.downgraded ? redactSecrets(checked.text, secrets) : checked.text,
+            messageId)
+        } else {
+          view.shown('plain', text, messageId)
+        }
         view.finish()
         return { messageId }
       }, target),

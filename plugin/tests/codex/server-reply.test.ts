@@ -24,7 +24,8 @@ import { Outbox } from '../../src/safety/outbox.js'
 import { parse429 } from '../../src/safety/rate-limited-telegram-api.js'
 import { redactSecrets } from '../../src/safety/redact.js'
 import { classifySendError } from '../../src/safety/reliable-telegram-api.js'
-import { redactOutboundText } from '../../src/safety/safe-telegram-api.js'
+import { createSafeTelegramApi, redactOutboundText } from '../../src/safety/safe-telegram-api.js'
+import { fakeTelegramChat } from './fake-telegram-chat.js'
 
 const owner = 42
 const id = 7
@@ -387,6 +388,23 @@ test('[R42] a clean final reply leaves no note and no render warning', async () 
     expect(eyes.takeNote()).toBe('')
     expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [101], formats: ['HTML'], degradations: [] })])
   } finally { cleanup() }
+})
+
+test('[R42] an interim reply is recorded in the format and text the outbound sanitizer delivered', async () => {
+  const eyes = new RenderEyes({ secrets: [] })
+  const source = '<b class="demo">Example</b>'
+  // The premise: the rendered HTML fails the pre-send validator, so the safe wrapper sends it without parse_mode.
+  expect(validateTelegramHtml(markdownToTelegramHtml(source)).downgraded).toBe(true)
+  const { inbox } = readyReply(source, {})
+  const chat = fakeTelegramChat()
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  const safe = createSafeTelegramApi(chat.raw, createLogger('test', { stream: quiet }), [])
+  const { messageId } = await delivery(inbox, [], safe, undefined, undefined, eyes).sendReply(source)
+  expect(chat.texts()).toEqual(['Example'])
+  // Recorded as what the owner got: plain «Example», a refused HTML part, not the HTML the wrapper was handed.
+  expect(eyes.shown(messageId)).toEqual({ format: 'plain', text: 'Example', messageId })
+  expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [messageId], formats: ['plain'],
+    degradations: [{ kind: 'broken_tags', code: 'html_refused' }] })])
 })
 
 test('[R42] a transport rejection reaches the caller before the eyes write their journal line and history', async () => {
