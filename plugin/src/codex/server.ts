@@ -964,7 +964,11 @@ async function main(): Promise<void> {
       const runtime = publicRuntime
       const started = await startPublicBackends({
         roles: PUBLIC_ROLES,
-        prepare: role => preparePublicHome({ role, policy, home: join(paths.root, 'codex-public', role), ownerCodexHome, runtime }),
+        // The role home is checked against this root, the owner Codex home and HOME before anything in it is cleaned.
+        prepare: role => preparePublicHome({
+          role, policy, home: join(paths.root, 'codex-public', role), homesRoot: join(paths.root, 'codex-public'),
+          ownerCodexHome, userHome: process.env.HOME ?? '', runtime,
+        }),
         probeCwd: join(publicRoot, '_probe'),
         stopping: () => stopping,
         // Outside the role's home: a rebuild clears the home, the proof stays valid while the home hash matches.

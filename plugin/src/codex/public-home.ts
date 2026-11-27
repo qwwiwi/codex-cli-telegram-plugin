@@ -38,7 +38,7 @@ import {
   rmSync, statSync, writeFileSync,
 } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 
 import { PUBLIC_FEATURES_OFF } from './public-profile.js'
@@ -195,6 +195,57 @@ function carriesCredentials(entry: Record<string, unknown>, url: URL): boolean {
 // Only these survive a rebuild of a public home: Codex's thread history (so saved chats can resume)
 // and the bridge's own thread file. Everything else is written fresh.
 const KEPT_IN_HOME = new Set(['sessions', 'bridge-thread.json'])
+
+// The real path of a path that may not exist yet (then its absolute form).
+function realOrResolved(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return resolve(path)
+  }
+}
+
+// True when child lies strictly inside parent, compared by path segments.
+function strictlyInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child)
+  return rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..'
+}
+
+/**
+ * Makes sure the role home is a real folder the bridge owns before anything in it is deleted:
+ * exactly <public-homes root>/<role>, neither it nor the root a symlink, not overlapping the
+ * owner Codex home in any direction, and neither HOME nor a folder containing it. Creates the
+ * root and the home (mode 700) when missing; throws, and nothing is cleaned, otherwise.
+ */
+function assertSafeRoleHome(input: { role: PublicRole; home: string; homesRoot: string; ownerCodexHome: string; userHome: string }): void {
+  const { role, home, homesRoot } = input
+  if (resolve(home) !== join(resolve(homesRoot), role)) {
+    throw new PublicHomeError('The ' + role + ' home ' + home + ' is not <public-homes root>/' + role + ' (' + homesRoot + '); refusing to clean it')
+  }
+  mkdirSync(homesRoot, { recursive: true, mode: 0o700 })
+  if (lstatSync(homesRoot).isSymbolicLink()) {
+    throw new PublicHomeError('The public-homes root ' + homesRoot + ' is a symlink; refusing to clean anything in it')
+  }
+  const existing = lstatSync(home, { throwIfNoEntry: false })
+  if (existing?.isSymbolicLink()) throw new PublicHomeError('The ' + role + ' home ' + home + ' is a symlink; refusing to clean it')
+  if (existing && !existing.isDirectory()) throw new PublicHomeError('The ' + role + ' home ' + home + ' is not a folder')
+  if (!existing) mkdirSync(home, { mode: 0o700 })
+  const real = realpathSync(home)
+  if (real !== join(realpathSync(homesRoot), role)) {
+    throw new PublicHomeError('The ' + role + ' home ' + home + ' resolves outside the public-homes root ' + homesRoot + '; refusing to clean it')
+  }
+  const ownerCodex = realOrResolved(input.ownerCodexHome)
+  if (real === ownerCodex || strictlyInside(real, ownerCodex) || strictlyInside(ownerCodex, real)) {
+    throw new PublicHomeError('The ' + role + ' home ' + home + ' overlaps the owner Codex home ' + input.ownerCodexHome + '; refusing to clean it')
+  }
+  // Under HOME is the default state directory; HOME itself or a folder holding it never is a role home.
+  if (isAbsolute(input.userHome)) {
+    const userHome = realOrResolved(input.userHome)
+    if (real === userHome || strictlyInside(real, userHome)) {
+      throw new PublicHomeError('The ' + role + ' home ' + home + ' is or contains HOME (' + input.userHome + '); refusing to clean it')
+    }
+  }
+}
 
 function clearHome(home: string): void {
   for (const entry of readdirSync(home)) {
@@ -387,6 +438,10 @@ function availableSkills(dir: string): string[] {
  */
 export function preparePublicHome(input: {
   role: PublicRole; policy: PublicPolicy; home: string; ownerCodexHome: string; runtime: HookRuntime
+  /** The bridge's public-homes root (<state>/codex-public); `home` must be exactly <homesRoot>/<role>. */
+  homesRoot: string
+  /** The bridge user's HOME; a role home is never HOME or a folder containing it. */
+  userHome: string
 }): PreparedHome {
   const { role, policy, home, ownerCodexHome } = input
   const rolePolicy = policy.roles[role]
@@ -443,8 +498,7 @@ export function preparePublicHome(input: {
   const auth = join(ownerCodexHome, 'auth.json')
   if (!existsSync(auth)) throw new PublicHomeError('The owner CODEX_HOME has no auth.json (the ChatGPT login file); the public Codex cannot log in')
 
-  mkdirSync(dirname(home), { recursive: true, mode: 0o700 })
-  mkdirSync(home, { recursive: true, mode: 0o700 })
+  assertSafeRoleHome({ role, home, homesRoot: input.homesRoot, ownerCodexHome, userHome: input.userHome })
   chmodSync(home, 0o700)
   clearHome(home)
   const skillsRoot = join(home, 'skills')
