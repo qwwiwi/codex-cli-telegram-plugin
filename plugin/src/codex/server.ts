@@ -3083,8 +3083,8 @@ async function main(): Promise<void> {
           const input = await prepareMessages(messages)
           cancelMedia = undefined
           if (stopping) return
-          if (cancelled) {
-            await send('Обработка вложения отменена.')
+          if (cancelled || epoch !== stopEpoch) {
+            if (cancelled) await send('Обработка вложения отменена.')
             inbox.finish(first.message_id)
             return
           }
