@@ -21,7 +21,13 @@ export type PublishFault = (step: PublishStep, tempPath: string) => void
 export const PUBLISH_TEMP = /^\.publish-[0-9a-f]{16}\.tmp$/u
 
 /** The filesystem cannot create hard links (FAT, some network mounts): multi-user mode cannot start. */
-export class PublishUnsupportedError extends Error {}
+// Typed so startup prints its own text and exits as a fatal configuration error (startup-error.ts, exit-codes.ts).
+export class PublishUnsupportedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'PublishUnsupportedError'
+  }
+}
 
 // link() errors that mean "no hard links on this filesystem" for a file we own.
 const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'])

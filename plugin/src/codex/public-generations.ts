@@ -133,8 +133,11 @@ export function openPublicGenerations(homesRoot: string, before: BeforeStep = ()
   const legacy: ImportSource = { id: undefined, path: root, identity: rootIdentity }
   const sources: ImportSource[] = []
   // Paths that stop every collection of this start: a damaged marker anywhere, or a retry id of the
-  // newest published generation that is missing or not published.
+  // newest published generation that is missing.
   const stopped = new Set<string>()
+  // Retry ids of the newest published marker that still exist on disk. Each one stays referenced
+  // (kept, and named in the next marker) until a published generation imported it without a failure.
+  const referenced: string[] = []
   const damaged = classified.filter(generation => generation.marker.state === 'damaged')
   for (const generation of damaged) stopped.add(generation.path)
   const newest = classified.find(generation => generation.marker.state === 'published')
@@ -146,18 +149,25 @@ export function openPublicGenerations(homesRoot: string, before: BeforeStep = ()
         continue
       }
       const retried = byId.get(retry)
-      if (retried?.marker.state === 'published') sources.push(...source(retried))
-      else stopped.add(join(directory, retry))
+      if (!retried) {
+        // Nothing left on disk to lose: this start stops, the next marker no longer names it.
+        stopped.add(join(directory, retry))
+        continue
+      }
+      referenced.push(retry)
+      // A referenced generation is history that failed to import, whatever its own marker says
+      // now (lost, unpublished): copy from it while it is an own directory, never collect it.
+      if (retried.marker.state !== 'damaged') sources.push(...source(retried))
     }
   }
   // A damaged generation may still hold chats: copy from it, never trust it as complete.
   for (const generation of damaged) sources.push(...source(generation))
   if (!newest) sources.push(legacy)
   const importId = sources[0]?.id
-  // Generation ids the collection before the build keeps: every import source.
-  const keep = sources.flatMap(entry => entry.id === undefined ? [] : [entry.id])
+  // Generation ids the collection before the build keeps: every import source and every reference.
+  const keep = [...new Set([...sources.flatMap(entry => entry.id === undefined ? [] : [entry.id]), ...referenced])]
   const identities = [rootIdentity, generationsIdentity].map(stat => ({ dev: String(stat.dev), ino: String(stat.ino) }))
-  return { root, directory, identities, importId, ids, check, sources, keep, stopped: [...stopped] }
+  return { root, directory, identities, importId, ids, check, sources, keep, referenced, stopped: [...stopped] }
 }
 
 type GenerationStore = ReturnType<typeof openPublicGenerations>
@@ -333,6 +343,13 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
   const touched = (directory: string) => { dirty.add(directory) }
   const warned = new Set<ImportSource>()
   const failed = new Set<ImportSource>()
+  // Ids this generation's marker must name: every failed source, and every reference of the store
+  // that was not imported here without a failure (not an own directory now, for example).
+  const pending = (): string[] => {
+    const imported = new Set(store.sources.flatMap(source => source.id !== undefined && !failed.has(source) ? [source.id] : []))
+    const ids = [...failed].map(source => source.id ?? LEGACY)
+    return [...new Set([...ids, ...store.referenced.filter(ref => !imported.has(ref))])]
+  }
 
   return {
     id,
@@ -376,9 +393,9 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
     importFailures(): string[] {
       return [...failed].map(source => source.path)
     },
-    /** Generation ids the collection after the start keeps: this one and every failed import source. */
+    /** Generation ids the collection after the start keeps: this one and every id its marker names. */
     keep(): string[] {
-      return [id, ...[...failed].flatMap(source => source.id === undefined ? [] : [source.id])]
+      return [id, ...pending().filter(ref => ref !== LEGACY)]
     },
     publish(fault?: PublishFault) {
       const marker = join(path, MARKER)
@@ -395,8 +412,7 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
         checkGeneration()
         syncDirectory(directory)
       }
-      const retry = [...failed].map(source => source.id ?? LEGACY)
-      publishExclusive(path, MARKER, JSON.stringify({ version: MARKER_VERSION, id, retry }) + '\n', checkGeneration, fault)
+      publishExclusive(path, MARKER, JSON.stringify({ version: MARKER_VERSION, id, retry: pending() }) + '\n', checkGeneration, fault)
     },
   }
 }

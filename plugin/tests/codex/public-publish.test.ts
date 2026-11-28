@@ -7,10 +7,13 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
+import { EXIT, fatalReason, PUBLISH_UNSUPPORTED_FATAL } from '../../src/codex/exit-codes.js'
 import { runPublicGc, type GcResult } from '../../src/codex/public-gc.js'
 import { createPublicGeneration, openPublicGenerations } from '../../src/codex/public-generations.js'
 import { loadPublicPolicy, PUBLIC_ROLES } from '../../src/codex/public-home.js'
 import { publishExclusive, type PublishFault, type PublishStep } from '../../src/codex/public-publish.js'
+import { startupErrorMessage } from '../../src/codex/startup-error.js'
+import { startupFailureExit } from '../../src/codex/startup-failure.js'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -196,6 +199,32 @@ test('R5 a retry id naming a missing generation stops gc for that start', () => 
   expect(readdirSync(f.generations)).toEqual([c.generation.id])
 })
 
+test('R5 a retry target whose marker was removed is still imported before any gc may collect it', () => {
+  const f = fixture()
+  // Boot A: its sole rollout cannot be read at the next start.
+  const a = f.boot().generation
+  const rollout = addRollout(a.path, 'sole history')
+  chmodSync(rollout, 0)
+  let b: ReturnType<typeof f.boot>
+  try {
+    // Boot B: the import from A fails, so B's marker names A for a retry.
+    b = f.boot()
+  } finally {
+    chmodSync(rollout, 0o600)
+  }
+  expect(markerJson(b.generation.path)).toMatchObject({ retry: [a.id] })
+  // A loses its marker; its history is readable again.
+  rmSync(marker(a.path))
+  // Boot C: A is still a referenced import source, so its history is copied and kept until then.
+  const c = f.boot()
+  const imported = join(c.generation.path, 'guest', 'sessions', '2026', 'rollout.jsonl')
+  expect(readFileSync(imported, 'utf8')).toBe('sole history')
+  expect(markerJson(c.generation.path)).toMatchObject({ retry: [] })
+  // Boot D: whatever C's marker lets gc collect, the sole history lives on.
+  const d = f.boot()
+  expect(readFileSync(join(d.generation.path, 'guest', 'sessions', '2026', 'rollout.jsonl'), 'utf8')).toBe('sole history')
+})
+
 test('R6 publishing never replaces a file, a live link or a dangling link at the final name', () => {
   const f = fixture()
   mkdirSync(f.homesRoot)
@@ -247,16 +276,27 @@ test('every imported file and created directory is fsynced before the marker is 
   addRollout(a.path)
   writeFileSync(join(a.path, 'guest', 'bridge-thread.json'), '"saved"')
   const seen: string[] = []
-  const real = fs.fsyncSync
-  const spy = spyOn(fs, 'fsyncSync').mockImplementation((fd: number) => {
-    seen.push(readlinkSync('/proc/self/fd/' + fd))
-    real(fd)
+  // Descriptor paths come from the opens themselves, so the test needs no /proc (macOS too).
+  const opened = new Map<number, string>()
+  const realOpen = fs.openSync
+  const realFsync = fs.fsyncSync
+  const openSpy = spyOn(fs, 'openSync').mockImplementation((path: fs.PathLike, flags: fs.OpenMode = 'r', mode?: fs.Mode | null) => {
+    const fd = realOpen(path, flags, mode)
+    opened.set(fd, String(path))
+    return fd
+  })
+  const fsyncSpy = spyOn(fs, 'fsyncSync').mockImplementation((fd: number) => {
+    const path = opened.get(fd)
+    if (path === undefined) throw new Error('fsync of a descriptor the spy did not see opened: ' + fd)
+    seen.push(path)
+    realFsync(fd)
   })
   let b: ReturnType<typeof f.boot>
   try {
     b = f.boot()
   } finally {
-    spy.mockRestore()
+    fsyncSpy.mockRestore()
+    openSpy.mockRestore()
   }
   const guest = join(b.generation.path, 'guest')
   const markerSync = seen.findIndex(path => /\/\.publish-[0-9a-f]{16}\.tmp$/u.test(path) && path.startsWith(b.generation.path))
@@ -277,4 +317,26 @@ test('a filesystem without hard links stops multi-user mode with a clear message
     if (step === 'link') throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' })
   }
   expect(() => f.boot(unsupported)).toThrow('не поддерживает жёсткие ссылки')
+})
+
+test('the hard-link refusal reaches the startup line and exits as a fatal configuration error', async () => {
+  const f = fixture()
+  const unsupported: PublishFault = step => {
+    if (step === 'link') throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' })
+  }
+  let refusal: unknown
+  try {
+    f.boot(unsupported)
+  } catch (error) {
+    refusal = error
+  }
+  expect(startupErrorMessage(refusal)).toContain('не поддерживает жёсткие ссылки')
+  expect(fatalReason(refusal)).toBe(PUBLISH_UNSUPPORTED_FATAL)
+  const sent: string[] = []
+  const code = await startupFailureExit({
+    error: refusal, watchdog: false, stateDir: join(f.base, 'state'), recordTrial: () => undefined,
+    send: async text => { sent.push(text) },
+  })
+  expect(code).toBe(EXIT.fatalConfig)
+  expect(sent.join('\n')).toContain(PUBLISH_UNSUPPORTED_FATAL)
 })
