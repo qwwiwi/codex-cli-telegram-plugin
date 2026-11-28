@@ -79,7 +79,7 @@ const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 't
     // keepShownSecretsWhole: its name in older sources, bound for red-then-green runs against them.
     maskShownSecrets, keepShownSecretsWhole, maskAcrossCuts, maskedPlainFallback, telegramTextLength, shownSent, MaskedOverflowError,
     join, tmpdir, mkdtemp, writeFile, unlink, rmdir, ownerChat, outbox, parse429, detectOpenQuestion, renderEyes,
-    mask, render, cut, visibleToHtml, replyPieces
+    mask, render, cut, visibleToHtml, replyPieces, joinPieces
   } = dependencies
   const sendsAsRich = () => false
   const config = { richMessages: { enabled: false } }
@@ -159,11 +159,13 @@ test('a flooded multi-piece reply preserves guest origin and completes Brain onl
   expect(await reply.sendFinalText(source, guest, false, id, undefined, undefined, brainKey)).toBe(true)
   const reloaded = open()
   const items = reloaded.snapshot()
-  expect(items.map(item => item.origin)).toEqual([storedOrigin(guest), storedOrigin(guest)])
-  expect(items.map(item => item.opts.reply_to_message_id)).toEqual([id, undefined])
+  // One item per reply (outbox v3): its masked shown text, cut into two pieces.
+  expect(items.map(item => item.origin)).toEqual([storedOrigin(guest)])
+  expect(items.map(item => item.opts.reply_to_message_id)).toEqual([id])
+  expect(items.map(item => item.plan.cuts.length)).toEqual([2])
   expect(items.every(item => item.opts.parse_mode === undefined)).toBe(true)
   // The link travels as an entity beside its label.
-  expect(items[1]?.opts.entities).toEqual([{ type: 'text_link', offset: expect.any(Number), length: 4, url }])
+  expect(items[0]?.plan.entities).toEqual([{ type: 'text_link', offset: prefix.length + 1, length: 4, url }])
   await reloaded.flushDue(5_000)
   expect(sent.join('')).toBe(prefix + ' read')
   expect(delivered).toEqual([undefined, brainKey])
@@ -361,6 +363,23 @@ test('[R42] a reply deferred by a flood wait is recorded when the outbox deliver
   expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [77], formats: ['HTML'], degradations: [] })])
   expect(flushed).toEqual(['Итог: готово.'])
   expect(eyes.shown(77)).toEqual({ format: 'HTML', text: 'Итог: <b>готово</b>.', messageId: 77 })
+})
+
+test('a deferred reply of two pieces is recorded once, after its last piece, with both message IDs', async () => {
+  const eyes = new RenderEyes({ secrets: [] })
+  const source = 'слово '.repeat(800).trimEnd() + '\n\nИтог: **готово**.'
+  const { dir, inbox } = readyReply(source, {})
+  let replies: ReplyCallbacks | undefined
+  let next = 80
+  const outbox = new Outbox({ stateDir: dir, log: createLogger('test'), now: () => 0,
+    sendFn: async () => ({ message_id: next++ }),
+    onDelivered: (item, messageId, sent) => replies?.onDeferredDelivery(item, messageId, sent) })
+  replies = delivery(inbox, [], { async sendMessage() { throw { error_code: 429, parameters: { retry_after: 5 } } } },
+    undefined, outbox, eyes)
+  expect(await replies.sendFinalText(source, origin, false, id)).toBe(true)
+  expect(outbox.snapshot().map(item => item.plan.cuts.length)).toEqual([2])
+  await outbox.flushDue(5_000)
+  expect(eyes.recent()).toEqual([expect.objectContaining({ messageIds: [80, 81], formats: ['HTML', 'HTML'] })])
 })
 
 test('[R42] a deferred document is recorded with the body the outbox uploaded', async () => {

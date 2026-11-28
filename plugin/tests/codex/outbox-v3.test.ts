@@ -108,12 +108,39 @@ test('a reply stopped by a flood after its first piece resumes with the next pie
       sent.push(text)
       return { message_id: 200 + sent.length }
     } })
-  outbox.enqueue('1', 'б'.repeat(3990) + ' MA\n\nSKME конец', { ownerReply: true }, 0)
+  // No line break: the message limit cuts the value itself, after `MA`.
+  outbox.enqueue('1', 'б'.repeat(3998) + 'MASKME конец', { ownerReply: true }, 0)
   await outbox.flushDue(1_000)
   expect(sent).toHaveLength(1)
   expect(outbox.snapshot()[0]).toMatchObject({ sent: 1 })
   secrets.push(VALUE)
   await outbox.flushDue(10_000)
   expect(sent).toHaveLength(2)
+  // The sent piece ended in `MA`: the whole marker lands in the pending piece, `SKME` never goes out.
+  expect(sent[0]).toBe('б'.repeat(3998) + 'MA')
+  expect(sent[1]).toBe('[REDACTED] конец')
+  expect(readFileSync(join(dir, 'outbox.json'), 'utf8')).not.toContain('SKME')
+  expect(outbox.size()).toBe(0)
+})
+
+test('a saved reply that can no longer be cut into messages goes as a document and keeps its neighbours', async () => {
+  // A blank run past the message limit right after a line break: no message cut is possible.
+  const blank = 'а\n' + ' '.repeat(8000) + 'б'
+  const dir = stateDir([
+    { v: 3, id: 'x', chatId: '1', plan: { v: 3, text: blank, entities: [], cuts: [2, blank.length] }, sent: 0,
+      opts: { ownerReply: true }, notBefore: 0, attempts: 0 },
+    { v: 3, id: 'y', chatId: '1', plan: { v: 3, text: 'сосед', entities: [], cuts: [5] }, sent: 0,
+      opts: { ownerReply: true }, notBefore: 0, attempts: 0 },
+  ])
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  const messages: string[] = []
+  const documents: string[] = []
+  const outbox = new Outbox({ stateDir: dir, log: createLogger('test', { stream: quiet }), now: () => 0, secrets: [],
+    sendFn: async (_chat, text) => { messages.push(text); return { message_id: 1 } },
+    sendDocument: async (_chat, text) => { documents.push(text); return { message_id: 2 } } })
+  expect(outbox.snapshot().map(item => [item.id, item.document === true])).toEqual([['x', true], ['y', false]])
+  await outbox.flushDue(1_000)
+  expect(documents).toEqual([blank])
+  expect(messages).toEqual(['сосед'])
   expect(outbox.size()).toBe(0)
 })

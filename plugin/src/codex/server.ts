@@ -1534,12 +1534,12 @@ async function main(): Promise<void> {
       }
       work.repost(id)
       agentChat.remember(id, true, true)
-      // R42: a deferred part is shown now, under this message ID; its send is recorded once all its parts are.
+      // R42: a deferred piece is shown now, under this message ID; its send is recorded once its last piece is.
       // A part is sent with the redactions current at the flush: record the uploaded body or the text the
       // transport sent, never the queued copy.
       renderEyes.delivered(item.id, id, item.document
         ? sent.body === undefined ? undefined : { format: 'document', text: sent.body }
-        : sent.sent === undefined ? undefined : shownSent(sent.sent))
+        : sent.sent === undefined ? undefined : shownSent(sent.sent), item.sent < item.plan.cuts.length)
       // An item saved without an origin is a guest's: its question never becomes the owner's.
       if (questionConfig.enabled && item.question) {
         void ownerEffects.questionSeen(parseTurnOrigin(item.origin, id), id, item.question)

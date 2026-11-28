@@ -309,9 +309,18 @@ export class Outbox {
     return { plan: { v: 3, text, entities: [], cuts: text.length > 0 ? [text.length] : [] }, document: true }
   }
 
-  // The item's plan masked with the current secrets and its pending pieces cut again (resume steps 2-4).
+  // The item's plan masked with the current secrets and its pending pieces cut again (resume steps 2-4). A pending
+  // tail that can no longer be cut into messages goes as one document: the item becomes a document reply.
   private remasked(item: OutboxItem): PlanV3 {
-    return resumePlan(item.plan, item.sent, this.secrets, item.document ? Number.POSITIVE_INFINITY : undefined)
+    if (!item.document) {
+      try {
+        return resumePlan(item.plan, item.sent, this.secrets)
+      } catch (error) {
+        if (!(error instanceof PreformattedDocumentError)) throw error
+        item.document = true
+      }
+    }
+    return resumePlan(item.plan, item.sent, this.secrets, Number.POSITIVE_INFINITY)
   }
 
   // Re-send every DUE item, per-chat in FIFO order. NEVER throws — a broken
@@ -336,15 +345,16 @@ export class Outbox {
         for (const item of arr) {
           // FIFO: a not-due head holds the whole chat this round.
           if (item.notBefore > now) break
-          const send = item.document ? this.sendDocument : this.sendFn
-          if (!send) break
           // The plan is masked again before any send: a value registered while the reply waited is masked, and a
           // cut inside it moves to the start of its marker.
+          const wasDocument = item.document === true
           const plan = this.remasked(item)
-          if (JSON.stringify(plan) !== JSON.stringify(item.plan)) {
+          if (JSON.stringify(plan) !== JSON.stringify(item.plan) || (item.document === true) !== wasDocument) {
             item.plan = plan
             changed = true
           }
+          const send = item.document ? this.sendDocument : this.sendFn
+          if (!send) break
           const pieces = planPieces(plan)
           let held = false
           while (item.sent < pieces.length) {
@@ -582,8 +592,9 @@ export class Outbox {
       // At rest, every plan holds only text masked with the current secrets.
       let changed = upgraded.length > 0
       for (const item of this.items) {
+        const wasDocument = item.document === true
         const plan = this.remasked(item)
-        if (JSON.stringify(plan) === JSON.stringify(item.plan)) continue
+        if (JSON.stringify(plan) === JSON.stringify(item.plan) && (item.document === true) === wasDocument) continue
         item.plan = plan
         changed = true
       }
