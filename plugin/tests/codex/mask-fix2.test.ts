@@ -113,7 +113,8 @@ test('[F3] a plain reply the cutter cannot pack goes as one masked document', as
   expect(messages).toEqual([])
   expect(documents).toHaveLength(1)
   expect(documents[0]?.body).toBe('A [REDACTED]\n\n' + ' '.repeat(8000) + 'B')
-  expect(documents[0]?.opts).toEqual({ filename: 'reply.txt', reply_to_message_id: 5, message_thread_id: 3 })
+  expect(documents[0]?.opts).toEqual({ filename: 'reply.txt', maskText: true, reply_to_message_id: 5,
+    message_thread_id: 3 })
   expect(sentIds).toEqual([90])
 })
 

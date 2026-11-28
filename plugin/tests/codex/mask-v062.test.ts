@@ -105,3 +105,29 @@ test('[b] a word that the next piece would complete across the seam of two sent 
   for (const word of secrets) expect(shown).not.toContain(word)
   expect(texts[1]!.endsWith('[REDACTED] tail')).toBe(true)
 })
+
+// ─── (c) a staged reply.txt document ─────────────────────────────────────────
+
+test('[c] a reply document staged behind an earlier same-chat send is masked with the word registered meanwhile', async () => {
+  const secrets: string[] = []
+  const { api, telegram } = telegramStack(secrets)
+  const release = api.holdNext('sendMessage')
+  const earlier = telegram.safeTelegram.sendMessage('42', 'раньше', {})
+  // A blank run past the message limit right after a line break: no message cut fits, so it goes as reply.txt.
+  const reply = sendTextReply(telegram.safeTelegram, '42', 'A MASKME\n\n' + ' '.repeat(8000) + 'B', 'text',
+    { secrets }, [])
+  // The document is staged and waits behind the held send; the word is registered now.
+  for (let tick = 0; tick < 50 && !api.calls.some(call => call.method === 'sendMessage'); tick++) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(api.calls.some(call => call.method === 'sendDocument')).toBe(false)
+  secrets.push(WORD)
+  release()
+  await earlier
+  await reply
+  const upload = api.calls.find(call => call.method === 'sendDocument')
+  expect(upload?.files).toEqual(['reply.txt'])
+  expect(upload?.fileTexts?.[0]).toContain('A [REDACTED]')
+  expect(upload?.fileTexts?.[0]).not.toContain(WORD)
+})

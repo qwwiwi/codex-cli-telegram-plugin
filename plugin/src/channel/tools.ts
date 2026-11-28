@@ -11,7 +11,7 @@
 import { Buffer } from 'buffer'
 import { basename, extname, join } from 'path'
 import { mkdirSync, writeFileSync } from 'fs'
-import { mkdtemp, rmdir, unlink, writeFile } from 'fs/promises'
+import { mkdtemp, readFile, rmdir, unlink, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import type { Bot } from 'grammy'
 import { InputFile } from 'grammy'
@@ -209,6 +209,9 @@ export interface SendDocumentOpts {
   // in a public guest answer. The guest path uses this to keep a workspace
   // basename (which can name a client) out of a foreign chat.
   filename?: string
+  // The file is UTF-8 text the bridge wrote itself (a reply.txt): the transport reads and masks its bytes on every
+  // attempt, right before the upload, so a value registered while the upload waited is masked too.
+  maskText?: true
 }
 
 // What an upload reports back. `file_id` is the handle Telegram assigns to the
@@ -381,7 +384,9 @@ async function sendReplyDocument(api: TelegramApi, chatId: string, shown: string
   const file = join(dir, 'reply.txt')
   try {
     await writeFile(file, maskString(shown, opts.secrets), { flag: 'wx', mode: 0o600 })
-    const docOpts: SendDocumentOpts = { filename: 'reply.txt' }
+    // maskText: the transport masks the bytes again inside each attempt, right before the upload (the upload may
+    // wait behind earlier sends of the chat while a value is registered).
+    const docOpts: SendDocumentOpts = { filename: 'reply.txt', maskText: true }
     if (opts.replyTo !== undefined) docOpts.reply_to_message_id = opts.replyTo
     if (opts.threadId !== undefined) docOpts.message_thread_id = opts.threadId
     return (await api.sendDocument(chatId, file, docOpts)).message_id
@@ -670,6 +675,12 @@ function guardFile(guard: WireGuard, filePath: string, filename: string | undefi
   return new InputFile(filePath, guardString(guard, filename ?? basename(filePath)))
 }
 
+// A text document the bridge wrote (maskText): its bytes read and masked by the wire guard now, at this attempt.
+async function guardTextFile(guard: WireGuard, filePath: string, filename: string | undefined): Promise<InputFile> {
+  const body = guardString(guard, await readFile(filePath, 'utf8'))
+  return new InputFile(Buffer.from(body, 'utf8'), guardString(guard, filename ?? basename(filePath)))
+}
+
 // Thin wrapper around grammY bot.api. Keeps the rest of the system free of
 // grammy-specific quirks (reply_parameters vs reply_to_message_id, etc).
 export function createTelegramApi(bot: Bot, token: string, guard: WireGuard): TelegramApi {
@@ -770,7 +781,9 @@ export function createTelegramApi(bot: Bot, token: string, guard: WireGuard): Te
       if (opts.disable_notification !== undefined) {
         other.disable_notification = opts.disable_notification
       }
-      const sent = await bot.api.sendDocument(chatId, guardFile(guard, filePath, opts.filename), other)
+      const file = opts.maskText ? await guardTextFile(guard, filePath, opts.filename)
+        : guardFile(guard, filePath, opts.filename)
+      const sent = await bot.api.sendDocument(chatId, file, other)
       return {
         message_id: sent.message_id,
         ...(sent.document?.file_id !== undefined ? { file_id: sent.document.file_id } : {}),
