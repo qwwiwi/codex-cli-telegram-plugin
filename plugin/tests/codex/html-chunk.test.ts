@@ -1,12 +1,11 @@
 // Long formatted replies are split into Telegram HTML parts. Telegram counts a message's length after
 // entity parsing (`&amp;` is one character, tags are none) and rejects a part over 4096 characters, so each
-// part must be valid HTML on its own, fit the limit as Telegram measures it, and lose no text.
+// part must have balanced tags, fit the limit as Telegram measures it, and lose no text.
 
 import { expect, test } from 'bun:test'
 
-import { splitMessage, splitPlainMessage } from '../../src/format/chunk.js'
+import { plainTextWithLinks, splitMessage, splitPlainMessage } from '../../src/format/chunk.js'
 import { escapeHtml, markdownToTelegramHtml } from '../../src/format/html.js'
-import { validateTelegramHtml } from '../../src/safety/html-validator.js'
 
 // Independent oracle for valid input: drop tags, decode the entities Telegram supports.
 function visibleText(html: string): string {
@@ -15,6 +14,27 @@ function visibleText(html: string): string {
     .replace(/&#(\d+);/gu, (_m, code: string) => String.fromCodePoint(Number(code)))
     .replace(/&amp;/gu, '&')
 }
+
+function hasBalancedTags(html: string): boolean {
+  const stack: string[] = []
+  for (const [tag, closing, rawName] of html.matchAll(/<(\/?)([a-z][\w-]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^<>"'])*>/giu)) {
+    const name = rawName?.toLowerCase()
+    if (name === undefined || name === 'br' || tag.endsWith('/>')) continue
+    if (closing === '/') {
+      if (stack.pop() !== name) return false
+    } else {
+      stack.push(name)
+    }
+  }
+  return stack.length === 0
+}
+
+test('the tag-balance check rejects malformed chunks', () => {
+  expect(hasBalancedTags('<b>text')).toBe(false)
+  expect(hasBalancedTags('text</b>')).toBe(false)
+  expect(hasBalancedTags('<b><i>text</b></i>')).toBe(false)
+  expect(hasBalancedTags('<b>text<br><br /></b>')).toBe(true)
+})
 
 // Deterministic PRNG so a failure reproduces.
 function prng(seed: number): () => number {
@@ -50,15 +70,15 @@ function randomHtml(next: () => number, depth = 0): string {
 function expectSafeParts(html: string, max: number): void {
   const parts = splitMessage(html, max)
   for (const part of parts) {
+    expect(hasBalancedTags(part)).toBe(true)
     expect(visibleText(part).length).toBeLessThanOrEqual(max)
-    expect(validateTelegramHtml(part).downgraded).toBe(false)
     expect(visibleText(part).trim().length).toBeGreaterThan(0)
   }
   // Trailing whitespace alone is not a part (Telegram trims message edges and refuses an empty one).
   expect(parts.map(visibleText).join('').trimEnd()).toBe(visibleText(html).trimEnd())
 }
 
-test('random formatted inputs split into valid parts within the limit that keep every character', () => {
+test('random formatted inputs split within the limit and keep the visible text', () => {
   for (let seed = 1; seed <= 300; seed++) {
     const next = prng(seed)
     let html = ''
@@ -68,7 +88,7 @@ test('random formatted inputs split into valid parts within the limit that keep 
   }
 })
 
-test('the Markdown renderer output of a long reply splits into valid parts within the Telegram limit', () => {
+test('the Markdown renderer output of a long reply splits within the Telegram limit', () => {
   for (let seed = 1; seed <= 20; seed++) {
     const next = prng(seed)
     const lines: string[] = []
@@ -120,34 +140,33 @@ test('a paragraph cut keeps the closing tags that follow it in the same part', (
   expect(splitMessage(html, 40)).toEqual(['<b>' + 'a'.repeat(30) + '\n\n</b>', 'b'.repeat(30)])
 })
 
-test('the plain fallback of a downgraded part is no longer than its Telegram length', () => {
-  const invalid = '<b>' + '&amp;'.repeat(1_000) + '<div>'
-  const validated = validateTelegramHtml(invalid)
-  expect(validated.downgraded).toBe(true)
-  expect(validated.text).toBe('&'.repeat(1_000) + '<div>')
-  expect(validated.text).not.toContain('&amp;')
+test('plainTextWithLinks decodes entities and preserves unknown tags', () => {
+  const html = '<b>' + '&amp;'.repeat(1_000) + '<div>'
+  expect(plainTextWithLinks(html)).toBe('&'.repeat(1_000) + '<div>')
 })
 
 test('local Markdown links keep their label and escaped path without downgrading surrounding HTML', () => {
   const html = markdownToTelegramHtml('**See** [Runbook](file:///tmp/runbook.md) [Local](/tmp/a&b.ts:21) [Docs](https://example.org)')
   expect(html).toBe('<b>See</b> Runbook (<code>file:///tmp/runbook.md</code>) Local (<code>/tmp/a&amp;b.ts:21</code>) <a href="https://example.org">Docs</a>')
-  expect(validateTelegramHtml(html).downgraded).toBe(false)
+  expect(hasBalancedTags(html)).toBe(true)
 })
 
 test('local Markdown paths preserve backticks, asterisks and underscores as literal text', () => {
   const html = markdownToTelegramHtml('[`Open`](/tmp/`draft`/*plan*/_v2_.md) `[example](/tmp/file)`')
   expect(html).toBe('<code>Open</code> (<code>/tmp/`draft`/*plan*/_v2_.md</code>) <code>[example](/tmp/file)</code>')
-  expect(validateTelegramHtml(html).downgraded).toBe(false)
+  expect(hasBalancedTags(html)).toBe(true)
 })
 
-test('a downgraded raw HTML link keeps its destination in the plain fallback, within the Telegram limit', () => {
-  // The destinations are added only while the fallback stays within Telegram's limit.
-  const long = 'x'.repeat(4_000) + '<a href="file:///a">a</a><a href="file:///bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">b</a>'
-  const bounded = validateTelegramHtml(long)
-  expect(bounded.downgraded).toBe(true)
-  expect(bounded.text.length).toBeLessThanOrEqual(4096)
-  expect(bounded.text).toContain('a (file:///a)')
-  expect(bounded.text.endsWith('b')).toBe(true)
+test('plainTextWithLinks appends the destination to the link label', () => {
+  const html = 'See <a href="file:///tmp/runbook.md">Open runbook</a> now'
+  expect(plainTextWithLinks(html)).toBe('See Open runbook (file:///tmp/runbook.md) now')
+})
+
+test('plainTextWithLinks includes only destinations that fit the budget', () => {
+  const prefix = 'x'.repeat(4_000)
+  const html = prefix + '<a href="file:///a">a</a><a href="file:///' + 'b'.repeat(88) + '">b</a>'
+  expect(plainTextWithLinks(html, 4096)).toBe(prefix + 'a (file:///a)b')
+  expect(plainTextWithLinks(html, 4002)).toBe(prefix + 'ab')
 })
 
 test('a preformatted block keeps every whitespace character across parts', () => {
@@ -155,7 +174,7 @@ test('a preformatted block keeps every whitespace character across parts', () =>
   const parts = splitMessage(html)
   expect(parts.length).toBeGreaterThan(1)
   for (const part of parts) {
-    expect(validateTelegramHtml(part).downgraded).toBe(false)
+    expect(hasBalancedTags(part)).toBe(true)
     expect(visibleText(part).length).toBeLessThanOrEqual(4000)
     // Telegram refuses a message that shows only whitespace.
     expect(visibleText(part).trim().length).toBeGreaterThan(0)

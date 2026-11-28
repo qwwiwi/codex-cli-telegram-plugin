@@ -7,6 +7,8 @@ export interface CapturedCall {
   payload: Record<string, unknown>
   /** The file names of a multipart upload (sendDocument, sendPhoto), as the request carried them. */
   files?: string[]
+  /** The bytes of each uploaded file, read as UTF-8 text, in the order of `files`. */
+  fileTexts?: string[]
 }
 
 /** A test answer: a Bot API result, or an error the server returns instead. */
@@ -19,6 +21,8 @@ export interface FakeBotApi {
   calls: CapturedCall[]
   /** Answer the next request of `method` with `answer` instead of a sent message. */
   answerNext(method: string, answer: FakeAnswer): void
+  /** Hold the answer to the next request of `method` until the returned function is called. */
+  holdNext(method: string): () => void
   stop(): void
 }
 
@@ -31,30 +35,35 @@ export const FAKE_TOKEN = '123456:TEST-token'
 export function fakeBotApi(): FakeBotApi {
   const calls: CapturedCall[] = []
   const queued = new Map<string, FakeAnswer[]>()
+  const held = new Map<string, Promise<void>[]>()
   let next = 1000
   const server = Bun.serve({
     port: 0,
     async fetch(request) {
       const method = new URL(request.url).pathname.split('/').pop() ?? ''
       if ((request.headers.get('content-type') ?? '').startsWith('multipart/form-data')) {
-        // An upload: its text fields (JSON-decoded when they hold JSON) and its files by name.
+        // An upload: its text fields (JSON-decoded when they hold JSON) and its files by name and content.
         const form = await request.formData()
         const payload: Record<string, unknown> = {}
         const files: string[] = []
+        const fileTexts: string[] = []
         for (const [key, entry] of form.entries()) {
           // Typed as a string here, a file part at run time.
           const value: unknown = entry
           if (typeof value !== 'string') {
             files.push(value instanceof Blob && 'name' in value && typeof value.name === 'string' ? value.name : '')
+            fileTexts.push(value instanceof Blob ? await value.text() : '')
             continue
           }
           try { payload[key] = JSON.parse(value) } catch { payload[key] = value }
         }
-        calls.push({ method, payload, files })
+        calls.push({ method, payload, files, fileTexts })
       } else {
         const body: unknown = await request.json().catch(() => ({}))
         calls.push({ method, payload: isRecord(body) ? body : {} })
       }
+      const hold = held.get(method)?.shift()
+      if (hold !== undefined) await hold
       const answer = queued.get(method)?.shift()
       if (answer !== undefined) return Response.json(answer, { status: answer.ok ? 200 : answer.error_code })
       next += 1
@@ -76,6 +85,12 @@ export function fakeBotApi(): FakeBotApi {
     bot,
     calls,
     answerNext(method, answer) { queued.set(method, [...queued.get(method) ?? [], answer]) },
+    holdNext(method) {
+      let release = (): void => undefined
+      const gate = new Promise<void>(resolve => { release = resolve })
+      held.set(method, [...held.get(method) ?? [], gate])
+      return release
+    },
     stop() { void server.stop(true) },
   }
 }

@@ -41,6 +41,7 @@ import { plainTextWithLinks, PreformattedDocumentError, splitMessage, splitPlain
 import { mask, maskString, render, type Entity, type VisibleText } from '../format/visible.js'
 import { isPlanV3, newPlan, planPieces, resumePlan, textBefore, type PlanV3 } from '../codex/reply-plan.js'
 import { parse429 } from './rate-limited-telegram-api.js'
+import { MaskFixedPointError } from './pre-send-error.js'
 import type { SendMessageOpts, SentMessage } from '../channel/tools.js'
 import type { Logger } from '../log.js'
 import type { OpenQuestionDetection } from './open-question.js'
@@ -239,6 +240,12 @@ export class Outbox {
   private readonly redact: NonNullable<OutboxOptions['redact']>
   private readonly secrets: ReadonlyArray<string> | undefined
   private items: OutboxItem[] = []
+  // The item whose piece `sent` is on the wire right now (flushDue awaits its send): a rescrub meanwhile keeps that
+  // piece's cut and re-cuts only after it.
+  private inFlight: OutboxItem | undefined
+  // Items withheld since they were queued: a piece of one that was on the wire when it was withheld is not reported
+  // delivered, so its question is not recorded and its Brain exchange does not complete.
+  private readonly withheld = new WeakSet<OutboxItem>()
 
   constructor(opts: OutboxOptions) {
     this.stateDir = opts.stateDir
@@ -267,8 +274,9 @@ export class Outbox {
     return this.enqueueReply(chatId, shown, rest, retryAfterSec, reply)
   }
 
-  /** Append the rest of an undelivered reply as one item: its shown text, masked and cut here. */
-  enqueueReply(chatId: string, shown: VisibleText, opts: SendMessageOpts, retryAfterSec: number,
+  // Append an undelivered reply as one item: its shown text, masked and cut here. A reply stopped mid-delivery goes
+  // through enqueuePlan instead.
+  private enqueueReply(chatId: string, shown: VisibleText, opts: SendMessageOpts, retryAfterSec: number,
     reply?: OutboxReply): string {
     return this.add(chatId, this.planned(mask(shown, this.secrets), reply?.document === true), 0, opts, retryAfterSec,
       reply, false)
@@ -343,15 +351,17 @@ export class Outbox {
   // The item's plan masked with the current secrets and its pending pieces cut again (resume steps 2-4). A pending
   // tail that can no longer be cut into messages goes as one document: the item becomes a document reply.
   private remasked(item: OutboxItem): PlanV3 {
+    // A piece on the wire counts as sent: its end is mapped through the edits, never cut again.
+    const done = item === this.inFlight ? Math.min(item.sent + 1, item.plan.cuts.length) : item.sent
     if (!item.document) {
       try {
-        return resumePlan(item.plan, item.sent, this.secrets)
+        return resumePlan(item.plan, done, this.secrets)
       } catch (error) {
         if (!(error instanceof PreformattedDocumentError)) throw error
         item.document = true
       }
     }
-    return resumePlan(item.plan, item.sent, this.secrets, Number.POSITIVE_INFINITY)
+    return resumePlan(item.plan, done, this.secrets, Number.POSITIVE_INFINITY)
   }
 
   // Re-send every DUE item, per-chat in FIFO order. NEVER throws — a broken
@@ -370,7 +380,9 @@ export class Outbox {
       }
 
       const toRemove = new Set<OutboxItem>()
-      let changed = false
+      // Before the first send is awaited, the whole queue on disk is masked with the current secrets.
+      let changed = this.scrubItems()
+      if (changed) this.persist()
 
       for (const arr of byChat.values()) {
         for (const item of arr) {
@@ -383,10 +395,23 @@ export class Outbox {
             // The plan is masked again before every piece: a value registered while the reply waited, or since
             // its last piece landed, is masked, and a cut inside it moves to the start of its marker.
             const wasDocument = item.document === true
-            const plan = this.remasked(item)
+            let plan: PlanV3
+            try {
+              plan = this.remasked(item)
+            } catch (error) {
+              if (!(error instanceof MaskFixedPointError)) throw error
+              // A value registered during this flush that no marker can hide: this item alone is withheld (saved
+              // before anything else is sent) and the chat goes on with its next item.
+              this.withhold(item)
+              changed = true
+              this.persist()
+              break
+            }
             if (JSON.stringify(plan) !== JSON.stringify(item.plan) || (item.document === true) !== wasDocument) {
               item.plan = plan
               changed = true
+              // Saved before the send is awaited: the file never holds the unmasked plan while this piece is out.
+              this.persist()
             }
             const send = item.document ? this.sendDocument : this.sendFn
             if (!send) {
@@ -403,18 +428,29 @@ export class Outbox {
             const options: SendMessageOpts = { ...(index === 0 ? item.opts : unquoted),
               ...(item.document ? {} : { entities: piece.entities, ...(before === '' ? {} : { sentBefore: before }) }) }
             try {
-              const result = await send(item.chatId, piece.text, options)
+              this.inFlight = item
+              let result: OutboxSent
+              try {
+                result = await send(item.chatId, piece.text, options)
+              } finally {
+                this.inFlight = undefined
+              }
+              // A rescrub during the send kept this piece's mapped end as cut `index`: acknowledging it commits that
+              // boundary, and the piece count is the item's plan now, not the one this piece came from.
               item.sent += 1
               item.attempts = 0
               changed = true
               // A delivered reply leaves the queue now, and every delivered piece is on disk before the next send
               // starts: a restart mid-flush never sends a piece again.
-              if (item.sent >= pieces.length) this.items = this.items.filter(it => it !== item)
+              const total = item.plan.cuts.length
+              if (item.sent >= total) this.items = this.items.filter(it => it !== item)
               this.persist()
+              // Withheld while this piece was out: the reply's rest never goes, so nothing of it is reported delivered.
+              if (this.withheld.has(item)) break
               // The reply's question belongs to its first message, its Brain exchange completes with the last.
               const view: OutboxItem = { ...item }
               if (index > 0) delete view.question
-              if (item.sent < pieces.length) delete view.brainKey
+              if (item.sent < total) delete view.brainKey
               try { this.onDelivered?.(view, result.message_id, result) } catch { this.log.warn('Could not record delivered outbox message') }
             } catch (err) {
               held = true
@@ -640,31 +676,8 @@ export class Outbox {
       if (upgraded.length > 0) this.log.warn('outbox upgraded saved replies to one item per reply', { replies: upgraded.length })
       this.items = [...upgraded, ...current]
       // At rest, every plan holds only text masked with the current secrets.
-      let changed = upgraded.length > 0
-      for (const item of this.items) {
-        // The shown text sent ahead of a deferred rest (its seam context) is masked at rest too.
-        const earlier = item.opts.sentBefore
-        if (typeof earlier === 'string') {
-          const masked = maskString(earlier, this.secrets)
-          if (masked !== earlier) {
-            item.opts = { ...item.opts, sentBefore: masked }
-            changed = true
-          }
-        }
-        if (item.question !== undefined) {
-          const snippet = maskString(item.question.snippet, this.secrets)
-          if (snippet !== item.question.snippet) {
-            item.question = { ...item.question, snippet }
-            changed = true
-          }
-        }
-        const wasDocument = item.document === true
-        const plan = this.remasked(item)
-        if (JSON.stringify(plan) === JSON.stringify(item.plan) && (item.document === true) === wasDocument) continue
-        item.plan = plan
-        changed = true
-      }
-      if (changed) this.persist()
+      const scrubbed = this.scrubItems()
+      if (upgraded.length > 0 || scrubbed) this.persist()
     } catch (err) {
       // Corrupt JSON → start empty rather than crash the process. Log loudly.
       this.log.warn('outbox file corrupt, starting empty', {
@@ -675,8 +688,95 @@ export class Outbox {
     }
   }
 
+  /**
+   * Mask every queued reply again with the current secrets (plan, question snippet, seam context) and save the queue
+   * at once when that changed anything. Called when a value is registered: the file never keeps a word registered
+   * after its reply was queued until some later save. Never throws.
+   */
+  rescrub(): void {
+    try {
+      if (this.scrubItems()) this.persist()
+    } catch (err) {
+      this.log.warn('outbox rescrub failed (ignored)', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  // Every item masked with the current secrets; true when any changed. An item that cannot be masked is withheld on
+  // its own: the rest are still scrubbed and saved, and its listed text leaves the disk.
+  private scrubItems(): boolean {
+    let changed = false
+    for (const item of this.items) {
+      try {
+        if (this.scrubItem(item)) changed = true
+      } catch (error) {
+        if (!(error instanceof MaskFixedPointError)) throw error
+        this.withhold(item)
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  // One item masked with the current secrets; true when that changed it. Throws MaskFixedPointError when a listed
+  // value survives masking.
+  private scrubItem(item: OutboxItem): boolean {
+    let changed = false
+    // The shown text sent ahead of a deferred rest (its seam context) is masked at rest too.
+    const earlier = item.opts.sentBefore
+    if (typeof earlier === 'string') {
+      const masked = maskString(earlier, this.secrets)
+      if (masked !== earlier) {
+        item.opts = { ...item.opts, sentBefore: masked }
+        changed = true
+      }
+    }
+    if (this.scrubSnippet(item)) changed = true
+    const wasDocument = item.document === true
+    const plan = this.remasked(item)
+    if (JSON.stringify(plan) === JSON.stringify(item.plan) && (item.document === true) === wasDocument) return changed
+    item.plan = plan
+    return true
+  }
+
+  // An item whose text no marker can hide (a listed value is the marker itself): its payload becomes an empty plan
+  // with no question and no seam context. It sends nothing and leaves the queue at the next flush; the warning names
+  // the item, never its text.
+  private withhold(item: OutboxItem): void {
+    this.withheld.add(item)
+    item.plan = { v: 3, text: '', entities: [], cuts: [] }
+    item.sent = 0
+    delete item.document
+    delete item.question
+    const { sentBefore: _earlier, ...opts } = item.opts
+    item.opts = opts
+    this.log.warn('outbox item withheld: its text cannot be masked, nothing of it will be sent', {
+      chat_id: item.chatId,
+      id: item.id,
+    })
+  }
+
+  // The item's question snippet masked with the current secrets; true when that changed it.
+  private scrubSnippet(item: OutboxItem): boolean {
+    if (item.question === undefined) return false
+    const snippet = maskString(item.question.snippet, this.secrets)
+    if (snippet === item.question.snippet) return false
+    item.question = { ...item.question, snippet }
+    return true
+  }
+
   private persist(): void {
     try {
+      // A snippet is a clip of shown text: masked again before every save, whichever item the save is for.
+      for (const item of this.items) {
+        try {
+          this.scrubSnippet(item)
+        } catch (error) {
+          if (!(error instanceof MaskFixedPointError)) throw error
+          this.withhold(item)
+        }
+      }
       mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
       // Atomic write: tmp + rename so a crash mid-write can't leave a
       // half-written (corrupt) outbox file.

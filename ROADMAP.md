@@ -28,15 +28,30 @@
   subagent (child) threads reach the owner as Telegram cards. This comes from the
   upstream fork point; v0.1.0 keeps it and documents it.
 
-Full list: [CHANGELOG.md](CHANGELOG.md).
+## Done since
 
-## Next (v0.2.0)
+See [CHANGELOG.md](CHANGELOG.md) for release details. The v0.2.0 and v0.3 changes were bundled in v0.3.1.
 
-- **Telegram widget components.** Render answers with the components from
-  [qwwiwi/html-components](https://github.com/qwwiwi/html-components).
-  Done when: answers can include a widget; plain-text fallback when Telegram rejects it.
-  Status: done, not released yet: `send_component`, `update_component` and `component_schema`
-  ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#widget-components)).
+- **v0.2.0** added Telegram widgets, made autonomous operation the default, and documented known Codex issues.
+- **v0.3** improved reply formatting and added reaction controls and bot diagnostics.
+- **v0.3.1** added model and reasoning buttons, an error journal, and status cards for side threads and queued requests.
+- **v0.3.1.1** preserved paragraphs in long replies, verified webhook senders, and improved parallel reply delivery.
+- **v0.4.0** added memory tools, usage reports, and managed hooks for full-access mode, and improved reply splitting.
+- **v0.5.0** added optional multi-user access and automatic updates, reply rendering diagnostics, and prompt-cache share in status and diagnostics.
+- **v0.5.1** disabled widgets when Telegram refused them and improved update checks, service setup, and diagnostics.
+- **v0.5.2** simplified voice input and memory review, and blocked commands that would change the bridge service through broad selectors.
+- **v0.6.0** improved multi-user history recovery, coordinated updates with startup recovery, and strengthened masking in plain-text fallbacks.
+- **v0.6.1** improved masking and resumable delivery, and switched tables and widgets to formatted text.
+- **v0.6.2** refreshed masking for queued replies and handled values that span message boundaries.
+
+## Next (v0.7.0)
+
 - **Measured cache hit rate.** Measure how often side threads and new turns hit the
-  prompt cache over time, not only the share of the last turn.
-  Done when: the bridge logs the cache hit rate per turn and shows it in the HUD.
+  prompt cache over time.
+  Done when: the bridge logs whether each turn hit the prompt cache and shows the percentage of turns with a hit in the status card, separately for main and side threads.
+- **Mask final-reply documents on upload.** Apply the current masking list to queued final-reply documents right before each upload attempt.
+  Done when: a value added after the document enters the send pipeline is masked in the upload, including on retry.
+- **Native Telegram tables and widgets.** Restore native delivery if Telegram accepts them again.
+  Done when: a live bot sends a native table and a native widget successfully, and each has a text fallback when Telegram refuses it.
+- **Live Telegram entity delivery.** Verify formatting in a split reply and when editing a previously sent rich message.
+  Done when: bold text, a clickable link, and an emoji render correctly at a message boundary, and editing an old rich message produces the expected formatted text.
