@@ -130,6 +130,8 @@ test('the inbox recovers the restart request and cancels it without losing deliv
     inbox = new CodexInbox(root, owner.id)
     expect(inbox.active?.work).toEqual({ mayRestartBridge: true, verificationEligible: true, voiceTaskText: 'Restart the bridge' })
     inbox.complete(7, { text: 'Ready to restart', files: [] }, false, true, true)
+    const plan = { v: 3 as const, text: 'Ready to restart', entities: [], cuts: [16] }
+    inbox.setReplyPlan(7, plan)
     inbox.setReplyPart(7, 'text:0', 'sent')
 
     inbox = new CodexInbox(root, owner.id)
@@ -140,7 +142,7 @@ test('the inbox recovers the restart request and cancels it without losing deliv
     expect(inbox.active?.work?.mayRestartBridge).toBeUndefined()
     expect(inbox.active?.work?.verificationEligible).toBeUndefined()
     expect(inbox.active?.outcome).toEqual({
-      stage: 'ready', reply: { text: 'Ready to restart', files: [] }, delivery: { 'text:0': 'sent' },
+      stage: 'ready', reply: { text: 'Ready to restart', files: [] }, delivery: { 'text:0': 'sent' }, textPlan: plan,
     })
   } finally { rmSync(root, { force: true, recursive: true }) }
 })

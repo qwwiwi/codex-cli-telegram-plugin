@@ -14,6 +14,7 @@
 import { MaskFixedPointError } from '../safety/pre-send-error.js'
 import { redactSecrets, redactWithEdits, type RedactEdit } from '../safety/redact.js'
 import { htmlToPlainText, PreformattedDocumentError, tokenize } from './chunk.js'
+import { escapeHtml, escapeHtmlAttr } from './html.js'
 
 export type StyleEntityType =
   | 'bold' | 'italic' | 'underline' | 'strikethrough' | 'spoiler' | 'code' | 'blockquote' | 'expandable_blockquote'
@@ -393,6 +394,64 @@ export function maskWithEdits(visible: VisibleText, secrets: ReadonlyArray<strin
 /** Mask every registered value and pattern match in the visible text, keeping the formatting around it. */
 export function mask(visible: VisibleText, secrets: ReadonlyArray<string> | undefined): VisibleText {
   return maskWithEdits(visible, secrets).visible
+}
+
+// ─── Back to HTML (records and previews only, never the wire) ──────────
+
+function openTag(entity: Entity): string {
+  switch (entity.type) {
+    case 'bold': return '<b>'
+    case 'italic': return '<i>'
+    case 'underline': return '<u>'
+    case 'strikethrough': return '<s>'
+    case 'spoiler': return '<tg-spoiler>'
+    case 'code': return '<code>'
+    case 'blockquote': return '<blockquote>'
+    case 'expandable_blockquote': return '<blockquote expandable>'
+    case 'text_link': return `<a href="${escapeHtmlAttr(entity.url)}">`
+    case 'pre': return entity.language === undefined ? '<pre>'
+      : `<pre><code class="language-${escapeHtmlAttr(entity.language)}">`
+  }
+}
+
+function closeTag(entity: Entity): string {
+  switch (entity.type) {
+    case 'bold': return '</b>'
+    case 'italic': return '</i>'
+    case 'underline': return '</u>'
+    case 'strikethrough': return '</s>'
+    case 'spoiler': return '</tg-spoiler>'
+    case 'code': return '</code>'
+    case 'blockquote': case 'expandable_blockquote': return '</blockquote>'
+    case 'text_link': return '</a>'
+    case 'pre': return entity.language === undefined ? '</pre>' : '</code></pre>'
+  }
+}
+
+/**
+ * Telegram HTML that shows `visible`: for render records and previews, which draw HTML. Nothing sends it.
+ * Entities are properly nested (render and mask keep them so), so tags close in reverse order of opening.
+ */
+export function visibleToHtml(visible: VisibleText): string {
+  const sorted = [...visible.entities].sort(byPosition)
+  let html = ''
+  let position = 0
+  const open: Entity[] = []
+  const closeUntil = (offset: number): void => {
+    while (open.length > 0 && open.at(-1)!.offset + open.at(-1)!.length <= offset) {
+      const entity = open.pop()!
+      html += escapeHtml(visible.text.slice(position, entity.offset + entity.length)) + closeTag(entity)
+      position = entity.offset + entity.length
+    }
+  }
+  for (const entity of sorted) {
+    closeUntil(entity.offset)
+    html += escapeHtml(visible.text.slice(position, entity.offset)) + openTag(entity)
+    position = entity.offset
+    open.push(entity)
+  }
+  closeUntil(Infinity)
+  return html + escapeHtml(visible.text.slice(position))
 }
 
 // ─── Cutting ───────────────────────────────────────────────────────────

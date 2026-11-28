@@ -99,7 +99,7 @@ test('(c) a Rich Message edit goes as a text + entities edit', async () => {
   expect(edit!.payload.rich_message).toBeUndefined()
   expect(edit!.payload.text).toBe('Итог [REDACTED]')
   expect(edit!.payload.entities).toEqual([{ type: 'bold', offset: 0, length: 4 }])
-  expect(result.sent?.text).toBe('Итог [REDACTED]')
+  expect(result.sent).toEqual({ text: '<b>Итог</b> [REDACTED]', format: 'HTML' })
 })
 
 test('(d) send_component with data fields MA + SKME: zero widget sends, the data arrives as text', async () => {

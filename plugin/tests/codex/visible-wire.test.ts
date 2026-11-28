@@ -91,8 +91,10 @@ test('a link without a value keeps its target as a text_link entity', async () =
   expect(expectSafe(send!)).toEqual([{ type: 'text_link', offset: 4, length: 3, url: 'https://example.org/a?b=1&c=2' }])
 })
 
-test('the sent record carries the masked shown text', async () => {
+test('the sent record carries the masked shown text, drawn as HTML for render records', async () => {
   const { telegram } = stack()
   const result = await telegram.safeTelegram.sendMessage(OWNER, 'MA<b>SK</b>ME и <i>всё</i>', { parse_mode: 'HTML' })
-  expect(result.sent?.text).toBe('[REDACTED] и всё')
+  expect(result.sent).toEqual({ text: '[REDACTED] и <i>всё</i>', format: 'HTML' })
+  const plain = await telegram.safeTelegram.sendMessage(OWNER, 'просто MASKME', {})
+  expect(plain.sent).toEqual({ text: 'просто [REDACTED]', format: 'plain' })
 })

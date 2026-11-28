@@ -5,6 +5,7 @@ import { atomicWriteInRoot } from '../autonomy/store.js'
 import type { ContinuationContext } from './continuation.js'
 import type { LeaseTicket } from './lease.js'
 import type { PartStatus } from './reply-delivery.js'
+import { isPlanV3, planFromLegacyParts, type PlanV3 } from './reply-plan.js'
 import { agentFramePrefix, agentProvenance, isProvenance, ownerProvenance, type Provenance } from './provenance.js'
 import { object } from './rpc.js'
 import {
@@ -20,8 +21,8 @@ type Work = { continuation?: ContinuationContext; lease?: LeaseTicket; mayRestar
 type Outcome = { stage: 'claimed' } | { stage: 'running'; turnId?: string; thread?: string } |
   { stage: 'ready'; reply: InboxReply; continueGoal?: true; restartBridge?: true; restartVerification?: true;
     delivery?: Record<string, PartStatus>;
-    // The Telegram HTML chunks the `text:N` receipts refer to, saved before the first text part is sent.
-    textPlan?: string[] }
+    // The masked shown text the `text:N` receipts count pieces of, saved before the first text piece is sent.
+    textPlan?: PlanV3 }
 // `origin`: the turn origin classified when the turn started; a record without one is a guest's.
 type Active = { messages: Message[]; outcome: Outcome; work?: Work; origin?: StoredTurnOrigin }
 // A side turn Codex accepted (turn/start answered); kept until the side turn finishes.
@@ -34,6 +35,7 @@ type Pending = { ready: Message[][]; albums: Record<string, Message[]>; accepted
 
 export class CodexInbox {
   private state: Pending = { ready: [], albums: {}, accepted: [] }
+  private upgradeNotice = false
 
   constructor(private root: string, private ownerId: number) {
     try {
@@ -65,14 +67,10 @@ export class CodexInbox {
       if (legacy && first && state.active?.outcome.stage !== 'claimed') {
         state.origins[String(first.message_id)] = agentProvenance('unknown')
       }
-      // A damaged or empty chunk plan is dropped rather than trusted (an empty one would finish the reply without
-      // its text); its receipts then resume like receipts saved without a plan.
+      // The saved reply plan is upgraded to v3 once, before any send (migrateReplyPlan).
       const outcome = state.active?.outcome
-      if (outcome?.stage === 'ready' && outcome.textPlan !== undefined &&
-          !(Array.isArray(outcome.textPlan) && outcome.textPlan.length > 0 &&
-            outcome.textPlan.every(part => typeof part === 'string'))) {
-        delete outcome.textPlan
-      }
+      const upgraded = outcome?.stage === 'ready' ? migrateReplyPlan(outcome) : 'unchanged'
+      if (upgraded !== 'unchanged') this.upgradeNotice = upgraded === 'notice'
       // A record saved before origins were persisted: with owner provenance and no side thread it was
       // an owner turn on the main thread; anything else is a guest's.
       if (state.active && first && state.active.origin === undefined) {
@@ -86,9 +84,20 @@ export class CodexInbox {
         state.active = withoutOwnerMetadata(state.active)
       }
       this.state = state
+      if (upgraded !== 'unchanged') this.save(state)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
+  }
+
+  /**
+   * True once after an upgrade left part of the pending reply unsent (its receipts could not be matched to the
+   * new plan): the bridge tells the owner that the reply may be incomplete.
+   */
+  takeUpgradeNotice(): boolean {
+    const notice = this.upgradeNotice
+    this.upgradeNotice = false
+    return notice
   }
 
   get size(): number {
@@ -270,18 +279,33 @@ export class CodexInbox {
     this.updateActive(id, { ...active.outcome, delivery })
   }
 
-  replyPlan(id: number): readonly string[] | undefined {
+  /** Whether any text piece of the pending reply has a receipt (`text:N`, a legacy `text:N:plain:M` too). */
+  hasTextReceipt(id: number): boolean {
+    const active = this.state.active
+    return active?.messages[0]?.message_id === id && active.outcome.stage === 'ready' &&
+      Object.keys(active.outcome.delivery ?? {}).some(key => TEXT_RECEIPT_RE.test(key))
+  }
+
+  replyPlan(id: number): PlanV3 | undefined {
     const active = this.state.active
     return active?.messages[0]?.message_id === id && active.outcome.stage === 'ready'
       ? active.outcome.textPlan : undefined
   }
 
-  setReplyPlan(id: number, parts: readonly string[]): void {
+  /** Mask the stored reply text with the current secrets, so the record at rest holds no newly registered value. */
+  redactReply(id: number, redact: (text: string) => string): void {
+    const active = this.state.active
+    if (active?.messages[0]?.message_id !== id || active.outcome.stage !== 'ready') return
+    const text = redact(active.outcome.reply.text)
+    if (text !== active.outcome.reply.text) this.updateActive(id, { ...active.outcome, reply: { ...active.outcome.reply, text } })
+  }
+
+  setReplyPlan(id: number, plan: PlanV3): void {
     const active = this.state.active
     if (active?.messages[0]?.message_id !== id || active.outcome.stage !== 'ready') {
       throw new Error('Pending reply changed during delivery')
     }
-    this.updateActive(id, { ...active.outcome, textPlan: [...parts] })
+    this.updateActive(id, { ...active.outcome, textPlan: plan })
   }
 
   finish(id: number): void {
@@ -344,6 +368,61 @@ function withoutOwnerMetadata(active: Active): Active {
   const outcome: Outcome = { stage: 'ready', reply: { ...reply, files: [] },
     ...(textParts.length ? { delivery: Object.fromEntries(textParts) } : {}), ...(textPlan ? { textPlan } : {}) }
   return { ...rest, outcome }
+}
+
+const TEXT_RECEIPT_RE = /^text:\d+(?::plain:\d+)?$/
+// The plain-fallback metadata entry a v0.6 plan kept as its last part.
+const LEGACY_METADATA_PREFIX = '<u data-plain-fallbacks="'
+
+type ReadyOutcome = Extract<Outcome, { stage: 'ready' }>
+
+// A v3 plan with nothing left to send: what an upgrade leaves when no saved part may be sent again.
+const NOTHING_PENDING: PlanV3 = { v: 3, text: '', entities: [], cuts: [] }
+
+/**
+ * Upgrade a pending reply's saved plan to v3, decided by its receipts. Every upgraded record ends with a v3 plan
+ * (or none, with no receipts), so a second run changes nothing.
+ *   A. no text receipt: the old plan is dropped and the reply is planned fresh;
+ *   B. every part has a receipt: nothing is pending (an empty v3 plan);
+ *   C. some parts have receipts, no plain-fallback receipt, every saved part shows text: the parts become one v3
+ *      plan with the same cuts, so the receipts keep their pieces;
+ *   D. anything else (a plain-fallback receipt, a blanked slot, receipts without a plan, plain-fallback metadata,
+ *      an unreadable plan): the pending parts are marked uncertain (never sent automatically), the plan is empty,
+ *      and the owner is told the reply may be incomplete.
+ * `rich` and `text:document` receipts are untouched.
+ */
+export function migrateReplyPlan(outcome: ReadyOutcome): 'unchanged' | 'upgraded' | 'notice' {
+  const saved: unknown = outcome.textPlan
+  const delivery = outcome.delivery ?? {}
+  const textKeys = Object.keys(delivery).filter(key => TEXT_RECEIPT_RE.test(key))
+  if (isPlanV3(saved) || (saved === undefined && textKeys.length === 0)) return 'unchanged'
+  delete outcome.textPlan
+  if (textKeys.length === 0) return 'upgraded'
+  const parts = Array.isArray(saved) && saved.every(part => typeof part === 'string') ? saved : undefined
+  const done = parts?.filter((_part, index) => delivery['text:' + index] !== undefined).length ?? 0
+  if (parts !== undefined && parts.length > 0 && done === parts.length && textKeys.length === parts.length) {
+    outcome.textPlan = NOTHING_PENDING
+    return 'upgraded'
+  }
+  const plain = textKeys.some(key => key.includes(':plain:'))
+  const metadata = parts?.some(part => part.startsWith(LEGACY_METADATA_PREFIX)) ?? false
+  const plan = parts !== undefined && !plain && !metadata ? planFromLegacyParts(parts) : undefined
+  if (plan !== undefined) {
+    outcome.textPlan = plan
+    return 'upgraded'
+  }
+  const count = parts?.filter(part => !part.startsWith(LEGACY_METADATA_PREFIX)).length ?? 0
+  const marked = { ...delivery }
+  let pending = 0
+  for (let index = 0; index < count; index++) {
+    if (marked['text:' + index] !== undefined) continue
+    marked['text:' + index] = 'uncertain'
+    pending += 1
+  }
+  outcome.delivery = marked
+  outcome.textPlan = NOTHING_PENDING
+  // Every saved part already went (and none through a plain fallback whose pieces are unknown): nothing is lost.
+  return parts !== undefined && pending === 0 && !plain ? 'upgraded' : 'notice'
 }
 
 function threadOf(outcome: Outcome): string | undefined {

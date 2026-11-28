@@ -34,10 +34,12 @@ import type {
   SendRichMessageResult,
   SendWidgetParams,
   SentMessage,
+  SentText,
   TelegramApi,
 } from '../channel/tools.js'
-import { escapeHtml, escapeHtmlAttr, markdownToTelegramHtml } from '../format/html.js'
-import { CAPTION_LIMIT, mask, MESSAGE_HARD_LIMIT, render, type SourceFormat, type VisibleText } from '../format/visible.js'
+import { escapeHtml, escapeHtmlAttr, isTelegramHtmlParseError, markdownToTelegramHtml } from '../format/html.js'
+import { CAPTION_LIMIT, mask, MESSAGE_HARD_LIMIT, render, visibleToHtml, type Entity, type SourceFormat,
+  type VisibleText } from '../format/visible.js'
 import { redactSecrets } from './redact.js'
 import { richErrorClass } from '../format/rich.js'
 import type { RichLatch } from './rich-latch.js'
@@ -122,13 +124,28 @@ export function redactOutboundText(text: string, parseMode: 'MarkdownV2' | 'HTML
  * that is refused before the request, so the caller splits the text instead of losing it to a 400.
  */
 function shownMasked(text: string, parseMode: SourceFormat, secrets: ReadonlyArray<string> | undefined,
-  limit: number = MESSAGE_HARD_LIMIT): VisibleText {
-  const shown = render(text, parseMode)
+  limit: number = MESSAGE_HARD_LIMIT, entities?: Entity[]): VisibleText {
+  // A caller that planned the shown text itself (a reply piece) passes its entities and no parse_mode.
+  const shown = entities !== undefined && parseMode === undefined ? { text, entities } : render(text, parseMode)
   const visible = mask(shown, secrets)
   if (visible.text.length > limit && shown.text.length <= limit) {
     throw new MaskedOverflowError('the masked message is longer than Telegram allows; nothing was sent')
   }
   return visible
+}
+
+// What a send reports it sent, for render records: Telegram HTML of the masked shown text when it has formatting
+// or came from markup, the text itself when it was plain all along. Never sent anywhere.
+function sentRecord(visible: VisibleText, formatted: boolean): SentText {
+  return formatted || visible.entities.length > 0
+    ? { text: visibleToHtml(visible), format: 'HTML' } : { text: visible.text, format: 'plain' }
+}
+
+// Telegram's definite refusal of the entities (a 400 «can't parse entities»): the same text goes once more
+// without them. Nothing else is retried here.
+function isEntityRejection(error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null && 'error_code' in error ? error.error_code : undefined
+  return code === 400 && isTelegramHtmlParseError(error)
 }
 
 /**
@@ -161,14 +178,22 @@ export function createSafeTelegramApi(
     // The redaction choke point for every outgoing text: the source is rendered to the text Telegram shows,
     // masked there, and sent as text + entities without a parse_mode. The result carries what was sent.
     async sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<SentMessage> {
-      const visible = shownMasked(text, opts.parse_mode, extraSecrets)
-      const { parse_mode: _parseMode, ...rest } = opts
+      const visible = shownMasked(text, opts.parse_mode, extraSecrets, MESSAGE_HARD_LIMIT, opts.entities)
+      const { parse_mode: parseMode, ...rest } = opts
       const safeOpts: SendMessageOpts = { ...rest, entities: visible.entities }
       if (safeOpts.reply_markup) {
         safeOpts.reply_markup = redactReplyMarkup(safeOpts.reply_markup, extraSecrets)
       }
-      const result = await raw.sendMessage(chatId, visible.text, safeOpts)
-      return { ...result, sent: { text: visible.text, format: 'plain' } }
+      let result: SentMessage
+      try {
+        result = await raw.sendMessage(chatId, visible.text, safeOpts)
+      } catch (error) {
+        if (visible.entities.length === 0 || !isEntityRejection(error)) throw error
+        log.warn('telegram refused the entities, sending the same text without formatting')
+        result = await raw.sendMessage(chatId, visible.text, { ...safeOpts, entities: [] })
+        return { ...result, sent: sentRecord({ text: visible.text, entities: [] }, false) }
+      }
+      return { ...result, sent: sentRecord(visible, parseMode !== undefined) }
     },
 
     // Widget html is CODE, not prose: redaction must never silently rewrite it
@@ -245,11 +270,11 @@ export function createSafeTelegramApi(
     async editRichMessage(chatId: string, messageId: number, rawMarkdown: string): Promise<EditResult> {
       const visible = shownMasked(markdownToTelegramHtml(rawMarkdown), 'HTML', extraSecrets)
       await raw.editMessageText(chatId, messageId, visible.text, { entities: visible.entities })
-      return { sent: { text: visible.text, format: 'plain' } }
+      return { sent: sentRecord(visible, true) }
     },
 
     async editMessageText(chatId: string, messageId: number, text: string, opts: EditOpts): Promise<void> {
-      const visible = shownMasked(text, opts.parse_mode, extraSecrets)
+      const visible = shownMasked(text, opts.parse_mode, extraSecrets, MESSAGE_HARD_LIMIT, opts.entities)
       const { parse_mode: _parseMode, ...rest } = opts
       const safeOpts: EditOpts = { ...rest, entities: visible.entities }
       // PRX-1 TASK-2 (2026-05-27): edit-time reply_markup mutation needs
@@ -267,7 +292,13 @@ export function createSafeTelegramApi(
       if (opts?.reply_markup !== undefined) {
         safeOpts.reply_markup = redactReplyMarkup(opts.reply_markup, extraSecrets)
       }
-      return raw.editMessageText(chatId, messageId, visible.text, safeOpts)
+      try {
+        return await raw.editMessageText(chatId, messageId, visible.text, safeOpts)
+      } catch (error) {
+        if (visible.entities.length === 0 || !isEntityRejection(error)) throw error
+        log.warn('telegram refused the entities, editing to the same text without formatting')
+        return await raw.editMessageText(chatId, messageId, visible.text, { ...safeOpts, entities: [] })
+      }
     },
 
     // ─── Pass-through methods (no user text) and captions ───────────
