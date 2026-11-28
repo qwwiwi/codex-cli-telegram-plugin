@@ -1419,18 +1419,18 @@ async function main(): Promise<void> {
       // A flood wait defers the rest of the reply as ONE outbox item: the whole plan and how many of its pieces
       // went. The outbox masks the whole text again before every piece (a value across the last sent cut moves
       // that cut to the start of its marker), delivers piece by piece, and only its last piece completes the
-      // exchange. `rest`: the pending pieces, for the view of the deferred send.
-      const defer = (pending: Outbox, wait: number, rest: VisibleText | string, first: boolean,
-        handoff?: { plan: PlanV3; sent: number }): true => {
+      // exchange. A document goes as its text; a text reply always hands off its plan (`shown`: the pending pieces,
+      // for the view of the deferred send).
+      const defer = (pending: Outbox, wait: number,
+        rest: string | { shown: VisibleText; plan: PlanV3; sent: number }, first: boolean): true => {
         const options: SendMessageOpts = { ownerReply: true, ...(first ? quote : {}) }
         const reply = { origin, question: first ? question : undefined, brainKey }
         const outboxId = typeof rest === 'string'
           ? pending.enqueue(ownerChat, rest, options, wait, { ...reply, document: true })
-          : handoff === undefined ? pending.enqueueReply(ownerChat, rest, options, wait, reply)
-            : pending.enqueuePlan(ownerChat, handoff.plan, handoff.sent, options, wait, reply)
+          : pending.enqueuePlan(ownerChat, rest.plan, rest.sent, options, wait, reply)
         // Shown later: the send is recorded once the outbox delivered it (onDeferredDelivery).
         view.deferred(outboxId, typeof rest === 'string' ? 'document' : 'HTML',
-          typeof rest === 'string' ? rest : visibleToHtml(rest))
+          typeof rest === 'string' ? rest : visibleToHtml(rest.shown))
         return true
       }
       const flooded = (error: unknown): { pending: Outbox; wait: number } => {
@@ -1461,15 +1461,14 @@ async function main(): Promise<void> {
         plan = next.plan
         const { piece, before } = next
         const first = index === 0
-        const rest = joinPieces(planPieces(plan).slice(index))
-        const handoff = { plan, sent: index }
-        if (retryAfter !== undefined && outbox) return defer(outbox, retryAfter, rest, first, handoff)
+        const handoff = { shown: joinPieces(planPieces(plan).slice(index)), plan, sent: index }
+        if (retryAfter !== undefined && outbox) return defer(outbox, retryAfter, handoff, first)
         let sent: SentMessage
         try {
           sent = await withoutDeletedQuote(id => sendPiece(piece, before, id), first ? replyTo : undefined)
         } catch (error) {
           const { pending, wait } = flooded(error)
-          return defer(pending, wait, rest, first, handoff)
+          return defer(pending, wait, handoff, first)
         }
         view.sent(sent, 'HTML', visibleToHtml(piece))
         agentChat.remember(sent.message_id, true, true)

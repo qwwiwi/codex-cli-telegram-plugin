@@ -267,8 +267,9 @@ export class Outbox {
     return this.enqueueReply(chatId, shown, rest, retryAfterSec, reply)
   }
 
-  /** Append the rest of an undelivered reply as one item: its shown text, masked and cut here. */
-  enqueueReply(chatId: string, shown: VisibleText, opts: SendMessageOpts, retryAfterSec: number,
+  // Append an undelivered reply as one item: its shown text, masked and cut here. A reply stopped mid-delivery goes
+  // through enqueuePlan instead.
+  private enqueueReply(chatId: string, shown: VisibleText, opts: SendMessageOpts, retryAfterSec: number,
     reply?: OutboxReply): string {
     return this.add(chatId, this.planned(mask(shown, this.secrets), reply?.document === true), 0, opts, retryAfterSec,
       reply, false)
