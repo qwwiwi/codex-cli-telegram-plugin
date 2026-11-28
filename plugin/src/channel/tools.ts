@@ -11,7 +11,7 @@
 import { Buffer } from 'buffer'
 import { basename, extname, join } from 'path'
 import { mkdirSync, writeFileSync } from 'fs'
-import { mkdtemp, rmdir, unlink, writeFile } from 'fs/promises'
+import { mkdtemp, readFile, rmdir, unlink, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import type { Bot } from 'grammy'
 import { InputFile } from 'grammy'
@@ -19,7 +19,7 @@ import type { MessageEntity, ReactionTypeEmoji } from 'grammy/types'
 import { z } from 'zod'
 
 import type { AppConfig, StatePaths } from '../config.js'
-import { CAPTION_LIMIT, mask, maskString, MESSAGE_HARD_LIMIT, render, type Entity, type SourceFormat, type VisibleText } from '../format/visible.js'
+import { CAPTION_LIMIT, mask, maskString, MESSAGE_HARD_LIMIT, render, separateSeam, type Entity, type SourceFormat, type VisibleText } from '../format/visible.js'
 import type { Logger } from '../log.js'
 import type { MultichatPolicy } from '../chats/policy-loader.js'
 import type { StatusManager, StatusState } from '../status/status-manager.js'
@@ -209,6 +209,9 @@ export interface SendDocumentOpts {
   // in a public guest answer. The guest path uses this to keep a workspace
   // basename (which can name a client) out of a foreign chat.
   filename?: string
+  // The file is UTF-8 text the bridge wrote itself (a reply.txt): the transport reads and masks its bytes on every
+  // attempt, right before the upload, so a value registered while the upload waited is masked too.
+  maskText?: true
 }
 
 // What an upload reports back. `file_id` is the handle Telegram assigns to the
@@ -347,6 +350,8 @@ export async function sendTextReply(api: TelegramApi, chatId: string, text: stri
     sentIds.push(await sendReplyDocument(api, chatId, masked.text, opts))
     return
   }
+  // The shown text the earlier pieces really carried (a re-plan may later move the plan's own cuts).
+  let sentShown = ''
   for (let done = 0; ; done++) {
     let next: NextPiece | undefined
     try {
@@ -359,12 +364,18 @@ export async function sendTextReply(api: TelegramApi, chatId: string, text: stri
     }
     if (next === undefined) return
     plan = next.plan
-    const pieceOpts: SendMessageOpts = { entities: next.piece.entities, sentBefore: next.before }
+    // The joined boundary with what really went: a value the masked piece would complete across it is kept apart.
+    const piece = separateSeam(sentShown, next.piece, opts.secrets)
+    // The seam context is what the earlier messages really showed (separators included), not the plan's text: the
+    // wire guard masks and seam-checks every attempt against it, a 429 retry included.
+    const pieceOpts: SendMessageOpts = { entities: piece.entities, sentBefore: sentShown }
     // reply_to quotes only the first piece, so a long answer does not quote-spam the original message.
     if (done === 0 && opts.replyTo !== undefined) pieceOpts.reply_to_message_id = opts.replyTo
     if (opts.threadId !== undefined) pieceOpts.message_thread_id = opts.threadId
-    const sent = await api.sendMessage(chatId, next.piece.text, pieceOpts)
+    const sent = await api.sendMessage(chatId, piece.text, pieceOpts)
     sentIds.push(sent.message_id)
+    // What Telegram received: the wire guard may have masked the piece again on a retry, or put a separator in front.
+    sentShown += sent.shown ?? piece.text
   }
 }
 
@@ -376,7 +387,9 @@ async function sendReplyDocument(api: TelegramApi, chatId: string, shown: string
   const file = join(dir, 'reply.txt')
   try {
     await writeFile(file, maskString(shown, opts.secrets), { flag: 'wx', mode: 0o600 })
-    const docOpts: SendDocumentOpts = { filename: 'reply.txt' }
+    // maskText: the transport masks the bytes again inside each attempt, right before the upload (the upload may
+    // wait behind earlier sends of the chat while a value is registered).
+    const docOpts: SendDocumentOpts = { filename: 'reply.txt', maskText: true }
     if (opts.replyTo !== undefined) docOpts.reply_to_message_id = opts.replyTo
     if (opts.threadId !== undefined) docOpts.message_thread_id = opts.threadId
     return (await api.sendDocument(chatId, file, docOpts)).message_id
@@ -556,6 +569,11 @@ export interface SentMessage {
   message_id: number
   /** Set by the safe wrapper (createSafeTelegramApi); a raw transport leaves it out. */
   sent?: SentText
+  /**
+   * The text the successful request carried, after the wire guard (masked, maybe with a seam separator in front).
+   * Set by the transport (createTelegramApi); a fake transport may leave it out.
+   */
+  shown?: string
 }
 
 export interface TelegramApi {
@@ -665,6 +683,12 @@ function guardFile(guard: WireGuard, filePath: string, filename: string | undefi
   return new InputFile(filePath, guardString(guard, filename ?? basename(filePath)))
 }
 
+// A text document the bridge wrote (maskText): its bytes read and masked by the wire guard now, at this attempt.
+async function guardTextFile(guard: WireGuard, filePath: string, filename: string | undefined): Promise<InputFile> {
+  const body = guardString(guard, await readFile(filePath, 'utf8'))
+  return new InputFile(Buffer.from(body, 'utf8'), guardString(guard, filename ?? basename(filePath)))
+}
+
 // Thin wrapper around grammY bot.api. Keeps the rest of the system free of
 // grammy-specific quirks (reply_parameters vs reply_to_message_id, etc).
 export function createTelegramApi(bot: Bot, token: string, guard: WireGuard): TelegramApi {
@@ -692,7 +716,7 @@ export function createTelegramApi(bot: Bot, token: string, guard: WireGuard): Te
       // (cast as in telegram/poller.ts).
       const signal = opts.signal as unknown as Parameters<typeof bot.api.sendMessage>[3]
       const sent = await bot.api.sendMessage(chatId, shown.text, other, signal)
-      return { message_id: sent.message_id }
+      return { message_id: sent.message_id, shown: shown.text }
     },
     async sendRichMessage(chatId, rawMarkdown, opts) {
       // Build the raw-api body (chat_id + markdown + reply_parameters) and
@@ -765,7 +789,9 @@ export function createTelegramApi(bot: Bot, token: string, guard: WireGuard): Te
       if (opts.disable_notification !== undefined) {
         other.disable_notification = opts.disable_notification
       }
-      const sent = await bot.api.sendDocument(chatId, guardFile(guard, filePath, opts.filename), other)
+      const file = opts.maskText ? await guardTextFile(guard, filePath, opts.filename)
+        : guardFile(guard, filePath, opts.filename)
+      const sent = await bot.api.sendDocument(chatId, file, other)
       return {
         message_id: sent.message_id,
         ...(sent.document?.file_id !== undefined ? { file_id: sent.document.file_id } : {}),

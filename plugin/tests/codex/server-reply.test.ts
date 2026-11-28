@@ -23,7 +23,6 @@ import { splitLongBlock } from '../../src/format/paragraphs.js'
 import * as visible from '../../src/format/visible.js'
 import * as replyPlan from '../../src/codex/reply-plan.js'
 import { createLogger } from '../../src/log.js'
-import { validateTelegramHtml } from '../../src/safety/html-validator.js'
 import { detectOpenQuestion } from '../../src/safety/open-question.js'
 import { Outbox, type OutboxItem, type OutboxSent } from '../../src/safety/outbox.js'
 import { parse429 } from '../../src/safety/rate-limited-telegram-api.js'
@@ -73,7 +72,7 @@ function section(source: string, start: string, end?: string): string {
 
 const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
   const { inbox, telegram, secrets, log, classifySendError, redactOutboundText, redactSecrets, markdownToTelegramHtml,
-    isTelegramHtmlParseError, normalizeChatReply, validateTelegramHtml, splitLongBlock, splitLongBlockLegacy,
+    isTelegramHtmlParseError, normalizeChatReply, splitLongBlock, splitLongBlockLegacy,
     splitMessageLegacy, splitMessage, splitMessageFrom, splitPlainFallback, plainTextWithLinks,
     redactedRenderOffset, resumeMessagePlan, protectPlainFallbackCuts, TELEGRAM_MAX_MESSAGE, PreformattedDocumentError,
     // keepShownSecretsWhole: its name in older sources, bound for red-then-green runs against them.
@@ -132,7 +131,7 @@ function delivery(inbox: CodexInbox, secrets: readonly string[], telegram: Parti
   warn: (message: string) => void = () => {}, outbox?: Outbox, renderEyes = new RenderEyes({ secrets })): ReplyCallbacks {
   const replies: unknown = bindReplies({ inbox, secrets, telegram, log: { warn }, ownerChat: String(owner), ...chunk,
     classifySendError, redactOutboundText, redactSecrets, markdownToTelegramHtml, isTelegramHtmlParseError,
-    normalizeChatReply, validateTelegramHtml, splitLongBlock, ...visible, ...replyPlan,
+    normalizeChatReply, splitLongBlock, ...visible, ...replyPlan,
     join, tmpdir, mkdtemp, writeFile, unlink, rmdir, outbox, parse429, detectOpenQuestion, renderEyes, shownSent,
     MaskedOverflowError: Reflect.get(preSendErrors, 'MaskedOverflowError') })
   if (!hasReplyCallbacks(replies)) throw new Error('Could not bind reply callbacks')
@@ -775,4 +774,34 @@ test('[C1] a flood after the first piece hands the whole plan and its sent count
   expect(flushed[0]?.opts.sentBefore).toBe('з'.repeat(3998))
   expect(delivered).toEqual([brainKey])
   expect(reloaded.size()).toBe(0)
+})
+
+test('[v062] a mid-reply handoff into the live queue keeps redaction: the seam context is carried, no reload', async () => {
+  const source = 'з'.repeat(3998) + maskme + ' конец'
+  const { dir, inbox } = readyReply(source, {})
+  const secrets: string[] = []
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  const direct: string[] = []
+  const telegram: Partial<TelegramApi> = {
+    async sendMessage(_chat, text) {
+      if (direct.length === 1) throw { error_code: 429, parameters: { retry_after: 5 } }
+      direct.push(text)
+      return { message_id: 60 + direct.length }
+    },
+  }
+  const flushed: { text: string; opts: SendMessageOpts }[] = []
+  const outbox = new Outbox({ stateDir: dir, log: createLogger('test', { stream: quiet }), now: () => 0, secrets,
+    sendFn: async (_chat, text, opts) => { flushed.push({ text, opts }); return { message_id: 90 + flushed.length } } })
+  expect(await delivery(inbox, secrets, telegram, undefined, outbox).sendFinalText(source, origin, false, id)).toBe(true)
+  expect(direct).toEqual(['з'.repeat(3998) + 'MA'])
+  // The handoff is the whole plan with one piece sent, not a re-cut rest.
+  expect(outbox.snapshot()).toMatchObject([{ sent: 1, plan: { text: source } }])
+  // Registered while the rest waits in the same process: the queue file is scrubbed at once.
+  secrets.push(maskme)
+  outbox.rescrub()
+  expect(readFileSync(join(dir, 'outbox.json'), 'utf8').includes('SKME')).toBe(false)
+  await outbox.flushDue(5_000)
+  expect(flushed.map(message => message.text)).toEqual(['[REDACTED] конец'])
+  expect(flushed[0]?.opts.sentBefore).toBe('з'.repeat(3998))
+  expect(outbox.size()).toBe(0)
 })

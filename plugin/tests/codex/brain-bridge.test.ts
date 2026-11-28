@@ -370,6 +370,24 @@ test('each owner turn gets a fresh key: only its hash is stored, no caller witho
   expect(shared).toContain('fixture-env-secret')
 })
 
+test('[v062 a] a minted turn key is announced once it is registered, so queued text is rescrubbed at once', async () => {
+  const { root } = await fixture()
+  const { createBrainBridge } = await import('../../src/codex/brain-bridge.js')
+  const shared: string[] = []
+  const seen: string[][] = []
+  const bridge = createBrainBridge({
+    brainHome: join(root, 'announced'), scope: 'test', secrets: shared, issuedKeys: shared,
+    clock: { now: () => new Date(day + 'T12:00:00Z') }, onIssued: () => { seen.push([...shared]) },
+  })
+  await bridge.sessionStarted('main', 'owner')
+  const turn = bridge.execution('owner', direct(1))
+  let key = ''
+  await turn.run(async () => { key = await sendTurn(bridge, 'turn-1') })
+  expect(key).toMatch(/^[0-9a-f]{36}$/)
+  // Called after the key joined the shared list, exactly once for the one key.
+  expect(seen).toEqual([[key]])
+})
+
 test('pasted quotes and forwards stay isolated, captions count, unclear voice stays in the main thread', async () => {
   const { classifyBrainOrigin } = await import('../../src/codex/brain-origin.js')
   for (const message of [{ ...owner, forward_origin: {} }, { ...owner, is_automatic_forward: true }, { ...owner, entities: [{ type: 'blockquote' }] }]) {

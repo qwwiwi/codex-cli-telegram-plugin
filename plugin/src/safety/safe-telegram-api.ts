@@ -255,9 +255,7 @@ export function createSafeTelegramApi(
 
       // Redact BEFORE the raw call — secrets must be stripped from the raw
       // markdown before it leaves the process, exactly like the sendMessage
-      // path. We do NOT run validateTelegramHtml here: the body is markdown,
-      // not HTML, and the validator would corrupt it. Telegram's server-side
-      // parser is the safety net — a bad body comes back as a 400 we
+      // path. Telegram parses the Markdown and can return a 400 that we
       // classify and fall back from.
       const redacted = redactSecrets(rawMarkdown, extraSecrets)
 

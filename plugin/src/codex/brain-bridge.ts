@@ -42,6 +42,8 @@ export interface BrainOptions {
    * caller redacts outgoing text with, so a key the model repeats never reaches a chat or a log.
    */
   issuedKeys?: string[]
+  /** Called after a minted key joined `issuedKeys`: the caller masks what it keeps at rest (the outbox) again. */
+  onIssued?: () => void
   summarizer?: Summarizer
   warn?: (message: string) => void
 }
@@ -92,6 +94,7 @@ export function createBrainBridge(options: BrainOptions) {
       const index = old === undefined ? -1 : issuedKeys.indexOf(old)
       if (index >= 0) issuedKeys.splice(index, 1)
     }
+    options.onIssued?.()
     return key
   }
   const config = () => readBrainConfig(brainHome)

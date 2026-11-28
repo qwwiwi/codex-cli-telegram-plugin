@@ -12,7 +12,7 @@
 [![Platform: Linux, macOS](https://img.shields.io/badge/platform-Linux%2C%20macOS-696A61?labelColor=1A1B18&color=696A61&style=flat-square)](#requirements)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-696A61?labelColor=1A1B18&color=696A61&style=flat-square)](#license-and-credits)
 
-**Releases:** [GitHub releases](https://github.com/qwwiwi/codex-cli-telegram-plugin/releases) · current v0.6.1 · [release notes](docs/releases/v0.6.1.md) · [v0.1.0 notes](RELEASE_NOTES_v0.1.0.md) · [CHANGELOG.md](CHANGELOG.md)
+**Releases:** [GitHub releases](https://github.com/qwwiwi/codex-cli-telegram-plugin/releases) · current v0.6.2 · [release notes](docs/releases/v0.6.2.md) · [v0.1.0 notes](RELEASE_NOTES_v0.1.0.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## Your own Codex agent in a private Telegram chat.
 
@@ -92,7 +92,7 @@ Manual setup on Ubuntu or Debian: [plugin/docs/quickstart.md](plugin/docs/quicks
 - `/goal` for long tasks with a completion criterion; unfinished tasks continue in the next turn.
 - Optional pinned HUD: context window use, model, plan, autonomy mandate, Codex limits; moves to the bottom after each turn.
 - Optional parallel answers: a new question while a long task runs gets its own side conversation.
-- Widget answers: Codex can show numbers, charts, steps, plans and comparisons as a Telegram widget built from [html-components](https://github.com/qwwiwi/html-components), with a plain-text fallback ([details](docs/ARCHITECTURE.md#widget-components)).
+- Component answers show numbers, charts, steps, plans and comparisons as text in Telegram. [Component tools](docs/ARCHITECTURE.md#widget-components)
 - Saved conversations: `/cc resume`, export to a file, model choice.
 - Codex Brain is on by default. Manage facts, tasks, suggestions, and handoffs from `/memory` in the owner’s private chat. [Memory guide](plugin/docs/learning.md)
 
@@ -102,7 +102,9 @@ Set `GROQ_API_KEY` in `plugin/.env`. A voice message is downloaded and sent to t
 
 ## How replies are formatted
 
-Codex writes Markdown. The bridge first tries a **Rich Message**: Telegram's `sendRichMessage`, which renders Markdown on Telegram's side, one message up to 32768 bytes. It is used when the reply has no files, fits the limit, has no expandable quote and carries Markdown only Telegram renders (a table, math, a task list, `<details>` or a footnote). Any other reply goes as HTML: in a Rich Message Telegram shows paragraphs without the empty line between them. If Telegram rejects rich messages, the bridge switches them off for the rest of the process and uses the **HTML fallback**: Markdown converted to Telegram HTML and split into 4096-character parts; on an HTML parse error the part is resent as plain text. Turn rich messages off with `TELEGRAM_RICH_MESSAGES=0`.
+Codex writes Markdown. The bridge renders it locally into visible `text` and Telegram `entities` for formatting, masks protected values in the rendered text, then splits long replies into messages and sends each part with its entities. Tables use aligned monospace columns, and widgets such as charts and cards arrive as text. If Telegram rejects a message’s entities, the bridge retries once with the same text without formatting.
+
+`TELEGRAM_RICH_MESSAGES` is still read for compatibility and has no effect on how Codex replies reach Telegram.
 
 ## Commands
 
