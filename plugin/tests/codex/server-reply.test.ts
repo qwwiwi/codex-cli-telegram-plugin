@@ -574,7 +574,7 @@ test('[R42] a flooded HTML reply never queues a secret the shown text joins', as
   const { safe } = safeRecordingTelegram([maskme], { flood: () => true })
   expect(await delivery(inbox, [maskme], safe, undefined, outbox).sendFinalText(source, origin, false, id)).toBe(true)
   expect(outbox.snapshot().length).toBeGreaterThan(0)
-  for (const item of outbox.snapshot()) expect(chunk.htmlToPlainText(item.text).includes(maskme)).toBe(false)
+  for (const item of outbox.snapshot()) expect(item.plan.text.includes(maskme)).toBe(false)
   expect(readFileSync(join(dir, 'outbox.json'), 'utf8').includes('MA<b>SK</b>ME')).toBe(false)
 })
 

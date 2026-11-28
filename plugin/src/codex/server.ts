@@ -14,7 +14,7 @@ import type { SendMessageOpts, SentMessage, TelegramApi } from '../channel/tools
 import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
 import { plainTextWithLinks, PreformattedDocumentError, splitMessage } from '../format/chunk.js'
 import { splitLongBlock } from '../format/paragraphs.js'
-import { cut, mask, render, visibleToHtml, type VisibleText } from '../format/visible.js'
+import { cut, joinPieces, mask, render, visibleToHtml, type VisibleText } from '../format/visible.js'
 import { isTelegramHtmlParseError, markdownToTelegramHtml } from '../format/html.js'
 import { createLogger } from '../log.js'
 import { MemoryWriter } from '../memory/writer.js'
@@ -294,7 +294,7 @@ async function main(): Promise<void> {
   const outbox = resolveOutboxEnabled(config)
     ? new Outbox({ stateDir: paths.root, sendFn: (id, text, opts) => safeTelegram.sendMessage(id, text, opts),
       sendDocument: (id, text, opts) => sendTextDocument(safeTelegram, id, text, opts.reply_to_message_id),
-      onDelivered: (item, messageId, sent) => onDeferredDelivery?.(item, messageId, sent), log,
+      onDelivered: (item, messageId, sent) => onDeferredDelivery?.(item, messageId, sent), log, secrets,
       // A legacy reply saved part by part is redacted as a whole on load (a secret may be cut across its parts).
       redact: (text, parseMode) => redactOutboundText(text, parseMode, secrets) })
     : undefined
@@ -1397,42 +1397,55 @@ async function main(): Promise<void> {
         return false
       }
       const { pieces, document } = textPlan()
-      let queued = false
-      async function sendOrDefer(piece: VisibleText | string, first: boolean, last: boolean): Promise<void> {
-        const options: SendMessageOpts = { ownerReply: true, ...(first ? quote : {}),
-          ...(typeof piece === 'string' ? {} : { entities: piece.entities }) }
-        const body = typeof piece === 'string' ? piece : piece.text
-        const target = first ? replyTo : undefined
-        const queue = (pending: Outbox, wait: number): void => {
-          // Per-chat FIFO: only the last piece of the final part completes the exchange.
-          const outboxId = pending.enqueue(ownerChat, body, options, wait, { origin,
-            question: first ? question : undefined, brainKey: last ? brainKey : undefined, document: typeof piece === 'string' })
-          // Shown later, in this format: the send is recorded once the outbox delivered it (onDeferredDelivery).
-          view.deferred(outboxId, typeof piece === 'string' ? 'document' : 'HTML',
-            typeof piece === 'string' ? body : visibleToHtml(piece))
-          queued = true
-        }
-        if (retryAfter !== undefined && outbox) return queue(outbox, retryAfter)
+      // A flood wait defers the rest of the reply as ONE outbox item (its masked shown text, cut again at the
+      // flush): the outbox delivers it piece by piece, and only its last piece completes the exchange.
+      const defer = (pending: Outbox, wait: number, rest: VisibleText | string, first: boolean): true => {
+        const options: SendMessageOpts = { ownerReply: true, ...(first ? quote : {}) }
+        const reply = { origin, question: first ? question : undefined, brainKey }
+        const outboxId = typeof rest === 'string'
+          ? pending.enqueue(ownerChat, rest, options, wait, { ...reply, document: true })
+          : pending.enqueueReply(ownerChat, rest, options, wait, reply)
+        // Shown later: the send is recorded once the outbox delivered it (onDeferredDelivery).
+        view.deferred(outboxId, typeof rest === 'string' ? 'document' : 'HTML',
+          typeof rest === 'string' ? rest : visibleToHtml(rest))
+        return true
+      }
+      const flooded = (error: unknown): { pending: Outbox; wait: number } => {
+        const flood = parse429(error)
+        if (!flood || !outbox) throw error
+        return { pending: outbox, wait: flood.retryAfter }
+      }
+      if (document !== undefined) {
+        if (retryAfter !== undefined && outbox) return defer(outbox, retryAfter, document, true)
         let sent: SentMessage & { body?: string }
         try {
-          sent = typeof piece === 'string'
-            ? await withoutDeletedQuote(id => sendTextDocument(telegram, ownerChat, body, id), target)
-            : await withoutDeletedQuote(id => sendPiece(piece, id), target)
+          sent = await withoutDeletedQuote(id => sendTextDocument(telegram, ownerChat, document, id), replyTo)
         } catch (error) {
-          const flood = parse429(error)
-          if (!flood || !outbox) throw error
-          retryAfter = flood.retryAfter
-          return queue(outbox, retryAfter)
+          const { pending, wait } = flooded(error)
+          return defer(pending, wait, document, true)
         }
-        if (typeof piece === 'string') view.shown('document', sent.body ?? body, sent.message_id)
-        else view.sent(sent, 'HTML', visibleToHtml(piece))
+        view.shown('document', sent.body ?? document, sent.message_id)
+        agentChat.remember(sent.message_id, true, true)
+        onSent?.(sent.message_id)
+        await recordQuestion(sent.message_id)
+        return false
+      }
+      for (const [index, piece] of pieces.entries()) {
+        const first = index === 0
+        if (retryAfter !== undefined && outbox) return defer(outbox, retryAfter, joinPieces(pieces.slice(index)), first)
+        let sent: SentMessage
+        try {
+          sent = await withoutDeletedQuote(id => sendPiece(piece, id), first ? replyTo : undefined)
+        } catch (error) {
+          const { pending, wait } = flooded(error)
+          return defer(pending, wait, joinPieces(pieces.slice(index)), first)
+        }
+        view.sent(sent, 'HTML', visibleToHtml(piece))
         agentChat.remember(sent.message_id, true, true)
         onSent?.(sent.message_id)
         if (first) await recordQuestion(sent.message_id)
       }
-      if (document !== undefined) await sendOrDefer(document, true, true)
-      for (const [index, piece] of pieces.entries()) await sendOrDefer(piece, index === 0, index === pieces.length - 1)
-      return queued
+      return false
     }
     const actionApi = {
       ...telegram,

@@ -512,6 +512,17 @@ export function slice(visible: VisibleText, start: number, end: number): Visible
   return { text: visible.text.slice(start, end), entities }
 }
 
+/** Pieces joined back into one text, their entities shifted into place (the inverse of cut). */
+export function joinPieces(pieces: readonly VisibleText[]): VisibleText {
+  let text = ''
+  const entities: Entity[] = []
+  for (const piece of pieces) {
+    for (const entity of piece.entities) entities.push({ ...entity, offset: entity.offset + text.length })
+    text += piece.text
+  }
+  return { text, entities }
+}
+
 /** `visible` split into pieces of at most `limit` units; joining their texts gives back `visible.text`. */
 export function cut(visible: VisibleText, limit: number = MESSAGE_PREFERRED_LIMIT): VisibleText[] {
   if (visible.text.length === 0) return []
