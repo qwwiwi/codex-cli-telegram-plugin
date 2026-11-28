@@ -2100,6 +2100,7 @@ async function main(): Promise<void> {
             ...[...publicGcStopped].map(path => ({
               text: 'Очистка папок Codex остановлена, ни одна папка не удалена: отметка поколения повреждена или не найдена — ' + path,
               fix: 'Проверьте файл complete.json в этой папке; пока он повреждён, старые папки не удаляются.',
+              urgent: true,
             })),
             ...publicProofCacheProblems.map(problem => ({
               text: proofCacheLine(problem),
