@@ -321,13 +321,25 @@ function mapEnd(position: number, edits: readonly RedactEdit[]): number {
 }
 
 /**
- * Where a position of a pass's input lands in its output. A position inside an edit maps to the start of the
- * replacement, so the whole marker lies after it (a cut between sent and pending text keeps the marker pending).
+ * Where a position of a pass's input lands in its output. A position inside an edit, or inside the part of its
+ * match the replacement kept after it, maps to the start of the replacement, so the whole marker lies after it (a cut between sent and pending text keeps the marker pending).
  */
 export function mapPosition(position: number, passes: readonly (readonly RedactEdit[])[]): number {
   let mapped = position
-  for (const edits of passes) mapped = mapEnd(mapped, edits)
+  for (const edits of passes) mapped = mapCut(mapped, edits)
   return mapped
+}
+
+// mapEnd over the whole match: a cut in the kept suffix of a match (`MASKME]` → `[REDACTED]` keeps the `]`) splits
+// the value too, so it maps to the start of the replacement and the kept suffix is never sent after the sent part.
+function mapCut(position: number, edits: readonly RedactEdit[]): number {
+  let delta = 0
+  for (const edit of edits) {
+    if (position <= edit.at) break
+    if (position < edit.at + edit.removed + edit.kept) return edit.at + delta
+    delta += edit.inserted.length - edit.removed
+  }
+  return position + delta
 }
 
 function touches(entity: Entity, edit: RedactEdit): boolean {

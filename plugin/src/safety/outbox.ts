@@ -551,7 +551,9 @@ export class Outbox {
           id: index === 0 ? head.id : randomUUID(), chatId: head.chatId, text,
           opts: index === 0 ? head.opts : restOpts, notBefore, attempts: index === 0 ? attempts : 0,
           ...(index === 0 && head.question ? { question: head.question } : {}),
-          ...(index === parts.length - 1 && brainKey ? { brainKey } : {}), v: 2,
+          ...(index === parts.length - 1 && brainKey ? { brainKey } : {}),
+          // Every part of the reply keeps its turn's origin: without one a part reads as a guest's.
+          ...(head.origin ? { origin: head.origin } : {}), v: 2,
         })
       })
     }

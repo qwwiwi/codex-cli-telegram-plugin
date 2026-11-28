@@ -283,6 +283,8 @@ export interface RedactEdit {
   at: number
   removed: number
   inserted: string
+  /** Characters of the match right after the edit that the replacement kept: a cut there still splits the value. */
+  kept: number
 }
 
 interface PassResult {
@@ -310,6 +312,7 @@ function applyPass(text: string, pattern: RegExp, replace: (match: RegExpExecArr
       at: match.index + prefix,
       removed: found.length - prefix - suffix,
       inserted: replacement.slice(prefix, replacement.length - suffix),
+      kept: suffix,
     })
     out += text.slice(last, match.index) + replacement
     last = match.index + found.length

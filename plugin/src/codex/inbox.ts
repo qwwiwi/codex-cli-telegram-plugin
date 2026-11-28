@@ -466,7 +466,8 @@ function legacyPlainPieces(metadata: string | undefined): Map<number, number> | 
 /**
  * Mask a saved reply with the current secrets: its source text, and its v3 plan through resume steps 2-4 (the sent
  * cuts mapped through the edits, the pending text cut again). True when anything changed. A plan masking cannot
- * settle on (a registered value the marker cannot hide) or cut is left as saved: its delivery refuses it.
+ * settle on (a registered value the marker cannot hide) is left as saved: its delivery refuses it. A pending text
+ * masking leaves uncuttable is saved masked as one piece.
  */
 export function maskSavedReply(outcome: ReadyOutcome, secrets: ReadonlyArray<string> | undefined): boolean {
   let changed = false
@@ -483,8 +484,11 @@ export function maskSavedReply(outcome: ReadyOutcome, secrets: ReadonlyArray<str
   try {
     resumed = resumePlan(plan, done, secrets)
   } catch (error) {
-    if (error instanceof MaskFixedPointError || error instanceof PreformattedDocumentError) return changed
-    throw error
+    if (error instanceof MaskFixedPointError) return changed
+    if (!(error instanceof PreformattedDocumentError)) throw error
+    // The masked pending text can no longer be cut into messages: it is kept masked as one document piece (the
+    // outbox's rule for an uncuttable item), never as saved. Its delivery sends it as a document.
+    resumed = resumePlan(plan, done, secrets, Number.POSITIVE_INFINITY)
   }
   if (JSON.stringify(resumed) === JSON.stringify(plan)) return changed
   outcome.textPlan = resumed

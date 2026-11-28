@@ -11,13 +11,15 @@
 import { Buffer } from 'buffer'
 import { basename, extname, join } from 'path'
 import { mkdirSync, writeFileSync } from 'fs'
+import { mkdtemp, rmdir, unlink, writeFile } from 'fs/promises'
+import { tmpdir } from 'os'
 import type { Bot } from 'grammy'
 import { InputFile } from 'grammy'
 import type { MessageEntity, ReactionTypeEmoji } from 'grammy/types'
 import { z } from 'zod'
 
 import type { AppConfig, StatePaths } from '../config.js'
-import { CAPTION_LIMIT, mask, MESSAGE_HARD_LIMIT, render, type Entity, type SourceFormat, type VisibleText } from '../format/visible.js'
+import { CAPTION_LIMIT, mask, maskString, MESSAGE_HARD_LIMIT, render, type Entity, type SourceFormat, type VisibleText } from '../format/visible.js'
 import type { Logger } from '../log.js'
 import type { MultichatPolicy } from '../chats/policy-loader.js'
 import type { StatusManager, StatusState } from '../status/status-manager.js'
@@ -48,7 +50,8 @@ import { detectOpenQuestion } from '../safety/open-question.js'
 import { assertAllowedChat } from '../telegram/gate.js'
 import { analyzeFormat, formatHint } from '../format/format-check.js'
 import { markdownToTelegramHtml } from '../format/html.js'
-import { newPlan, nextPiece } from '../codex/reply-plan.js'
+import { newPlan, nextPiece, type NextPiece, type PlanV3 } from '../codex/reply-plan.js'
+import { PreformattedDocumentError } from '../format/chunk.js'
 import { buildRichMessagePayload, contentFitsRichLimits } from '../format/rich.js'
 import type { RichLatch } from '../safety/rich-latch.js'
 import { MaskedOverflowError, WidgetPreSendError } from '../safety/pre-send-error.js'
@@ -327,17 +330,33 @@ export interface TextReplyOptions {
  * Send a reply tool text: rendered once, masked as one text, cut into messages, and sent piece by piece. Each
  * piece is re-planned with the current secrets right before it goes and carries the text sent before it, so a
  * value never splits across two messages, also when it is registered mid-reply. Message ids land in `sentIds` as
- * pieces go (the caller's flood handling reads how far the reply got). Throws PreformattedDocumentError when the
- * text cannot be cut into messages.
+ * pieces go (the caller's flood handling reads how far the reply got). Text that cannot be cut into messages goes
+ * as one masked document (reply.txt); text that shows nothing throws PreformattedDocumentError.
  */
 export async function sendTextReply(api: TelegramApi, chatId: string, text: string, format: ReplyFormat,
   opts: TextReplyOptions, sentIds: number[]): Promise<void> {
   const html = format === 'html' || format === 'rich'
   const shown = html ? render(markdownToTelegramHtml(text), 'HTML')
     : render(text, format === 'markdownv2' ? 'MarkdownV2' : undefined)
-  let plan = newPlan(mask(shown, opts.secrets))
+  const masked = mask(shown, opts.secrets)
+  let plan: PlanV3
+  try {
+    plan = newPlan(masked)
+  } catch (error) {
+    if (!(error instanceof PreformattedDocumentError) || !/\S/.test(masked.text)) throw error
+    sentIds.push(await sendReplyDocument(api, chatId, masked.text, opts))
+    return
+  }
   for (let done = 0; ; done++) {
-    const next = nextPiece(plan, done, opts.secrets)
+    let next: NextPiece | undefined
+    try {
+      next = nextPiece(plan, done, opts.secrets)
+    } catch (error) {
+      // Only before the first piece: once a piece went, nextPiece keeps the saved cuts instead.
+      if (!(error instanceof PreformattedDocumentError) || done > 0) throw error
+      sentIds.push(await sendReplyDocument(api, chatId, plan.text, opts))
+      return
+    }
     if (next === undefined) return
     plan = next.plan
     const pieceOpts: SendMessageOpts = { entities: next.piece.entities, sentBefore: next.before }
@@ -346,6 +365,24 @@ export async function sendTextReply(api: TelegramApi, chatId: string, text: stri
     if (opts.threadId !== undefined) pieceOpts.message_thread_id = opts.threadId
     const sent = await api.sendMessage(chatId, next.piece.text, pieceOpts)
     sentIds.push(sent.message_id)
+  }
+}
+
+// A reply text no message cut fits, as one reply.txt document: masked again with the current secrets, written to a
+// private temporary file that is removed after the upload. Returns the document's message id.
+async function sendReplyDocument(api: TelegramApi, chatId: string, shown: string,
+  opts: TextReplyOptions): Promise<number> {
+  const dir = await mkdtemp(join(tmpdir(), 'krot-reply-'))
+  const file = join(dir, 'reply.txt')
+  try {
+    await writeFile(file, maskString(shown, opts.secrets), { flag: 'wx', mode: 0o600 })
+    const docOpts: SendDocumentOpts = { filename: 'reply.txt' }
+    if (opts.replyTo !== undefined) docOpts.reply_to_message_id = opts.replyTo
+    if (opts.threadId !== undefined) docOpts.message_thread_id = opts.threadId
+    return (await api.sendDocument(chatId, file, docOpts)).message_id
+  } finally {
+    await unlink(file).catch(() => undefined)
+    await rmdir(dir).catch(() => undefined)
   }
 }
 
