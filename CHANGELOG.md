@@ -6,6 +6,9 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 ## Unreleased
 
 - Masking sees exactly what the reader sees: messages and edits leave the bridge as the text Telegram shows plus its formatting beside it, never as HTML or Markdown. A registered value split by formatting, written with character codes or hidden in a link target is masked in the shown text, and the formatting around it is kept. A link whose label or target held a value arrives as its masked label, not clickable.
+- Tables now arrive as formatted text: a reply with a table, a formula or another Rich-only element goes as a normal formatted message, the table as an aligned monospace block (formatting inside cells is shown as plain text). Rich Message edits go as text edits. The `richMessages` config block is still read but has no effect.
+- Widgets arrive as text: `send_component` sends the text version of a chart, graph or card instead of an interactive widget.
+- Guest answers, photo and document captions and the widget caption are masked in the shown text too, and a value registered while a send waits for a rate-limit retry is masked in the retried request. A guest file answer whose caption masking grows past 1024 characters is refused before the file is uploaded.
 - Multi-user Codex starts in fresh, private role-home generations and carries over eligible thread history. A separate Bun process retires old login copies and generations. `/doctor` lists generations it could not safely remove.
   - History that cannot be read (for example a file without read permission) no longer gets lost: the old folder is kept, the import is retried at the next start, and `/doctor` names the folder.
   - The cleanup process removes only the old folders its bridge listed under the token lock and stops if that bridge is gone, so it can never touch a home built by a newer bridge.

@@ -1,18 +1,19 @@
-// Safety wrapper around TelegramApi.
+// Safety wrapper around TelegramApi: the outbound masking choke point.
 //
-// Every outbound TEXT method (sendMessage, editMessageText) runs through:
-//   1. redactSecrets(text, extraSecrets) — strips tokens, IPs, secret paths,
-//      and any caller-supplied substrings before the body leaves the process.
-//   2. validateTelegramHtml(text) — only when parse_mode === 'HTML'. If the
-//      body is invalid Telegram HTML, we downgrade by removing parse_mode
-//      and shipping the body as plain text. Telegram will accept it.
+// Every text the bridge sends is rendered to the text Telegram will show
+// (format/visible.ts render: HTML, MarkdownV2 or plain), masked there
+// (mask: every registered value and pattern rule, the formatting carried
+// beside the text) and passed down as text + entities with parse_mode
+// removed. The string we mask is, character for character, the string the
+// reader sees, so markup can no longer hide, split or re-join a value.
 //
-// Methods that don't accept user text (sendDocument, sendPhoto, downloadFile,
-// setMessageReaction, deleteMessage, sendChatAction) are forwarded verbatim.
-// Captions on document/photo sends DO contain user text — Phase A1 keeps the
-// scope tight to text-only methods; PR-A2 can extend to captions if needed
-// (most callers route formatted text through sendMessage with attachment
-// resolution done as a separate call).
+// Routes: sendMessage, editMessageText, editRichMessage (a text edit),
+// answerGuestQuery (article text or file caption, file title), photo and
+// document captions, the widget caption. Rich sends are off: without a
+// latch sendRichMessage reports `{ fallback }` and callers take the text
+// path. The raw adapter masks once more right before HTTP (its wire guard),
+// so a value registered while a send waits in the rate limiter is masked
+// too.
 //
 // The wrapper returns a fresh TelegramApi-shaped object whose every method
 // is a thin function. Callers swap the raw instance for this one and need
@@ -35,11 +36,9 @@ import type {
   SentMessage,
   TelegramApi,
 } from '../channel/tools.js'
-import { htmlToPlainText, TELEGRAM_MAX_MESSAGE, telegramTextLength } from '../format/chunk.js'
-import { escapeHtml, escapeHtmlAttr } from '../format/html.js'
-import { mask, render, type SourceFormat, type VisibleText } from '../format/visible.js'
+import { escapeHtml, escapeHtmlAttr, markdownToTelegramHtml } from '../format/html.js'
+import { CAPTION_LIMIT, mask, MESSAGE_HARD_LIMIT, render, type SourceFormat, type VisibleText } from '../format/visible.js'
 import { redactSecrets } from './redact.js'
-import { validateTelegramHtml } from './html-validator.js'
 import { richErrorClass } from '../format/rich.js'
 import type { RichLatch } from './rich-latch.js'
 import { MaskedOverflowError, WidgetPreSendError } from './pre-send-error.js'
@@ -101,25 +100,6 @@ function redactReplyMarkup(
   return { inline_keyboard: safeRows }
 }
 
-/**
- * Wrap the raw TelegramApi so every text-sending call is funneled through
- * redaction + HTML validation. Logger receives a `warn` on HTML downgrade
- * — only the reason is logged, never the body (which may still contain
- * pre-redaction secrets if the agent was sloppy about logging upstream).
- *
- * @param raw           The underlying TelegramApi (typically createTelegramApi()).
- * @param log           Channel logger.
- * @param extraSecrets  Optional list of exact-substring secrets to mask
- *                      (e.g. webhook token, Groq key). Passed through to
- *                      redactSecrets on every send.
- * @param richLatch     Optional M1 rich-message capability latch. When the
- *                      rich send fails with a `capability` error we flip
- *                      `sendDisabled` so subsequent rich attempts short-
- *                      circuit to fallback without hitting Telegram. When
- *                      omitted, sendRichMessage always reports `{ fallback }`
- *                      (the layered chain then uses the HTML path) so a
- *                      mis-wired build degrades safely instead of crashing.
- */
 /** Each secret as written and in the escaped forms it takes in rendered Telegram HTML. */
 function htmlSecretForms(secrets: ReadonlyArray<string>): string[] {
   return [...new Set(secrets.flatMap(secret => [secret, escapeHtml(secret), escapeHtmlAttr(secret),
@@ -141,52 +121,40 @@ export function redactOutboundText(text: string, parseMode: 'MarkdownV2' | 'HTML
  * grow a message (`[REDACTED]` is longer than a short value) past the limit Telegram counts on what it shows:
  * that is refused before the request, so the caller splits the text instead of losing it to a 400.
  */
-function shownMasked(text: string, parseMode: SourceFormat, secrets: ReadonlyArray<string> | undefined): VisibleText {
+function shownMasked(text: string, parseMode: SourceFormat, secrets: ReadonlyArray<string> | undefined,
+  limit: number = MESSAGE_HARD_LIMIT): VisibleText {
   const shown = render(text, parseMode)
   const visible = mask(shown, secrets)
-  if (visible.text.length > TELEGRAM_MAX_MESSAGE && shown.text.length <= TELEGRAM_MAX_MESSAGE) {
+  if (visible.text.length > limit && shown.text.length <= limit) {
     throw new MaskedOverflowError('the masked message is longer than Telegram allows; nothing was sent')
   }
   return visible
 }
 
+/**
+ * Wrap the raw TelegramApi so every text-sending call goes out as masked shown text plus entities.
+ *
+ * @param raw           The underlying TelegramApi (typically createTelegramApi()).
+ * @param log           Channel logger.
+ * @param extraSecrets  Optional list of exact-substring secrets to mask
+ *                      (e.g. webhook token, Groq key). A live list: values
+ *                      appended later are masked on the next send.
+ * @param richLatch     Optional M1 rich-message capability latch. The bridge
+ *                      passes none: rich messages are markup Telegram renders,
+ *                      with no text + entities form, so sendRichMessage then
+ *                      always reports `{ fallback }` and the caller sends text.
+ */
 export function createSafeTelegramApi(
   raw: TelegramApi,
   log: Logger,
   extraSecrets?: ReadonlyArray<string>,
   richLatch?: RichLatch,
 ): TelegramApi {
-  const sanitize = (
-    text: string,
-    parseMode: 'MarkdownV2' | 'HTML' | undefined,
-  ): { text: string; parseMode: 'MarkdownV2' | 'HTML' | undefined } => {
-    // Redact first — secrets must be stripped regardless of parse mode. HTML text
-    // carries a secret in its escaped form (`&` as `&amp;`), so those forms are
-    // masked too; callers still redact the source before rendering.
-    // The escaped forms are derived per send: a secret registered after this wrapper was built is masked too.
-    const redacted = redactSecrets(text, parseMode === 'HTML' && extraSecrets !== undefined
-      ? htmlSecretForms(extraSecrets) : extraSecrets)
-    if (parseMode !== 'HTML') {
-      return { text: redacted, parseMode }
-    }
-    const validated = validateTelegramHtml(redacted)
-    // Markup can separate a token from the prefix that marks it (`Bearer <b>…</b>`): the text Telegram shows
-    // joins them. When that visible text still holds a secret, send it masked as plain text.
-    const visible = validated.downgraded ? '' : htmlToPlainText(validated.text)
-    if (!validated.downgraded && redactSecrets(visible, extraSecrets) !== visible) {
-      log.warn('telegram html downgrade', { reason: 'secret in visible text' })
-      return { text: redactSecrets(visible, extraSecrets), parseMode: undefined }
-    }
-    if (validated.downgraded) {
-      // Telegram-bound payload is unknown to the operator, so log only the
-      // classification (reason). The original text is intentionally NOT in
-      // ctx — even after redaction it may carry sensitive context the
-      // caller didn't whitelist.
-      log.warn('telegram html downgrade', { reason: validated.reason ?? 'unknown' })
-      // Decoding entities could reassemble a secret written as numeric entities.
-      return { text: redactSecrets(validated.text, extraSecrets), parseMode: undefined }
-    }
-    return { text: validated.text, parseMode }
+  // A caption has no parse_mode on this interface: it is plain text, masked and sent with caption entities.
+  const safeCaption = (opts: SendDocumentOpts): SendDocumentOpts => {
+    if (typeof opts.caption !== 'string') return { ...opts }
+    const caption = shownMasked(opts.caption, undefined, extraSecrets, CAPTION_LIMIT)
+    return { ...opts, caption: caption.text, caption_entities: caption.entities }
   }
 
   return {
@@ -214,7 +182,8 @@ export function createSafeTelegramApi(
         while (offset < params.html.length && params.html[offset] === redacted[offset]) offset += 1
         throw new WidgetPreSendError(`widget html looks like it contains a secret at offset ${offset}; nothing was sent`)
       }
-      return raw.sendWidget(chatId, { ...params, caption: redactSecrets(params.caption, extraSecrets) })
+      const caption = shownMasked(params.caption, undefined, extraSecrets, CAPTION_LIMIT).text
+      return raw.sendWidget(chatId, { ...params, caption })
     },
 
     async sendRichMessage(
@@ -270,12 +239,13 @@ export function createSafeTelegramApi(
       }
     },
 
-    // A Rich Message edit is redacted like a rich send and reports the Markdown it sent.
+    // A Rich Message edit becomes a text + entities edit: its Markdown is rendered the way a reply is
+    // (Markdown → Telegram HTML → shown text), masked, and sent as text. If Telegram refuses to turn a rich
+    // message into text, its error reaches the caller: nothing else is tried.
     async editRichMessage(chatId: string, messageId: number, rawMarkdown: string): Promise<EditResult> {
-      if (raw.editRichMessage === undefined) throw new Error('editRichMessage is not available on this transport')
-      const redacted = redactSecrets(rawMarkdown, extraSecrets)
-      await raw.editRichMessage(chatId, messageId, redacted)
-      return { sent: { text: redacted, format: 'rich' } }
+      const visible = shownMasked(markdownToTelegramHtml(rawMarkdown), 'HTML', extraSecrets)
+      await raw.editMessageText(chatId, messageId, visible.text, { entities: visible.entities })
+      return { sent: { text: visible.text, format: 'plain' } }
     },
 
     async editMessageText(chatId: string, messageId: number, text: string, opts: EditOpts): Promise<void> {
@@ -300,9 +270,7 @@ export function createSafeTelegramApi(
       return raw.editMessageText(chatId, messageId, visible.text, safeOpts)
     },
 
-    // ─── Pass-through methods ────────────────────────────────────────
-    // These accept no user-controlled HTML text. Captions could carry user
-    // text but Phase A1 keeps the scope tight; see header comment.
+    // ─── Pass-through methods (no user text) and captions ───────────
 
     async setMessageReaction(chatId: string, messageId: number, emoji: string): Promise<void> {
       return raw.setMessageReaction(chatId, messageId, emoji)
@@ -313,22 +281,11 @@ export function createSafeTelegramApi(
     },
 
     async sendDocument(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<SendFileResult> {
-      // Caption is plain text on Telegram unless parse_mode is set on the
-      // raw call (we don't expose that here). Redact it defensively in case
-      // the caller threaded user text into the caption.
-      const safeOpts: SendDocumentOpts = { ...opts }
-      if (typeof safeOpts.caption === 'string') {
-        safeOpts.caption = redactSecrets(safeOpts.caption, extraSecrets)
-      }
-      return raw.sendDocument(chatId, filePath, safeOpts)
+      return raw.sendDocument(chatId, filePath, safeCaption(opts))
     },
 
     async sendPhoto(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<SendFileResult> {
-      const safeOpts: SendDocumentOpts = { ...opts }
-      if (typeof safeOpts.caption === 'string') {
-        safeOpts.caption = redactSecrets(safeOpts.caption, extraSecrets)
-      }
-      return raw.sendPhoto(chatId, filePath, safeOpts)
+      return raw.sendPhoto(chatId, filePath, safeCaption(opts))
     },
 
     async downloadFile(fileId: string, destDir: string): Promise<DownloadResult> {
@@ -344,25 +301,22 @@ export function createSafeTelegramApi(
       text: string,
       opts: AnswerGuestQueryOpts,
     ): Promise<void> {
-      // Guest answers land in a PUBLIC foreign chat — redaction here is the
-      // last line of defence, exactly like sendMessage. HTML downgrade
-      // follows the same rule: invalid Telegram HTML ships as plain text.
-      const { text: safeText, parseMode } = sanitize(text, opts.parse_mode)
-      const safeOpts: AnswerGuestQueryOpts = { ...opts }
+      // Guest answers land in a PUBLIC foreign chat — masking here is the
+      // last line of defence, exactly like sendMessage. With a file the text
+      // is the file's caption, so the caption limit applies.
+      const visible = shownMasked(text, opts.parse_mode, extraSecrets,
+        opts.file === undefined ? MESSAGE_HARD_LIMIT : CAPTION_LIMIT)
+      const { parse_mode: _parseMode, ...rest } = opts
+      const safeOpts: AnswerGuestQueryOpts = { ...rest, entities: visible.entities }
       // An attachment's title is its FILE NAME and lands in the same public
-      // chat as the caption — redact it on the same last line of defence.
+      // chat as the caption — mask it on the same last line of defence.
       if (safeOpts.file !== undefined) {
         safeOpts.file = {
           ...safeOpts.file,
           title: redactSecrets(safeOpts.file.title, extraSecrets),
         }
       }
-      if (parseMode === undefined) {
-        delete safeOpts.parse_mode
-      } else {
-        safeOpts.parse_mode = parseMode
-      }
-      return raw.answerGuestQuery(guestQueryId, safeText, safeOpts)
+      return raw.answerGuestQuery(guestQueryId, visible.text, safeOpts)
     },
   }
 }

@@ -17,7 +17,7 @@ import type { MessageEntity, ReactionTypeEmoji } from 'grammy/types'
 import { z } from 'zod'
 
 import type { AppConfig, StatePaths } from '../config.js'
-import type { Entity } from '../format/visible.js'
+import { CAPTION_LIMIT, mask, MESSAGE_HARD_LIMIT, render, type Entity, type SourceFormat, type VisibleText } from '../format/visible.js'
 import type { Logger } from '../log.js'
 import type { MultichatPolicy } from '../chats/policy-loader.js'
 import type { StatusManager, StatusState } from '../status/status-manager.js'
@@ -54,10 +54,9 @@ import {
 import { plainTextWithLinks, splitMessage, splitPlainMessage } from '../format/chunk.js'
 import { buildRichMessagePayload, contentFitsRichLimits } from '../format/rich.js'
 import type { RichLatch } from '../safety/rich-latch.js'
-import { WidgetPreSendError } from '../safety/pre-send-error.js'
+import { MaskedOverflowError, WidgetPreSendError } from '../safety/pre-send-error.js'
 import { checkWidgetPayload } from './widget.js'
 import { PHOTO_EXTENSIONS, assertSendableFile, isPhotoExtension } from '../security/paths.js'
-import { validateTelegramHtml } from '../safety/html-validator.js'
 import { classifyEditError } from '../safety/telegram-edit-classifier.js'
 import type { Outbox } from '../safety/outbox.js'
 import type { GuestQueryRegistry } from '../telegram/guest-queries.js'
@@ -193,6 +192,8 @@ export interface EditOpts {
 export interface SendDocumentOpts {
   reply_to_message_id?: number
   caption?: string
+  // The caption's formatting as entities; set by the safe wrapper (captions leave the bridge without parse_mode).
+  caption_entities?: Entity[]
   // Forum-topic thread id — see SendMessageOpts.message_thread_id.
   message_thread_id?: number
   // Staging uploads (guest attachments) land in the owner's DM only to mint a
@@ -272,6 +273,8 @@ export interface GuestFileAnswer {
 // Options for the one-shot guest answer (Guest Mode, Bot API 10.0).
 export interface AnswerGuestQueryOpts {
   parse_mode?: 'MarkdownV2' | 'HTML'
+  // The formatting of the answer text (the article text or the file caption) as entities; set by the safe wrapper.
+  entities?: Entity[]
   // When set, the answer ships the file instead of a text article, with the
   // answer text as its caption (Telegram caps a caption at 1024 chars).
   file?: GuestFileAnswer
@@ -282,20 +285,19 @@ export interface AnswerGuestQueryOpts {
 // usual 4096 message cap instead).
 export const GUEST_CAPTION_LIMIT = 1024
 
-// Telegram counts a caption's VISIBLE text: markup travels out-of-band as
-// entities, so `<b>` and `&amp;` are not what the 1024 cap measures. Counting
-// the rendered HTML instead would refuse perfectly legal captions whose tags
-// happen to be long (Grimstroke review, 2026-11-10).
-export function visibleTextLength(text: string, parseMode: string | undefined): number {
-  if (parseMode !== 'HTML') return text.length
-  return text
-    .replace(/<[^>]*>/g, '')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    // &amp; last: decoding it first would turn &amp;lt; into a bare tag.
-    .replace(/&amp;/g, '&').length
+/**
+ * Why a guest file answer cannot carry `text` as its caption, or undefined when it fits. Telegram counts the
+ * caption it shows: the masked visible text (markup travels as entities, so tags are free), and the masked plain
+ * body the tool retries with when Telegram refuses the formatting.
+ */
+export function guestCaptionRefusal(text: string, plainBody: string, parseMode: SourceFormat,
+  secrets: ReadonlyArray<string> | undefined): string | undefined {
+  const captionLen = Math.max(mask(render(text, parseMode), secrets).text.length,
+    mask(render(plainBody, undefined), secrets).text.length)
+  if (captionLen <= GUEST_CAPTION_LIMIT) return undefined
+  return `a guest answer with a file puts the text in the file's CAPTION, which Telegram caps at ` +
+    `${GUEST_CAPTION_LIMIT} chars (this answer needs ${captionLen} once masked, counting the ` +
+    `plain-text fallback) — shorten the text`
 }
 
 // Extensions that may be echoed into a public guest answer. An ALLOWLIST, not
@@ -534,19 +536,33 @@ function wireEntities(entities: readonly Entity[]): MessageEntity[] {
   return entities.map(entity => ({ ...entity }))
 }
 
+/** The last mask before HTTP: the live secret list applied to a payload's shown text right before bot.api. */
+export type WireGuard = (visible: VisibleText) => VisibleText
+
+// The text a payload shows, masked by the wire guard. A payload from the safe wrapper carries entities and no
+// parse_mode; one that still has a parse_mode is rendered here first, so the wire never sees markup. Masking
+// that grows the text past `limit` is refused before the request (the retry of a rate-limited send included).
+function guardText(guard: WireGuard, text: string, entities: Entity[] | undefined,
+  parseMode: SourceFormat, limit: number): VisibleText {
+  const source = entities !== undefined ? { text, entities } : render(text, parseMode)
+  const guarded = guard(source)
+  if (guarded.text.length > limit && source.text.length <= limit) {
+    throw new MaskedOverflowError('the masked text is longer than Telegram allows; nothing was sent')
+  }
+  return guarded
+}
+
 // Thin wrapper around grammY bot.api. Keeps the rest of the system free of
 // grammy-specific quirks (reply_parameters vs reply_to_message_id, etc).
-export function createTelegramApi(bot: Bot, token: string): TelegramApi {
+export function createTelegramApi(bot: Bot, token: string, guard: WireGuard): TelegramApi {
   return {
     async sendMessage(chatId, text, opts) {
       const other: Record<string, unknown> = {}
       if (opts.reply_to_message_id !== undefined) {
         other.reply_parameters = { message_id: opts.reply_to_message_id }
       }
-      if (opts.parse_mode !== undefined) {
-        other.parse_mode = opts.parse_mode
-      }
-      if (opts.entities !== undefined) other.entities = wireEntities(opts.entities)
+      const shown = guardText(guard, text, opts.entities, opts.parse_mode, MESSAGE_HARD_LIMIT)
+      other.entities = wireEntities(shown.entities)
       if (opts.reply_markup !== undefined) {
         other.reply_markup = opts.reply_markup
       } else if (opts.reply_keyboard !== undefined) {
@@ -562,7 +578,7 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
       // grammY types its signal with the abort-controller polyfill; the runtime one is the same object
       // (cast as in telegram/poller.ts).
       const signal = opts.signal as unknown as Parameters<typeof bot.api.sendMessage>[3]
-      const sent = await bot.api.sendMessage(chatId, text, other, signal)
+      const sent = await bot.api.sendMessage(chatId, shown.text, other, signal)
       return { message_id: sent.message_id }
     },
     async sendRichMessage(chatId, rawMarkdown, opts) {
@@ -592,7 +608,8 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
       // Last layer before HTTP: re-check the size rules on what actually goes out.
       const refused = checkWidgetPayload(params)
       if (refused !== undefined) throw new WidgetPreSendError(refused)
-      const body: Record<string, unknown> = { chat_id: chatId, html: params.html, caption: params.caption }
+      const caption = guardText(guard, params.caption, [], undefined, CAPTION_LIMIT).text
+      const body: Record<string, unknown> = { chat_id: chatId, html: params.html, caption }
       if (params.reply_to_message_id !== undefined) body.reply_parameters = { message_id: params.reply_to_message_id }
       const rawApi = bot.api.raw as unknown as Record<string, unknown>
       const send = rawApi.sendWidget
@@ -604,10 +621,10 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
     },
     async editMessageText(chatId, messageId, text, opts) {
       const other: Record<string, unknown> = {}
-      if (opts.parse_mode !== undefined) other.parse_mode = opts.parse_mode
-      if (opts.entities !== undefined) other.entities = wireEntities(opts.entities)
+      const shown = guardText(guard, text, opts.entities, opts.parse_mode, MESSAGE_HARD_LIMIT)
+      other.entities = wireEntities(shown.entities)
       if (opts.reply_markup !== undefined) other.reply_markup = opts.reply_markup
-      await bot.api.editMessageText(chatId, messageId, text, other)
+      await bot.api.editMessageText(chatId, messageId, shown.text, other)
     },
     async editRichMessage(chatId, messageId, rawMarkdown) {
       await bot.api.raw.editMessageText({ chat_id: chatId, message_id: messageId, rich_message: { markdown: rawMarkdown } })
@@ -626,7 +643,11 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
       if (opts.reply_to_message_id !== undefined) {
         other.reply_parameters = { message_id: opts.reply_to_message_id }
       }
-      if (opts.caption !== undefined) other.caption = opts.caption
+      if (opts.caption !== undefined) {
+        const caption = guardText(guard, opts.caption, opts.caption_entities ?? [], undefined, CAPTION_LIMIT)
+        other.caption = caption.text
+        other.caption_entities = wireEntities(caption.entities)
+      }
       if (opts.message_thread_id !== undefined) other.message_thread_id = opts.message_thread_id
       if (opts.disable_notification !== undefined) {
         other.disable_notification = opts.disable_notification
@@ -646,7 +667,11 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
       if (opts.reply_to_message_id !== undefined) {
         other.reply_parameters = { message_id: opts.reply_to_message_id }
       }
-      if (opts.caption !== undefined) other.caption = opts.caption
+      if (opts.caption !== undefined) {
+        const caption = guardText(guard, opts.caption, opts.caption_entities ?? [], undefined, CAPTION_LIMIT)
+        other.caption = caption.text
+        other.caption_entities = wireEntities(caption.entities)
+      }
       if (opts.message_thread_id !== undefined) other.message_thread_id = opts.message_thread_id
       if (opts.disable_notification !== undefined) {
         other.disable_notification = opts.disable_notification
@@ -682,12 +707,14 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
       // answerGuestQuery takes an InlineQueryResult; a text answer is an
       // article with InputTextMessageContent. `id` is scoped to the query
       // (one result per answer), so a constant is fine.
-      const parseMode = opts.parse_mode !== undefined ? { parse_mode: opts.parse_mode } : {}
       if (opts.file !== undefined) {
         // With an attachment the answer becomes a CACHED media result: the
         // file already lives on Telegram's servers (file_id from the staging
         // upload) and `text` rides along as its caption.
-        const caption = text.length > 0 ? { caption: text, ...parseMode } : {}
+        const shown = guardText(guard, text, opts.entities, opts.parse_mode, CAPTION_LIMIT)
+        const caption = shown.text.length > 0
+          ? { caption: shown.text, caption_entities: wireEntities(shown.entities) } : {}
+        const title = guard({ text: opts.file.title, entities: [] }).text
         await bot.api.answerGuestQuery(
           guestQueryId,
           opts.file.kind === 'photo'
@@ -695,20 +722,21 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
             : {
                 type: 'document',
                 id: 'answer',
-                title: opts.file.title,
+                title,
                 document_file_id: opts.file.fileId,
                 ...caption,
               },
         )
         return
       }
+      const shown = guardText(guard, text, opts.entities, opts.parse_mode, MESSAGE_HARD_LIMIT)
       await bot.api.answerGuestQuery(guestQueryId, {
         type: 'article',
         id: 'answer',
         title: 'Ответ',
         input_message_content: {
-          message_text: text,
-          ...parseMode,
+          message_text: shown.text,
+          entities: wireEntities(shown.entities),
         },
       })
     },
@@ -929,6 +957,10 @@ export interface ToolDeps {
   // Pin surface (2026-11-10). Optional: legacy wiring and test fixtures omit
   // it, and the `pin` tool then reports unavailability instead of throwing.
   pinApi?: PinApi
+  // The live secret list the safe wrapper masks with. The guest path measures
+  // a file caption masked with it before staging the upload; omitted → only
+  // the built-in patterns count.
+  secrets?: ReadonlyArray<string>
 }
 
 // DM detection: a Telegram DM chat.id equals the user's id and is positive.
@@ -1034,38 +1066,13 @@ export async function callTool(req: CallToolRequest, deps: ToolDeps): Promise<Ca
           let guestCanonical: string | undefined
           let stagingChatId: string | undefined
           if (guestFilePath !== undefined) {
-            // The cap applies to what Telegram actually receives:
-            //   · valid HTML  → it counts the VISIBLE text (markup travels as
-            //     entities, so long tags are free);
-            //   · invalid HTML → the safety wrapper escapes the whole body and
-            //     ships it WITHOUT parse_mode, and escaping INFLATES it (a
-            //     reviewed case went 859 raw chars → 2992 escaped), so the cap
-            //     must be measured on that string instead;
-            //   · a parse-error retry → the raw markdown fallback.
-            // Known blind spot: redaction also rewrites the text, but it needs
-            // the channel's secret list, which this layer does not have. A
-            // redacted caption that trips the cap fails the send — it does not
-            // leak (Grimstroke round-2 review, 2026-11-10). DECIDED in round 3:
-            // not escalated to a hard "never stage an oversize caption"
-            // guarantee. That would mean duplicating the secret list into this
-            // layer (or moving caption policy into the safety wrapper) to buy
-            // availability in a case that requires a secret-shaped string in a
-            // near-1024-char public answer. Cost beats the benefit; the failure
-            // mode is a refused send plus a staged copy, both visible.
-            const htmlCheck = guestParseMode === 'HTML' ? validateTelegramHtml(single) : undefined
-            const shippedLen =
-              htmlCheck?.downgraded === true
-                ? htmlCheck.text.length
-                : visibleTextLength(single, guestParseMode)
-            const captionLen = Math.max(shippedLen, plainBody.length)
-            if (captionLen > GUEST_CAPTION_LIMIT) {
-              return toolError(
-                name,
-                `a guest answer with a file puts the text in the file's CAPTION, which Telegram caps at ` +
-                  `${GUEST_CAPTION_LIMIT} chars (this answer needs ${captionLen}, counting the ` +
-                  `plain-text fallback) — shorten the text`,
-              )
-            }
+            // The cap applies to what Telegram shows: the masked text of the
+            // answer (markup travels as entities), and of the plain retry. It is
+            // measured with the same secret list the safe wrapper masks with,
+            // BEFORE the staging upload, so a caption that masking grows past
+            // the cap never leaves a staged copy behind.
+            const refusal = guestCaptionRefusal(single, plainBody, guestParseMode, deps.secrets)
+            if (refusal !== undefined) return toolError(name, refusal)
             try {
               guestCanonical = assertSendableFile({ filePath: guestFilePath, config })
             } catch (err) {

@@ -276,6 +276,9 @@ async function main(): Promise<void> {
     bot, token: env.TELEGRAM_BOT_TOKEN, log, secrets,
     deadLetter: record => writeDeadLetter(paths, 'outbound', { ...record, error: redactSecrets(record.error, secrets) }),
   })
+  // Rich messages are markup Telegram renders, with no text + entities form the bridge can mask: replies,
+  // tables included, go as text. The block is still parsed so existing configs load.
+  if (config.richMessages.enabled) log.info('The richMessages config block is ignored: replies go as formatted text')
   async function sendTextDocument(api: Pick<TelegramApi, 'sendDocument'>, chat: string, body: string, id?: number) {
     const dir = await mkdtemp(join(tmpdir(), 'krot-codex-reply-'))
     const file = join(dir, 'reply.txt')

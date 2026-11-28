@@ -817,23 +817,24 @@ test('[R42] a resumed plain fallback masks a pattern token across the saved cut 
   for (const fragment of ['Kp2', 'Wm9X']) expect(messages[0]!.text.includes(fragment)).toBe(false)
 })
 
-test('[R42] an agent edit of a Rich Message goes through the safe wrapper and updates its preview', async () => {
+test('[R42] an agent edit of a Rich Message goes through the safe wrapper as a text edit and updates its preview', async () => {
   const eyes = new RenderEyes({})
   eyes.record({ source: 'old', parts: [{ format: 'rich', text: 'old', messageId: 70 }] })
   const edits: string[] = []
   const unused = async (): Promise<never> => { throw new Error('not used') }
   const raw: TelegramApi = {
-    sendMessage: unused, sendRichMessage: unused, sendWidget: unused, editMessageText: unused,
+    sendMessage: unused, sendRichMessage: unused, sendWidget: unused,
+    async editMessageText(_chat, _id, text) { edits.push(text) },
     setMessageReaction: unused, sendChatAction: unused, sendDocument: unused, sendPhoto: unused,
-    downloadFile: unused, deleteMessage: unused, answerGuestQuery: unused,
-    async editRichMessage(_chat, _id, markdown) { edits.push(markdown); return {} },
+    downloadFile: unused, deleteMessage: unused, answerGuestQuery: unused, editRichMessage: unused,
   }
   const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
   const safe = createSafeTelegramApi(raw, createLogger('test', { stream: quiet }), [maskme])
   const { inbox } = readyReply('x', {})
-  await delivery(inbox, [maskme], safe, undefined, undefined, eyes).editRich(70, '| a |\n|---|\n| ' + maskme + ' |')
-  expect(edits).toEqual(['| a |\n|---|\n| [REDACTED] |'])
-  expect(eyes.shown(70)).toEqual({ format: 'rich', text: '| a |\n|---|\n| [REDACTED] |', messageId: 70 })
+  await delivery(inbox, [maskme], safe, undefined, undefined, eyes).editRich(70, '| a |\n|---|\n| ' + maskme + ' |\n')
+  // Rich messages have no text + entities form: the table goes as its aligned monospace text.
+  expect(edits).toEqual(['a\n[REDACTED]'])
+  expect(eyes.shown(70)).toEqual({ format: 'plain', text: 'a\n[REDACTED]', messageId: 70 })
 })
 
 test('the key spike sends its fixed texts through the safe wrapper', async () => {

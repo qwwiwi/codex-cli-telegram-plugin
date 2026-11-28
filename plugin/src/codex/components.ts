@@ -237,6 +237,9 @@ type ComponentOptions = {
   log?: Pick<Logger, 'warn'>
   // Configured secret values, masked in the logged description.
   secrets?: readonly string[]
+  // Try an HTML widget first. Off by default and in the bridge: widget HTML is a program, and what it shows
+  // cannot be read from its source, so the bridge cannot mask it. Components then arrive as their text version.
+  widgets?: boolean
 }
 
 export type ComponentOutcome = {
@@ -377,7 +380,8 @@ export class AgentComponents {
     await this.options.beforeSend?.()
     if (!current()) return { kind: 'failed', reason: 'Ход остановлен, компонент не отправлен.' }
     let replyTo = target
-    let reason = checkWidgetChat(this.ownerChat) ??
+    let reason = (this.options.widgets === true ? undefined : 'виджеты отключены, компонент показан текстом') ??
+      checkWidgetChat(this.ownerChat) ??
       (carriesSecret(data, redact) ? 'данные содержат секрет, он скрыт в текстовой версии' : undefined)
     if (reason === undefined) {
       const rendered = renderComponentWidget(component, data)
