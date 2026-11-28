@@ -737,3 +737,41 @@ test('[R42] a rich send reports the redacted Markdown it sent', async () => {
   expect(bodies).toEqual(['Ключ [REDACTED]'])
   expect(result).toEqual({ message_id: 71, sent: { text: 'Ключ [REDACTED]', format: 'rich' } })
 })
+
+test('[C1] a flood after the first piece hands the whole plan and its sent count to the outbox, which masks across the cut', async () => {
+  // No line break: the message limit cuts the value itself, after `MA`.
+  const source = 'з'.repeat(3998) + maskme + ' конец'
+  const { dir, inbox } = readyReply(source, {})
+  const secrets: string[] = []
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  const direct: string[] = []
+  const telegram: Partial<TelegramApi> = {
+    async sendMessage(_chat, text) {
+      if (direct.length === 1) throw { error_code: 429, parameters: { retry_after: 5 } }
+      direct.push(text)
+      return { message_id: 60 + direct.length }
+    },
+  }
+  const flushed: { text: string; opts: SendMessageOpts }[] = []
+  const delivered: (string | undefined)[] = []
+  // A raw transport behind the outbox: whatever it sends, the outbox masked itself.
+  const open = (): Outbox => new Outbox({ stateDir: dir, log: createLogger('test', { stream: quiet }), now: () => 0,
+    secrets, sendFn: async (_chat, text, opts) => { flushed.push({ text, opts }); return { message_id: 90 + flushed.length } },
+    onDelivered: item => { delivered.push(item.brainKey) } })
+  const brainKey = 'scope:91'
+  expect(await delivery(inbox, secrets, telegram, undefined, open()).sendFinalText(source, origin, false, id, undefined,
+    undefined, brainKey)).toBe(true)
+  expect(direct).toEqual(['з'.repeat(3998) + 'MA'])
+  // The value is registered while the rest waits; a restart reads the queue with it.
+  secrets.push(maskme)
+  const reloaded = open()
+  expect(reloaded.snapshot()).toMatchObject([{ sent: 1, brainKey }])
+  expect(readFileSync(join(dir, 'outbox.json'), 'utf8').includes('SKME')).toBe(false)
+  await reloaded.flushDue(5_000)
+  expect(flushed.map(message => message.text)).toEqual(['[REDACTED] конец'])
+  // The rest goes unquoted, with the text sent before it for the wire guard's seam check.
+  expect(flushed[0]?.opts.reply_to_message_id).toBeUndefined()
+  expect(flushed[0]?.opts.sentBefore).toBe('з'.repeat(3998))
+  expect(delivered).toEqual([brainKey])
+  expect(reloaded.size()).toBe(0)
+})

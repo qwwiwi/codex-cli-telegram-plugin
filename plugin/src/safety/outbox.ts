@@ -141,6 +141,14 @@ function sameSendOptions(a: SendMessageOpts, b: SendMessageOpts): boolean {
   return JSON.stringify(left) === JSON.stringify(right)
 }
 
+// Send options of two parts of one reply as the v2 -> v3 upgrade compares them: entities are piece-local (each part
+// carries its own spans), so they never tell two replies apart.
+function samePartOptions(a: SendMessageOpts, b: SendMessageOpts): boolean {
+  const { entities: _a, ...left } = a
+  const { entities: _b, ...right } = b
+  return sameSendOptions(left, right)
+}
+
 const CLOSERS_RE = /(?:<\/[a-zA-Z][\w-]*>)+$/
 const OPENERS_RE = /^(?:<[a-zA-Z][\w-]*(?:\s(?:[^<>"']|"[^"]*"|'[^']*')*)?>)+/
 const TAG_NAME_RE = /<\/?([a-zA-Z][\w-]*)/g
@@ -262,25 +270,48 @@ export class Outbox {
   /** Append the rest of an undelivered reply as one item: its shown text, masked and cut here. */
   enqueueReply(chatId: string, shown: VisibleText, opts: SendMessageOpts, retryAfterSec: number,
     reply?: OutboxReply): string {
+    return this.add(chatId, this.planned(mask(shown, this.secrets), reply?.document === true), 0, opts, retryAfterSec,
+      reply, false)
+  }
+
+  /**
+   * Append a reply a flood stopped mid-delivery: its whole plan and how many pieces of it already went. The outbox
+   * masks the whole text again with the current secrets (a value across the last sent cut moves that cut to the
+   * start of its marker) and sends from piece `sent`; the shown text before it comes from the plan itself.
+   */
+  enqueuePlan(chatId: string, plan: PlanV3, sent: number, opts: SendMessageOpts, retryAfterSec: number,
+    reply?: OutboxReply): string {
+    if (!Number.isSafeInteger(sent) || sent < 0 || sent > plan.cuts.length) {
+      throw new RangeError(`outbox: sent count ${sent} is outside the plan's ${plan.cuts.length} pieces`)
+    }
+    return this.add(chatId, { plan }, sent, opts, retryAfterSec, reply, true)
+  }
+
+  private add(chatId: string, planned: { plan: PlanV3; document?: true }, sent: number, opts: SendMessageOpts,
+    retryAfterSec: number, reply: OutboxReply | undefined, remask: boolean): string {
     const origin = reply?.origin
     const question = reply?.question
     const brainKey = reply?.brainKey
     const wait = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : 0
     const id = randomUUID()
     const { parse_mode: _mode, entities: _entities, ...rest } = opts
-    this.items.push({
+    const item: OutboxItem = {
       v: 3,
       id,
       chatId,
-      ...this.planned(mask(shown, this.secrets), reply?.document === true),
-      sent: 0,
+      ...planned,
+      sent,
       opts: rest,
       notBefore: this.now() + wait * 1000,
       attempts: 0,
-      ...(question ? { question } : {}),
+      // The snippet is a clip of the reply's text: masked like it, on disk too.
+      ...(question ? { question: { ...question, snippet: maskString(question.snippet, this.secrets) } } : {}),
       ...(brainKey ? { brainKey } : {}),
       ...(origin ? { origin: storedOrigin(origin) } : {}),
-    })
+    }
+    // A handed-off plan is masked with the current secrets before it is stored (a fresh one was masked just now).
+    if (remask) item.plan = this.remasked(item)
+    this.items.push(item)
     // Bounded: never grow without limit. Drop the OLDEST (front) so the most
     // recent replies survive — and NEVER silently (warn on every drop).
     while (this.items.length > this.maxItems) {
@@ -347,6 +378,8 @@ export class Outbox {
           if (item.notBefore > now) break
           let held = false
           for (;;) {
+            // An item dropped from the queue while this flush awaited a send (overflow) is never sent.
+            if (!this.items.includes(item)) break
             // The plan is masked again before every piece: a value registered while the reply waited, or since
             // its last piece landed, is masked, and a cut inside it moves to the start of its marker.
             const wasDocument = item.document === true
@@ -374,6 +407,10 @@ export class Outbox {
               item.sent += 1
               item.attempts = 0
               changed = true
+              // A delivered reply leaves the queue now, and every delivered piece is on disk before the next send
+              // starts: a restart mid-flush never sends a piece again.
+              if (item.sent >= pieces.length) this.items = this.items.filter(it => it !== item)
+              this.persist()
               // The reply's question belongs to its first message, its Brain exchange completes with the last.
               const view: OutboxItem = { ...item }
               if (index > 0) delete view.question
@@ -467,8 +504,9 @@ export class Outbox {
       }
       const run = runs.get(item.chatId)
       const head = run?.[0]
-      if (run !== undefined && head !== undefined && item.opts.reply_to_message_id === undefined &&
-        item.question === undefined && sameSendOptions(head.opts, item.opts)) {
+      if (run !== undefined && head !== undefined && run.at(-1)?.brainKey === undefined &&
+        item.opts.reply_to_message_id === undefined && item.question === undefined &&
+        sameSendOptions(head.opts, item.opts)) {
         run.push(item)
         continue
       }
@@ -495,21 +533,25 @@ export class Outbox {
       const { reply_to_message_id: _quote, ...restOpts } = head.opts
       const notBefore = Math.max(...group.map(item => item.notBefore))
       const attempts = Math.max(...group.map(item => item.attempts))
+      // Only a reply's last part carries its Brain key (a run ends there).
+      const brainKey = group[group.length - 1]!.brainKey
       let parts: string[]
       try {
         parts = parseMode === 'HTML' ? splitMessage(redacted) : splitPlainMessage(redacted)
       } catch (error) {
         if (!(error instanceof PreformattedDocumentError)) throw error
         const { parse_mode: _mode, ...opts } = head.opts
-        out.push({ ...head, opts, notBefore, attempts, document: true, v: 2,
-          text: this.redact(plainTextWithLinks(error.html, Infinity), undefined) })
+        const { brainKey: _key, ...first } = head
+        out.push({ ...first, opts, notBefore, attempts, document: true, v: 2,
+          text: this.redact(plainTextWithLinks(error.html, Infinity), undefined), ...(brainKey ? { brainKey } : {}) })
         continue
       }
       parts.forEach((text, index) => {
         out.push({
           id: index === 0 ? head.id : randomUUID(), chatId: head.chatId, text,
           opts: index === 0 ? head.opts : restOpts, notBefore, attempts: index === 0 ? attempts : 0,
-          ...(index === 0 && head.question ? { question: head.question } : {}), v: 2,
+          ...(index === 0 && head.question ? { question: head.question } : {}),
+          ...(index === parts.length - 1 && brainKey ? { brainKey } : {}), v: 2,
         })
       })
     }
@@ -530,8 +572,8 @@ export class Outbox {
     for (const item of items) {
       const head = run?.[0]
       if (run !== undefined && head !== undefined && !item.document && !head.document && item.chatId === head.chatId &&
-          item.opts.reply_to_message_id === undefined && item.question === undefined &&
-          sameSendOptions(head.opts, item.opts)) {
+          run.at(-1)?.brainKey === undefined && item.opts.reply_to_message_id === undefined &&
+          item.question === undefined && samePartOptions(head.opts, item.opts)) {
         run.push(item)
         continue
       }
@@ -604,6 +646,13 @@ export class Outbox {
           const masked = maskString(earlier, this.secrets)
           if (masked !== earlier) {
             item.opts = { ...item.opts, sentBefore: masked }
+            changed = true
+          }
+        }
+        if (item.question !== undefined) {
+          const snippet = maskString(item.question.snippet, this.secrets)
+          if (snippet !== item.question.snippet) {
+            item.question = { ...item.question, snippet }
             changed = true
           }
         }
