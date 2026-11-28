@@ -263,6 +263,8 @@ async function main(): Promise<void> {
     reviewButtons: env.KROT_BRAIN_REVIEW_BUTTONS === 'on',
     // issuedKeys is the same array: every redactSecrets(…, secrets) call also scrubs live turn keys.
     legacyRoot: join(paths.root, 'learning'), secrets, issuedKeys: secrets, warn: text => log.warn(text),
+    // A newly registered key is masked out of the queued replies on disk at once, not at the next save.
+    onIssued: () => outbox?.rescrub(),
     summarizer: (prompt, schema, signal) => summarizeBrain(prompt, schema, signal),
   })
   let summarizeBrain: ReturnType<typeof createBrainSummarizer>

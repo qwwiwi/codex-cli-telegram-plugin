@@ -370,7 +370,9 @@ export class Outbox {
       }
 
       const toRemove = new Set<OutboxItem>()
-      let changed = false
+      // Before the first send is awaited, the whole queue on disk is masked with the current secrets.
+      let changed = this.scrubItems()
+      if (changed) this.persist()
 
       for (const arr of byChat.values()) {
         for (const item of arr) {
@@ -387,6 +389,8 @@ export class Outbox {
             if (JSON.stringify(plan) !== JSON.stringify(item.plan) || (item.document === true) !== wasDocument) {
               item.plan = plan
               changed = true
+              // Saved before the send is awaited: the file never holds the unmasked plan while this piece is out.
+              this.persist()
             }
             const send = item.document ? this.sendDocument : this.sendFn
             if (!send) {
@@ -640,31 +644,8 @@ export class Outbox {
       if (upgraded.length > 0) this.log.warn('outbox upgraded saved replies to one item per reply', { replies: upgraded.length })
       this.items = [...upgraded, ...current]
       // At rest, every plan holds only text masked with the current secrets.
-      let changed = upgraded.length > 0
-      for (const item of this.items) {
-        // The shown text sent ahead of a deferred rest (its seam context) is masked at rest too.
-        const earlier = item.opts.sentBefore
-        if (typeof earlier === 'string') {
-          const masked = maskString(earlier, this.secrets)
-          if (masked !== earlier) {
-            item.opts = { ...item.opts, sentBefore: masked }
-            changed = true
-          }
-        }
-        if (item.question !== undefined) {
-          const snippet = maskString(item.question.snippet, this.secrets)
-          if (snippet !== item.question.snippet) {
-            item.question = { ...item.question, snippet }
-            changed = true
-          }
-        }
-        const wasDocument = item.document === true
-        const plan = this.remasked(item)
-        if (JSON.stringify(plan) === JSON.stringify(item.plan) && (item.document === true) === wasDocument) continue
-        item.plan = plan
-        changed = true
-      }
-      if (changed) this.persist()
+      const scrubbed = this.scrubItems()
+      if (upgraded.length > 0 || scrubbed) this.persist()
     } catch (err) {
       // Corrupt JSON → start empty rather than crash the process. Log loudly.
       this.log.warn('outbox file corrupt, starting empty', {
@@ -675,8 +656,57 @@ export class Outbox {
     }
   }
 
+  /**
+   * Mask every queued reply again with the current secrets (plan, question snippet, seam context) and save the queue
+   * at once when that changed anything. Called when a value is registered: the file never keeps a word registered
+   * after its reply was queued until some later save. Never throws.
+   */
+  rescrub(): void {
+    try {
+      if (this.scrubItems()) this.persist()
+    } catch (err) {
+      this.log.warn('outbox rescrub failed (ignored)', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  // Every item masked with the current secrets; true when any changed.
+  private scrubItems(): boolean {
+    let changed = false
+    for (const item of this.items) {
+      // The shown text sent ahead of a deferred rest (its seam context) is masked at rest too.
+      const earlier = item.opts.sentBefore
+      if (typeof earlier === 'string') {
+        const masked = maskString(earlier, this.secrets)
+        if (masked !== earlier) {
+          item.opts = { ...item.opts, sentBefore: masked }
+          changed = true
+        }
+      }
+      if (this.scrubSnippet(item)) changed = true
+      const wasDocument = item.document === true
+      const plan = this.remasked(item)
+      if (JSON.stringify(plan) === JSON.stringify(item.plan) && (item.document === true) === wasDocument) continue
+      item.plan = plan
+      changed = true
+    }
+    return changed
+  }
+
+  // The item's question snippet masked with the current secrets; true when that changed it.
+  private scrubSnippet(item: OutboxItem): boolean {
+    if (item.question === undefined) return false
+    const snippet = maskString(item.question.snippet, this.secrets)
+    if (snippet === item.question.snippet) return false
+    item.question = { ...item.question, snippet }
+    return true
+  }
+
   private persist(): void {
     try {
+      // A snippet is a clip of shown text: masked again before every save, whichever item the save is for.
+      for (const item of this.items) this.scrubSnippet(item)
       mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
       // Atomic write: tmp + rename so a crash mid-write can't leave a
       // half-written (corrupt) outbox file.
