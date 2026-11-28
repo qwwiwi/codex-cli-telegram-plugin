@@ -243,6 +243,9 @@ export class Outbox {
   // The item whose piece `sent` is on the wire right now (flushDue awaits its send): a rescrub meanwhile keeps that
   // piece's cut and re-cuts only after it.
   private inFlight: OutboxItem | undefined
+  // Items withheld since they were queued: a piece of one that was on the wire when it was withheld is not reported
+  // delivered, so its question is not recorded and its Brain exchange does not complete.
+  private readonly withheld = new WeakSet<OutboxItem>()
 
   constructor(opts: OutboxOptions) {
     this.stateDir = opts.stateDir
@@ -442,6 +445,8 @@ export class Outbox {
               const total = item.plan.cuts.length
               if (item.sent >= total) this.items = this.items.filter(it => it !== item)
               this.persist()
+              // Withheld while this piece was out: the reply's rest never goes, so nothing of it is reported delivered.
+              if (this.withheld.has(item)) break
               // The reply's question belongs to its first message, its Brain exchange completes with the last.
               const view: OutboxItem = { ...item }
               if (index > 0) delete view.question
@@ -739,7 +744,8 @@ export class Outbox {
   // with no question and no seam context. It sends nothing and leaves the queue at the next flush; the warning names
   // the item, never its text.
   private withhold(item: OutboxItem): void {
-    item.plan = { v: 3, text: '', entities: [], cuts: [] }
+    this.withheld.add(item)
+    item.plan ={ v: 3, text: '', entities: [], cuts: [] }
     item.sent = 0
     delete item.document
     delete item.question
