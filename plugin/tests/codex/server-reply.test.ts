@@ -76,7 +76,8 @@ const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 't
     isTelegramHtmlParseError, normalizeChatReply, validateTelegramHtml, splitLongBlock, splitLongBlockLegacy,
     splitMessageLegacy, splitMessage, splitMessageFrom, splitPlainFallback, plainTextWithLinks,
     redactedRenderOffset, resumeMessagePlan, protectPlainFallbackCuts, TELEGRAM_MAX_MESSAGE, PreformattedDocumentError,
-    maskShownSecrets, maskAcrossCuts, maskedPlainFallback, telegramTextLength, shownSent, MaskedOverflowError,
+    // keepShownSecretsWhole: its name in older sources, bound for red-then-green runs against them.
+    maskShownSecrets, keepShownSecretsWhole, maskAcrossCuts, maskedPlainFallback, telegramTextLength, shownSent, MaskedOverflowError,
     join, tmpdir, mkdtemp, writeFile, unlink, rmdir, ownerChat, outbox, parse429, detectOpenQuestion, renderEyes
   } = dependencies
   const sendsAsRich = () => false
@@ -705,7 +706,13 @@ const shapes: [string, (filler: string) => string, string][] = [
   ['HTML, bearer', filler => filler + ' Bearer **' + bearerValue + '** tail', bearerValue],
   ['document, registered', filler => '```\n' + filler + ' ' + registered + ' ' + ' '.repeat(8200) + 'end\n```', registered],
   ['document, bearer', filler => '```\n' + filler + ' Bearer ' + bearerValue + ' ' + ' '.repeat(8200) + 'end\n```', bearerValue],
+  // Markup inside a registered value: source masking misses it, only the text Telegram shows joins it.
+  ['plain fallback, markup-split registered', filler => '[x](file:///tmp/a) ' + filler + ' MA**SK**ME tail', 'MASKME'],
+  ['HTML, markup-split registered', filler => filler + ' MA**SK**ME tail', 'MASKME'],
 ]
+// What Telegram shows for a sent message: HTML is parsed, anything else is literal.
+const shownText = (message: { text: string; format: string }): string =>
+  message.format === 'HTML' ? chunk.htmlToPlainText(message.text) : message.text
 test.each(shapes)('[R42] property: %s at every offset around a cut never reaches Telegram or a record', async (_label, shape, raw) => {
   for (let length = 3960; length <= 4110; length += 1) {
     const filler = 'слово '.repeat(Math.ceil(length / 6)).slice(0, length).trimEnd()
@@ -713,15 +720,15 @@ test.each(shapes)('[R42] property: %s at every offset around a cut never reaches
     for (const planned of [undefined, id]) {
       const eyes = new RenderEyes({})
       const { inbox } = readyReply(source, {})
-      const { messages, safe } = safeRecordingTelegram([registered])
-      await delivery(inbox, [registered], safe, undefined, undefined, eyes)
+      const { messages, safe } = safeRecordingTelegram([registered, 'MASKME'])
+      await delivery(inbox, [registered, 'MASKME'], safe, undefined, undefined, eyes)
         .sendFinalText(source, origin, false, id, planned)
       expect(messages.length).toBeGreaterThan(0)
-      if (messages.map(message => message.text).join('').includes(raw)) {
+      if (messages.map(shownText).join('').includes(raw)) {
         throw new Error(`raw value sent across a cut at filler ${length} (${String(planned)})`)
       }
       for (const message of messages) {
-        if (message.text.includes(raw)) throw new Error(`raw value sent at filler ${length} (${String(planned)})`)
+        if (shownText(message).includes(raw)) throw new Error(`raw value sent at filler ${length} (${String(planned)})`)
         const shown = eyes.shown(message.id)
         if (shown?.text !== message.text || shown.format !== message.format) {
           throw new Error(`record differs from the sent message at filler ${length} (${String(planned)})`)
