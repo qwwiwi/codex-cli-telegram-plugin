@@ -62,6 +62,7 @@ import type {
   SendRichMessageOpts,
   SendRichMessageResult,
   SendWidgetParams,
+  SentMessage,
   TelegramApi,
 } from '../channel/tools.js'
 
@@ -837,7 +838,7 @@ export function createRateLimitedTelegramApi(
       chatId: string,
       text: string,
       sendOpts: SendMessageOpts,
-    ): Promise<{ message_id: number }> {
+    ): Promise<SentMessage> {
       // The signal is this layer's business (see enqueueSend); it travels on to the
       // transport only with abortInFlight, to cancel the HTTP request itself.
       const { signal, releaseQueueInFlight, ownerReply, abortInFlight, ...rest } = sendOpts

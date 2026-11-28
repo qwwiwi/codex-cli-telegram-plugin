@@ -88,6 +88,7 @@ import type {
   SendRichMessageOpts,
   SendRichMessageResult,
   SendWidgetParams,
+  SentMessage,
   TelegramApi,
 } from '../channel/tools.js'
 
@@ -416,7 +417,7 @@ export function createReliableTelegramApi(
   }
 
   return {
-    async sendMessage(chatId, text, sendOpts: SendMessageOpts): Promise<{ message_id: number }> {
+    async sendMessage(chatId, text, sendOpts: SendMessageOpts): Promise<SentMessage> {
       // Strip the wrapper-only flag so it never travels downstream (the safe
       // wrapper spreads opts; grammY must never see a foreign field).
       const { skipOutboundStamp, ...rest } = sendOpts

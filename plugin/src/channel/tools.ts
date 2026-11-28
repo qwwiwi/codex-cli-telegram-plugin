@@ -374,7 +374,8 @@ export async function sendTextReply(api: TelegramApi, chatId: string, text: stri
     if (opts.threadId !== undefined) pieceOpts.message_thread_id = opts.threadId
     const sent = await api.sendMessage(chatId, piece.text, pieceOpts)
     sentIds.push(sent.message_id)
-    sentShown += piece.text
+    // What Telegram received: the wire guard may have masked the piece again on a retry, or put a separator in front.
+    sentShown += sent.shown ?? piece.text
   }
 }
 
@@ -568,6 +569,11 @@ export interface SentMessage {
   message_id: number
   /** Set by the safe wrapper (createSafeTelegramApi); a raw transport leaves it out. */
   sent?: SentText
+  /**
+   * The text the successful request carried, after the wire guard (masked, maybe with a seam separator in front).
+   * Set by the transport (createTelegramApi); a fake transport may leave it out.
+   */
+  shown?: string
 }
 
 export interface TelegramApi {
@@ -710,7 +716,7 @@ export function createTelegramApi(bot: Bot, token: string, guard: WireGuard): Te
       // (cast as in telegram/poller.ts).
       const signal = opts.signal as unknown as Parameters<typeof bot.api.sendMessage>[3]
       const sent = await bot.api.sendMessage(chatId, shown.text, other, signal)
-      return { message_id: sent.message_id }
+      return { message_id: sent.message_id, shown: shown.text }
     },
     async sendRichMessage(chatId, rawMarkdown, opts) {
       // Build the raw-api body (chat_id + markdown + reply_parameters) and
