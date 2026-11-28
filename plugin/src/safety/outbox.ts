@@ -239,6 +239,9 @@ export class Outbox {
   private readonly redact: NonNullable<OutboxOptions['redact']>
   private readonly secrets: ReadonlyArray<string> | undefined
   private items: OutboxItem[] = []
+  // The item whose piece `sent` is on the wire right now (flushDue awaits its send): a rescrub meanwhile keeps that
+  // piece's cut and re-cuts only after it.
+  private inFlight: OutboxItem | undefined
 
   constructor(opts: OutboxOptions) {
     this.stateDir = opts.stateDir
@@ -344,15 +347,17 @@ export class Outbox {
   // The item's plan masked with the current secrets and its pending pieces cut again (resume steps 2-4). A pending
   // tail that can no longer be cut into messages goes as one document: the item becomes a document reply.
   private remasked(item: OutboxItem): PlanV3 {
+    // A piece on the wire counts as sent: its end is mapped through the edits, never cut again.
+    const done = item === this.inFlight ? Math.min(item.sent + 1, item.plan.cuts.length) : item.sent
     if (!item.document) {
       try {
-        return resumePlan(item.plan, item.sent, this.secrets)
+        return resumePlan(item.plan, done, this.secrets)
       } catch (error) {
         if (!(error instanceof PreformattedDocumentError)) throw error
         item.document = true
       }
     }
-    return resumePlan(item.plan, item.sent, this.secrets, Number.POSITIVE_INFINITY)
+    return resumePlan(item.plan, done, this.secrets, Number.POSITIVE_INFINITY)
   }
 
   // Re-send every DUE item, per-chat in FIFO order. NEVER throws — a broken
@@ -408,18 +413,27 @@ export class Outbox {
             const options: SendMessageOpts = { ...(index === 0 ? item.opts : unquoted),
               ...(item.document ? {} : { entities: piece.entities, ...(before === '' ? {} : { sentBefore: before }) }) }
             try {
-              const result = await send(item.chatId, piece.text, options)
+              this.inFlight = item
+              let result: OutboxSent
+              try {
+                result = await send(item.chatId, piece.text, options)
+              } finally {
+                this.inFlight = undefined
+              }
+              // A rescrub during the send kept this piece's mapped end as cut `index`: acknowledging it commits that
+              // boundary, and the piece count is the item's plan now, not the one this piece came from.
               item.sent += 1
               item.attempts = 0
               changed = true
               // A delivered reply leaves the queue now, and every delivered piece is on disk before the next send
               // starts: a restart mid-flush never sends a piece again.
-              if (item.sent >= pieces.length) this.items = this.items.filter(it => it !== item)
+              const total = item.plan.cuts.length
+              if (item.sent >= total) this.items = this.items.filter(it => it !== item)
               this.persist()
               // The reply's question belongs to its first message, its Brain exchange completes with the last.
               const view: OutboxItem = { ...item }
               if (index > 0) delete view.question
-              if (item.sent < pieces.length) delete view.brainKey
+              if (item.sent < total) delete view.brainKey
               try { this.onDelivered?.(view, result.message_id, result) } catch { this.log.warn('Could not record delivered outbox message') }
             } catch (err) {
               held = true
