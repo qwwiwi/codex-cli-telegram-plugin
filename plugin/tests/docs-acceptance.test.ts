@@ -108,6 +108,23 @@ test('[R07][R09] both READMEs show a picture of how the bridge works, and the im
   }
 })
 
+test('[R07] both READMEs describe masked text and Telegram entities for replies', () => {
+  for (const [path, heading] of [
+    ['README.md', '## How replies are formatted'],
+    ['README.ru.md', '## Как оформляются ответы'],
+  ] as const) {
+    const section = read(path).split(`${heading}\n`)[1]?.split('\n## ')[0]
+    expect(section).toContain('`text`')
+    expect(section).toContain('`entities`')
+    expect(section).not.toMatch(/sendRichMessage|HTML fallback|Запасной путь — HTML/)
+  }
+})
+
+test('[R09] the reply sequence shows masked text and entities', () => {
+  const reply = read('docs/ARCHITECTURE.md').split('\n').find(line => line.startsWith('    S->>T:'))
+  expect(reply).toContain('text + entities (masked)')
+})
+
 test('[R11] the ideas for the next release are kept in ROADMAP.md with a done-when criterion each', () => {
   const roadmap = read('ROADMAP.md')
   expect(roadmap).toContain('## Done in v0.1.0')
