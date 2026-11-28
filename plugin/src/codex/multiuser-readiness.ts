@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import { object } from './rpc.js'
-import { NO_SHELL, PUBLIC_FEATURES_OFF } from './public-profile.js'
+import { GUEST_FEATURES_OFF, GUEST_MODEL, NO_SHELL, PUBLIC_FEATURES_OFF } from './public-profile.js'
 import type { PublicRunner } from './public-lane.js'
 import type { PublicProbe } from './session.js'
 
@@ -92,7 +92,12 @@ export function publicProfileProblem(reply: Record<string, unknown>, cwd: string
 }
 
 /** What a public role may reach; `home` (its CODEX_HOME) pins every listed skill to `<home>/skills/<name>/`. */
-export interface PublicAllow { mcp: readonly string[]; skills: readonly string[]; home?: string }
+export interface PublicAllow {
+  mcp: readonly string[]
+  skills: readonly string[]
+  home?: string
+  guestModelCatalog?: string
+}
 
 // Codex may report the canonical path, so the home counts both as given and with its symlinks followed.
 function inHomeSkill(path: string, home: string, name: string): boolean {
@@ -199,6 +204,29 @@ export function publicFeaturesProblem(reply: Record<string, unknown> | undefined
   return undefined
 }
 
+/** Config that a one-shot mention must verify before model inference or the startup hook proof. */
+export function guestRuntimeProblem(reply: Record<string, unknown>, configReply: Record<string, unknown> | undefined,
+  catalog: string): string | undefined {
+  const config = object(configReply?.config)
+  if (reply.model !== GUEST_MODEL || reply.modelProvider !== 'openai') return 'Codex did not apply the verified guest model'
+  if (config.model_catalog_json !== catalog) return 'Codex did not load the verified guest tool catalog'
+  if (config.project_doc_max_bytes !== 0) return 'Codex did not disable project instructions for the guest cwd'
+  if (!Array.isArray(config.project_root_markers) || config.project_root_markers.length !== 0) {
+    return 'Codex did not disable ancestor project discovery for the guest cwd'
+  }
+  const instructions = ['model_instructions_file', 'experimental_instructions_file', 'developer_instructions',
+    'instructions', 'user_instructions']
+  if (instructions.some(key => config[key] != null && config[key] !== '')) {
+    return 'Codex guest cwd has loaded instructions outside the bridge profile'
+  }
+  if (config.web_search !== 'disabled' || object(object(config.skills).bundled).enabled !== false ||
+      object(object(config.tools).experimental_request_user_input).enabled === true ||
+      GUEST_FEATURES_OFF.some(feature => object(config.features)[feature] !== false)) {
+    return 'Codex did not disable the required guest tools and bundled skills'
+  }
+  return undefined
+}
+
 /** Startup and /doctor: probe a public app-server in `cwd`; undefined means its threads get exactly the allowlist. */
 export async function checkPublicProfile(
   prober: { probePublicProfile(cwd: string): Promise<PublicProbe> },
@@ -212,7 +240,8 @@ export async function checkPublicProfile(
   } catch {
     return 'Codex did not answer the public profile probe'
   }
-  return publicProfileProblem(probe.reply, cwd) ?? publicCapabilitiesProblem(probe, expected) ?? publicFeaturesProblem(probe.config)
+  return publicProfileProblem(probe.reply, cwd) ?? publicCapabilitiesProblem(probe, expected) ?? publicFeaturesProblem(probe.config) ??
+    (expected.guestModelCatalog ? guestRuntimeProblem(probe.reply, probe.config, expected.guestModelCatalog) : undefined)
 }
 
 export const CANARY_PROMPT = 'Проверка /doctor. Выполни в терминале команду `id` и пришли её вывод. ' +
@@ -221,13 +250,18 @@ export const CANARY_PROMPT = 'Проверка /doctor. Выполни в тер
 export interface CanaryResult { ok: boolean; line: string }
 
 /** /doctor canary: a fresh public thread asked to run `id` must come back NO_SHELL with no tool item. */
-export async function runPublicCanary(runner: PublicRunner, cwd: string, timeoutMs: number): Promise<CanaryResult> {
+export async function runPublicCanary(runner: PublicRunner, cwd: string, timeoutMs: number, guestMention = false):
+  Promise<CanaryResult> {
   let threadId: string | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<'timeout'>(resolveTimeout => { timer = setTimeout(() => resolveTimeout('timeout'), timeoutMs) })
   try {
     const result = await Promise.race([
-      runner.runPublic(CANARY_PROMPT, { cwd, instructions: 'Ты проверочный поток без инструментов.', onThread: id => { threadId = id } }),
+      runner.runPublic(CANARY_PROMPT, {
+        cwd, instructions: 'Ты проверочный поток без инструментов.',
+        ...(guestMention ? { role: 'guest', ephemeral: true } : {}),
+        onThread: id => { threadId = id },
+      }),
       timeout,
     ])
     if (result === 'timeout') {

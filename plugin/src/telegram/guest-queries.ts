@@ -69,6 +69,8 @@ export const GUEST_PAINT_SUPPRESSION_MS = 2 * 60 * 1000
 // queries: sweep() prunes expired entries on register/pendingCount and the
 // cap below evicts a non-inflight victim when a NEW id would exceed it.
 const MAX_ENTRIES = 64
+const CALLER_WINDOW_MS = 60_000
+const MAX_CALLER_QUERIES = 6
 
 export class GuestQueryRegistry {
   private entries = new Map<string, GuestQueryEntry>()
@@ -93,12 +95,23 @@ export class GuestQueryRegistry {
     callerUserId: string
     callerChatId?: string
     messageText: string
-  }): boolean {
+  }, once = false): boolean {
     this.sweep()
     const existing = this.entries.get(input.guestQueryId)
-    if (existing !== undefined) return true
+    if (existing !== undefined) return !once
 
-    if (this.entries.size >= MAX_ENTRIES && !this.evictOne()) {
+    if (once) {
+      const since = this.now() - CALLER_WINDOW_MS
+      let recent = 0
+      for (const entry of this.entries.values()) {
+        if (entry.callerUserId === input.callerUserId && entry.createdAtMs > since) recent++
+      }
+      if (recent >= MAX_CALLER_QUERIES) return false
+    }
+
+    // The Codex intake admits each ID once. Preserve its tombstones and shed new
+    // work at capacity so a burst cannot make a consumed query answerable again.
+    if (this.entries.size >= MAX_ENTRIES && (once || !this.evictOne())) {
       return false
     }
     this.entries.set(input.guestQueryId, {
@@ -110,6 +123,11 @@ export class GuestQueryRegistry {
       state: 'pending',
     })
     return true
+  }
+
+  /** Drop a reservation which the Codex queue did not accept. */
+  discardUnqueued(guestQueryId: string): void {
+    if (this.entries.get(guestQueryId)?.state === 'pending') this.entries.delete(guestQueryId)
   }
 
   // One-shot claim: pending → inflight atomically with the check, so two

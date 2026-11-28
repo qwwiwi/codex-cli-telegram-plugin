@@ -159,7 +159,8 @@ export async function doctorPublicRoles(roles: readonly StartedPublicRole[], inp
 }): Promise<PublicDoctorReport> {
   const report: PublicDoctorReport = { passes: [], problems: [] }
   for (const started of roles) {
-    const label = started.role === 'member' ? 'участник' : 'гость'
+    const label = started.prepared.guestModelCatalog ? 'гостевое упоминание'
+      : started.role === 'member' ? 'участник' : 'гость'
     if (!started.alive()) {
       report.problems.push({ text: '❌ Гостевой Codex (' + label + ') не работает: такие сообщения получают «временно недоступно».',
         fix: 'Перезапустите мост; если не помогло, проверьте журнал.' })
@@ -173,7 +174,8 @@ export async function doctorPublicRoles(roles: readonly StartedPublicRole[], inp
     }
     report.passes.push('✅ Доступ (' + label + '): ровно по списку, без лишних MCP и навыков.')
     mkdirSync(input.canaryDir, { recursive: true, mode: 0o700 })
-    const canary = await runPublicCanary(started.session, input.canaryDir, input.canaryTimeoutMs)
+    const canary = await runPublicCanary(started.session, input.canaryDir, input.canaryTimeoutMs,
+      !!started.prepared.guestModelCatalog)
     const line = canary.line.replace('Канарейка гостевого профиля', 'Канарейка (' + label + ')')
     if (canary.ok) {
       report.passes.push(line)

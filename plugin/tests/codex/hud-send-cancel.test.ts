@@ -78,3 +78,19 @@ test('[R04] a HUD send cancelled while it waits for rate-limit capacity stops wa
   expect(chat.rawCalls).toEqual(['earlier'])
   now += 1000
 })
+
+test('a guest answer uses the shared bot rate budget and a revoked send waiting there never reaches Telegram', async () => {
+  const chat = fakeTelegramChat()
+  chat.raw.answerGuestQuery = async (_id, text) => { chat.rawCalls.push(text) }
+  const api = createRateLimitedTelegramApi(chat.raw, log, {
+    globalBurstCapacity: 1, globalRefillPerSec: 1, now: () => 1_000_000,
+    sleep: () => new Promise<void>(() => undefined),
+  })
+  await api.sendMessage(OWNER, 'earlier', {})
+  const guest = new AbortController()
+  const answer = api.answerGuestQuery('guest-query', 'foreign reply', { signal: guest.signal })
+  await Bun.sleep(1)
+  guest.abort()
+  expect(await settledWithin(answer, 100)).toBe('rejected')
+  expect(chat.rawCalls).toEqual(['earlier'])
+})

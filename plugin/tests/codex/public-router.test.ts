@@ -44,3 +44,16 @@ test('S4 router: a dead or missing public app-server is unavailable, with no fal
   expect(member.calls).toEqual([])
   expect(guest.calls).toEqual([])
 })
+
+test('ephemeral mentions only reach the dedicated backend and never fall back to ordinary guests', async () => {
+  const ordinary = backend('ordinary')
+  const mentions = backend('mentions')
+  const router = new PublicRouter({ guest: ordinary.entry }, mentions.entry)
+  const profile = { cwd: '/c', instructions: 'i', role: 'guest', ephemeral: true } as const
+  expect((await router.runPublic('query', profile)).text).toBe('mentions')
+  expect((await router.runPublic('chat', { ...profile, ephemeral: false })).text).toBe('ordinary')
+  expect(await router.stopPublic('mentions-t')).toBe(true)
+  mentions.kill()
+  await expect(router.runPublic('unavailable', profile)).rejects.toBeInstanceOf(PublicUnavailableError)
+  expect(ordinary.calls).toEqual(['chat'])
+})

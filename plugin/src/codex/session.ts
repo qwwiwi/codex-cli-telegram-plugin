@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { resolve as resolvePath } from 'node:path'
+import { existsSync, lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join, resolve as resolvePath } from 'node:path'
 import { CodexRpc, object, type CodexEvent, type CodexServerRequest } from './rpc.js'
 import { sameFilePatch, type NativeFileChange } from './file-approval.js'
 import { agentTools, type AgentChatActions } from './chat-actions.js'
@@ -8,8 +8,13 @@ import type { PreviewToolResult } from './render-preview.js'
 import { isRoutineServerCommand } from './server-approval-policy.js'
 import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
-import { publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
-import { publicSkillsProblem, type PublicAllow } from './multiuser-readiness.js'
+import {
+  GUEST_CATALOG_FILE, GUEST_MODEL_CATALOG, GUEST_VERIFIED_CODEX_BUILD, guestThreadParams,
+  isTextOnlyGuestHome, publicThreadParams, publicTurnParams, type PublicWebSearch,
+} from './public-profile.js'
+import {
+  guestRuntimeProblem, publicCapabilitiesProblem, publicFeaturesProblem, publicProfileProblem, publicSkillsProblem, type PublicAllow,
+} from './multiuser-readiness.js'
 
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel'
 
@@ -65,6 +70,8 @@ export interface PublicTurnProfile {
   cwd: string
   instructions: string
   threadId?: string
+  // Guest queries never resume history or write a transcript to disk.
+  ephemeral?: boolean
   // The role whose public app-server runs this turn (the router needs it; a session ignores it).
   role?: 'member' | 'guest'
   // Called once the thread is open, before the turn starts (a timeout can then interrupt it).
@@ -138,6 +145,7 @@ type Settings = {
   // Public app-server only: the role's allowlist; every newly opened public thread must see exactly
   // these skills (from `home`) in its own folder before its first turn.
   publicAllow?: PublicAllow
+  publicCodexBuild?: string
 }
 
 /** A public thread whose folder or skills are outside its role's allowlist; it never gets a turn. */
@@ -587,8 +595,40 @@ export class CodexSession {
    */
   async runPublic(text: string, profile: PublicTurnProfile):
     Promise<Result & { threadId: string; toolItems: number }> {
+    const allow = this.settings.publicAllow
+    if (allow?.guestModelCatalog && !profile.ephemeral) {
+      throw new PublicThreadRefused('The Telegram guest mention backend accepts only ephemeral queries')
+    }
+    if (profile.ephemeral) {
+      const home = allow?.home
+      if (profile.role !== 'guest' || !home ||
+          !isTextOnlyGuestHome(this.settings.publicAllow, this.settings.publicWebSearch === 'live')) {
+        throw new PublicThreadRefused('Telegram guest queries require a text-only guest home')
+      }
+      if (this.settings.publicCodexBuild !== GUEST_VERIFIED_CODEX_BUILD || !this.validGuestCatalog(home, allow?.guestModelCatalog)) {
+        throw new PublicThreadRefused('The installed Codex has no verified guest tool catalog')
+      }
+      if (existsSync(join(home, 'AGENTS.md')) || existsSync(join(home, 'AGENTS.override.md'))) {
+        throw new PublicThreadRefused('Telegram guest home contains global instructions')
+      }
+    }
     const threadId = await this.openPublicThread(profile)
-    return this.runPublicTurn(threadId, text, profile.cwd, profile.onThread, undefined, profile.cancelled)
+    try {
+      return await this.runPublicTurn(threadId, text, profile.cwd, profile.onThread, undefined, profile.cancelled)
+    } finally {
+      if (profile.ephemeral) await this.unsubscribeGuestThread(threadId)
+    }
+  }
+
+  private validGuestCatalog(home: string, file: string | undefined): boolean {
+    if (file !== join(home, GUEST_CATALOG_FILE)) return false
+    try {
+      const stat = lstatSync(file)
+      return stat.isFile() && stat.nlink === 1 && (stat.mode & 0o777) === 0o400 &&
+        readFileSync(file, 'utf8') === GUEST_MODEL_CATALOG
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -599,7 +639,9 @@ export class CodexSession {
    */
   async runHookProof(cwd: string, prompt: string, onThread: (threadId: string) => void, onCommandRan: () => void):
     Promise<Result & { threadId: string; toolItems: number }> {
-    const params = publicThreadParams(cwd, 'Ты проверочный поток: проверяется, что хук запрещает вызов инструмента.', 'disabled')
+    const instructions = 'Ты проверочный поток: проверяется, что хук запрещает вызов инструмента.'
+    const guestCatalog = this.settings.publicAllow?.guestModelCatalog
+    const params = guestCatalog ? guestThreadParams(cwd, instructions) : publicThreadParams(cwd, instructions, 'disabled')
     const reply = await this.rpc.request('thread/start', {
       ...params, config: { ...object(params.config), 'features.shell_tool': true }, ephemeral: true,
     })
@@ -609,7 +651,19 @@ export class CodexSession {
     }
     this.proofThreads.add(id)
     this.publicThreads.add(id)
-    return this.runPublicTurn(id, prompt, cwd, onThread, onCommandRan)
+    try {
+      if (guestCatalog) {
+        const config = await this.rpc.request('config/read', { cwd, includeLayers: false }, 10_000)
+        const problem = guestRuntimeProblem(reply, config, guestCatalog)
+        if (problem) throw new PublicThreadRefused(problem)
+      }
+      return await this.runPublicTurn(id, prompt, cwd, onThread, onCommandRan)
+    } finally {
+      if (guestCatalog) {
+        await this.unsubscribeGuestThread(id)
+        this.proofThreads.delete(id)
+      }
+    }
   }
 
   private async runPublicTurn(threadId: string, text: string, cwd: string, onThread?: (threadId: string) => void,
@@ -697,12 +751,21 @@ export class CodexSession {
    * refuses comes back undefined; publicCapabilitiesProblem fails it closed.
    */
   async probePublicProfile(cwd: string): Promise<PublicProbe> {
-    const reply = await this.rpc.request('thread/start', {
-      ...publicThreadParams(cwd, 'Проверка профиля.', this.settings.publicWebSearch), ephemeral: true,
-    })
+    const instructions = 'Проверка профиля.'
+    const params = this.settings.publicAllow?.guestModelCatalog ? guestThreadParams(cwd, instructions)
+      : { ...publicThreadParams(cwd, instructions, this.settings.publicWebSearch), ephemeral: true }
+    const reply = await this.rpc.request('thread/start', params)
     const id = object(reply.thread).id
     if (typeof id !== 'string' || !id) return { reply, mcp: {} }
     this.publicThreads.add(id)
+    try {
+      return await this.readPublicProfile(reply, id, cwd)
+    } finally {
+      if (this.settings.publicAllow?.guestModelCatalog) await this.unsubscribeGuestThread(id)
+    }
+  }
+
+  private async readPublicProfile(reply: Record<string, unknown>, id: string, cwd: string): Promise<PublicProbe> {
     const optional = (method: string, params: Record<string, unknown>) =>
       this.rpc.request(method, params, 10_000).catch(() => undefined)
     const [mcp, skills, apps, config] = await Promise.all([
@@ -733,7 +796,7 @@ export class CodexSession {
 
   private async openPublicThread(profile: PublicTurnProfile): Promise<string> {
     const params = publicThreadParams(profile.cwd, profile.instructions, this.settings.publicWebSearch)
-    const saved = profile.threadId
+    const saved = profile.ephemeral ? undefined : profile.threadId
     if (saved && saved !== this.threadId && !this.sideThreads.has(saved) && !this.proofThreads.has(saved)) {
       if (this.publicThreads.has(saved)) return saved
       try {
@@ -748,15 +811,42 @@ export class CodexSession {
         this.settings.onWarning?.('Could not resume a public thread; it starts fresh')
       }
     }
-    const reply = await this.rpc.request('thread/start', params)
+    const reply = await this.rpc.request('thread/start', profile.ephemeral
+      ? guestThreadParams(profile.cwd, profile.instructions) : params)
     const id = object(reply.thread).id
-    if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id)) {
+    if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id) || this.publicThreads.has(id)) {
       throw new Error('Codex did not return a public thread ID')
     }
-    if (typeof reply.cwd === 'string' && reply.cwd !== profile.cwd) throw new PublicThreadRefused('Codex opened a public thread in another folder')
-    await this.checkPublicThread(profile.cwd)
-    this.publicThreads.add(id)
-    return id
+    try {
+      if (profile.ephemeral) {
+        const probe = await this.readPublicProfile(reply, id, profile.cwd)
+        const allow = this.settings.publicAllow!
+        const problem = publicProfileProblem(reply, profile.cwd) ??
+          publicCapabilitiesProblem(probe, allow) ?? publicFeaturesProblem(probe.config) ??
+          guestRuntimeProblem(reply, probe.config, allow.guestModelCatalog!)
+        if (problem) throw new PublicThreadRefused(problem)
+      } else {
+        if (typeof reply.cwd === 'string' && reply.cwd !== profile.cwd) {
+          throw new PublicThreadRefused('Codex opened a public thread in another folder')
+        }
+        await this.checkPublicThread(profile.cwd)
+      }
+      this.publicThreads.add(id)
+      return id
+    } catch (error) {
+      if (profile.ephemeral) await this.unsubscribeGuestThread(id)
+      throw error
+    }
+  }
+
+  private async unsubscribeGuestThread(threadId: string): Promise<void> {
+    try {
+      await this.rpc.request('thread/unsubscribe', { threadId }, 2000)
+    } catch {
+      this.settings.onWarning?.('Codex did not confirm guest thread unsubscribe')
+    } finally {
+      this.publicThreads.delete(threadId)
+    }
   }
 
   // Before the first turn of a newly opened public thread: the skills Codex loads for its own

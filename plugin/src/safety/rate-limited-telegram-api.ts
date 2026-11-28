@@ -442,7 +442,7 @@ export function createRateLimitedTelegramApi(
 
   // A cancelled `signal` stops the wait before any slot is taken.
   async function waitForCapacity(
-    state: ChatState,
+    state: ChatState | undefined,
     kind: CapacityKind,
     signal?: AbortSignal,
   ): Promise<number> {
@@ -453,25 +453,24 @@ export function createRateLimitedTelegramApi(
     // robust against future async interleaving.
     for (;;) {
       const t = now()
-      const chatWait = waitMs(state.bucket, t)
+      const chatWait = state ? waitMs(state.bucket, t) : 0
       const globalWait = waitMs(globalBucket, t)
       // Edits stop short of the send reserve and auxiliary sends short of the
       // reply reserve, so those slots stay free for the owner's replies.
-      const minuteWait = windowWaitMs(state.windowTimes, minuteLimit[kind], t)
+      const minuteWait = state ? windowWaitMs(state.windowTimes, minuteLimit[kind], t) : 0
       const editWait =
-        kind === 'edit'
+        kind === 'edit' && state
           ? windowWaitMs(state.editWindowTimes, cfg.perChatEditsMaxPerMinute, t)
           : 0
       const cooldownWait = Math.max(0, cooldownUntil - t)
       const w = Math.max(chatWait, globalWait, minuteWait, editWait, cooldownWait)
       if (w === 0) {
-        consume(state.bucket)
         consume(globalBucket)
-        state.windowTimes.push(t)
-        // Only track edit timestamps when the edits-only cap is on; with the
-        // default (off) nothing ever prunes this array.
-        if (kind === 'edit' && cfg.perChatEditsMaxPerMinute > 0) {
-          state.editWindowTimes.push(t)
+        if (state) {
+          consume(state.bucket)
+          state.windowTimes.push(t)
+          // With the edits-only cap off, nothing prunes the edits-only window.
+          if (kind === 'edit' && cfg.perChatEditsMaxPerMinute > 0) state.editWindowTimes.push(t)
         }
         return t - startedAt
       }
@@ -967,13 +966,15 @@ export function createRateLimitedTelegramApi(
       text: string,
       guestOpts: AnswerGuestQueryOpts,
     ): Promise<void> {
-      // No per-chat FIFO: guest queries have no allowlisted chat id and are
-      // one-shot by contract — there is never a second send to order after.
-      // The 429-retry wrapper still applies (a retry of a FAILED call does
-      // not double-answer; Telegram only consumes the query on success).
-      return withRetry('answerGuestQuery', () =>
-        raw.answerGuestQuery(guestQueryId, text, guestOpts),
-      )
+      // No per-chat FIFO: guest queries are scoped to an opaque query ID.
+      // Charge the shared budget and retry only explicit Telegram 429 rejections.
+      const signal = guestOpts.signal
+      if (signal?.aborted) throw new SendCancelledError()
+      const waited = await waitForCapacity(undefined, 'send', signal)
+      return withRetry('answerGuestQuery', () => {
+        if (signal?.aborted) throw new SendCancelledError()
+        return raw.answerGuestQuery(guestQueryId, text, guestOpts)
+      }, 0, undefined, waited, signal)
     },
   }
 }

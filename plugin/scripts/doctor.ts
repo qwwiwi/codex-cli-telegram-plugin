@@ -1,6 +1,6 @@
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative, sep } from 'node:path'
-import { loadConfig, type RuntimeEnv, RuntimeEnvSchema } from '../src/config.js'
+import { loadConfig, resolveGuestModeEnabled, type RuntimeEnv, RuntimeEnvSchema } from '../src/config.js'
 import { type ApprovalSetup, resolveApprovalSetup } from '../src/codex/approval-mode.js'
 import { ackReactionMode, parseReactionPalette } from '../src/codex/reactions.js'
 import { OWNER_INSTRUCTIONS_CHECK_PREFIX, ownerInstructionChecks, ownerInstructionsHome } from '../src/codex/owner-instructions-lock.js'
@@ -290,6 +290,15 @@ export async function runDoctor(
     }
     report(bot.id === expectedBotId, 'Токен действителен и принадлежит указанному боту.',
       'Токен действителен, но ID бота отличается от TELEGRAM_EXPECTED_BOT_ID. Проверьте пару токен/ID.')
+    if (config && resolveGuestModeEnabled(config)) {
+      const supported = bot.supports_guest_queries === true
+      checks.push(supported
+        ? { status: 'ok', message: 'Telegram Guest Mode доступен (supports_guest_queries).' }
+        : { status: 'warning', message: 'Telegram Guest Mode недоступен (supports_guest_queries). Включите его в BotFather.' })
+      if (env.KROT_MULTIUSER !== '1') {
+        checks.push({ status: 'warning', message: 'Гостевые упоминания требуют изоляции KROT_MULTIUSER=1.' })
+      }
+    }
   } catch {
     checks.push({ status: 'error', message: 'Не удалось выполнить getMe. Проверьте DNS и HTTPS-доступ к api.telegram.org.' })
     return checks

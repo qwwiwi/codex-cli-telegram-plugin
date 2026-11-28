@@ -279,6 +279,7 @@ export interface GuestFileAnswer {
 
 // Options for the one-shot guest answer (Guest Mode, Bot API 10.0).
 export interface AnswerGuestQueryOpts {
+  signal?: AbortSignal
   parse_mode?: 'MarkdownV2' | 'HTML'
   // The formatting of the answer text (the article text or the file caption) as entities; set by the safe wrapper.
   entities?: Entity[]
@@ -839,6 +840,8 @@ export function createTelegramApi(bot: Bot, token: string, guard: WireGuard): Te
       return { path, size: buf.length }
     },
     async answerGuestQuery(guestQueryId, text, opts) {
+      // grammY uses a separate AbortSignal type, as for sendMessage above.
+      const signal = opts.signal as unknown as Parameters<typeof bot.api.answerGuestQuery>[2]
       // answerGuestQuery takes an InlineQueryResult; a text answer is an
       // article with InputTextMessageContent. `id` is scoped to the query
       // (one result per answer), so a constant is fine.
@@ -861,6 +864,7 @@ export function createTelegramApi(bot: Bot, token: string, guard: WireGuard): Te
                 document_file_id: opts.file.fileId,
                 ...caption,
               },
+          signal,
         )
         return
       }
@@ -873,7 +877,7 @@ export function createTelegramApi(bot: Bot, token: string, guard: WireGuard): Te
           message_text: shown.text,
           entities: wireEntities(shown.entities),
         },
-      })
+      }, signal)
     },
   }
 }

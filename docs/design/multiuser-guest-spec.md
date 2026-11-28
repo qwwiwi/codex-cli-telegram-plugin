@@ -64,6 +64,12 @@
 | Commands | all | `/new`, `/help`, `/whoami` | none |
 
 **(a) Guest Mode answers**
+
+The implemented Codex bridge uses the existing `guest_mode.enabled` setting
+and Telegram's BotFather toggle. Only the owner and active `member` accounts
+can summon it. Mentions use a dedicated text-only app-server with a bridge-managed
+model catalog. The public audience and `/guest` command below are outside the
+approved implementation.
 1. `guest_message` arrives; drop it if `from` is missing or a bot, or `guest_query_id` is empty.
 2. Audience gate on `from.id`: `allowlist` (owner and members, the default) or `anyone` (opt-in). A dropped query is never answered.
 3. Rate limit, then `GuestQueryRegistry.register` (reuse the existing file as is).

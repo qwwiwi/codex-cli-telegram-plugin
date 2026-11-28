@@ -41,7 +41,9 @@ import { createHash } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 
-import { PUBLIC_FEATURES_OFF } from './public-profile.js'
+import {
+  GUEST_CATALOG_FILE, GUEST_FEATURES_OFF, GUEST_MODEL, GUEST_MODEL_CATALOG, GUEST_VERIFIED_CODEX_BUILD, PUBLIC_FEATURES_OFF,
+} from './public-profile.js'
 import { object } from './rpc.js'
 
 /**
@@ -57,6 +59,7 @@ export class PublicHomeError extends Error {
 
 export type PublicRole = 'member' | 'guest'
 export const PUBLIC_ROLES: readonly PublicRole[] = ['member', 'guest']
+export const GUEST_MENTIONS_HOME = 'guest-mentions'
 
 export interface McpAllow { name: string; publicSafe: boolean }
 export interface RolePolicy { skills: 'all' | string[]; mcp: McpAllow[]; webSearch: boolean }
@@ -74,6 +77,8 @@ export interface PreparedHome {
   skills: string[]
   mcp: string[]
   webSearch: boolean
+  /** The isolated foreign-chat backend's bridge-written tool-free catalog. */
+  guestModelCatalog?: string
   /** Environment variable names the copied public_safe MCP servers read. */
   envVars?: string[]
   /** sha256 of the written config.toml and the hook script it runs; the cached hook proof is valid for this hash only. */
@@ -491,6 +496,7 @@ function availableSkills(dir: string): string[] {
 /** Adds the allowlisted files to a newly created public role directory. */
 export function preparePublicHome(input: {
   role: PublicRole; policy: PublicPolicy; home: string; ownerCodexHome: string; runtime: HookRuntime
+  guestMentions?: boolean
   beforeCreate?: (path: string) => void
   checkParents?: () => void
 }): PreparedHome {
@@ -501,7 +507,12 @@ export function preparePublicHome(input: {
     ownedPublicDirectory(home, identity)
   }
   const before = (path: string) => input.beforeCreate?.(path)
-  const rolePolicy = policy.roles[role]
+  const guestMentions = input.guestMentions === true
+  if (guestMentions && (role !== 'guest' || input.runtime.codexBuild !== GUEST_VERIFIED_CODEX_BUILD)) {
+    throw new PublicHomeError('The installed Codex build has no verified guest tool catalog')
+  }
+  const guestModelCatalog = guestMentions ? join(home, GUEST_CATALOG_FILE) : undefined
+  const rolePolicy = guestMentions ? { skills: [], mcp: [], webSearch: false } : policy.roles[role]
   // Skills: every name must exist in the public skills folder.
   const available = availableSkills(policy.skillsDir)
   const skills = rolePolicy.skills === 'all' ? available : [...new Set(rolePolicy.skills)]
@@ -570,12 +581,25 @@ export function preparePublicHome(input: {
     '# Written by the Telegram bridge at every start: the Codex home of ' + role + ' threads. Do not edit;',
     '# change public-access.toml instead.',
     'web_search = ' + JSON.stringify(rolePolicy.webSearch && role === 'member' ? 'live' : 'disabled'),
+    // These startup settings belong only to the separate foreign-chat app-server.
+    ...(guestModelCatalog ? [
+      'project_doc_max_bytes = 0',
+      'project_root_markers = []',
+      'model = ' + JSON.stringify(GUEST_MODEL),
+      'model_provider = "openai"',
+      'model_catalog_json = ' + JSON.stringify(guestModelCatalog),
+    ] : []),
     '',
     '[features]',
     ...PUBLIC_FEATURES_OFF.map(feature => feature + ' = false'),
+    ...(guestMentions ? GUEST_FEATURES_OFF.map(feature => feature + ' = false') : []),
     // Forced on whatever the owner set: the permission hook below must run (the startup probe checks it).
     'hooks = true',
     '',
+    ...(guestMentions ? [
+      '[tools.experimental_request_user_input]', 'enabled = false', '',
+      '[skills.bundled]', 'enabled = false', '',
+    ] : []),
     '# Account (ChatGPT) connectors off for every app, on top of features.apps = false.',
     '[apps._default]',
     'enabled = false',
@@ -598,13 +622,21 @@ export function preparePublicHome(input: {
   before(configPath)
   check()
   writeFileSync(configPath, config, { flag: 'wx', mode: 0o600 })
+  if (guestModelCatalog) {
+    before(guestModelCatalog)
+    check()
+    writeFileSync(guestModelCatalog, GUEST_MODEL_CATALOG, { flag: 'wx', mode: 0o400 })
+  }
   const authPath = join(home, 'auth.json')
   before(authPath)
   check()
   copyExclusive(auth, authPath, 0o600, check)
   // The hook script, the Codex build and the bun it runs on are part of what the proof proved:
   // a replaced hook build, a Codex upgrade or another bun needs a new proof.
-  const hash = createHash('sha256').update(config).update('\0')
+  const hash = createHash('sha256')
+    .update(guestModelCatalog ? config.replace(JSON.stringify(guestModelCatalog), JSON.stringify(GUEST_CATALOG_FILE)) : config)
+    .update('\0')
+  if (guestModelCatalog) hash.update(GUEST_MODEL_CATALOG).update('\0')
   try {
     hash.update(readFileSync(hookCommand.split(' ')[1]!))
   } catch {
@@ -612,7 +644,7 @@ export function preparePublicHome(input: {
   }
   hash.update('\0codex ' + input.runtime.codexBuild + '\0bun ' + input.runtime.bun)
   return {
-    role, home, skills, mcp: rolePolicy.mcp.map(allow => allow.name),
+    role, home, skills, ...(guestModelCatalog ? { guestModelCatalog } : {}), mcp: rolePolicy.mcp.map(allow => allow.name),
     webSearch: rolePolicy.webSearch && role === 'member', envVars: [...new Set(envVars)], configHash: hash.digest('hex'),
   }
 }
@@ -634,6 +666,6 @@ const ROLE_LABEL: Record<PublicRole, string> = { member: 'Участник', gue
 /** /doctor lines: what each public role may use. */
 export function publicRolesSummary(prepared: readonly PreparedHome[]): string[] {
   const list = (items: readonly string[]) => items.length ? items.join(', ') : 'нет'
-  return prepared.map(home => ROLE_LABEL[home.role] + ': навыки: ' + list(home.skills) + '; MCP: ' + list(home.mcp) +
+  return prepared.map(home => (home.guestModelCatalog ? 'Гостевые упоминания' : ROLE_LABEL[home.role]) + ': навыки: ' + list(home.skills) + '; MCP: ' + list(home.mcp) +
     '; веб-поиск: ' + (home.webSearch ? 'да' : 'нет') + '; команды и запись файлов: нет')
 }
