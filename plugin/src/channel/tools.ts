@@ -13,10 +13,11 @@ import { basename, extname, join } from 'path'
 import { mkdirSync, writeFileSync } from 'fs'
 import type { Bot } from 'grammy'
 import { InputFile } from 'grammy'
-import type { ReactionTypeEmoji } from 'grammy/types'
+import type { MessageEntity, ReactionTypeEmoji } from 'grammy/types'
 import { z } from 'zod'
 
 import type { AppConfig, StatePaths } from '../config.js'
+import type { Entity } from '../format/visible.js'
 import type { Logger } from '../log.js'
 import type { MultichatPolicy } from '../chats/policy-loader.js'
 import type { StatusManager, StatusState } from '../status/status-manager.js'
@@ -123,6 +124,9 @@ export interface RemoveKeyboardLike {
 export interface SendMessageOpts {
   reply_to_message_id?: number
   parse_mode?: 'MarkdownV2' | 'HTML'
+  // The formatting of `text` as entities (UTF-16 offsets). Set by the safe wrapper, which sends the text
+  // Telegram shows plus entities and never a parse_mode; callers pass parse_mode and let the wrapper render it.
+  entities?: Entity[]
   reply_markup?: InlineKeyboardLike
   // A reply keyboard or its removal, sent as reply_markup when no inline keyboard is set. Its fields are
   // bot-authored (button labels, a web_app URL), so the safe wrapper passes it unchanged.
@@ -170,6 +174,8 @@ export interface SendMessageOpts {
 
 export interface EditOpts {
   parse_mode?: 'MarkdownV2' | 'HTML'
+  // See SendMessageOpts.entities.
+  entities?: Entity[]
   // PRX-1 TASK-2 (2026-05-27): inline keyboard mutation on edit. Needed by
   // the AskUserQuestion relay to re-render the multi-select question card
   // when a toggle button is pressed (text changes — `[ ]` → `[x]` — AND
@@ -523,6 +529,11 @@ type RawSendRichMessageFn = (
   body: Record<string, unknown>,
 ) => Promise<RawSendRichResponse>
 
+// The bridge's entities are a subset of the Bot API's: typed here so a field the wire does not accept fails to compile.
+function wireEntities(entities: readonly Entity[]): MessageEntity[] {
+  return entities.map(entity => ({ ...entity }))
+}
+
 // Thin wrapper around grammY bot.api. Keeps the rest of the system free of
 // grammy-specific quirks (reply_parameters vs reply_to_message_id, etc).
 export function createTelegramApi(bot: Bot, token: string): TelegramApi {
@@ -535,6 +546,7 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
       if (opts.parse_mode !== undefined) {
         other.parse_mode = opts.parse_mode
       }
+      if (opts.entities !== undefined) other.entities = wireEntities(opts.entities)
       if (opts.reply_markup !== undefined) {
         other.reply_markup = opts.reply_markup
       } else if (opts.reply_keyboard !== undefined) {
@@ -593,6 +605,7 @@ export function createTelegramApi(bot: Bot, token: string): TelegramApi {
     async editMessageText(chatId, messageId, text, opts) {
       const other: Record<string, unknown> = {}
       if (opts.parse_mode !== undefined) other.parse_mode = opts.parse_mode
+      if (opts.entities !== undefined) other.entities = wireEntities(opts.entities)
       if (opts.reply_markup !== undefined) other.reply_markup = opts.reply_markup
       await bot.api.editMessageText(chatId, messageId, text, other)
     },

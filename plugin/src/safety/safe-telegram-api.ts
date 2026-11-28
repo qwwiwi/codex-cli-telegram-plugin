@@ -37,6 +37,7 @@ import type {
 } from '../channel/tools.js'
 import { htmlToPlainText, TELEGRAM_MAX_MESSAGE, telegramTextLength } from '../format/chunk.js'
 import { escapeHtml, escapeHtmlAttr } from '../format/html.js'
+import { mask, render, type SourceFormat, type VisibleText } from '../format/visible.js'
 import { redactSecrets } from './redact.js'
 import { validateTelegramHtml } from './html-validator.js'
 import { richErrorClass } from '../format/rich.js'
@@ -135,9 +136,18 @@ export function redactOutboundText(text: string, parseMode: 'MarkdownV2' | 'HTML
   return redactSecrets(text, parseMode === 'HTML' ? htmlSecretForms(secrets) : secrets)
 }
 
-// The length Telegram checks against its message limit: what it shows for HTML, the raw text otherwise.
-function shownLength(text: string, parseMode: 'MarkdownV2' | 'HTML' | undefined): number {
-  return parseMode === 'HTML' ? telegramTextLength(text) : text.length
+/**
+ * The masked text Telegram will show for `text` sent with `parseMode`, its formatting as entities. Masking can
+ * grow a message (`[REDACTED]` is longer than a short value) past the limit Telegram counts on what it shows:
+ * that is refused before the request, so the caller splits the text instead of losing it to a 400.
+ */
+function shownMasked(text: string, parseMode: SourceFormat, secrets: ReadonlyArray<string> | undefined): VisibleText {
+  const shown = render(text, parseMode)
+  const visible = mask(shown, secrets)
+  if (visible.text.length > TELEGRAM_MAX_MESSAGE && shown.text.length <= TELEGRAM_MAX_MESSAGE) {
+    throw new MaskedOverflowError('the masked message is longer than Telegram allows; nothing was sent')
+  }
+  return visible
 }
 
 export function createSafeTelegramApi(
@@ -180,27 +190,17 @@ export function createSafeTelegramApi(
   }
 
   return {
-    // The redaction choke point for every outgoing text: the result carries the payload actually sent.
+    // The redaction choke point for every outgoing text: the source is rendered to the text Telegram shows,
+    // masked there, and sent as text + entities without a parse_mode. The result carries what was sent.
     async sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<SentMessage> {
-      const { text: safeText, parseMode } = sanitize(text, opts.parse_mode)
-      // Masking can grow a message (`[REDACTED]` is longer than a short value) past the limit Telegram counts on
-      // what it shows. Refuse before the request so the caller splits the text instead of losing it to a 400.
-      if (shownLength(safeText, parseMode) > TELEGRAM_MAX_MESSAGE &&
-          shownLength(text, opts.parse_mode) <= TELEGRAM_MAX_MESSAGE) {
-        throw new MaskedOverflowError('the masked message is longer than Telegram allows; nothing was sent')
-      }
-      // Rebuild opts without mutating caller's object.
-      const safeOpts: SendMessageOpts = { ...opts }
-      if (parseMode === undefined) {
-        delete safeOpts.parse_mode
-      } else {
-        safeOpts.parse_mode = parseMode
-      }
+      const visible = shownMasked(text, opts.parse_mode, extraSecrets)
+      const { parse_mode: _parseMode, ...rest } = opts
+      const safeOpts: SendMessageOpts = { ...rest, entities: visible.entities }
       if (safeOpts.reply_markup) {
         safeOpts.reply_markup = redactReplyMarkup(safeOpts.reply_markup, extraSecrets)
       }
-      const result = await raw.sendMessage(chatId, safeText, safeOpts)
-      return { ...result, sent: { text: safeText, format: parseMode ?? 'plain' } }
+      const result = await raw.sendMessage(chatId, visible.text, safeOpts)
+      return { ...result, sent: { text: visible.text, format: 'plain' } }
     },
 
     // Widget html is CODE, not prose: redaction must never silently rewrite it
@@ -279,13 +279,9 @@ export function createSafeTelegramApi(
     },
 
     async editMessageText(chatId: string, messageId: number, text: string, opts: EditOpts): Promise<void> {
-      const { text: safeText, parseMode } = sanitize(text, opts.parse_mode)
-      const safeOpts: EditOpts = { ...opts }
-      if (parseMode === undefined) {
-        delete safeOpts.parse_mode
-      } else {
-        safeOpts.parse_mode = parseMode
-      }
+      const visible = shownMasked(text, opts.parse_mode, extraSecrets)
+      const { parse_mode: _parseMode, ...rest } = opts
+      const safeOpts: EditOpts = { ...rest, entities: visible.entities }
       // PRX-1 TASK-2 (2026-05-27): edit-time reply_markup mutation needs
       // the same secret-redaction treatment as the send path. Without
       // this an inline keyboard re-render (multi-select toggle, etc.)
@@ -301,7 +297,7 @@ export function createSafeTelegramApi(
       if (opts?.reply_markup !== undefined) {
         safeOpts.reply_markup = redactReplyMarkup(opts.reply_markup, extraSecrets)
       }
-      return raw.editMessageText(chatId, messageId, safeText, safeOpts)
+      return raw.editMessageText(chatId, messageId, visible.text, safeOpts)
     },
 
     // ─── Pass-through methods ────────────────────────────────────────

@@ -33,7 +33,7 @@ const NAMED_ENTITIES: ReadonlyMap<string, string> = new Map([['lt', '<'], ['gt',
 const TAG_RE = /<(\/?)([a-zA-Z][\w-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>/y
 const ENTITY_RE = /&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z]+));/y
 
-interface Token {
+export interface Token {
   /** The source text of the token. */
   raw: string
   /** What Telegram shows for it; its length is what Telegram counts. */
@@ -51,7 +51,7 @@ function decodeEntity(match: RegExpExecArray): string | undefined {
 }
 
 // `markup` false: plain text, where every code point is literal (no tags, no entities).
-function tokenize(html: string, markup = true): Token[] {
+export function tokenize(html: string, markup = true): Token[] {
   const tokens: Token[] = []
   let i = 0
   while (i < html.length) {

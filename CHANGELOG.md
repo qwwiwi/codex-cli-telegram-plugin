@@ -5,6 +5,7 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 
 ## Unreleased
 
+- Masking sees exactly what the reader sees: messages and edits leave the bridge as the text Telegram shows plus its formatting beside it, never as HTML or Markdown. A registered value split by formatting, written with character codes or hidden in a link target is masked in the shown text, and the formatting around it is kept. A link whose label or target held a value arrives as its masked label, not clickable.
 - Multi-user Codex starts in fresh, private role-home generations and carries over eligible thread history. A separate Bun process retires old login copies and generations. `/doctor` lists generations it could not safely remove.
   - History that cannot be read (for example a file without read permission) no longer gets lost: the old folder is kept, the import is retried at the next start, and `/doctor` names the folder.
   - The cleanup process removes only the old folders its bridge listed under the token lock and stops if that bridge is gone, so it can never touch a home built by a newer bridge.
