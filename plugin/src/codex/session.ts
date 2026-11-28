@@ -8,7 +8,7 @@ import type { PreviewToolResult } from './render-preview.js'
 import { isRoutineServerCommand } from './server-approval-policy.js'
 import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
-import { publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
+import { isTextOnlyGuestHome, publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
 import { publicSkillsProblem, type PublicAllow } from './multiuser-readiness.js'
 
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel'
@@ -65,6 +65,8 @@ export interface PublicTurnProfile {
   cwd: string
   instructions: string
   threadId?: string
+  // Guest queries never resume history or write a transcript to disk.
+  ephemeral?: boolean
   // The role whose public app-server runs this turn (the router needs it; a session ignores it).
   role?: 'member' | 'guest'
   // Called once the thread is open, before the turn starts (a timeout can then interrupt it).
@@ -587,8 +589,16 @@ export class CodexSession {
    */
   async runPublic(text: string, profile: PublicTurnProfile):
     Promise<Result & { threadId: string; toolItems: number }> {
+    if (profile.ephemeral && (profile.role !== 'guest' ||
+        !isTextOnlyGuestHome(this.settings.publicAllow, this.settings.publicWebSearch === 'live'))) {
+      throw new PublicThreadRefused('Telegram guest queries require a text-only guest home')
+    }
     const threadId = await this.openPublicThread(profile)
-    return this.runPublicTurn(threadId, text, profile.cwd, profile.onThread, undefined, profile.cancelled)
+    try {
+      return await this.runPublicTurn(threadId, text, profile.cwd, profile.onThread, undefined, profile.cancelled)
+    } finally {
+      if (profile.ephemeral) this.publicThreads.delete(threadId)
+    }
   }
 
   /**
@@ -733,7 +743,7 @@ export class CodexSession {
 
   private async openPublicThread(profile: PublicTurnProfile): Promise<string> {
     const params = publicThreadParams(profile.cwd, profile.instructions, this.settings.publicWebSearch)
-    const saved = profile.threadId
+    const saved = profile.ephemeral ? undefined : profile.threadId
     if (saved && saved !== this.threadId && !this.sideThreads.has(saved) && !this.proofThreads.has(saved)) {
       if (this.publicThreads.has(saved)) return saved
       try {
@@ -748,9 +758,9 @@ export class CodexSession {
         this.settings.onWarning?.('Could not resume a public thread; it starts fresh')
       }
     }
-    const reply = await this.rpc.request('thread/start', params)
+    const reply = await this.rpc.request('thread/start', profile.ephemeral ? { ...params, ephemeral: true } : params)
     const id = object(reply.thread).id
-    if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id)) {
+    if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id) || this.publicThreads.has(id)) {
       throw new Error('Codex did not return a public thread ID')
     }
     if (typeof reply.cwd === 'string' && reply.cwd !== profile.cwd) throw new PublicThreadRefused('Codex opened a public thread in another folder')

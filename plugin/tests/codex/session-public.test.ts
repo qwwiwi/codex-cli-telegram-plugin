@@ -365,3 +365,35 @@ test('S4 R4: the hook proof turn reports every executed or ambiguous command ite
   complete(threadId, 'turn-1', 'DONE')
   await run
 })
+
+test('a Telegram guest query starts ephemeral and ignores a stale chat thread', async () => {
+  const rpc = new FakeRpc()
+  const { session, complete, publicDir } = fixture(rpc, {
+    publicAllow: { mcp: [], skills: [], home: '/isolated-guest-home' },
+  })
+  rpc.skillsReply = { data: [{ cwd: publicDir, skills: [], errors: [] }] }
+  const run = session.runPublic('mention', {
+    cwd: publicDir, instructions: 'guest only', role: 'guest', ephemeral: true, threadId: 'other-chat-history',
+  })
+  await until(() => rpc.of('turn/start').length === 1)
+  const threadId = rpc.of('turn/start')[0]?.threadId as string
+  complete(threadId, 'turn-1')
+  await run
+  expect(rpc.of('thread/resume')).toHaveLength(0)
+  expect(rpc.of('thread/start')[0]).toMatchObject({ ephemeral: true, sandbox: 'read-only', approvalPolicy: 'never' })
+  expect(rpc.of('skills/list')).toHaveLength(1)
+  expect(session.threadRole(threadId)).toBe('unknown')
+})
+
+test('ephemeral Telegram guest requests require a verified home with no public tools', async () => {
+  for (const publicAllow of [undefined, { mcp: ['tool'], skills: [], home: '/guest' },
+    { mcp: [], skills: ['skill'], home: '/guest' }]) {
+    const rpc = new FakeRpc()
+    const { session, publicDir } = fixture(rpc, publicAllow ? { publicAllow } : {})
+    await expect(session.runPublic('mention', {
+      cwd: publicDir, instructions: 'guest only', role: 'guest', ephemeral: true,
+      cancelled: () => true,
+    })).rejects.toThrow('text-only guest home')
+    expect(rpc.of('thread/start')).toHaveLength(0)
+  }
+})

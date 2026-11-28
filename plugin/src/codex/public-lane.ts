@@ -7,6 +7,7 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'n
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
+import { MESSAGE_HARD_LIMIT } from '../format/visible.js'
 import { redactSecrets } from '../safety/redact.js'
 import { frameUserMessage, publicRoleInstructions, userProvenance } from './provenance.js'
 import { object } from './rpc.js'
@@ -27,6 +28,8 @@ export interface PublicItem {
   text: string
   /** Where the turn is recorded outside the lane (the owner's Brain journal, always as foreign). */
   journal?: PublicJournal
+  /** An isolated, one-shot Telegram guest reply. Never sent through sendMessage or journaled. */
+  guestQuery?: (text: string, signal: AbortSignal) => Promise<void>
 }
 
 /** The record of one public turn: bound before it runs, settled once its reply was or was not sent. */
@@ -98,7 +101,12 @@ export interface PublicLaneOptions {
 }
 
 // A turn in flight: its item, its thread once known, and whether it was cancelled (access revoked, lane stopped).
-interface RunningTurn { item: PublicItem; threadId?: string; cancelled: boolean }
+interface RunningTurn {
+  item: PublicItem
+  threadId?: string
+  cancelled: boolean
+  guestReply?: AbortController
+}
 
 export type PublicReceive = 'accepted' | 'full' | 'refused' | 'stopping'
 
@@ -108,6 +116,7 @@ const QUEUE_CAP = 16
 const REPLY_CHARS = 4000
 // Private chat: the user ID; group: the chat ID; topic: <chatId>__t<topicId>.
 const CHAT_KEY = /^-?\d{1,20}(?:__t\d{1,12})?$/u
+const GUEST_KEY = /^guest_\d{1,20}$/u
 const DEFAULT_TIMEOUTS = { member: 10 * 60_000, guest: 120_000 }
 const APOLOGY_TIMEOUT = 'Не успела ответить вовремя. Попробуй спросить короче.'
 const APOLOGY_FAILED = 'Не получилось ответить. Попробуй ещё раз позже.'
@@ -162,7 +171,9 @@ export class PublicLane {
 
   receive(item: PublicItem): PublicReceive {
     if (this.stopping) return 'stopping'
-    if (!CHAT_KEY.test(item.chatKey)) return 'refused'
+    if (item.guestQuery ? item.role !== 'guest' || !GUEST_KEY.test(item.chatKey) : !CHAT_KEY.test(item.chatKey)) {
+      return 'refused'
+    }
     const queue = this.queues.get(item.chatKey) ?? []
     if (queue.length >= QUEUE_CAP) return 'full'
     queue.push(item)
@@ -175,7 +186,10 @@ export class PublicLane {
   stop(): void {
     this.stopping = true
     this.queues.clear()
-    for (const turn of this.running.values()) turn.cancelled = true
+    for (const turn of this.running.values()) {
+      turn.cancelled = true
+      turn.guestReply?.abort()
+    }
   }
 
   // True while the item's sender still has exactly the role the item was accepted with.
@@ -196,6 +210,7 @@ export class PublicLane {
     for (const turn of this.running.values()) {
       if (turn.cancelled || this.allowed(turn.item)) continue
       turn.cancelled = true
+      turn.guestReply?.abort()
       if (turn.threadId) {
         void this.options.runner.stopPublic(turn.threadId).catch(() => this.options.warn?.('Could not stop a revoked public turn'))
       }
@@ -221,7 +236,9 @@ export class PublicLane {
       if (!this.allowed(item)) continue
       this.served.set(chatKey, ++this.turns)
       if (this.served.size > 4096) this.served.delete(this.served.keys().next().value!)
-      const turn: RunningTurn = { item, cancelled: false }
+      const turn: RunningTurn = { item, cancelled: false,
+        ...(item.guestQuery ? { guestReply: new AbortController() } : {}),
+      }
       this.running.set(chatKey, turn)
       void this.run(item, turn).catch(() => this.options.warn?.('A public turn failed')).finally(() => {
         this.running.delete(chatKey)
@@ -231,11 +248,11 @@ export class PublicLane {
   }
 
   private async run(item: PublicItem, turn: RunningTurn): Promise<void> {
-    const cwd = join(this.options.root, item.chatKey)
+    const cwd = join(this.options.root, item.guestQuery ? '_guest_query' : item.chatKey)
     mkdirSync(cwd, { recursive: true, mode: 0o700 })
-    const saved = this.threads.get(item.chatKey)
+    const saved = item.guestQuery ? undefined : this.threads.get(item.chatKey)
     const provenance = userProvenance({ role: item.role, userId: item.userId, chatKey: item.chatKey })
-    const chat = item.chatType === 'private' ? 'личный чат' : 'группа «' + (item.chatTitle ?? item.chatId) + '»'
+    const chat = item.guestQuery ? 'гостевой запрос Telegram' : item.chatType === 'private' ? 'личный чат' : 'группа «' + (item.chatTitle ?? item.chatId) + '»'
     const text = frameUserMessage(provenance, { ...(item.senderName ? { name: item.senderName } : {}), chat }, item.text)
     const timeouts = this.options.timeouts ?? DEFAULT_TIMEOUTS
     await item.journal?.start().catch(() => this.options.warn?.('Could not record a public turn in Brain'))
@@ -252,7 +269,8 @@ export class PublicLane {
       const timer = setTimeout(() => {
         timedOut = true
         if (threadId) void this.options.runner.stopPublic(threadId).catch(() => this.options.warn?.('Could not stop a public turn'))
-        grace = setTimeout(() => resolveAbandoned(undefined), this.options.graceMs ?? 30_000)
+        if (item.guestQuery) resolveAbandoned(undefined)
+        else grace = setTimeout(() => resolveAbandoned(undefined), this.options.graceMs ?? 30_000)
       }, timeouts[item.role])
       grace = timer
     })
@@ -267,32 +285,39 @@ export class PublicLane {
         cwd, instructions: publicRoleInstructions(item.role), role: item.role,
         // A thread of another role is never continued: a role change starts fresh.
         ...(saved && saved.role === item.role ? { threadId: saved.thread_id } : {}),
+        ...(item.guestQuery ? { ephemeral: true } : {}),
         onThread: id => {
           threadId = id
           turn.threadId = id
           if (timedOut || turn.cancelled) void this.options.runner.stopPublic(id).catch(() => undefined)
         },
         // Checked again right before turn/start: a revocation during the thread open starts no turn.
-        cancelled: () => this.cancelled(turn),
+        cancelled: () => timedOut || this.cancelled(turn),
       }), abandoned])
       if (!result) {
-        this.options.warn?.('A public turn did not end after its interrupt; its slot is freed')
+        if (!item.guestQuery) this.options.warn?.('A public turn did not end after its interrupt; its slot is freed')
         throw new Error('abandoned')
       }
-      this.remember(item, result.threadId, cwd)
+      if (!item.guestQuery) this.remember(item, result.threadId, cwd)
       answer = timedOut ? APOLOGY_TIMEOUT
         : result.status === 'completed' && result.text.trim() ? result.text : APOLOGY_FAILED
     } catch (error) {
+      if (item.guestQuery && !timedOut && error instanceof PublicUnavailableError) return
       answer = timedOut ? APOLOGY_TIMEOUT : error instanceof PublicUnavailableError ? APOLOGY_UNAVAILABLE : APOLOGY_FAILED
     } finally {
       clearTimeout(grace)
     }
     // Cancelled while it ran (access revoked, the lane stopped): no reply, the journal records it as not delivered.
-    if (turn.cancelled) {
+    if (this.cancelled(turn)) {
       await item.journal?.settle(false).catch(() => this.options.warn?.('Could not record a public reply in Brain'))
       return
     }
     const safe = redactSecrets(answer, this.options.secrets)
+    if (item.guestQuery && turn.guestReply) {
+      const reply = safe.length > MESSAGE_HARD_LIMIT ? safe.slice(0, MESSAGE_HARD_LIMIT - 1).toWellFormed() + '…' : safe
+      await item.guestQuery(reply, turn.guestReply.signal)
+      return
+    }
     const reply = safe.length > REPLY_CHARS ? safe.slice(0, REPLY_CHARS - 1) + '…' : safe
     let delivered = false
     try {

@@ -359,12 +359,14 @@ export function buildForwardContext(
 export function renderUntrustedMetadata(
   kind: string,
   payload: Record<string, unknown>,
+  escapeTagDelimiters = false,
 ): string {
   if (!KIND_RE.test(kind)) {
     throw new Error(`renderUntrustedMetadata: invalid kind "${kind}"`)
   }
   const json = JSON.stringify(payload)
-  return `<untrusted_metadata type="${kind}">\n${json}\n</untrusted_metadata>`
+  const body = escapeTagDelimiters ? json.replaceAll('<', '\\u003c').replaceAll('>', '\\u003e') : json
+  return `<untrusted_metadata type="${kind}">\n${body}\n</untrusted_metadata>`
 }
 
 export interface PromptInput {

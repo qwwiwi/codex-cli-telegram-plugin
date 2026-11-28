@@ -11,7 +11,7 @@ import {
 } from '../access/index.js'
 import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
 import type { SendMessageOpts, SentMessage, TelegramApi } from '../channel/tools.js'
-import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
+import { getStatePaths, loadConfig, resolveAskGuardMode, resolveGuestModeEnabled, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
 import { plainTextWithLinks, PreformattedDocumentError, splitMessage, splitPlainMessage } from '../format/chunk.js'
 import { splitLongBlock } from '../format/paragraphs.js'
 import { joinPieces, mask, render, visibleToHtml, type VisibleText } from '../format/visible.js'
@@ -137,6 +137,8 @@ import {
 } from './public-home.js'
 import { runPublicGc, type GcOptions } from './public-gc.js'
 import { createPublicGeneration, openPublicGenerations } from './public-generations.js'
+import { isTextOnlyGuestHome } from './public-profile.js'
+import { canSummonGuest, registerGuestIntake } from './guest-intake.js'
 import { publicIntake } from './public-intake.js'
 import { PublicLane, PublicRouter } from './public-lane.js'
 import {
@@ -200,6 +202,7 @@ async function main(): Promise<void> {
   // Throws on an unknown KROT_MULTIUSER value; with the flag on also on an unknown
   // KROT_MEMBER_USER_IDS / KROT_START_ID_REPLY value and when TELEGRAM_ALLOWED_USER_IDS holds more than the owner.
   const accessEnv = accessSettings(process.env)
+  const guestEnabled = resolveGuestModeEnabled(config)
   assertSingleOwnerEnv(config.allowed_user_ids, accessEnv.enabled)
   if (config.allowed_user_ids.length !== 1 || config.allowed_chat_ids.length !== 1
       || configuredOwnerId === undefined || String(config.allowed_chat_ids[0]) !== String(configuredOwnerId)) {
@@ -1259,17 +1262,30 @@ async function main(): Promise<void> {
       groupSweepTimer = setInterval(sweepGroups, 3_600_000)
       groupSweepTimer.unref()
     }
+    const guestRole = publicRoles.find(role => role.role === 'guest')
+    const guestTextOnly = isTextOnlyGuestHome(guestRole?.prepared, guestRole?.prepared.webSearch === true)
+    const guestAuthorized = (id: string) => canSummonGuest(id, ownerChat, candidate => accessStore?.roleOf(candidate))
+    const guestReady = () => guestTextOnly && guestRole?.alive() === true && bot.botInfo.supports_guest_queries === true
     // KROT_MULTIUSER=1: member and guest messages run here, apart from the owner's inbox,
     // on read-only no-shell threads of the role's own app-server; replies are plain text into the origin chat.
     publicLane = publicRoot ? new PublicLane({
       root: publicRoot, stateDir: paths.root, maxParallel: parallel.maxParallel, runner: publicRouter ?? new PublicRouter({}), secrets,
       // Rechecked at dispatch: a sender who lost access (or whose role changed) while queued never runs.
-      authorize: item => accessStore ? currentPublicRole(item, {
-        ownerId: ownerChat, roleOf: id => accessStore.roleOf(id), chat: id => accessStore.chat(id),
-      }) : undefined,
+      authorize: item => {
+        if (item.guestQuery) return guestAuthorized(item.userId) && guestReady() ? 'guest' : undefined
+        return accessStore ? currentPublicRole(item, {
+          ownerId: ownerChat, roleOf: id => accessStore.roleOf(id), chat: id => accessStore.chat(id),
+        }) : undefined
+      },
       warn: message => log.warn(message),
       async send(chat, text, opts) { await telegram.sendMessage(chat, text, opts) },
     }) : undefined
+    if (guestEnabled && publicLane && accessStore) {
+      registerGuestIntake(bot, {
+        lane: publicLane, authorized: guestAuthorized, ready: guestReady,
+        answerGuestQuery: telegram.answerGuestQuery, warn: message => log.warn(message),
+      })
+    }
     let learningRetryAfter = 0
     function runLearning(force = false): void {
       if (brain.enabled || !learning || stopping || !force && Date.now() < learningRetryAfter) return
@@ -2017,6 +2033,12 @@ async function main(): Promise<void> {
           report.passes = [...report.passes ?? [],
             ...publicRolesSummary(publicRoles.map(role => role.prepared)).map(line => 'ℹ️ ' + line), ...roles.passes,
             ...[...legacyPublicHomes].map(path => 'ℹ️ Устаревшую папку роли можно удалить вручную: ' + path)]
+          if (guestEnabled && !guestTextOnly) {
+            report.problems.push({
+              text: 'Гостевые упоминания отключены. Для них нужен гостевой профиль без инструментов и навыков.',
+              fix: 'Укажите skills = [] и mcp = [] в разделе [guest] файла public-access.toml и перезапустите мост.',
+            })
+          }
           report.problems.push(...roles.problems,
             ...[...publicImportFailures].map(path => ({
               text: 'История гостевых чатов не прочиталась при переносе из ' + path + '. Папка сохранена, перенос повторится при следующем запуске.',

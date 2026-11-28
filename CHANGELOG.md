@@ -3,6 +3,11 @@
 Fork of Krotov-plugin by Pavel Krotov (Apache-2.0, see [NOTICE](NOTICE)); fork point
 upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANGES.md).
 
+## Unreleased
+
+- Telegram Guest Mode lets the owner and approved members summon the bot in chats
+  it has not joined. Each query runs in a separate text-only guest session.
+
 ## v0.6.2 – 2026-11-28
 
 [Release notes in English and Russian](docs/releases/v0.6.2.md).

@@ -26,6 +26,12 @@ export const PUBLIC_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.fr
 /** Web search of a public thread (Codex 0.172 `web_search`): guests always disabled, members live only when allowed. */
 export type PublicWebSearch = 'disabled' | 'live'
 
+/** Foreign-chat mentions require a guest backend with no configured tools or skills. */
+export function isTextOnlyGuestHome(home: { mcp: readonly string[]; skills: readonly string[] } | undefined,
+  webSearch: boolean): boolean {
+  return !!home && home.mcp.length === 0 && home.skills.length === 0 && !webSearch
+}
+
 /** thread/start and thread/resume parameters of a public thread. */
 export function publicThreadParams(cwd: string, instructions: string, webSearch: PublicWebSearch = 'disabled'): Record<string, unknown> {
   return {

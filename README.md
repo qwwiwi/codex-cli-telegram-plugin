@@ -96,6 +96,21 @@ Manual setup on Ubuntu or Debian: [plugin/docs/quickstart.md](plugin/docs/quicks
 - Saved conversations: `/cc resume`, export to a file, model choice.
 - Codex Brain is on by default. Manage facts, tasks, suggestions, and handoffs from `/memory` in the owner’s private chat. [Memory guide](plugin/docs/learning.md)
 
+### Telegram Guest Mode
+
+With the isolated multi-user backends enabled (`KROT_MULTIUSER=1`), turn on Guest
+Mode in BotFather and set `"guest_mode": {"enabled": true}` in the bridge's
+`config.json` (or the file selected by `TELEGRAM_CONFIG_FILE`). Set `skills = []`
+and `mcp = []` in the `[guest]` section of `public-access.toml` for a text-only
+guest backend, then restart the bridge. `/doctor` reports Telegram
+`supports_guest_queries` and whether the guest backend can run safely.
+
+The owner and active `member` accounts can mention the bot in chats it hasn't
+joined. The bridge uses the `/users` list, including configured members. It
+starts a fresh guest session for every mention, including the owner's, and
+replies once in the originating chat. Verify the setup with a real mention
+from an approved account in a chat the bot hasn't joined.
+
 ## Voice messages
 
 Set `GROQ_API_KEY` in `plugin/.env`. A voice message is downloaded and sent to the Groq transcription endpoint (`whisper-large-v3-turbo`, language `ru` by default, files up to 25 MB). Codex receives the text. Without a key, or when transcription fails, Codex receives a note that the transcript is unavailable plus the path to the downloaded file.

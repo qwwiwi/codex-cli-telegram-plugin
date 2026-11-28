@@ -27,11 +27,12 @@ test('doctor verifies ChatGPT login through the configured App Server connection
   expect((await probeProxy(import.meta.dir, process.env, [...command, 'apiKey'])).status).toBe('error')
 })
 
-async function checkInstallation(options: { botId?: number; webhook?: string; omitOwner?: boolean; networkError?: boolean; env?: Record<string, string>; instructionsProtected?: boolean; mutableOverride?: boolean; codexConfig?: string; unit?: { name: string; text: string } } = {}) {
+async function checkInstallation(options: { botId?: number; supportsGuest?: boolean; guestEnabled?: boolean; webhook?: string; omitOwner?: boolean; networkError?: boolean; env?: Record<string, string>; instructionsProtected?: boolean; mutableOverride?: boolean; codexConfig?: string; unit?: { name: string; text: string } } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'krotov-doctor-'))
   try {
     mkdirSync(join(root, 'workspace'))
     mkdirSync(join(root, 'state'))
+    if (options.guestEnabled) writeFileSync(join(root, 'state', 'config.json'), '{"guest_mode":{"enabled":true}}')
     const codexHome = join(root, 'codex')
     mkdirSync(codexHome)
     if (options.codexConfig !== undefined) writeFileSync(join(codexHome, 'config.toml'), options.codexConfig)
@@ -67,7 +68,7 @@ async function checkInstallation(options: { botId?: number; webhook?: string; om
         calls.push(method)
         if (options.networkError) throw new Error(token)
         return method === 'getMe'
-          ? { id: options.botId ?? 100001 }
+          ? { id: options.botId ?? 100001, supports_guest_queries: options.supportsGuest }
           : { url: options.webhook ?? '' }
       },
     })
@@ -280,4 +281,13 @@ test('[R17] doctor warns and completes the other checks when gh is missing', asy
   } finally {
     probe.mockRestore()
   }
+})
+
+test('doctor reports Telegram guest support and requires multi-user isolation when enabled', async () => {
+  const enabled = await checkInstallation({ guestEnabled: true, supportsGuest: true, env: { KROT_MULTIUSER: '1' } })
+  expect(enabled.checks.find(check => check.message.includes('supports_guest_queries'))?.status).toBe('ok')
+  const unsupported = await checkInstallation({ guestEnabled: true, supportsGuest: false, env: { KROT_MULTIUSER: '1' } })
+  expect(unsupported.checks.find(check => check.message.includes('supports_guest_queries'))?.status).toBe('warning')
+  const noIsolation = await checkInstallation({ guestEnabled: true, supportsGuest: true })
+  expect(noIsolation.checks.find(check => check.message.includes('KROT_MULTIUSER=1'))?.status).toBe('warning')
 })

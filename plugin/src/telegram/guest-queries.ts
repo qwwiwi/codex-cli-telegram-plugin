@@ -93,12 +93,14 @@ export class GuestQueryRegistry {
     callerUserId: string
     callerChatId?: string
     messageText: string
-  }): boolean {
+  }, once = false): boolean {
     this.sweep()
     const existing = this.entries.get(input.guestQueryId)
-    if (existing !== undefined) return true
+    if (existing !== undefined) return !once
 
-    if (this.entries.size >= MAX_ENTRIES && !this.evictOne()) {
+    // The Codex intake admits each ID once. Preserve its tombstones and shed new
+    // work at capacity so a burst cannot make a consumed query answerable again.
+    if (this.entries.size >= MAX_ENTRIES && (once || !this.evictOne())) {
       return false
     }
     this.entries.set(input.guestQueryId, {
