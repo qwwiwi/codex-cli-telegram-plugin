@@ -9,11 +9,11 @@ import { isRoutineServerCommand } from './server-approval-policy.js'
 import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
 import {
-  GUEST_CATALOG_FILE, GUEST_FEATURES_OFF, GUEST_MODEL, GUEST_MODEL_CATALOG, GUEST_THREAD_CONFIG, GUEST_VERIFIED_CODEX_BUILD,
+  GUEST_CATALOG_FILE, GUEST_MODEL_CATALOG, GUEST_VERIFIED_CODEX_BUILD, guestThreadParams,
   isTextOnlyGuestHome, publicThreadParams, publicTurnParams, type PublicWebSearch,
 } from './public-profile.js'
 import {
-  publicCapabilitiesProblem, publicFeaturesProblem, publicProfileProblem, publicSkillsProblem, type PublicAllow,
+  guestRuntimeProblem, publicCapabilitiesProblem, publicFeaturesProblem, publicProfileProblem, publicSkillsProblem, type PublicAllow,
 } from './multiuser-readiness.js'
 
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel'
@@ -639,7 +639,9 @@ export class CodexSession {
    */
   async runHookProof(cwd: string, prompt: string, onThread: (threadId: string) => void, onCommandRan: () => void):
     Promise<Result & { threadId: string; toolItems: number }> {
-    const params = publicThreadParams(cwd, 'Ты проверочный поток: проверяется, что хук запрещает вызов инструмента.', 'disabled')
+    const instructions = 'Ты проверочный поток: проверяется, что хук запрещает вызов инструмента.'
+    const guestCatalog = this.settings.publicAllow?.guestModelCatalog
+    const params = guestCatalog ? guestThreadParams(cwd, instructions) : publicThreadParams(cwd, instructions, 'disabled')
     const reply = await this.rpc.request('thread/start', {
       ...params, config: { ...object(params.config), 'features.shell_tool': true }, ephemeral: true,
     })
@@ -650,9 +652,14 @@ export class CodexSession {
     this.proofThreads.add(id)
     this.publicThreads.add(id)
     try {
+      if (guestCatalog) {
+        const config = await this.rpc.request('config/read', { cwd, includeLayers: false }, 10_000)
+        const problem = guestRuntimeProblem(reply, config, guestCatalog)
+        if (problem) throw new PublicThreadRefused(problem)
+      }
       return await this.runPublicTurn(id, prompt, cwd, onThread, onCommandRan)
     } finally {
-      if (this.settings.publicAllow?.guestModelCatalog) {
+      if (guestCatalog) {
         await this.unsubscribeGuestThread(id)
         this.proofThreads.delete(id)
       }
@@ -744,9 +751,10 @@ export class CodexSession {
    * refuses comes back undefined; publicCapabilitiesProblem fails it closed.
    */
   async probePublicProfile(cwd: string): Promise<PublicProbe> {
-    const reply = await this.rpc.request('thread/start', {
-      ...publicThreadParams(cwd, 'Проверка профиля.', this.settings.publicWebSearch), ephemeral: true,
-    })
+    const instructions = 'Проверка профиля.'
+    const params = this.settings.publicAllow?.guestModelCatalog ? guestThreadParams(cwd, instructions)
+      : { ...publicThreadParams(cwd, instructions, this.settings.publicWebSearch), ephemeral: true }
+    const reply = await this.rpc.request('thread/start', params)
     const id = object(reply.thread).id
     if (typeof id !== 'string' || !id) return { reply, mcp: {} }
     this.publicThreads.add(id)
@@ -803,10 +811,8 @@ export class CodexSession {
         this.settings.onWarning?.('Could not resume a public thread; it starts fresh')
       }
     }
-    const reply = await this.rpc.request('thread/start', profile.ephemeral ? {
-      ...params, ephemeral: true, model: GUEST_MODEL, modelProvider: 'openai',
-      config: { ...object(params.config), ...GUEST_THREAD_CONFIG },
-    } : params)
+    const reply = await this.rpc.request('thread/start', profile.ephemeral
+      ? guestThreadParams(profile.cwd, profile.instructions) : params)
     const id = object(reply.thread).id
     if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id) || this.publicThreads.has(id)) {
       throw new Error('Codex did not return a public thread ID')
@@ -814,18 +820,10 @@ export class CodexSession {
     try {
       if (profile.ephemeral) {
         const probe = await this.readPublicProfile(reply, id, profile.cwd)
-        const config = object(probe.config?.config)
+        const allow = this.settings.publicAllow!
         const problem = publicProfileProblem(reply, profile.cwd) ??
-          publicCapabilitiesProblem(probe, this.settings.publicAllow!) ?? publicFeaturesProblem(probe.config) ??
-          (reply.model === GUEST_MODEL && reply.modelProvider === 'openai'
-            ? undefined : 'Codex did not apply the verified guest model') ??
-          (config.model_catalog_json === this.settings.publicAllow?.guestModelCatalog
-            ? undefined : 'Codex did not load the verified guest tool catalog') ??
-          (config.project_doc_max_bytes === 0 ? undefined : 'Codex did not disable project instructions for the guest cwd') ??
-          (config.web_search === 'disabled' &&
-            object(object(config.skills).bundled).enabled === false &&
-            GUEST_FEATURES_OFF.every(feature => object(config.features)[feature] === false)
-            ? undefined : 'Codex did not disable the required guest tools and bundled skills')
+          publicCapabilitiesProblem(probe, allow) ?? publicFeaturesProblem(probe.config) ??
+          guestRuntimeProblem(reply, probe.config, allow.guestModelCatalog!)
         if (problem) throw new PublicThreadRefused(problem)
       } else {
         if (typeof reply.cwd === 'string' && reply.cwd !== profile.cwd) {

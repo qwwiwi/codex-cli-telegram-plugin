@@ -383,7 +383,8 @@ test('a Telegram guest query starts ephemeral and ignores a stale chat thread', 
   await run
   expect(rpc.of('thread/resume')).toHaveLength(0)
   expect(rpc.of('thread/start')[0]).toMatchObject({
-    ephemeral: true, model: 'gpt-6.2-sol', sandbox: 'read-only', approvalPolicy: 'never', config: {
+    ephemeral: true, model: 'gpt-6.2-sol', baseInstructions: 'You are a text-only Telegram guest assistant.',
+    sandbox: 'read-only', approvalPolicy: 'never', config: {
       project_doc_max_bytes: 0,
       'tools.experimental_request_user_input.enabled': false,
       'skills.bundled.enabled': false,
@@ -416,7 +417,7 @@ function guestSessionFixture(rpc: FakeRpc, publicCodexBuild = 'codex-cli 0.172.0
   const guestModelCatalog = join(home, 'guest-model-catalog.json')
   writeFileSync(guestModelCatalog, GUEST_MODEL_CATALOG, { mode: 0o400 })
   const result = fixture(rpc, { publicCodexBuild, publicAllow: { mcp: [], skills: [], home, guestModelCatalog } })
-  rpc.configReply = { config: { project_doc_max_bytes: 0,
+  rpc.configReply = { config: { project_doc_max_bytes: 0, project_root_markers: [],
     features: { ...Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => [name, false])),
       hooks: true, goals: false, memories: false, sleep_tool: false },
     tools: { experimental_request_user_input: { enabled: false } }, skills: { bundled: { enabled: false } },
@@ -468,4 +469,23 @@ test('a guest request is refused on a Codex release whose tool catalog has not b
   const { session, profile } = guestSessionFixture(rpc, 'codex-cli 0.999.0')
   await expect(session.runPublic('mention', { ...profile, cancelled: () => true })).rejects.toThrow('guest tool catalog')
   expect(rpc.of('thread/start')).toEqual([])
+})
+
+test('a dedicated guest turn rejects model and developer instructions from effective config', async () => {
+  for (const field of ['model_instructions_file', 'developer_instructions', 'instructions']) {
+    const rpc = new FakeRpc()
+    const { session, profile } = guestSessionFixture(rpc)
+    Object.assign(rpc.configReply.config as Json, { [field]: 'synthetic inherited instructions' })
+    await expect(session.runPublic('mention', { ...profile, cancelled: () => true })).rejects.toThrow('loaded instructions')
+    expect(rpc.of('turn/start')).toEqual([])
+    expect(rpc.of('thread/unsubscribe')).toEqual([{ threadId: 'thread-1' }])
+  }
+})
+
+test('a dedicated guest turn rejects a profile still searching ancestor project config', async () => {
+  const rpc = new FakeRpc()
+  const { session, profile } = guestSessionFixture(rpc)
+  Object.assign(rpc.configReply.config as Json, { project_root_markers: ['.git'] })
+  await expect(session.runPublic('mention', { ...profile, cancelled: () => true })).rejects.toThrow('ancestor project discovery')
+  expect(rpc.of('turn/start')).toEqual([])
 })

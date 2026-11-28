@@ -33,3 +33,9 @@
 - [ ] Run focused and complete checks, review the diff and commit. Deployment verification uses a live mention in a chat where the bot is absent.
 
 The implementation uses the existing JSON flag to opt in. A dedicated mention app-server uses the guest isolation checks and a bridge-managed catalog for GPT-6.2 Sol on Codex CLI 0.172.0. It imports no ordinary guest history or allowlisted tools. The in-memory guest-query registry retains admissions for its existing 15-minute lifetime, with a six-per-minute limit per sender and a two-minute queue deadline.
+
+Reproduce the installed Codex wire check from `plugin/` with
+`bun run scripts/verify-guest-wire.ts`. It sends synthetic turns to a loopback
+fixture. The positive control exposes a synthetic model instruction file when
+no base instruction is supplied, and the protected profile excludes it and
+rejects that configuration before a bridge turn.

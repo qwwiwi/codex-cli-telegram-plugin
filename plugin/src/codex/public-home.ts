@@ -584,6 +584,7 @@ export function preparePublicHome(input: {
     // These startup settings belong only to the separate foreign-chat app-server.
     ...(guestModelCatalog ? [
       'project_doc_max_bytes = 0',
+      'project_root_markers = []',
       'model = ' + JSON.stringify(GUEST_MODEL),
       'model_provider = "openai"',
       'model_catalog_json = ' + JSON.stringify(guestModelCatalog),

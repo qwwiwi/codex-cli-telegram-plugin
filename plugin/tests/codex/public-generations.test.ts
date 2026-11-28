@@ -355,6 +355,7 @@ test('the mention home has its own tool-free catalog and imports no ordinary gue
     expect(readFileSync(join(home, 'config.toml'), 'utf8')).not.toContain('model_catalog_json')
   }
   const config = Bun.TOML.parse(readFileSync(join(mentions.home, 'config.toml'), 'utf8')) as Record<string, unknown>
+  expect(config.project_root_markers).toEqual([])
   expect(config.model).toBe('gpt-6.2-sol')
   expect(config.model_catalog_json).toBe(mentions.guestModelCatalog)
   const catalog = JSON.parse(readFileSync(mentions.guestModelCatalog!, 'utf8'))
