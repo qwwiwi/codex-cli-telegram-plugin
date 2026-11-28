@@ -16,6 +16,8 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
   - Multi-user mode refuses to start, with a clear message, when the state folder's file system does not support hard links. The message now reaches the console and the owner notice, and the bridge stops as for a setup error instead of restarting.
   - A folder whose import must be retried is never cleaned up, even after its own marker is lost: the next start copies its chats, and each new marker keeps naming it until a start has copied it completely.
   - Rollback to v0.5: chats created after the upgrade live in `codex-public/generations/` and v0.5 does not see them; upgrading again does not import what v0.5 wrote during the rollback.
+- Bridge updates and boot recovery share a kernel lock per Git checkout, so a live updater cannot lose its lock to age-based takeover.
+- The boot guard keeps the update lock to itself: a git or bun process left running after it no longer blocks the next recovery. `/update` says when `flock` is missing or the lock cannot be taken, instead of reporting an update in progress.
 - Codex Brain saves direct owner instructions from text or transcribed voice in private chat. Optional save notices (`KROT_BRAIN_SAVE_NOTICE=on`) give a `/memory forget <id>` command for each shown entry.
 - `/memory forget <id>` deletes immediately in Brain and legacy learning. Brain keeps its revision check. `/memory pending` shows text commands by default, and `KROT_BRAIN_REVIEW_BUTTONS=on` enables review and page buttons.
 - Text `/memory approve <id>` refuses updates to facts whose revision changed after the proposal was created.
