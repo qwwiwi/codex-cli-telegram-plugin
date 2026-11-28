@@ -6,10 +6,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Writable } from 'node:stream'
 
-import type { SendMessageOpts } from '../../src/channel/tools.js'
+import { sendTextReply, type SendMessageOpts, type TelegramApi } from '../../src/channel/tools.js'
+import { createTelegramStack } from '../../src/codex/telegram-stack.js'
 import { mainOrigin } from '../../src/codex/turn-origin.js'
 import { createLogger } from '../../src/log.js'
 import { Outbox, type OutboxSendFn } from '../../src/safety/outbox.js'
+import { FAKE_TOKEN, fakeBotApi, type FakeBotApi } from './fake-bot-api.js'
 
 const WORD = 'MASKME'
 const dirs: string[] = []
@@ -71,4 +73,35 @@ test('[a] a flush saves a waiting reply masked (plan and snippet) before its sen
   expect(queueFile(dir)).not.toContain(WORD)
   release?.()
   await flushing
+})
+
+// ─── (b) the seam between two real messages of a tool reply ─────────────────
+
+const apis: FakeBotApi[] = []
+afterEach(() => { for (const api of apis.splice(0)) api.stop() })
+
+function telegramStack(secrets: string[]): { api: FakeBotApi; telegram: ReturnType<typeof createTelegramStack> } {
+  const api = fakeBotApi()
+  apis.push(api)
+  return { api, telegram: createTelegramStack({ bot: api.bot, token: FAKE_TOKEN, log, secrets, deadLetter: () => undefined }) }
+}
+
+test('[b] a word that the next piece would complete across the seam of two sent messages is kept apart', async () => {
+  const secrets: string[] = []
+  const { api, telegram } = telegramStack(secrets)
+  const raw = telegram.safeTelegram
+  // Piece 0 ends right after `MASKME`; once it landed, `MASKME]` and `MASKME[` are registered.
+  const registering: TelegramApi = { ...raw, async sendMessage(chat, text, opts) {
+    const sent = await raw.sendMessage(chat, text, opts)
+    if (secrets.length === 0) secrets.push('MASKME]', 'MASKME[')
+    return sent
+  } }
+  await sendTextReply(registering, '42', 'x '.repeat(1997) + 'MASKME] tail', 'text', { secrets }, [])
+  const texts = api.calls.filter(call => call.method === 'sendMessage').map(call => String(call.payload.text))
+  expect(texts).toHaveLength(2)
+  expect(texts[0]!.endsWith('MASKME')).toBe(true)
+  // What the owner reads is the two messages one after the other: no listed word spans their boundary.
+  const shown = texts.join('')
+  for (const word of secrets) expect(shown).not.toContain(word)
+  expect(texts[1]!.endsWith('[REDACTED] tail')).toBe(true)
 })

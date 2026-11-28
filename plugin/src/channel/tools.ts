@@ -19,7 +19,7 @@ import type { MessageEntity, ReactionTypeEmoji } from 'grammy/types'
 import { z } from 'zod'
 
 import type { AppConfig, StatePaths } from '../config.js'
-import { CAPTION_LIMIT, mask, maskString, MESSAGE_HARD_LIMIT, render, type Entity, type SourceFormat, type VisibleText } from '../format/visible.js'
+import { CAPTION_LIMIT, mask, maskString, MESSAGE_HARD_LIMIT, render, separateSeam, type Entity, type SourceFormat, type VisibleText } from '../format/visible.js'
 import type { Logger } from '../log.js'
 import type { MultichatPolicy } from '../chats/policy-loader.js'
 import type { StatusManager, StatusState } from '../status/status-manager.js'
@@ -347,6 +347,8 @@ export async function sendTextReply(api: TelegramApi, chatId: string, text: stri
     sentIds.push(await sendReplyDocument(api, chatId, masked.text, opts))
     return
   }
+  // The shown text the earlier pieces really carried (a re-plan may later move the plan's own cuts).
+  let sentShown = ''
   for (let done = 0; ; done++) {
     let next: NextPiece | undefined
     try {
@@ -359,12 +361,15 @@ export async function sendTextReply(api: TelegramApi, chatId: string, text: stri
     }
     if (next === undefined) return
     plan = next.plan
-    const pieceOpts: SendMessageOpts = { entities: next.piece.entities, sentBefore: next.before }
+    // The joined boundary with what really went: a value the masked piece would complete across it is kept apart.
+    const piece = separateSeam(sentShown, next.piece, opts.secrets)
+    const pieceOpts: SendMessageOpts = { entities: piece.entities, sentBefore: next.before }
     // reply_to quotes only the first piece, so a long answer does not quote-spam the original message.
     if (done === 0 && opts.replyTo !== undefined) pieceOpts.reply_to_message_id = opts.replyTo
     if (opts.threadId !== undefined) pieceOpts.message_thread_id = opts.threadId
-    const sent = await api.sendMessage(chatId, next.piece.text, pieceOpts)
+    const sent = await api.sendMessage(chatId, piece.text, pieceOpts)
     sentIds.push(sent.message_id)
+    sentShown += piece.text
   }
 }
 

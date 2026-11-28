@@ -432,6 +432,38 @@ export function maskString(text: string, secrets: ReadonlyArray<string> | undefi
   return mask({ text, entities: [] }, secrets).text
 }
 
+// Separators tried, in order, at the start of a piece whose seam with the text already sent would complete a
+// registered value. Visible characters only: Telegram trims the leading whitespace of a message.
+const SEAM_SEPARATORS = ['…', '·', '|'] as const
+
+// True when a registered value starts in `sent` and ends in `next` (it would read whole across the two messages).
+function spansSeam(sent: string, next: string, secrets: ReadonlyArray<string> | undefined): boolean {
+  return (secrets ?? []).some(secret => {
+    if (secret.length < MIN_SECRET_LENGTH) return false
+    for (let split = 1; split < secret.length; split++) {
+      if (sent.endsWith(secret.slice(0, split)) && next.startsWith(secret.slice(split))) return true
+    }
+    return false
+  })
+}
+
+/**
+ * `piece` (already masked) as it may follow `sent`, the shown text the earlier messages of the same reply really
+ * carried. When the two read one after the other would complete a registered value (a marker that ends one value
+ * and starts another, registered after the earlier piece went), a separator opens the piece so no value spans the
+ * boundary. Throws MaskFixedPointError when no separator keeps the values apart.
+ */
+export function separateSeam(sent: string, piece: VisibleText, secrets: ReadonlyArray<string> | undefined): VisibleText {
+  if (!spansSeam(sent, piece.text, secrets)) return piece
+  for (const separator of SEAM_SEPARATORS) {
+    const text = separator + piece.text
+    if (spansSeam(sent, text, secrets)) continue
+    if ((secrets ?? []).some(secret => secret.length >= MIN_SECRET_LENGTH && text.includes(secret))) continue
+    return { text, entities: piece.entities.map(entity => ({ ...entity, offset: entity.offset + separator.length })) }
+  }
+  throw new MaskFixedPointError('a registered value spans the seam of two messages; nothing was sent')
+}
+
 // ─── Back to HTML (records and previews only, never the wire) ──────────
 
 function openTag(entity: Entity): string {
