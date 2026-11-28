@@ -366,7 +366,9 @@ export async function sendTextReply(api: TelegramApi, chatId: string, text: stri
     plan = next.plan
     // The joined boundary with what really went: a value the masked piece would complete across it is kept apart.
     const piece = separateSeam(sentShown, next.piece, opts.secrets)
-    const pieceOpts: SendMessageOpts = { entities: piece.entities, sentBefore: next.before }
+    // The seam context is what the earlier messages really showed (separators included), not the plan's text: the
+    // wire guard masks and seam-checks every attempt against it, a 429 retry included.
+    const pieceOpts: SendMessageOpts = { entities: piece.entities, sentBefore: sentShown }
     // reply_to quotes only the first piece, so a long answer does not quote-spam the original message.
     if (done === 0 && opts.replyTo !== undefined) pieceOpts.reply_to_message_id = opts.replyTo
     if (opts.threadId !== undefined) pieceOpts.message_thread_id = opts.threadId

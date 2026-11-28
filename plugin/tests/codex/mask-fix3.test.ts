@@ -1,16 +1,21 @@
-// v0.6.2 fix loop 1: a rescrub while an outbox piece is on the wire.
+// v0.6.2 fix loop 1: a rescrub while an outbox piece is on the wire, and the seam of a tool reply on a 429 retry.
 import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Writable } from 'node:stream'
 
+import { sendTextReply, type TelegramApi } from '../../src/channel/tools.js'
+import { createTelegramStack } from '../../src/codex/telegram-stack.js'
 import { createLogger } from '../../src/log.js'
 import { Outbox, type OutboxSendFn } from '../../src/safety/outbox.js'
+import { FAKE_TOKEN, fakeBotApi, type FakeBotApi } from './fake-bot-api.js'
 
 const dirs: string[] = []
+const apis: FakeBotApi[] = []
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const api of apis.splice(0)) api.stop()
 })
 
 function tempDir(): string {
@@ -86,3 +91,37 @@ test('[1] a 429 on the in-flight piece leaves it unacknowledged: it goes again m
   for (const piece of resent) expect(piece).not.toContain(word)
   expect(outbox.size()).toBe(0)
 })
+
+// ─── 2. the seam of a tool reply on a 429 retry ─────────────────────────────
+
+test('[2] a word registered during the 429 backoff of piece 1 never spans the seam of the delivered messages', async () => {
+  const secrets: string[] = []
+  const api = fakeBotApi()
+  apis.push(api)
+  const { log } = capturedLog()
+  const telegram = createTelegramStack({ bot: api.bot, token: FAKE_TOKEN, log, secrets, deadLetter: () => undefined })
+  const raw = telegram.safeTelegram
+  let first = true
+  const flooding: TelegramApi = { ...raw, async sendMessage(chat, text, opts) {
+    if (first) {
+      first = false
+      const sent = await raw.sendMessage(chat, text, opts)
+      // The next request (piece 1) is refused with a short ban; the words are registered while it waits.
+      api.answerNext('sendMessage', { ok: false, error_code: 429, description: 'Too Many Requests: retry after 1',
+        parameters: { retry_after: 1 } })
+      return sent
+    }
+    const sending = raw.sendMessage(chat, text, opts)
+    while (api.calls.filter(call => call.method === 'sendMessage').length < 2) await Bun.sleep(5)
+    secrets.push('MASKME]', 'MASKME[')
+    return sending
+  } }
+  await sendTextReply(flooding, '42', 'x '.repeat(1997) + 'MASKME] tail', 'text', { secrets }, [])
+  const texts = api.calls.filter(call => call.method === 'sendMessage').map(call => String(call.payload.text))
+  expect(texts).toHaveLength(3)
+  expect(texts[0]!.endsWith('MASKME')).toBe(true)
+  const delivered = texts[0]! + texts[2]!
+  for (const word of secrets) expect(delivered).not.toContain(word)
+  expect(texts[2]!.endsWith('[REDACTED] tail')).toBe(true)
+})
+

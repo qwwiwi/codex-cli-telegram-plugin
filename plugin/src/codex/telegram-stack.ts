@@ -6,7 +6,7 @@ import { createTelegramApi, type TelegramApi } from '../channel/tools.js'
 import type { Logger } from '../log.js'
 import { createRateLimitedTelegramApi } from '../safety/rate-limited-telegram-api.js'
 import { createReliableTelegramApi, type OutboundDeadLetter } from '../safety/reliable-telegram-api.js'
-import { maskPiece, type VisibleText } from '../format/visible.js'
+import { maskPiece, separateSeam, type VisibleText } from '../format/visible.js'
 import { redactSecrets } from '../safety/redact.js'
 import { createSafeTelegramApi } from '../safety/safe-telegram-api.js'
 
@@ -28,8 +28,10 @@ export function createTelegramStack(options: {
   // The wire guard masks every text payload once more right before HTTP: the rate limiter may sleep and
   // retry a captured payload, and `secrets` is a live list that grows at run time. No rich latch: rich
   // messages have no text + entities form, so the safe wrapper answers `{ fallback }` and callers send text.
-  // A reply piece carries the shown text sent before it: the seam is checked again on every attempt.
-  const guard = (visible: VisibleText, before?: string): VisibleText => maskPiece(visible, secrets, before)
+  // A reply piece carries the shown text sent before it: the seam is checked again on every attempt, after this
+  // final mask, so a value registered during a 429 wait never reads whole across the two delivered messages.
+  const guard = (visible: VisibleText, before?: string): VisibleText =>
+    separateSeam(before ?? '', maskPiece(visible, secrets, before), secrets)
   const safeTelegram = createSafeTelegramApi(
     createRateLimitedTelegramApi(createTelegramApi(bot, token, guard), log),
     log,
