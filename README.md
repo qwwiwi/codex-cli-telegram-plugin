@@ -100,15 +100,16 @@ Manual setup on Ubuntu or Debian: [plugin/docs/quickstart.md](plugin/docs/quicks
 
 With the isolated multi-user backends enabled (`KROT_MULTIUSER=1`), turn on Guest
 Mode in BotFather and set `"guest_mode": {"enabled": true}` in the bridge's
-`config.json` (or the file selected by `TELEGRAM_CONFIG_FILE`). Set `skills = []`
-and `mcp = []` in the `[guest]` section of `public-access.toml` for a text-only
-guest backend, then restart the bridge. `/doctor` reports Telegram
-`supports_guest_queries` and whether the guest backend can run safely.
+`config.json` (or the file selected by `TELEGRAM_CONFIG_FILE`), then restart the
+bridge. Mentions use a dedicated text-only app-server with a bridge-managed
+GPT-6.2 Sol catalog verified on Codex CLI 0.172.0. `/doctor` reports Telegram
+`supports_guest_queries` and the status of the mention backend.
 
 The owner and active `member` accounts can mention the bot in chats it hasn't
 joined. The bridge uses the `/users` list, including configured members. It
 starts a fresh guest session for every mention, including the owner's, and
-replies once in the originating chat. Verify the setup with a real mention
+replies once in the originating chat. Each sender can submit up to six queries
+per minute, and a query can wait for a turn for up to two minutes. Verify the setup with a real mention
 from an approved account in a chat the bot hasn't joined.
 
 ## Voice messages

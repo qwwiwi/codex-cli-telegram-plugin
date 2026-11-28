@@ -12,6 +12,7 @@ interface GuestIntakeDeps {
   ready: () => boolean
   warn: (message: string) => void
   answerGuestQuery: TelegramApi['answerGuestQuery']
+  now?: () => number
 }
 
 export function canSummonGuest(id: string, ownerId: string, roleOf: (id: string) => AccessRole | undefined): boolean {
@@ -23,8 +24,11 @@ function messageText(message: Record<string, unknown>): string {
   return typeof text === 'string' ? text.trim() : ''
 }
 
+const MAX_QUEUE_WAIT_MS = 120_000
+
 export function registerGuestIntake(bot: Bot, deps: GuestIntakeDeps): void {
-  const queries = new GuestQueryRegistry()
+  const now = deps.now ?? Date.now
+  const queries = new GuestQueryRegistry(undefined, now)
   bot.on('guest_message', ctx => {
     const message = object(ctx.update.guest_message)
     const sender = object(message.from)
@@ -48,20 +52,29 @@ export function registerGuestIntake(bot: Bot, deps: GuestIntakeDeps): void {
       renderUntrustedMetadata('telegram_reply', { body: quoted.slice(0, REPLY_BODY_MAX) }, true) : content
     if (!queries.register({ guestQueryId: queryId, callerUserId: userId, messageText: '' }, true)) return
 
+    const startBy = now() + MAX_QUEUE_WAIT_MS
     const result = deps.lane.receive({
       chatKey: 'guest_' + userId, chatId, chatType: 'guest', replyTo: messageId,
       role: 'guest', userId, text: prompt,
-      guestQuery: async (answer, signal) => {
-        if (signal.aborted || !deps.authorized(userId) || !deps.ready() || queries.claim(queryId).kind !== 'ok') return
-        try {
-          await deps.answerGuestQuery(queryId, answer, { signal })
-          queries.confirm(queryId)
-        } catch {
-          // Delivery may already have happened. Keep the claim and never retry from the handler.
-          if (!signal.aborted) deps.warn('Could not confirm Telegram guest query delivery')
-        }
+      guestQuery: {
+        canStart: () => now() < startBy && (queries.remainingMs(queryId) ?? 0) > 0,
+        async reply(answer, signal) {
+          const remaining = queries.remainingMs(queryId) ?? 0
+          if (signal.aborted || remaining <= 0 || !deps.authorized(userId) || !deps.ready() ||
+              queries.claim(queryId).kind !== 'ok') return
+          // The common limiter can wait before calling Telegram or after a 429.
+          const deliverySignal = AbortSignal.any([signal, AbortSignal.timeout(remaining)])
+          try {
+            await deps.answerGuestQuery(queryId, answer, { signal: deliverySignal })
+            queries.confirm(queryId)
+          } catch {
+            // Delivery may already have happened. Retain the claim until the query expires.
+            if (!deliverySignal.aborted) deps.warn('Could not confirm Telegram guest query delivery')
+          }
+        },
       },
     })
+    if (result !== 'accepted') queries.discardUnqueued(queryId)
     if (result === 'full') deps.warn('Telegram guest query dropped because the sender queue is full')
   })
 }

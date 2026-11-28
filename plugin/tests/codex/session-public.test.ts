@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { CodexEvent, CodexServerRequest, Json } from '../../src/codex/rpc.js'
 import { CodexSession, type ApprovalRequest } from '../../src/codex/session.js'
-import { PUBLIC_THREAD_CONFIG } from '../../src/codex/public-profile.js'
+import { GUEST_MODEL_CATALOG, PUBLIC_FEATURES_OFF, PUBLIC_THREAD_CONFIG } from '../../src/codex/public-profile.js'
 
 const dirs: string[] = []
 const sessions: CodexSession[] = []
@@ -22,6 +22,8 @@ class FakeRpc {
   private turns = 0
   failResume = false
   appsFail = false
+  guestModel?: string
+  configReply: Json = { config: { features: { multi_agent: false } } }
   skillsReply: Json = { data: [] }
   mcpPages: Array<{ data: Json[]; nextCursor: string | null }> = [{ data: [{ name: 'probe', runtimeStatus: 'disabled' }], nextCursor: null }]
   async initialize(): Promise<void> {}
@@ -29,7 +31,10 @@ class FakeRpc {
     this.calls.push({ method, params })
     if (method === 'thread/resume' && this.failResume) return Promise.reject(new Error('no such thread'))
     if (method === 'account/read') return Promise.resolve({ account: { type: 'chatgpt' } })
-    if (method === 'thread/start') return Promise.resolve({ thread: { id: 'thread-' + this.calls.length }, model: 'gpt-test' })
+    if (method === 'thread/start') return Promise.resolve({
+      thread: { id: 'thread-' + this.calls.length }, model: this.guestModel ?? params.model ?? 'gpt-test', modelProvider: 'openai',
+      sandbox: { type: 'readOnly' }, approvalPolicy: 'never', cwd: params.cwd,
+    })
     if (method === 'thread/resume') return Promise.resolve({ thread: { id: (params as { threadId: string }).threadId } })
     if (method === 'turn/start') return Promise.resolve({ turn: { id: 'turn-' + ++this.turns } })
     if (method === 'mcpServerStatus/list') {
@@ -38,7 +43,7 @@ class FakeRpc {
       return page ? Promise.resolve(page) : Promise.reject(new Error('bad cursor'))
     }
     if (method === 'skills/list') return Promise.resolve(this.skillsReply)
-    if (method === 'config/read') return Promise.resolve({ config: { features: { multi_agent: false } } })
+    if (method === 'config/read') return Promise.resolve(this.configReply)
     if (method === 'app/list') {
       return this.appsFail ? Promise.reject(new Error('Codex rejected the request')) : Promise.resolve({ data: [], nextCursor: null })
     }
@@ -57,7 +62,7 @@ interface SessionInternals {
 }
 
 function fixture(rpc: FakeRpc, extra: {
-  publicWebSearch?: 'disabled' | 'live'; publicAllow?: { mcp: string[]; skills: string[]; home: string }
+  publicCodexBuild?: string; publicWebSearch?: 'disabled' | 'live'; publicAllow?: { mcp: string[]; skills: string[]; home: string; guestModelCatalog?: string }
 } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-public-'))
   dirs.push(cwd)
@@ -368,10 +373,7 @@ test('S4 R4: the hook proof turn reports every executed or ambiguous command ite
 
 test('a Telegram guest query starts ephemeral and ignores a stale chat thread', async () => {
   const rpc = new FakeRpc()
-  const { session, complete, publicDir } = fixture(rpc, {
-    publicAllow: { mcp: [], skills: [], home: '/isolated-guest-home' },
-  })
-  rpc.skillsReply = { data: [{ cwd: publicDir, skills: [], errors: [] }] }
+  const { session, complete, publicDir } = guestSessionFixture(rpc)
   const run = session.runPublic('mention', {
     cwd: publicDir, instructions: 'guest only', role: 'guest', ephemeral: true, threadId: 'other-chat-history',
   })
@@ -380,8 +382,18 @@ test('a Telegram guest query starts ephemeral and ignores a stale chat thread', 
   complete(threadId, 'turn-1')
   await run
   expect(rpc.of('thread/resume')).toHaveLength(0)
-  expect(rpc.of('thread/start')[0]).toMatchObject({ ephemeral: true, sandbox: 'read-only', approvalPolicy: 'never' })
+  expect(rpc.of('thread/start')[0]).toMatchObject({
+    ephemeral: true, model: 'gpt-6.2-sol', sandbox: 'read-only', approvalPolicy: 'never', config: {
+      project_doc_max_bytes: 0,
+      'tools.experimental_request_user_input.enabled': false,
+      'skills.bundled.enabled': false,
+      'features.goals': false,
+      'features.memories': false,
+    },
+  })
   expect(rpc.of('skills/list')).toHaveLength(1)
+  expect(rpc.of('config/read')).toEqual([{ cwd: publicDir, includeLayers: false }])
+  expect(rpc.of('thread/unsubscribe')).toEqual([{ threadId }])
   expect(session.threadRole(threadId)).toBe('unknown')
 })
 
@@ -396,4 +408,64 @@ test('ephemeral Telegram guest requests require a verified home with no public t
     })).rejects.toThrow('text-only guest home')
     expect(rpc.of('thread/start')).toHaveLength(0)
   }
+})
+
+function guestSessionFixture(rpc: FakeRpc, publicCodexBuild = 'codex-cli 0.172.0') {
+  const home = mkdtempSync(join(tmpdir(), 'krot-guest-codex-home-'))
+  dirs.push(home)
+  const guestModelCatalog = join(home, 'guest-model-catalog.json')
+  writeFileSync(guestModelCatalog, GUEST_MODEL_CATALOG, { mode: 0o400 })
+  const result = fixture(rpc, { publicCodexBuild, publicAllow: { mcp: [], skills: [], home, guestModelCatalog } })
+  rpc.configReply = { config: { project_doc_max_bytes: 0,
+    features: { ...Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => [name, false])),
+      hooks: true, goals: false, memories: false, sleep_tool: false },
+    tools: { experimental_request_user_input: { enabled: false } }, skills: { bundled: { enabled: false } },
+    web_search: 'disabled', model_catalog_json: guestModelCatalog,
+  } }
+  rpc.skillsReply = { data: [{ cwd: result.publicDir, skills: [], errors: [] }] }
+  return { ...result, home, profile: { cwd: result.publicDir, instructions: 'guest only', role: 'guest', ephemeral: true } as const }
+}
+
+test('a guest thread with an unsafe effective config is unsubscribed before any turn starts', async () => {
+  const rpc = new FakeRpc()
+  const { session, profile } = guestSessionFixture(rpc)
+  Object.assign(rpc.configReply.config as Json, { project_doc_max_bytes: 8000 })
+  await expect(session.runPublic('mention', { ...profile, cancelled: () => true })).rejects.toThrow('project instructions')
+  expect(rpc.of('turn/start')).toEqual([])
+  expect(rpc.of('thread/unsubscribe')).toEqual([{ threadId: 'thread-1' }])
+  expect(session.threadRole('thread-1')).toBe('unknown')
+})
+
+test('a guest backend with global Codex instructions cannot open a guest thread', async () => {
+  const rpc = new FakeRpc()
+  const { session, profile, home } = guestSessionFixture(rpc)
+  writeFileSync(join(home, 'AGENTS.override.md'), 'global instructions')
+  await expect(session.runPublic('mention', { ...profile, cancelled: () => true })).rejects.toThrow('global instructions')
+  expect(rpc.of('thread/start')).toEqual([])
+})
+
+test('a guest turn refused by Codex unsubscribes before returning its error', async () => {
+  const rpc = new FakeRpc()
+  const { session, profile } = guestSessionFixture(rpc)
+  const request = rpc.request.bind(rpc)
+  rpc.request = (method, params) => method === 'turn/start'
+    ? Promise.reject(new Error('turn failed')) : request(method, params)
+  await expect(session.runPublic('mention', profile)).rejects.toThrow('turn failed')
+  expect(rpc.of('thread/unsubscribe')).toEqual([{ threadId: 'thread-1' }])
+})
+
+test('a guest thread with an unexpected model is unsubscribed before any model turn', async () => {
+  const rpc = new FakeRpc()
+  rpc.guestModel = 'gpt-6.2-astra'
+  const { session, profile } = guestSessionFixture(rpc)
+  await expect(session.runPublic('mention', { ...profile, cancelled: () => true })).rejects.toThrow('guest model')
+  expect(rpc.of('turn/start')).toEqual([])
+  expect(rpc.of('thread/unsubscribe')).toEqual([{ threadId: 'thread-1' }])
+})
+
+test('a guest request is refused on a Codex release whose tool catalog has not been verified', async () => {
+  const rpc = new FakeRpc()
+  const { session, profile } = guestSessionFixture(rpc, 'codex-cli 0.999.0')
+  await expect(session.runPublic('mention', { ...profile, cancelled: () => true })).rejects.toThrow('guest tool catalog')
+  expect(rpc.of('thread/start')).toEqual([])
 })

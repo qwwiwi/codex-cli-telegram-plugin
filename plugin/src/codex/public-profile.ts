@@ -23,6 +23,37 @@ export const PUBLIC_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.fr
   Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => ['features.' + name, false])),
 )
 
+export const GUEST_VERIFIED_CODEX_BUILD = 'codex-cli 0.172.0'
+export const GUEST_MODEL = 'gpt-6.2-sol'
+export const GUEST_CATALOG_FILE = 'guest-model-catalog.json'
+
+// Verified against the installed App Server's outbound Responses request. The descriptor
+// omits code mode, apply_patch and model-level multi-agent capability overrides. The
+// shell type lets the startup hook proof deliberately offer one harmless denied call.
+export const GUEST_MODEL_CATALOG = JSON.stringify({ models: [{
+  slug: GUEST_MODEL,
+  base_instructions: 'You are a text-only Telegram guest assistant.',
+  display_name: 'GPT-6.2-Sol',
+  supported_reasoning_levels: ['low', 'medium', 'high'].map(effort => ({ effort, description: effort })),
+  shell_type: 'unified_exec',
+  visibility: 'list',
+  supported_in_api: true,
+  priority: 1,
+  support_verbosity: true,
+  truncation_policy: { mode: 'tokens', limit: 10_000 },
+  experimental_supported_tools: [],
+  use_responses_lite: true,
+}] }) + '\n'
+
+/** Additional built-in capabilities disabled on the guest app-server and every mention thread. */
+export const GUEST_FEATURES_OFF = ['goals', 'memories', 'sleep_tool'] as const
+export const GUEST_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.freeze({
+  project_doc_max_bytes: 0,
+  'tools.experimental_request_user_input.enabled': false,
+  'skills.bundled.enabled': false,
+  ...Object.fromEntries(GUEST_FEATURES_OFF.map(name => ['features.' + name, false])),
+})
+
 /** Web search of a public thread (Codex 0.172 `web_search`): guests always disabled, members live only when allowed. */
 export type PublicWebSearch = 'disabled' | 'live'
 

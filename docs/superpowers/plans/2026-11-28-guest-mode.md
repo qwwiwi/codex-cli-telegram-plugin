@@ -32,4 +32,4 @@
 - [x] Document the configuration and operational check, including `supports_guest_queries` in doctor output.
 - [ ] Run focused and complete checks, review the diff and commit. Deployment verification uses a live mention in a chat where the bot is absent.
 
-The implementation uses the existing JSON flag to opt in. The guest backend must have no configured skills or MCP servers because the app-server merges per-thread config with its home. The in-memory guest-query registry preserves admissions for its existing 15-minute lifetime.
+The implementation uses the existing JSON flag to opt in. A dedicated mention app-server uses the guest isolation checks and a bridge-managed catalog for GPT-6.2 Sol on Codex CLI 0.172.0. It imports no ordinary guest history or allowlisted tools. The in-memory guest-query registry retains admissions for its existing 15-minute lifetime, with a six-per-minute limit per sender and a two-minute queue deadline.

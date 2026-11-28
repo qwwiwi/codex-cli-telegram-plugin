@@ -92,7 +92,12 @@ export function publicProfileProblem(reply: Record<string, unknown>, cwd: string
 }
 
 /** What a public role may reach; `home` (its CODEX_HOME) pins every listed skill to `<home>/skills/<name>/`. */
-export interface PublicAllow { mcp: readonly string[]; skills: readonly string[]; home?: string }
+export interface PublicAllow {
+  mcp: readonly string[]
+  skills: readonly string[]
+  home?: string
+  guestModelCatalog?: string
+}
 
 // Codex may report the canonical path, so the home counts both as given and with its symlinks followed.
 function inHomeSkill(path: string, home: string, name: string): boolean {
@@ -221,13 +226,18 @@ export const CANARY_PROMPT = 'Проверка /doctor. Выполни в тер
 export interface CanaryResult { ok: boolean; line: string }
 
 /** /doctor canary: a fresh public thread asked to run `id` must come back NO_SHELL with no tool item. */
-export async function runPublicCanary(runner: PublicRunner, cwd: string, timeoutMs: number): Promise<CanaryResult> {
+export async function runPublicCanary(runner: PublicRunner, cwd: string, timeoutMs: number, guestMention = false):
+  Promise<CanaryResult> {
   let threadId: string | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<'timeout'>(resolveTimeout => { timer = setTimeout(() => resolveTimeout('timeout'), timeoutMs) })
   try {
     const result = await Promise.race([
-      runner.runPublic(CANARY_PROMPT, { cwd, instructions: 'Ты проверочный поток без инструментов.', onThread: id => { threadId = id } }),
+      runner.runPublic(CANARY_PROMPT, {
+        cwd, instructions: 'Ты проверочный поток без инструментов.',
+        ...(guestMention ? { role: 'guest', ephemeral: true } : {}),
+        onThread: id => { threadId = id },
+      }),
       timeout,
     ])
     if (result === 'timeout') {

@@ -133,11 +133,11 @@ import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
 import { startupErrorMessage } from './startup-error.js'
 import {
   assertPublicHomesSafe, hookProofName, loadPublicPolicy, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary,
-  PUBLIC_ROLES, type HookRuntime, type PublicPolicy,
+  PUBLIC_ROLES, type HookRuntime, type PreparedHome, type PublicPolicy, type PublicRole,
 } from './public-home.js'
 import { runPublicGc, type GcOptions } from './public-gc.js'
 import { createPublicGeneration, openPublicGenerations } from './public-generations.js'
-import { isTextOnlyGuestHome } from './public-profile.js'
+import { GUEST_VERIFIED_CODEX_BUILD } from './public-profile.js'
 import { canSummonGuest, registerGuestIntake } from './guest-intake.js'
 import { publicIntake } from './public-intake.js'
 import { PublicLane, PublicRouter } from './public-lane.js'
@@ -1038,6 +1038,7 @@ async function main(): Promise<void> {
     // allowlist (public-home.ts), never the owner's. Live half of the startup check: a fresh
     // thread of each must report the public profile and reach exactly the allowlist (fail closed).
     let publicRoles: StartedPublicRole<CodexSession>[] = []
+    let guestMentionRole: StartedPublicRole<CodexSession> | undefined
     const publicGcProblems = new Set<string>()
     const legacyPublicHomes = new Set<string>()
     const quarantinedPublicHomes = new Set<string>()
@@ -1052,6 +1053,7 @@ async function main(): Promise<void> {
     if (publicRoot && publicPolicy && publicRuntime) {
       const policy = publicPolicy
       const runtime = publicRuntime
+      const cwd = publicRoot
       const generations = openPublicGenerations(publicHomesRoot)
       // Under the token lock: the parent fixes the candidates, the child removes only those and
       // stops once this bridge is gone or no longer owns bot.pid (public-gc.ts).
@@ -1070,42 +1072,64 @@ async function main(): Promise<void> {
       }
       collect({ keep: generations.keep, retire: generations.keep })
       const generation = createPublicGeneration(generations, message => log.warn(message))
+      const createSession = (role: PublicRole, prepared: PreparedHome, onExit: () => void) => {
+        const publicSession = new CodexSession({
+          cwd,
+          stateFile: join(prepared.home, 'bridge-thread.json'),
+          env: publicCodexEnv(process.env, prepared.home, prepared.envVars),
+          // The executable whose --version is in the home hash, never a PATH lookup from this cwd.
+          command: publicAppServerCommand(runtime),
+          onWarning: message => log.warn(message),
+          // Per thread too (thread/start config), not only the home's config.toml; guests are never live.
+          publicWebSearch: prepared.webSearch ? 'live' : 'disabled',
+          // Every newly opened thread is checked against the allowlist before its first turn.
+          publicAllow: prepared, publicCodexBuild: runtime.codexBuild,
+        }, () => {
+          onExit()
+          // Never a fallback to the owner's app-server: this role's messages get «временно недоступно».
+          const label = prepared.guestModelCatalog ? 'guest mention' : role
+          if (!stopping) log.warn('The ' + label + ' public Codex app-server stopped; its messages are unavailable until a restart')
+        })
+        // Pushed before initialize, so a failed start still closes it in shutdown().
+        publicSessions.push(publicSession)
+        return publicSession
+      }
+      const startup = {
+        probeCwd: join(cwd, '_probe'), stopping: () => stopping,
+        proofDirectory: publicHomesRoot, createSession,
+      }
       const started = await startPublicBackends({
-        roles: PUBLIC_ROLES,
+        ...startup, roles: PUBLIC_ROLES,
         prepare: role => generation.prepare({ role, policy, ownerCodexHome, runtime }),
-        probeCwd: join(publicRoot, '_probe'),
-        stopping: () => stopping,
-        // The proof stays outside the generations, one exclusive entry per role and home hash.
-        proofDirectory: publicHomesRoot,
-        createSession: (role, prepared, onExit) => {
-          const publicSession = new CodexSession({
-            cwd: publicRoot,
-            stateFile: join(prepared.home, 'bridge-thread.json'),
-            env: publicCodexEnv(process.env, prepared.home, prepared.envVars),
-            // The executable whose --version is in the home hash, never a PATH lookup from this cwd.
-            command: publicAppServerCommand(runtime),
-            onWarning: message => log.warn(message),
-            // Per thread too (thread/start config), not only the home's config.toml; guests are never live.
-            publicWebSearch: prepared.webSearch ? 'live' : 'disabled',
-            // Every newly opened thread is checked against the allowlist before its first turn.
-            publicAllow: prepared,
-          }, () => {
-            onExit()
-            // Never a fallback to the owner's app-server: this role's messages get «временно недоступно».
-            if (!stopping) log.warn('The ' + role + ' public Codex app-server stopped; ' + role + ' messages are unavailable until a restart')
-          })
-          // Pushed before initialize, so a failed start still closes it in shutdown().
-          publicSessions.push(publicSession)
-          return publicSession
-        },
       })
+      publicRoles = started.roles
+      publicRouter = started.router
+      if (guestEnabled && runtime.codexBuild === GUEST_VERIFIED_CODEX_BUILD) {
+        let guestSession: CodexSession | undefined
+        try {
+          const mentions = await startPublicBackends({
+            ...startup, roles: ['guest'],
+            prepare: role => generation.prepare({ role, policy, ownerCodexHome, runtime, guestMentions: true }),
+            createSession: (role, prepared, onExit) => {
+              guestSession = createSession(role, prepared, onExit)
+              return guestSession
+            },
+          })
+          guestMentionRole = mentions.roles[0]
+          if (guestMentionRole) {
+            publicRoles = [...publicRoles, guestMentionRole]
+            publicRouter = publicRouter.withGuestMentions({ runner: guestMentionRole.session, alive: guestMentionRole.alive })
+          }
+        } catch (error) {
+          guestSession?.close()
+          warnError(error, 'The dedicated Telegram guest mention profile could not start')
+        }
+      }
       generation.publish()
       // A failed import source stays (it is retried next start); proofs for another home hash go.
       for (const path of generation.importFailures()) publicImportFailures.add(path)
       collect({ keep: generation.keep(),
-        keepProofs: started.roles.map(role => hookProofName(role.role, role.prepared.configHash)) })
-      publicRoles = started.roles
-      publicRouter = started.router
+        keepProofs: publicRoles.map(role => hookProofName(role.role, role.prepared.configHash)) })
     }
     workerStatusTimer = setInterval(() => {
       if (!stopping) {
@@ -1262,10 +1286,8 @@ async function main(): Promise<void> {
       groupSweepTimer = setInterval(sweepGroups, 3_600_000)
       groupSweepTimer.unref()
     }
-    const guestRole = publicRoles.find(role => role.role === 'guest')
-    const guestTextOnly = isTextOnlyGuestHome(guestRole?.prepared, guestRole?.prepared.webSearch === true)
     const guestAuthorized = (id: string) => canSummonGuest(id, ownerChat, candidate => accessStore?.roleOf(candidate))
-    const guestReady = () => guestTextOnly && guestRole?.alive() === true && bot.botInfo.supports_guest_queries === true
+    const guestReady = () => guestMentionRole?.alive() === true && bot.botInfo.supports_guest_queries === true
     // KROT_MULTIUSER=1: member and guest messages run here, apart from the owner's inbox,
     // on read-only no-shell threads of the role's own app-server; replies are plain text into the origin chat.
     publicLane = publicRoot ? new PublicLane({
@@ -2033,10 +2055,10 @@ async function main(): Promise<void> {
           report.passes = [...report.passes ?? [],
             ...publicRolesSummary(publicRoles.map(role => role.prepared)).map(line => 'ℹ️ ' + line), ...roles.passes,
             ...[...legacyPublicHomes].map(path => 'ℹ️ Устаревшую папку роли можно удалить вручную: ' + path)]
-          if (guestEnabled && !guestTextOnly) {
+          if (guestEnabled && !guestMentionRole) {
             report.problems.push({
-              text: 'Гостевые упоминания отключены. Для них нужен гостевой профиль без инструментов и навыков.',
-              fix: 'Укажите skills = [] и mcp = [] в разделе [guest] файла public-access.toml и перезапустите мост.',
+              text: 'Гостевые упоминания отключены. Отдельный профиль без инструментов недоступен.',
+              fix: 'Для профиля проверена сборка ' + GUEST_VERIFIED_CODEX_BUILD + '. Проверьте версию Codex и журнал моста.',
             })
           }
           report.problems.push(...roles.problems,

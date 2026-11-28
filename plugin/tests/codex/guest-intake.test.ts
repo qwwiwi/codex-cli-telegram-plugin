@@ -15,7 +15,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-function fixture(options: { alive?: boolean; timeout?: number; failSend?: boolean; enabled?: boolean } = {}) {
+function fixture(options: { alive?: boolean; timeout?: number; failSend?: boolean; enabled?: boolean; now?: () => number; fullOnce?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'krot-guest-intake-'))
   dirs.push(root)
   const bot = new Bot('000:fake', { botInfo: {
@@ -25,7 +25,7 @@ function fixture(options: { alive?: boolean; timeout?: number; failSend?: boolea
     supports_guest_queries: true, needs_inline_query_location: false, has_topic_sidebar: false, can_manage_bots: false,
     allows_users_to_create_topics: false, supports_join_request_queries: false,
   } })
-  const calls: Array<{ text: string; profile: PublicTurnProfile; finish: (reply: string) => void }> = []
+  const calls: Array<{ text: string; profile: PublicTurnProfile; finish: (reply: string, toolItems?: number) => void }> = []
   const stopped: string[] = []
   const sent: Array<{ id: string; text: string; opts: AnswerGuestQueryOpts }> = []
   const guest: PublicRunner = {
@@ -33,7 +33,7 @@ function fixture(options: { alive?: boolean; timeout?: number; failSend?: boolea
       const threadId = 'guest-' + (calls.length + 1)
       profile.onThread?.(threadId)
       return new Promise(resolve => {
-        calls.push({ text, profile, finish: answer => resolve({ status: 'completed', text: answer, threadId, toolItems: 0 }) })
+        calls.push({ text, profile, finish: (answer, toolItems = 0) => resolve({ status: 'completed', text: answer, threadId, toolItems }) })
       })
     },
     async stopPublic(threadId) { stopped.push(threadId); return true },
@@ -43,15 +43,22 @@ function fixture(options: { alive?: boolean; timeout?: number; failSend?: boolea
   const lane = new PublicLane({
     root: join(root, 'public'), stateDir: root, maxParallel: 2,
     secrets: ['private-fixture-secret'],
-    runner: new PublicRouter({ guest: { runner: guest, alive: () => options.alive ?? true } }),
-    timeouts: { member: 1000, guest: options.timeout ?? 1000 },
+    runner: new PublicRouter({}, { runner: guest, alive: () => options.alive ?? true }),
+    timeouts: { member: 1000, guest: options.timeout ?? 1000 }, graceMs: 70,
     authorize: item => item.guestQuery && allowed(item.userId) ? 'guest' : undefined,
     async send() { throw new Error('foreign queries cannot use sendMessage') },
   })
   store.add('20', 'member', '10')
   store.add('22', 'guest', '10')
+  let fullOnce = options.fullOnce
   registerGuestIntake(bot, {
-    lane, authorized: allowed, ready: () => options.enabled ?? true, warn() {},
+    lane: { receive: item => {
+      if (!fullOnce) return lane.receive(item)
+      fullOnce = false
+      return 'full'
+    } },
+    authorized: allowed, ready: () => options.enabled ?? true, warn() {},
+    ...(options.now ? { now: options.now } : {}),
     async answerGuestQuery(id, text, opts) {
       sent.push({ id, text, opts })
       if (options.failSend) throw new Error('ambiguous transport failure')
@@ -146,10 +153,12 @@ test('revocation drops waiting work, interrupts a running query and suppresses i
 test('a hanging guest turn is interrupted and gets a single timeout response', async () => {
   const { deliver, calls, sent, stopped, lane } = fixture({ timeout: 15 })
   await deliver('slow')
-  await until(() => sent.length === 1 && lane.size === 0)
+  await until(() => sent.length === 1)
   expect(stopped).toEqual(['guest-1'])
+  expect(lane.size).toBe(1)
   expect(sent[0]?.text).toContain('Не успела')
   calls[0]?.finish('too late')
+  await until(() => lane.size === 0)
   await deliver('slow')
   expect(sent).toHaveLength(1)
 })
@@ -164,4 +173,69 @@ test('guest queries never fall back to the owner backend, including when disable
   await until(() => unavailable.lane.size === 0)
   expect(unavailable.calls).toEqual([])
   expect(unavailable.sent).toEqual([])
+})
+
+test('guest queries that expire waiting for a slot never reach Codex', async () => {
+  let now = 0
+  const { deliver, calls, sent, lane } = fixture({ now: () => now })
+  await deliver('running')
+  await until(() => calls.length === 1)
+  await deliver('waiting')
+  now += 120_001
+  calls[0]?.finish('first answer')
+  await until(() => lane.size === 0)
+  expect(calls).toHaveLength(1)
+  expect(sent.map(item => item.id)).toEqual(['running'])
+})
+
+test('a full lane releases unaccepted reservations and throttles one caller without blocking another', async () => {
+  const { deliver, calls, sent, lane } = fixture({ fullOnce: true })
+  await deliver('full')
+  expect(lane.size).toBe(0)
+  for (let i = 0; i < 7; i++) await deliver(i === 0 ? 'full' : 'burst-' + i)
+  await deliver('other', { from: { id: 21, is_bot: false } })
+  for (let i = 0; i < 7; i++) {
+    await until(() => calls.length > i)
+    calls[i]?.finish('ok')
+  }
+  await until(() => lane.size === 0)
+  expect(sent.map(item => item.id)).toEqual(['full', 'other', 'burst-1', 'burst-2', 'burst-3', 'burst-4', 'burst-5'])
+})
+
+test('a guest model result involving a tool is replaced with a fixed failure reply', async () => {
+  const { deliver, calls, sent } = fixture()
+  await deliver('tool')
+  await until(() => calls.length === 1)
+  calls[0]?.finish('tool output', 1)
+  await until(() => sent.length === 1)
+  expect(sent[0]?.text).toContain('Не получилось')
+})
+
+test('a guest query uses an empty private directory unique to its Codex turn', async () => {
+  const { deliver, calls, lane } = fixture()
+  await deliver('first')
+  await until(() => calls.length === 1)
+  const first = calls[0]!.profile.cwd
+  calls[0]?.finish('first')
+  await until(() => lane.size === 0)
+  expect(existsSync(first)).toBe(false)
+  await deliver('second')
+  await until(() => calls.length === 2)
+  const second = calls[1]!.profile.cwd
+  expect(second).not.toBe(first)
+  calls[1]?.finish('second')
+  await until(() => lane.size === 0)
+  expect(existsSync(second)).toBe(false)
+})
+
+test('a guest reply waiting for Telegram is cancelled at query expiry', async () => {
+  let now = 0
+  const { deliver, calls, sent } = fixture({ now: () => now })
+  await deliver('waiting-to-send')
+  await until(() => calls.length === 1)
+  now = 15 * 60_000 - 15
+  calls[0]?.finish('answer waits for Telegram')
+  await until(() => sent.length === 1)
+  await Bun.sleep(30)
+  expect(sent[0]?.opts.signal?.aborted).toBe(true)
 })

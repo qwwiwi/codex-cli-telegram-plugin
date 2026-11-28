@@ -230,9 +230,12 @@ test('GC removes the Codex runtime links and sockets, and retires the login of a
   const { base, root, policy, runtime, ownerCodexHome } = fixture()
   const retired = createPublicGeneration(openPublicGenerations(root), () => {})
   for (const role of PUBLIC_ROLES) retired.prepare({ role, policy, runtime, ownerCodexHome })
+  const mentionRuntime = { ...runtime, codexBuild: 'codex-cli 0.172.0' }
+  retired.prepare({ role: 'guest', policy, runtime: mentionRuntime, ownerCodexHome, guestMentions: true })
   retired.publish()
+  const homes = [...PUBLIC_ROLES, 'guest-mentions']
   const servers: Server[] = []
-  for (const role of PUBLIC_ROLES) {
+  for (const role of homes) {
     const home = join(retired.path, role)
     const arg0 = join(home, 'tmp', 'arg0-linux', 'codex-arg0Ab12Cd')
     mkdirSync(arg0, { recursive: true })
@@ -246,6 +249,7 @@ test('GC removes the Codex runtime links and sockets, and retires the login of a
   }
   const odd = createPublicGeneration(openPublicGenerations(root), () => {})
   for (const role of PUBLIC_ROLES) odd.prepare({ role, policy, runtime, ownerCodexHome })
+  odd.prepare({ role: 'guest', policy, runtime: mentionRuntime, ownerCodexHome, guestMentions: true })
   odd.publish()
   // An unknown link (not on the Codex list) still quarantines its generation.
   symlinkSync(ownerCodexHome, join(odd.path, 'member', 'packages-current'))
@@ -258,7 +262,7 @@ test('GC removes the Codex runtime links and sockets, and retires the login of a
     for (const server of servers) server.close()
   }
   expect(existsSync(retired.path)).toBe(false)
-  for (const role of PUBLIC_ROLES) expect(existsSync(join(odd.path, role, 'auth.json'))).toBe(false)
+  for (const role of homes) expect(existsSync(join(odd.path, role, 'auth.json'))).toBe(false)
   expect(lstatSync(join(odd.path, 'member', 'packages-current')).isSymbolicLink()).toBe(true)
   expect(readdirSync(ownerCodexHome).sort()).toEqual(['auth.json', 'config.toml'])
 })

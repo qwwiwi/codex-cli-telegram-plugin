@@ -6,7 +6,7 @@ import {
 import { dirname, join, resolve } from 'node:path'
 
 import {
-  isPublicOwner, ownedPublicDirectory, preparePublicHome, PublicHomeError, PUBLIC_ROLES, samePublicObject, type PublicRole,
+  isPublicOwner, ownedPublicDirectory, preparePublicHome, PublicHomeError, GUEST_MENTIONS_HOME, PUBLIC_ROLES, samePublicObject, type PublicRole,
 } from './public-home.js'
 import { publishExclusive, PUBLISH_TEMP, syncDirectory, type PublishFault } from './public-publish.js'
 
@@ -337,7 +337,7 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
     store.check()
     ownedPublicDirectory(path, generation)
   }
-  const prepared = new Map<PublicRole, () => void>()
+  const prepared = new Map<PublicRole | typeof GUEST_MENTIONS_HOME, () => void>()
   // Directories whose new entries must be durable before complete.json appears.
   const dirty = new Set<string>([store.directory, path])
   const touched = (directory: string) => { dirty.add(directory) }
@@ -355,7 +355,8 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
     id,
     path,
     prepare(input: PrepareInput) {
-      const home = join(path, input.role)
+      const name = input.guestMentions ? GUEST_MENTIONS_HOME : input.role
+      const home = join(path, name)
       before(home)
       checkGeneration()
       mkdirSync(home, { mode: 0o700 })
@@ -365,7 +366,7 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
         checkGeneration()
         ownedPublicDirectory(home, role)
       }
-      for (const source of store.sources) {
+      for (const source of input.guestMentions ? [] : store.sources) {
         const checkSource = () => {
           store.check()
           return ownedPublicDirectory(source.path, source.identity)
@@ -386,7 +387,7 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
         })
       }
       const result = preparePublicHome({ ...input, home, beforeCreate: before, checkParents: checkRole })
-      prepared.set(input.role, checkRole)
+      prepared.set(name, checkRole)
       return result
     },
     /** Paths of the import sources whose history could not be read; each is kept and retried. */
@@ -406,6 +407,7 @@ export function createPublicGeneration(store: GenerationStore, warn: (message: s
         if (!check) throw new PublicHomeError('Cannot publish the public generation before both roles are built')
         check()
       }
+      prepared.get(GUEST_MENTIONS_HOME)?.()
       // Every imported file was fsynced when written; now the directories, deepest first, so the
       // marker never survives a power loss that its history did not.
       for (const directory of [...dirty].sort((a, b) => b.length - a.length)) {

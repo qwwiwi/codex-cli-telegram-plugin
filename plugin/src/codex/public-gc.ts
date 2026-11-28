@@ -2,7 +2,7 @@ import { lstatSync, readdirSync, readFileSync, rmdirSync, statSync, unlinkSync, 
 import { dirname, join, resolve } from 'node:path'
 
 import { GENERATION_ID, type openPublicGenerations } from './public-generations.js'
-import { HOOK_PROOF_NAME, isPublicOwner, PUBLIC_ROLES, samePublicObject, validHookProof } from './public-home.js'
+import { GUEST_MENTIONS_HOME, HOOK_PROOF_NAME, isPublicOwner, PUBLIC_ROLES, samePublicObject, validHookProof } from './public-home.js'
 import { PUBLISH_TEMP } from './public-publish.js'
 import { object } from './rpc.js'
 
@@ -53,10 +53,10 @@ class Aborted extends LostPosition {}
 // Codex creates these in its home on every start. Exact paths relative to the generation; unlink
 // removes the link or socket itself and never follows it. Anything else odd still quarantines.
 const ARTIFACTS: ReadonlyArray<{ path: RegExp; kind: Artifact }> = [
-  { path: /^(?:member|guest)\/tmp\/arg0-linux\/codex-arg0[A-Za-z0-9]{6}\/(?:codex-linux-sandbox|applypatch|apply_patch)$/u, kind: 'link' },
-  { path: /^(?:member|guest)\/packages\/app-server-daemon\/current$/u, kind: 'link' },
-  { path: /^(?:member|guest)\/app-server-daemon\/daemon-updater\.sock$/u, kind: 'socket' },
-  { path: /^(?:member|guest)\/app-server-control\/app-server-control\.sock$/u, kind: 'socket' },
+  { path: /^(?:member|guest|guest-mentions)\/tmp\/arg0-linux\/codex-arg0[A-Za-z0-9]{6}\/(?:codex-linux-sandbox|applypatch|apply_patch)$/u, kind: 'link' },
+  { path: /^(?:member|guest|guest-mentions)\/packages\/app-server-daemon\/current$/u, kind: 'link' },
+  { path: /^(?:member|guest|guest-mentions)\/app-server-daemon\/daemon-updater\.sock$/u, kind: 'socket' },
+  { path: /^(?:member|guest|guest-mentions)\/app-server-control\/app-server-control\.sock$/u, kind: 'socket' },
 ]
 
 function at(name: string): BigIntStats | undefined {
@@ -192,7 +192,7 @@ function retireLogins(position: Position, candidate: Candidate, path: string, co
     throw new Error('Generation changed')
   }
   within(position, candidate.name, stat, generation => {
-    for (const role of PUBLIC_ROLES) {
+    for (const role of [...PUBLIC_ROLES, GUEST_MENTIONS_HOME]) {
       const home = at(role)
       if (!home?.isDirectory() || !safeEntry(home, generation.stat.dev)) continue
       within(generation, role, home, roleHome => {
