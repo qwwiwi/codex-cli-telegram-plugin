@@ -388,12 +388,36 @@ export function maskWithEdits(visible: VisibleText, secrets: ReadonlyArray<strin
     }
     text = result.text
   }
+  // A registered value that is still there after masking settled is one the marker cannot hide: the value is the
+  // marker itself (replacing it changes nothing) or a pattern rule wrote it. Sending it would show the value.
+  if ((secrets ?? []).some(secret => secret.length >= MIN_SECRET_LENGTH && text.includes(secret))) {
+    throw new MaskFixedPointError('a registered value survives masking; nothing was sent')
+  }
   return { visible: { text, entities: maskHiddenFields(entities, secrets) }, passes }
 }
+
+// redactWithEdits ignores shorter registered values (a guard against masking common words).
+const MIN_SECRET_LENGTH = 4
 
 /** Mask every registered value and pattern match in the visible text, keeping the formatting around it. */
 export function mask(visible: VisibleText, secrets: ReadonlyArray<string> | undefined): VisibleText {
   return maskWithEdits(visible, secrets).visible
+}
+
+/**
+ * Mask `piece` as the continuation of `before`, the shown text already sent ahead of it in the same reply: the two
+ * are masked as one text and the piece is what lies after the mapped seam. A value that spans the seam (registered
+ * after the reply was cut) has its whole marker in this piece, so the rest of the value is never sent.
+ */
+export function maskPiece(piece: VisibleText, secrets: ReadonlyArray<string> | undefined, before = ''): VisibleText {
+  if (before === '') return mask(piece, secrets)
+  const { visible, passes } = maskWithEdits(joinPieces([{ text: before, entities: [] }, piece]), secrets)
+  return slice(visible, mapPosition(before.length, passes), visible.text.length)
+}
+
+/** A plain string (a button label, a url, a file name) masked the way shown text is. */
+export function maskString(text: string, secrets: ReadonlyArray<string> | undefined): string {
+  return mask({ text, entities: [] }, secrets).text
 }
 
 // ─── Back to HTML (records and previews only, never the wire) ──────────
@@ -493,7 +517,19 @@ export function cutPoints(text: string, limit: number = MESSAGE_PREFERRED_LIMIT,
     if (end < 0) {
       end = windowEnd
       if (isHigh(text.charCodeAt(end - 1)) && isLow(text.charCodeAt(end))) end -= 1
-      if (!hasContent(text, start, end)) throw new PreformattedDocumentError(text)
+      if (!hasContent(text, start, end)) {
+        // A blank run longer than a piece: the piece before it takes as much of the run as it can hold, so the
+        // next piece reaches the text after the run. Only when it cannot does the text go as a document.
+        const next = text.slice(end).search(/\S/)
+        const reach = next < 0 ? -1 : end + next - limit + 1
+        const previousStart = ends.length > 0 ? (ends.at(-2) ?? from) : undefined
+        if (previousStart === undefined || reach < 0 || reach - previousStart > limit) {
+          throw new PreformattedDocumentError(text)
+        }
+        ends[ends.length - 1] = reach
+        start = reach
+        continue
+      }
     }
     ends.push(end)
     start = end

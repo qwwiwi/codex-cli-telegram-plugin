@@ -5,7 +5,7 @@ import { join } from 'node:path'
 
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { deliverReplyPart, sendsAsRich, type PartStatus } from '../../src/codex/reply-delivery.js'
-import { replyPieces, type PlanStore, type PlanV3 } from '../../src/codex/reply-plan.js'
+import { isPlanV3, replyPieces, type PlanStore, type PlanV3 } from '../../src/codex/reply-plan.js'
 import { markdownToTelegramHtml } from '../../src/format/html.js'
 import { splitLongBlock } from '../../src/format/paragraphs.js'
 import { mask, render, visibleToHtml, type VisibleText } from '../../src/format/visible.js'
@@ -172,4 +172,77 @@ test('inbox migration runs once: a second load of an upgraded file changes no by
   expect(first).toContain('"v":3')
   new CodexInbox(dir, OWNER)
   expect(readFileSync(file, 'utf8')).toBe(first)
+})
+
+// Case C with a value cut across the saved parts: `MA` already went, `SKME tail` is pending.
+function seamReady(secrets: readonly string[]): { dir: string; inbox: CodexInbox } {
+  const dir = mkdtempSync(join(tmpdir(), 'krot-reply-plan-'))
+  dirs.push(dir)
+  const message = { message_id: 7, date: 1, text: 'Пришли отчёт', chat: { id: OWNER, type: 'private', first_name: 'O' },
+    from: { id: OWNER, is_bot: false, first_name: 'O' } }
+  writeFileSync(join(dir, 'codex-inbox.json'), JSON.stringify({
+    ready: [], albums: {}, accepted: [7], origins: { 7: { origin: 'owner' } },
+    active: { messages: [message], outcome: { stage: 'ready', reply: { text: 'MASKME tail', files: [] },
+      delivery: { rich: 'fallback', 'text:0': 'sent' }, textPlan: ['MA', 'SKME tail'] } },
+  }))
+  return { dir, inbox: new CodexInbox(dir, OWNER, secrets) }
+}
+
+async function resumeWith(inbox: CodexInbox, secrets: readonly string[]): Promise<string[]> {
+  const sent: string[] = []
+  for (const [index, piece] of replyPieces(inbox, 7, shown('unused', secrets), secrets).entries()) {
+    const key = 'text:' + index
+    await deliverReplyPart(inbox.replyPart(7, key), state => inbox.setReplyPart(7, key, state),
+      async () => { sent.push(piece.text); return { message_id: 100 + index } })
+  }
+  return sent
+}
+
+test('[S5] the upgrade masks and maps the cuts before its first write: the file never holds the value', async () => {
+  const secrets = ['MASKME']
+  const { dir, inbox } = seamReady(secrets)
+  const file = readFileSync(join(dir, 'codex-inbox.json'), 'utf8')
+  expect(file).not.toContain('MASKME')
+  expect(file).not.toContain('SKME')
+  expect(inbox.replyPlan(7)).toEqual({ v: 3, text: '[REDACTED] tail', entities: [], cuts: [0, 15] })
+  expect(inbox.takeUpgradeNotice()).toBe(false)
+  expect(await resumeWith(inbox, secrets)).toEqual(['[REDACTED] tail'])
+})
+
+test('[S5] a saved v3 plan is masked with the current secrets on load, before anything else writes it', () => {
+  const { dir } = seamReady([])
+  expect(readFileSync(join(dir, 'codex-inbox.json'), 'utf8')).toContain('"v":3')
+  const reloaded = new CodexInbox(dir, OWNER, ['MASKME'])
+  expect(reloaded.replyPlan(7)?.text).toBe('[REDACTED] tail')
+  expect(readFileSync(join(dir, 'codex-inbox.json'), 'utf8')).not.toContain('MASKME')
+})
+
+test('[S6] a sent piece the marker swallowed keeps its receipt across a second restart; the tail still goes', async () => {
+  const { dir, inbox } = seamReady([])
+  const secrets = ['MASKME']
+  // The resume maps the sent cut into the marker's start: the saved cuts become [0, 15].
+  replyPieces(inbox, 7, shown('unused', secrets), secrets)
+  expect(inbox.replyPlan(7)?.cuts).toEqual([0, 15])
+  const again = new CodexInbox(dir, OWNER)
+  expect(again.takeUpgradeNotice()).toBe(false)
+  expect(again.replyPlan(7)?.cuts).toEqual([0, 15])
+  expect(await resumeWith(again, secrets)).toEqual(['[REDACTED] tail'])
+  expect(isPlanV3({ v: 3, text: 'aaaabbbb', entities: [], cuts: [4, 4, 8] })).toBe(true)
+  expect(isPlanV3({ v: 3, text: 'aaaabbbb', entities: [], cuts: [4, 2] })).toBe(false)
+})
+
+test('[N4] a legacy fallback receipt without its plain receipts is case D: pending pieces uncertain, with a notice', async () => {
+  const { inbox } = savedReady({ rich: 'fallback', 'text:0': 'fallback', 'text:1': 'sent' }, { textPlan: legacyParts })
+  expect(inbox.takeUpgradeNotice()).toBe(true)
+  expect(inbox.replyPlan(7)).toEqual({ v: 3, text: '', entities: [], cuts: [] })
+  expect(await resume(inbox)).toEqual([])
+})
+
+test('[N4] a legacy reply fully delivered through plain fallbacks upgrades without a notice', async () => {
+  const metadata = '<u data-plain-fallbacks="' + encodeURIComponent(JSON.stringify({ 0: ['p0', 'p1'] })) + '"></u>'
+  const { inbox } = savedReady({ rich: 'fallback', 'text:0': 'fallback', 'text:0:plain:0': 'sent',
+    'text:0:plain:1': 'sent', 'text:1': 'sent' }, { textPlan: [...legacyParts, metadata] })
+  expect(inbox.takeUpgradeNotice()).toBe(false)
+  expect(inbox.replyPlan(7)).toEqual({ v: 3, text: '', entities: [], cuts: [] })
+  expect(await resume(inbox)).toEqual([])
 })

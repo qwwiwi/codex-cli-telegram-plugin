@@ -3,7 +3,7 @@
 // Markdown table (rich messages are off), a component (widgets are off), captions.
 import { afterEach, expect, test } from 'bun:test'
 
-import { guestCaptionRefusal } from '../../src/channel/tools.js'
+import { planGuestAnswer } from '../../src/channel/tools.js'
 import { AgentComponents } from '../../src/codex/components.js'
 import { createTelegramStack } from '../../src/codex/telegram-stack.js'
 import { markdownToTelegramHtml } from '../../src/format/html.js'
@@ -74,8 +74,9 @@ test('(b) a guest file answer masks its caption and title; a caption masking gro
 test('(b) the guest caption is measured masked before the staging upload', () => {
   const long = Array.from({ length: 120 }, () => VALUE).join(' ')
   expect(long.length).toBeLessThanOrEqual(1024)
-  expect(guestCaptionRefusal(long, long, undefined, [VALUE])).toContain('1024')
-  expect(guestCaptionRefusal('<b>коротко</b>', 'коротко', 'HTML', [VALUE])).toBeUndefined()
+  const refused = planGuestAnswer(long, 'text', true, [VALUE])
+  expect('refusal' in refused && refused.refusal).toContain('1024')
+  expect(planGuestAnswer('**коротко**', 'html', true, [VALUE])).toEqual({ body: '<b>коротко</b>', parseMode: 'HTML' })
 })
 
 test('(c) a Markdown table with a value across cell formatting: zero rich sends, one text message, value absent', async () => {

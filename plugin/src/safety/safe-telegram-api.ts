@@ -19,6 +19,8 @@
 // is a thin function. Callers swap the raw instance for this one and need
 // no code changes downstream.
 
+import { basename } from 'node:path'
+
 import type { Logger } from '../log.js'
 import type {
   AnswerGuestQueryOpts,
@@ -38,8 +40,8 @@ import type {
   TelegramApi,
 } from '../channel/tools.js'
 import { escapeHtml, escapeHtmlAttr, isTelegramHtmlParseError, markdownToTelegramHtml } from '../format/html.js'
-import { CAPTION_LIMIT, mask, MESSAGE_HARD_LIMIT, render, visibleToHtml, type Entity, type SourceFormat,
-  type VisibleText } from '../format/visible.js'
+import { CAPTION_LIMIT, maskPiece, maskString, MESSAGE_HARD_LIMIT, render, visibleToHtml, type Entity,
+  type SourceFormat, type VisibleText } from '../format/visible.js'
 import { redactSecrets } from './redact.js'
 import { richErrorClass } from '../format/rich.js'
 import type { RichLatch } from './rich-latch.js'
@@ -87,10 +89,10 @@ function redactReplyMarkup(
       const c = cell as Record<string, unknown>
       const next: Record<string, unknown> = { ...c }
       if (typeof c.text === 'string') {
-        next.text = redactSecrets(c.text, extraSecrets)
+        next.text = maskString(c.text, extraSecrets)
       }
       if (typeof c.url === 'string') {
-        next.url = redactSecrets(c.url, extraSecrets)
+        next.url = maskString(c.url, extraSecrets)
       }
       // Cast back to the structural cell type — the unknown extra keys
       // ride along because TS doesn't widen object literal property sets
@@ -124,10 +126,11 @@ export function redactOutboundText(text: string, parseMode: 'MarkdownV2' | 'HTML
  * that is refused before the request, so the caller splits the text instead of losing it to a 400.
  */
 function shownMasked(text: string, parseMode: SourceFormat, secrets: ReadonlyArray<string> | undefined,
-  limit: number = MESSAGE_HARD_LIMIT, entities?: Entity[]): VisibleText {
-  // A caller that planned the shown text itself (a reply piece) passes its entities and no parse_mode.
+  limit: number = MESSAGE_HARD_LIMIT, entities?: Entity[], before?: string): VisibleText {
+  // A caller that planned the shown text itself (a reply piece) passes its entities and no parse_mode, and the
+  // shown text already sent ahead of the piece: the two are masked as one text (see maskPiece).
   const shown = entities !== undefined && parseMode === undefined ? { text, entities } : render(text, parseMode)
-  const visible = mask(shown, secrets)
+  const visible = maskPiece(shown, secrets, before)
   if (visible.text.length > limit && shown.text.length <= limit) {
     throw new MaskedOverflowError('the masked message is longer than Telegram allows; nothing was sent')
   }
@@ -141,11 +144,39 @@ function sentRecord(visible: VisibleText, formatted: boolean): SentText {
     ? { text: visibleToHtml(visible), format: 'HTML' } : { text: visible.text, format: 'plain' }
 }
 
-// Telegram's definite refusal of the entities (a 400 «can't parse entities»): the same text goes once more
-// without them. Nothing else is retried here.
-function isEntityRejection(error: unknown): boolean {
-  const code = typeof error === 'object' && error !== null && 'error_code' in error ? error.error_code : undefined
-  return code === 400 && isTelegramHtmlParseError(error)
+// The refusal of explicit entities: the 400 «can't parse entities» family, an ENTITY_* error code, or a description
+// about an entity's bounds, offset or length.
+const ENTITY_REFUSAL_RE = /\bENTITY_[A-Z_]+\b|\bentit(?:y|ies)\b[^.]*\b(?:bounds|offset|length|invalid)\b/i
+
+function errorTexts(error: object): string[] {
+  const texts: string[] = []
+  if ('description' in error && typeof error.description === 'string') texts.push(error.description)
+  if ('message' in error && typeof error.message === 'string') texts.push(error.message)
+  return texts
+}
+
+/**
+ * Telegram's definite refusal of a request's entities (a 400 that names them): the same text goes once more
+ * without them. A pure function of the error; nothing else counts.
+ */
+export function isEntityRejection(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('error_code' in error) || error.error_code !== 400) return false
+  return isTelegramHtmlParseError(error) || errorTexts(error).some(text => ENTITY_REFUSAL_RE.test(text))
+}
+
+/**
+ * Send `visible` through `attempt` with its entities; when Telegram refuses them, once more as the same text
+ * without them. Every text route shares it, so a refusal never turns into a different text (markup, a source).
+ */
+async function withEntityRetry<T>(visible: VisibleText, log: Logger, route: string,
+  attempt: (entities: Entity[]) => Promise<T>): Promise<{ value: T; shown: VisibleText }> {
+  try {
+    return { value: await attempt(visible.entities), shown: visible }
+  } catch (error) {
+    if (visible.entities.length === 0 || !isEntityRejection(error)) throw error
+    log.warn(`telegram refused the entities, ${route} the same text without formatting`)
+    return { value: await attempt([]), shown: { text: visible.text, entities: [] } }
+  }
 }
 
 /**
@@ -168,32 +199,30 @@ export function createSafeTelegramApi(
   richLatch?: RichLatch,
 ): TelegramApi {
   // A caption has no parse_mode on this interface: it is plain text, masked and sent with caption entities.
-  const safeCaption = (opts: SendDocumentOpts): SendDocumentOpts => {
-    if (typeof opts.caption !== 'string') return { ...opts }
+  // The upload's name is shown too (the document's title in the chat): the explicit one, or the one grammY takes
+  // from the path, is masked like text.
+  const safeCaption = (filePath: string, opts: SendDocumentOpts): SendDocumentOpts => {
+    const filename = maskString(opts.filename ?? basename(filePath), extraSecrets)
+    if (typeof opts.caption !== 'string') return { ...opts, filename }
     const caption = shownMasked(opts.caption, undefined, extraSecrets, CAPTION_LIMIT)
-    return { ...opts, caption: caption.text, caption_entities: caption.entities }
+    return { ...opts, filename, caption: caption.text, caption_entities: caption.entities }
   }
 
   return {
     // The redaction choke point for every outgoing text: the source is rendered to the text Telegram shows,
     // masked there, and sent as text + entities without a parse_mode. The result carries what was sent.
     async sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<SentMessage> {
-      const visible = shownMasked(text, opts.parse_mode, extraSecrets, MESSAGE_HARD_LIMIT, opts.entities)
+      const visible = shownMasked(text, opts.parse_mode, extraSecrets, MESSAGE_HARD_LIMIT, opts.entities,
+        opts.sentBefore)
       const { parse_mode: parseMode, ...rest } = opts
       const safeOpts: SendMessageOpts = { ...rest, entities: visible.entities }
       if (safeOpts.reply_markup) {
         safeOpts.reply_markup = redactReplyMarkup(safeOpts.reply_markup, extraSecrets)
       }
-      let result: SentMessage
-      try {
-        result = await raw.sendMessage(chatId, visible.text, safeOpts)
-      } catch (error) {
-        if (visible.entities.length === 0 || !isEntityRejection(error)) throw error
-        log.warn('telegram refused the entities, sending the same text without formatting')
-        result = await raw.sendMessage(chatId, visible.text, { ...safeOpts, entities: [] })
-        return { ...result, sent: sentRecord({ text: visible.text, entities: [] }, false) }
-      }
-      return { ...result, sent: sentRecord(visible, parseMode !== undefined) }
+      const { value, shown } = await withEntityRetry(visible, log, 'sending',
+        entities => raw.sendMessage(chatId, visible.text, { ...safeOpts, entities }))
+      // A retry without the entities sent plain text, whatever markup the source had.
+      return { ...value, sent: sentRecord(shown, shown === visible && parseMode !== undefined) }
     },
 
     // Widget html is CODE, not prose: redaction must never silently rewrite it
@@ -266,11 +295,13 @@ export function createSafeTelegramApi(
 
     // A Rich Message edit becomes a text + entities edit: its Markdown is rendered the way a reply is
     // (Markdown → Telegram HTML → shown text), masked, and sent as text. If Telegram refuses to turn a rich
-    // message into text, its error reaches the caller: nothing else is tried.
+    // message into text, its error reaches the caller. A refusal of the entities edits to the same text without
+    // them, as every text route does.
     async editRichMessage(chatId: string, messageId: number, rawMarkdown: string): Promise<EditResult> {
       const visible = shownMasked(markdownToTelegramHtml(rawMarkdown), 'HTML', extraSecrets)
-      await raw.editMessageText(chatId, messageId, visible.text, { entities: visible.entities })
-      return { sent: sentRecord(visible, true) }
+      const { shown } = await withEntityRetry(visible, log, 'editing to',
+        entities => raw.editMessageText(chatId, messageId, visible.text, { entities }))
+      return { sent: sentRecord(shown, shown === visible) }
     },
 
     async editMessageText(chatId: string, messageId: number, text: string, opts: EditOpts): Promise<void> {
@@ -292,13 +323,8 @@ export function createSafeTelegramApi(
       if (opts?.reply_markup !== undefined) {
         safeOpts.reply_markup = redactReplyMarkup(opts.reply_markup, extraSecrets)
       }
-      try {
-        return await raw.editMessageText(chatId, messageId, visible.text, safeOpts)
-      } catch (error) {
-        if (visible.entities.length === 0 || !isEntityRejection(error)) throw error
-        log.warn('telegram refused the entities, editing to the same text without formatting')
-        return await raw.editMessageText(chatId, messageId, visible.text, { ...safeOpts, entities: [] })
-      }
+      await withEntityRetry(visible, log, 'editing to',
+        entities => raw.editMessageText(chatId, messageId, visible.text, { ...safeOpts, entities }))
     },
 
     // ─── Pass-through methods (no user text) and captions ───────────
@@ -312,11 +338,11 @@ export function createSafeTelegramApi(
     },
 
     async sendDocument(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<SendFileResult> {
-      return raw.sendDocument(chatId, filePath, safeCaption(opts))
+      return raw.sendDocument(chatId, filePath, safeCaption(filePath, opts))
     },
 
     async sendPhoto(chatId: string, filePath: string, opts: SendDocumentOpts): Promise<SendFileResult> {
-      return raw.sendPhoto(chatId, filePath, safeCaption(opts))
+      return raw.sendPhoto(chatId, filePath, safeCaption(filePath, opts))
     },
 
     async downloadFile(fileId: string, destDir: string): Promise<DownloadResult> {
@@ -344,10 +370,13 @@ export function createSafeTelegramApi(
       if (safeOpts.file !== undefined) {
         safeOpts.file = {
           ...safeOpts.file,
-          title: redactSecrets(safeOpts.file.title, extraSecrets),
+          title: maskString(safeOpts.file.title, extraSecrets),
         }
       }
-      return raw.answerGuestQuery(guestQueryId, visible.text, safeOpts)
+      // A refusal of the entities answers with the same text without them, never with another body: a failed
+      // call does not consume the query.
+      await withEntityRetry(visible, log, 'answering with',
+        entities => raw.answerGuestQuery(guestQueryId, visible.text, { ...safeOpts, entities }))
     },
   }
 }

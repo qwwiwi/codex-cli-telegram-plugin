@@ -38,8 +38,8 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 
 import { plainTextWithLinks, PreformattedDocumentError, splitMessage, splitPlainMessage } from '../format/chunk.js'
-import { mask, render, type Entity, type VisibleText } from '../format/visible.js'
-import { isPlanV3, newPlan, planPieces, resumePlan, type PlanV3 } from '../codex/reply-plan.js'
+import { mask, maskString, render, type Entity, type VisibleText } from '../format/visible.js'
+import { isPlanV3, newPlan, planPieces, resumePlan, textBefore, type PlanV3 } from '../codex/reply-plan.js'
 import { parse429 } from './rate-limited-telegram-api.js'
 import type { SendMessageOpts, SentMessage } from '../channel/tools.js'
 import type { Logger } from '../log.js'
@@ -345,24 +345,30 @@ export class Outbox {
         for (const item of arr) {
           // FIFO: a not-due head holds the whole chat this round.
           if (item.notBefore > now) break
-          // The plan is masked again before any send: a value registered while the reply waited is masked, and a
-          // cut inside it moves to the start of its marker.
-          const wasDocument = item.document === true
-          const plan = this.remasked(item)
-          if (JSON.stringify(plan) !== JSON.stringify(item.plan) || (item.document === true) !== wasDocument) {
-            item.plan = plan
-            changed = true
-          }
-          const send = item.document ? this.sendDocument : this.sendFn
-          if (!send) break
-          const pieces = planPieces(plan)
           let held = false
-          while (item.sent < pieces.length) {
-            const piece = pieces[item.sent]!
+          for (;;) {
+            // The plan is masked again before every piece: a value registered while the reply waited, or since
+            // its last piece landed, is masked, and a cut inside it moves to the start of its marker.
+            const wasDocument = item.document === true
+            const plan = this.remasked(item)
+            if (JSON.stringify(plan) !== JSON.stringify(item.plan) || (item.document === true) !== wasDocument) {
+              item.plan = plan
+              changed = true
+            }
+            const send = item.document ? this.sendDocument : this.sendFn
+            if (!send) {
+              held = true
+              break
+            }
+            const pieces = planPieces(plan)
+            const piece = pieces[item.sent]
+            if (piece === undefined) break
             const index = item.sent
-            const { reply_to_message_id: _quote, ...unquoted } = item.opts
+            const { reply_to_message_id: _quote, sentBefore: earlier, ...unquoted } = item.opts
+            // The shown text sent ahead of this piece: the reply's part before the item, then the item's own pieces.
+            const before = (earlier ?? '') + textBefore(plan, index)
             const options: SendMessageOpts = { ...(index === 0 ? item.opts : unquoted),
-              ...(item.document ? {} : { entities: piece.entities }) }
+              ...(item.document ? {} : { entities: piece.entities, ...(before === '' ? {} : { sentBefore: before }) }) }
             try {
               const result = await send(item.chatId, piece.text, options)
               item.sent += 1
@@ -592,6 +598,15 @@ export class Outbox {
       // At rest, every plan holds only text masked with the current secrets.
       let changed = upgraded.length > 0
       for (const item of this.items) {
+        // The shown text sent ahead of a deferred rest (its seam context) is masked at rest too.
+        const earlier = item.opts.sentBefore
+        if (typeof earlier === 'string') {
+          const masked = maskString(earlier, this.secrets)
+          if (masked !== earlier) {
+            item.opts = { ...item.opts, sentBefore: masked }
+            changed = true
+          }
+        }
         const wasDocument = item.document === true
         const plan = this.remasked(item)
         if (JSON.stringify(plan) === JSON.stringify(item.plan) && (item.document === true) === wasDocument) continue

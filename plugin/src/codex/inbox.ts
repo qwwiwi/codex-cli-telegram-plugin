@@ -2,10 +2,13 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 import { atomicWriteInRoot } from '../autonomy/store.js'
+import { PreformattedDocumentError } from '../format/chunk.js'
+import { MaskFixedPointError } from '../safety/pre-send-error.js'
+import { redactSecrets } from '../safety/redact.js'
 import type { ContinuationContext } from './continuation.js'
 import type { LeaseTicket } from './lease.js'
 import type { PartStatus } from './reply-delivery.js'
-import { isPlanV3, planFromLegacyParts, type PlanV3 } from './reply-plan.js'
+import { isPlanV3, planFromLegacyParts, resumePlan, type PlanV3 } from './reply-plan.js'
 import { agentFramePrefix, agentProvenance, isProvenance, ownerProvenance, type Provenance } from './provenance.js'
 import { object } from './rpc.js'
 import {
@@ -37,7 +40,11 @@ export class CodexInbox {
   private state: Pending = { ready: [], albums: {}, accepted: [] }
   private upgradeNotice = false
 
-  constructor(private root: string, private ownerId: number) {
+  /**
+   * @param secrets The live secret list: a saved reply (its source and its plan) is masked with it on load, before
+   *                the first write, so the file never holds a value registered since it was saved.
+   */
+  constructor(private root: string, private ownerId: number, secrets?: ReadonlyArray<string>) {
     try {
       const saved = JSON.parse(readFileSync(join(this.root, filename), 'utf8')) as Omit<Pending, 'followUp'> & {
         followUp?: Message | Message[]
@@ -71,6 +78,8 @@ export class CodexInbox {
       const outcome = state.active?.outcome
       const upgraded = outcome?.stage === 'ready' ? migrateReplyPlan(outcome) : 'unchanged'
       if (upgraded !== 'unchanged') this.upgradeNotice = upgraded === 'notice'
+      // Masked and its cuts mapped (resume steps 2-4) before anything below writes the record.
+      const remasked = outcome?.stage === 'ready' ? maskSavedReply(outcome, secrets) : false
       // A record saved before origins were persisted: with owner provenance and no side thread it was
       // an owner turn on the main thread; anything else is a guest's.
       if (state.active && first && state.active.origin === undefined) {
@@ -84,7 +93,7 @@ export class CodexInbox {
         state.active = withoutOwnerMetadata(state.active)
       }
       this.state = state
-      if (upgraded !== 'unchanged') this.save(state)
+      if (upgraded !== 'unchanged' || remasked) this.save(state)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
@@ -399,30 +408,87 @@ export function migrateReplyPlan(outcome: ReadyOutcome): 'unchanged' | 'upgraded
   delete outcome.textPlan
   if (textKeys.length === 0) return 'upgraded'
   const parts = Array.isArray(saved) && saved.every(part => typeof part === 'string') ? saved : undefined
-  const done = parts?.filter((_part, index) => delivery['text:' + index] !== undefined).length ?? 0
-  if (parts !== undefined && parts.length > 0 && done === parts.length && textKeys.length === parts.length) {
+  const metadataPart = parts?.at(-1)
+  const metadata = metadataPart?.startsWith(LEGACY_METADATA_PREFIX) === true ? metadataPart : undefined
+  const htmlParts = parts?.filter(part => !part.startsWith(LEGACY_METADATA_PREFIX))
+  // Delivered: a part's HTML went, or it fell back to plain text and every plain piece the old plan named has a
+  // receipt. A `fallback` receipt whose plain pieces are unknown or not all receipted is not delivered.
+  const plainPieces = legacyPlainPieces(metadata)
+  const delivered = (index: number): boolean => {
+    const receipt = delivery['text:' + index]
+    if (receipt === undefined) return false
+    if (receipt !== 'fallback') return true
+    const count = plainPieces?.get(index)
+    if (count === undefined) return false
+    for (let piece = 0; piece < count; piece++) if (delivery[`text:${index}:plain:${piece}`] === undefined) return false
+    return true
+  }
+  if (htmlParts !== undefined && htmlParts.length > 0 && htmlParts.every((_part, index) => delivered(index))) {
     outcome.textPlan = NOTHING_PENDING
     return 'upgraded'
   }
-  const plain = textKeys.some(key => key.includes(':plain:'))
-  const metadata = parts?.some(part => part.startsWith(LEGACY_METADATA_PREFIX)) ?? false
-  const plan = parts !== undefined && !plain && !metadata ? planFromLegacyParts(parts) : undefined
+  const fallback = textKeys.some(key => key.includes(':plain:') || delivery[key] === 'fallback')
+  const plan = parts !== undefined && !fallback && metadata === undefined && parts.every(part =>
+    !part.startsWith(LEGACY_METADATA_PREFIX)) ? planFromLegacyParts(parts) : undefined
   if (plan !== undefined) {
     outcome.textPlan = plan
     return 'upgraded'
   }
-  const count = parts?.filter(part => !part.startsWith(LEGACY_METADATA_PREFIX)).length ?? 0
   const marked = { ...delivery }
-  let pending = 0
-  for (let index = 0; index < count; index++) {
-    if (marked['text:' + index] !== undefined) continue
-    marked['text:' + index] = 'uncertain'
-    pending += 1
+  for (let index = 0; index < (htmlParts?.length ?? 0); index++) {
+    if (marked['text:' + index] === undefined) marked['text:' + index] = 'uncertain'
   }
   outcome.delivery = marked
   outcome.textPlan = NOTHING_PENDING
-  // Every saved part already went (and none through a plain fallback whose pieces are unknown): nothing is lost.
-  return parts !== undefined && pending === 0 && !plain ? 'upgraded' : 'notice'
+  // Something was not delivered (a pending part, a plain fallback cut short) or cannot be matched: tell the owner.
+  return 'notice'
+}
+
+// The plain-fallback sub-plan a v0.6 plan kept as its last part: how many plain pieces each fallen-back part had.
+// Undefined when it is missing or unreadable.
+function legacyPlainPieces(metadata: string | undefined): Map<number, number> | undefined {
+  const end = '"></u>'
+  if (metadata === undefined || !metadata.endsWith(end)) return undefined
+  try {
+    const parsed: unknown = JSON.parse(decodeURIComponent(metadata.slice(LEGACY_METADATA_PREFIX.length, -end.length)))
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+    const counts = new Map<number, number>()
+    for (const [key, pieces] of Object.entries(parsed)) {
+      if (!/^(0|[1-9]\d*)$/.test(key) || !Array.isArray(pieces)) return undefined
+      counts.set(Number(key), pieces.length)
+    }
+    return counts
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Mask a saved reply with the current secrets: its source text, and its v3 plan through resume steps 2-4 (the sent
+ * cuts mapped through the edits, the pending text cut again). True when anything changed. A plan masking cannot
+ * settle on (a registered value the marker cannot hide) or cut is left as saved: its delivery refuses it.
+ */
+export function maskSavedReply(outcome: ReadyOutcome, secrets: ReadonlyArray<string> | undefined): boolean {
+  let changed = false
+  const text = redactSecrets(outcome.reply.text, secrets)
+  if (text !== outcome.reply.text) {
+    outcome.reply = { ...outcome.reply, text }
+    changed = true
+  }
+  const plan = outcome.textPlan
+  if (plan === undefined || plan.cuts.length === 0) return changed
+  let done = 0
+  while (done < plan.cuts.length && outcome.delivery?.['text:' + done] !== undefined) done += 1
+  let resumed: PlanV3
+  try {
+    resumed = resumePlan(plan, done, secrets)
+  } catch (error) {
+    if (error instanceof MaskFixedPointError || error instanceof PreformattedDocumentError) return changed
+    throw error
+  }
+  if (JSON.stringify(resumed) === JSON.stringify(plan)) return changed
+  outcome.textPlan = resumed
+  return true
 }
 
 function threadOf(outcome: Outcome): string | undefined {

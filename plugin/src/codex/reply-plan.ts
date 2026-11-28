@@ -11,6 +11,7 @@
 
 import { render, cutPoints, mapPosition, maskWithEdits, MESSAGE_PREFERRED_LIMIT, slice, type Entity,
   type VisibleText } from '../format/visible.js'
+import { PreformattedDocumentError } from '../format/chunk.js'
 import type { PartStatus } from './reply-delivery.js'
 
 export interface PlanV3 {
@@ -38,14 +39,18 @@ function isEntity(value: unknown, length: number): value is Entity {
   return true
 }
 
-/** A well-formed saved plan: entities in bounds, cuts increasing inside the text. */
+/**
+ * A well-formed saved plan: entities in bounds, cuts non-decreasing inside the text. A cut may repeat the one before
+ * it (or be 0): a sent piece that a later redaction swallowed maps to an empty piece whose receipt still counts. A
+ * pending piece is never empty, because every resume cuts the pending text again.
+ */
 export function isPlanV3(value: unknown): value is PlanV3 {
   if (!isRecord(value) || value.v !== 3 || typeof value.text !== 'string' || !Array.isArray(value.entities) ||
       !Array.isArray(value.cuts)) return false
   const { text, entities, cuts } = value
   let previous = 0
   for (const cut of cuts) {
-    if (typeof cut !== 'number' || !Number.isSafeInteger(cut) || cut <= previous || cut > text.length) return false
+    if (typeof cut !== 'number' || !Number.isSafeInteger(cut) || cut < previous || cut > text.length) return false
     previous = cut
   }
   return entities.every(entity => isEntity(entity, text.length))
@@ -90,6 +95,40 @@ export function replyPieces(store: PlanStore, id: number, shown: () => VisibleTe
   const plan = saved ? resumePlan(saved, done, secrets) : newPlan(shown())
   store.setReplyPlan(id, plan)
   return planPieces(plan)
+}
+
+/** The shown text of `plan` ahead of piece `index`: what was sent before it, for the seam check at every attempt. */
+export function textBefore(plan: PlanV3, index: number): string {
+  return index === 0 ? '' : plan.text.slice(0, plan.cuts[index - 1] ?? plan.text.length)
+}
+
+/** The next piece of a plan held in memory, re-planned first (resume steps 2-4) with its first `done` pieces sent. */
+export interface NextPiece {
+  plan: PlanV3
+  piece: VisibleText
+  /** The plan's shown text before the piece (textBefore). */
+  before: string
+}
+
+/**
+ * Resume `plan` with the current secrets and return piece `done` with the text before it; undefined when nothing is
+ * pending. Throws PreformattedDocumentError when the pending text can no longer be cut into messages.
+ */
+export function nextPiece(plan: PlanV3, done: number, secrets: ReadonlyArray<string> | undefined,
+  limit: number = MESSAGE_PREFERRED_LIMIT): NextPiece | undefined {
+  let resumed: PlanV3
+  try {
+    resumed = resumePlan(plan, done, secrets, limit)
+  } catch (error) {
+    // Pieces already went, so the reply cannot become a document now: the pending pieces keep their cuts, and the
+    // seam check at every attempt (sentBefore) still masks a value across them.
+    if (!(error instanceof PreformattedDocumentError) || done === 0) throw error
+    resumed = plan
+  }
+  const end = resumed.cuts[done]
+  if (end === undefined) return undefined
+  const start = done === 0 ? 0 : resumed.cuts[done - 1] ?? 0
+  return { plan: resumed, piece: slice(resumed, start, end), before: textBefore(resumed, done) }
 }
 
 /** The pieces of a plan, one per cut. */

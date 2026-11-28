@@ -79,7 +79,7 @@ const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 't
     // keepShownSecretsWhole: its name in older sources, bound for red-then-green runs against them.
     maskShownSecrets, keepShownSecretsWhole, maskAcrossCuts, maskedPlainFallback, telegramTextLength, shownSent, MaskedOverflowError,
     join, tmpdir, mkdtemp, writeFile, unlink, rmdir, ownerChat, outbox, parse429, detectOpenQuestion, renderEyes,
-    mask, render, cut, visibleToHtml, replyPieces, joinPieces
+    mask, render, cut, visibleToHtml, replyPieces, joinPieces, newPlan, nextPiece, planPieces, textBefore
   } = dependencies
   const sendsAsRich = () => false
   const config = { richMessages: { enabled: false } }
@@ -653,6 +653,31 @@ test('[v3 plan] a value registered between two pieces: piece 0 is not resent, th
   expect(saved.includes('SKME')).toBe(false)
   expect(saved.includes('[REDACTED] tail of the reply')).toBe(true)
 })
+
+// S2: the run that is sending the reply registers the value after piece 0 landed, with no restart in between.
+for (const withInbox of [true, false]) {
+  test(`[S2] a value registered between two pieces of one run is masked across the cut (${withInbox ? 'inbox' : 'no inbox'})`, async () => {
+    const head = 'а'.repeat(3998)
+    const source = head + 'MASKME tail of the reply'
+    const { inbox } = readyReply(source, {})
+    const secrets: string[] = []
+    const sent: string[] = []
+    const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+    const safe = createSafeTelegramApi({ ...fakeTelegramChat().raw,
+      async sendMessage(_chat, text) {
+        sent.push(text)
+        if (!secrets.includes(maskme)) secrets.push(maskme)
+        return { message_id: 700 + sent.length }
+      },
+    }, createLogger('test', { stream: quiet }), secrets)
+    await delivery(inbox, secrets, safe).sendFinalText(source, origin, false, id, withInbox ? id : undefined)
+    expect(sent).toEqual([head + 'MA', '[REDACTED] tail of the reply'])
+    if (withInbox) {
+      expect(inbox.replyPart(id, 'text:1')).toBe('sent')
+      expect(JSON.stringify(inbox.replyPlan(id))).not.toContain('SKME')
+    }
+  })
+}
 
 test('[v3 plan] a 400 on the entities sends the same text once more without them, under one receipt', async () => {
   const source = '**Итог** готово'

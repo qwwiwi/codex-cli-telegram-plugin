@@ -14,7 +14,7 @@ import type { SendMessageOpts, SentMessage, TelegramApi } from '../channel/tools
 import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
 import { plainTextWithLinks, PreformattedDocumentError, splitMessage } from '../format/chunk.js'
 import { splitLongBlock } from '../format/paragraphs.js'
-import { cut, joinPieces, mask, render, visibleToHtml, type VisibleText } from '../format/visible.js'
+import { joinPieces, mask, render, visibleToHtml, type VisibleText } from '../format/visible.js'
 import { isTelegramHtmlParseError, markdownToTelegramHtml } from '../format/html.js'
 import { createLogger } from '../log.js'
 import { MemoryWriter } from '../memory/writer.js'
@@ -72,7 +72,7 @@ import { agentBody, agentLabel, agentProvenance, agentReplyText, agentTurnInstru
 import { recoverInterruptedWork } from './side-recovery.js'
 import { deliverGoalFiles, savedGoalAnswer, savedTurnAnswer, shouldRecoverGoal } from './goal-delivery.js'
 import { deliverReplyPart, sendsAsRich, type PartStatus } from './reply-delivery.js'
-import { replyPieces } from './reply-plan.js'
+import { newPlan, nextPiece, planPieces, replyPieces, textBefore, type PlanV3 } from './reply-plan.js'
 import {
   BridgeRestart, bridgeRestartDirectInstructions, bridgeRestartInstructions, bridgeRestartReply,
   bridgeRestartVerificationInstructions, ownerRequestedBridgeRestart, restartOwnerText,
@@ -636,7 +636,8 @@ async function main(): Promise<void> {
   let externalTasks: Awaited<ReturnType<typeof startExternalTasks>> | undefined
   let agentWebhook: ReturnType<typeof startAgentWebhook> | undefined
   let externalQuestion = false
-  const inbox = new CodexInbox(paths.root, ownerId)
+  // The live secret list: a saved reply plan is masked with it before the inbox writes anything.
+  const inbox = new CodexInbox(paths.root, ownerId, secrets)
   const albums = new AlbumBuffer<Message>({ flushMs: config.album.flush_ms })
   let cancelMedia: (() => void) | undefined
   let mirror: CodexMirror | undefined
@@ -1314,12 +1315,14 @@ async function main(): Promise<void> {
       // keeps that masked text and its cuts (a v3 plan), so a resumed delivery masks it again with the current
       // secrets and sends only the pieces no receipt counts (see reply-plan.ts).
       const shownReply = (): VisibleText => mask(render(markdownToTelegramHtml(text), 'HTML'), secrets)
-      function textPlan(id?: number): { pieces: VisibleText[]; document?: string } {
+      // `plan`: the plan of a reply without an inbox record, held in memory and re-planned before each piece.
+      function textPlan(id?: number): { pieces: VisibleText[]; plan?: PlanV3; document?: string } {
         let visible: VisibleText | undefined
         try {
           if (id === undefined) {
             visible = shownReply()
-            return { pieces: cut(visible) }
+            const plan = newPlan(visible)
+            return { pieces: planPieces(plan), plan }
           }
           // At rest, the reply's record holds only masked text too: its source and its plan.
           inbox.redactReply(id, reply => redactSecrets(reply, secrets))
@@ -1329,9 +1332,11 @@ async function main(): Promise<void> {
           return { pieces: [], document: (visible ?? shownReply()).text }
         }
       }
-      // A piece is sent as its masked text plus entities; the safe wrapper masks it again on the way out.
-      const sendPiece = (piece: VisibleText, id?: number): Promise<SentMessage> => telegram.sendMessage(ownerChat,
-        piece.text, { ownerReply: true, entities: piece.entities, ...(id === undefined ? {} : { reply_to_message_id: id }) })
+      // A piece is sent as its masked text plus entities and the shown text before it; the safe wrapper and the
+      // wire guard mask the two as one text on every attempt, so a value across the cut is masked whole.
+      const sendPiece = (piece: VisibleText, before: string, id?: number): Promise<SentMessage> =>
+        telegram.sendMessage(ownerChat, piece.text, { ownerReply: true, entities: piece.entities, sentBefore: before,
+          ...(id === undefined ? {} : { reply_to_message_id: id }) })
       if (messageId !== undefined) {
         const richEligible = sendsAsRich(text, ownerChat, config.richMessages, containsFiles)
         const richState = inbox.replyPart(messageId, 'rich')
@@ -1366,10 +1371,22 @@ async function main(): Promise<void> {
           }
           return false
         }
-        // The saved plan keeps `text:N` receipts pointing at the pieces they were counted for.
-        for (const [index, piece] of pieces.entries()) {
+        // The saved plan keeps `text:N` receipts pointing at the pieces they were counted for. Every piece after the
+        // first is re-planned right before it goes: a value registered since the last piece landed moves the cut
+        // to the start of its marker and the plan at rest is masked again. A pending text that can no longer be
+        // cut keeps its saved cuts (the seam check at the wire still masks across them).
+        let current = pieces
+        for (let index = 0; index < current.length; index++) {
+          if (index > 0) {
+            const replanned = textPlan(replyId)
+            if (replanned.document === undefined) current = replanned.pieces
+          }
+          const piece = current[index]
+          if (piece === undefined) break
+          const saved = inbox.replyPlan(replyId)
+          const before = saved === undefined ? '' : textBefore(saved, index)
           const result = await deliver('text:' + index,
-            () => withoutDeletedQuote(id => sendPiece(piece, id), index === 0 ? replyTo : undefined))
+            () => withoutDeletedQuote(id => sendPiece(piece, before, id), index === 0 ? replyTo : undefined))
           if (result.value) {
             view.sent(result.value, 'HTML', visibleToHtml(piece))
             agentChat.remember(result.value.message_id, true, true)
@@ -1396,11 +1413,13 @@ async function main(): Promise<void> {
         await recordQuestion(rich.message_id)
         return false
       }
-      const { pieces, document } = textPlan()
+      const { plan: firstPlan, document } = textPlan()
       // A flood wait defers the rest of the reply as ONE outbox item (its masked shown text, cut again at the
       // flush): the outbox delivers it piece by piece, and only its last piece completes the exchange.
-      const defer = (pending: Outbox, wait: number, rest: VisibleText | string, first: boolean): true => {
-        const options: SendMessageOpts = { ownerReply: true, ...(first ? quote : {}) }
+      // `before`: the shown text already sent ahead of the deferred rest, so the outbox checks that seam too.
+      const defer = (pending: Outbox, wait: number, rest: VisibleText | string, first: boolean, before = ''): true => {
+        const options: SendMessageOpts = { ownerReply: true, ...(first ? quote : {}),
+          ...(before === '' ? {} : { sentBefore: before }) }
         const reply = { origin, question: first ? question : undefined, brainKey }
         const outboxId = typeof rest === 'string'
           ? pending.enqueue(ownerChat, rest, options, wait, { ...reply, document: true })
@@ -1430,15 +1449,22 @@ async function main(): Promise<void> {
         await recordQuestion(sent.message_id)
         return false
       }
-      for (const [index, piece] of pieces.entries()) {
+      // Like the inbox path, each piece is re-planned right before it goes and carries the text before it.
+      let plan = firstPlan
+      for (let index = 0; plan !== undefined; index++) {
+        const next = nextPiece(plan, index, secrets)
+        if (next === undefined) break
+        plan = next.plan
+        const { piece, before } = next
         const first = index === 0
-        if (retryAfter !== undefined && outbox) return defer(outbox, retryAfter, joinPieces(pieces.slice(index)), first)
+        const rest = joinPieces(planPieces(plan).slice(index))
+        if (retryAfter !== undefined && outbox) return defer(outbox, retryAfter, rest, first, before)
         let sent: SentMessage
         try {
-          sent = await withoutDeletedQuote(id => sendPiece(piece, id), first ? replyTo : undefined)
+          sent = await withoutDeletedQuote(id => sendPiece(piece, before, id), first ? replyTo : undefined)
         } catch (error) {
           const { pending, wait } = flooded(error)
-          return defer(pending, wait, joinPieces(pieces.slice(index)), first)
+          return defer(pending, wait, rest, first, before)
         }
         view.sent(sent, 'HTML', visibleToHtml(piece))
         agentChat.remember(sent.message_id, true, true)

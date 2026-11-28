@@ -5,6 +5,8 @@ import { Bot } from 'grammy'
 export interface CapturedCall {
   method: string
   payload: Record<string, unknown>
+  /** The file names of a multipart upload (sendDocument, sendPhoto), as the request carried them. */
+  files?: string[]
 }
 
 /** A test answer: a Bot API result, or an error the server returns instead. */
@@ -34,8 +36,25 @@ export function fakeBotApi(): FakeBotApi {
     port: 0,
     async fetch(request) {
       const method = new URL(request.url).pathname.split('/').pop() ?? ''
-      const body: unknown = await request.json().catch(() => ({}))
-      calls.push({ method, payload: isRecord(body) ? body : {} })
+      if ((request.headers.get('content-type') ?? '').startsWith('multipart/form-data')) {
+        // An upload: its text fields (JSON-decoded when they hold JSON) and its files by name.
+        const form = await request.formData()
+        const payload: Record<string, unknown> = {}
+        const files: string[] = []
+        for (const [key, entry] of form.entries()) {
+          // Typed as a string here, a file part at run time.
+          const value: unknown = entry
+          if (typeof value !== 'string') {
+            files.push(value instanceof Blob && 'name' in value && typeof value.name === 'string' ? value.name : '')
+            continue
+          }
+          try { payload[key] = JSON.parse(value) } catch { payload[key] = value }
+        }
+        calls.push({ method, payload, files })
+      } else {
+        const body: unknown = await request.json().catch(() => ({}))
+        calls.push({ method, payload: isRecord(body) ? body : {} })
+      }
       const answer = queued.get(method)?.shift()
       if (answer !== undefined) return Response.json(answer, { status: answer.ok ? 200 : answer.error_code })
       next += 1

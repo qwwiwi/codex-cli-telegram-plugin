@@ -123,6 +123,26 @@ test('a reply stopped by a flood after its first piece resumes with the next pie
   expect(outbox.size()).toBe(0)
 })
 
+test('[S2] a value registered between two pieces of one flush is masked across the cut, also at the wire', async () => {
+  const dir = stateDir()
+  const secrets: string[] = []
+  const { outbox, wire } = open(dir, secrets)
+  outbox.enqueue('1', 'в'.repeat(3998) + 'MASKME конец', { ownerReply: true }, 0)
+  // The value is registered the moment the first piece reaches the transport.
+  const record = wire.push.bind(wire)
+  wire.push = (...messages: Wire[]): number => {
+    const length = record(...messages)
+    if (!secrets.includes(VALUE)) secrets.push(VALUE)
+    return length
+  }
+  await outbox.flushDue(1_000)
+  expect(wire.map(message => message.text)).toEqual(['в'.repeat(3998) + 'MA', '[REDACTED] конец'])
+  // The piece carries the plan's text before it (the swallowed `MA` now lies in the marker), so the wire guard
+  // can recheck the seam on a retry.
+  expect(wire[1]?.opts.sentBefore).toBe('в'.repeat(3998))
+  expect(outbox.size()).toBe(0)
+})
+
 test('a saved reply that can no longer be cut into messages goes as a document and keeps its neighbours', async () => {
   // A blank run past the message limit right after a line break: no message cut is possible.
   const blank = 'а\n' + ' '.repeat(8000) + 'б'
