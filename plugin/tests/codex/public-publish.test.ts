@@ -162,25 +162,28 @@ test('R4 any damaged marker stops gc: no generation is removed, the path is list
   ]
   for (const [label, damage] of variants) {
     const f = fixture()
-    const older = f.boot().generation
-    const a = f.boot().generation
-    // The collection after a's start removed older; plant it again as a published generation
-    // that a working gc would collect.
-    expect(existsSync(older.path)).toBe(false)
-    mkdirSync(join(older.path, 'member'), { recursive: true })
-    writeFileSync(join(older.path, 'member', 'auth.json'), '{}')
-    writeFileSync(marker(older.path), JSON.stringify({ version: 1, id: older.id, retry: [] }))
-    rmSync(marker(a.path))
-    damage(marker(a.path), a.id, f.base)
-    const next = f.boot()
+    // Seed the old homes so only the boot under test runs GC subprocesses.
+    const olderId = '000000000001-aaaaaaaaaaaaaaaa'
+    const damagedId = '000000000002-bbbbbbbbbbbbbbbb'
+    const older = join(f.generations, olderId)
+    const damaged = join(f.generations, damagedId)
+    mkdirSync(join(older, 'member'), { recursive: true })
+    writeFileSync(join(older, 'member', 'auth.json'), '{}')
+    writeFileSync(marker(older), JSON.stringify({ version: 1, id: olderId, retry: [] }))
+    for (const role of PUBLIC_ROLES) {
+      mkdirSync(join(damaged, role), { recursive: true })
+      writeFileSync(join(damaged, role, 'auth.json'), '{}')
+    }
+    damage(marker(damaged), damagedId, f.base)
     try {
-      expect(readdirSync(f.generations).sort(), label).toEqual([older.id, a.id, next.generation.id].sort())
-      for (const gc of next.gcs) expect(gc.stopped, label).toEqual([a.path])
-      for (const role of PUBLIC_ROLES) expect(existsSync(join(a.path, role, 'auth.json')), label).toBe(false)
-      expect(existsSync(join(older.path, 'member', 'auth.json')), label).toBe(false)
+      const next = f.boot()
+      expect(readdirSync(f.generations).sort(), label).toEqual([olderId, damagedId, next.generation.id].sort())
+      for (const gc of next.gcs) expect(gc, label).toEqual({ problems: [], legacy: [], quarantined: [], stopped: [damaged] })
+      for (const role of PUBLIC_ROLES) expect(existsSync(join(damaged, role, 'auth.json')), label).toBe(false)
+      expect(existsSync(join(older, 'member', 'auth.json')), label).toBe(false)
       expect(existsSync(join(next.generation.path, 'member', 'auth.json')), label).toBe(true)
     } finally {
-      if (label === 'mode 000') chmodSync(marker(a.path), 0o600)
+      if (label === 'mode 000') chmodSync(marker(damaged), 0o600)
     }
   }
 })

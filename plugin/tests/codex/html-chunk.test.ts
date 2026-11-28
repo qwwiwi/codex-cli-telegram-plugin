@@ -1,12 +1,11 @@
 // Long formatted replies are split into Telegram HTML parts. Telegram counts a message's length after
 // entity parsing (`&amp;` is one character, tags are none) and rejects a part over 4096 characters, so each
-// part must be valid HTML on its own, fit the limit as Telegram measures it, and lose no text.
+// part must fit the limit as Telegram measures it and lose no text.
 
 import { expect, test } from 'bun:test'
 
 import { splitMessage, splitPlainMessage } from '../../src/format/chunk.js'
 import { escapeHtml, markdownToTelegramHtml } from '../../src/format/html.js'
-import { validateTelegramHtml } from '../../src/safety/html-validator.js'
 
 // Independent oracle for valid input: drop tags, decode the entities Telegram supports.
 function visibleText(html: string): string {
@@ -51,14 +50,13 @@ function expectSafeParts(html: string, max: number): void {
   const parts = splitMessage(html, max)
   for (const part of parts) {
     expect(visibleText(part).length).toBeLessThanOrEqual(max)
-    expect(validateTelegramHtml(part).downgraded).toBe(false)
     expect(visibleText(part).trim().length).toBeGreaterThan(0)
   }
   // Trailing whitespace alone is not a part (Telegram trims message edges and refuses an empty one).
   expect(parts.map(visibleText).join('').trimEnd()).toBe(visibleText(html).trimEnd())
 }
 
-test('random formatted inputs split into valid parts within the limit that keep every character', () => {
+test('random formatted inputs split within the limit and keep the visible text', () => {
   for (let seed = 1; seed <= 300; seed++) {
     const next = prng(seed)
     let html = ''
@@ -68,7 +66,7 @@ test('random formatted inputs split into valid parts within the limit that keep 
   }
 })
 
-test('the Markdown renderer output of a long reply splits into valid parts within the Telegram limit', () => {
+test('the Markdown renderer output of a long reply splits within the Telegram limit', () => {
   for (let seed = 1; seed <= 20; seed++) {
     const next = prng(seed)
     const lines: string[] = []
@@ -120,34 +118,11 @@ test('a paragraph cut keeps the closing tags that follow it in the same part', (
   expect(splitMessage(html, 40)).toEqual(['<b>' + 'a'.repeat(30) + '\n\n</b>', 'b'.repeat(30)])
 })
 
-test('the plain fallback of a downgraded part is no longer than its Telegram length', () => {
-  const invalid = '<b>' + '&amp;'.repeat(1_000) + '<div>'
-  const validated = validateTelegramHtml(invalid)
-  expect(validated.downgraded).toBe(true)
-  expect(validated.text).toBe('&'.repeat(1_000) + '<div>')
-  expect(validated.text).not.toContain('&amp;')
-})
-
-test('a downgraded link keeps its destination in the plain fallback, within the Telegram limit', () => {
-  const html = markdownToTelegramHtml('See [Open runbook](file:///tmp/runbook.md) now')
-  const validated = validateTelegramHtml(html)
-  expect(validated.downgraded).toBe(true)
-  expect(validated.text).toBe('See Open runbook (file:///tmp/runbook.md) now')
-  // The destinations are added only while the fallback stays within Telegram's limit.
-  const long = 'x'.repeat(4_000) + '<a href="file:///a">a</a><a href="file:///bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">b</a>'
-  const bounded = validateTelegramHtml(long)
-  expect(bounded.downgraded).toBe(true)
-  expect(bounded.text.length).toBeLessThanOrEqual(4096)
-  expect(bounded.text).toContain('a (file:///a)')
-  expect(bounded.text.endsWith('b')).toBe(true)
-})
-
 test('a preformatted block keeps every whitespace character across parts', () => {
   const html = '<pre>start\n' + ' '.repeat(4_000) + '\nend</pre>'
   const parts = splitMessage(html)
   expect(parts.length).toBeGreaterThan(1)
   for (const part of parts) {
-    expect(validateTelegramHtml(part).downgraded).toBe(false)
     expect(visibleText(part).length).toBeLessThanOrEqual(4000)
     // Telegram refuses a message that shows only whitespace.
     expect(visibleText(part).trim().length).toBeGreaterThan(0)

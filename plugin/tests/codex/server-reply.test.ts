@@ -23,7 +23,6 @@ import { splitLongBlock } from '../../src/format/paragraphs.js'
 import * as visible from '../../src/format/visible.js'
 import * as replyPlan from '../../src/codex/reply-plan.js'
 import { createLogger } from '../../src/log.js'
-import { validateTelegramHtml } from '../../src/safety/html-validator.js'
 import { detectOpenQuestion } from '../../src/safety/open-question.js'
 import { Outbox, type OutboxItem, type OutboxSent } from '../../src/safety/outbox.js'
 import { parse429 } from '../../src/safety/rate-limited-telegram-api.js'
@@ -73,7 +72,7 @@ function section(source: string, start: string, end?: string): string {
 
 const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
   const { inbox, telegram, secrets, log, classifySendError, redactOutboundText, redactSecrets, markdownToTelegramHtml,
-    isTelegramHtmlParseError, normalizeChatReply, validateTelegramHtml, splitLongBlock, splitLongBlockLegacy,
+    isTelegramHtmlParseError, normalizeChatReply, splitLongBlock, splitLongBlockLegacy,
     splitMessageLegacy, splitMessage, splitMessageFrom, splitPlainFallback, plainTextWithLinks,
     redactedRenderOffset, resumeMessagePlan, protectPlainFallbackCuts, TELEGRAM_MAX_MESSAGE, PreformattedDocumentError,
     // keepShownSecretsWhole: its name in older sources, bound for red-then-green runs against them.
@@ -132,7 +131,7 @@ function delivery(inbox: CodexInbox, secrets: readonly string[], telegram: Parti
   warn: (message: string) => void = () => {}, outbox?: Outbox, renderEyes = new RenderEyes({ secrets })): ReplyCallbacks {
   const replies: unknown = bindReplies({ inbox, secrets, telegram, log: { warn }, ownerChat: String(owner), ...chunk,
     classifySendError, redactOutboundText, redactSecrets, markdownToTelegramHtml, isTelegramHtmlParseError,
-    normalizeChatReply, validateTelegramHtml, splitLongBlock, ...visible, ...replyPlan,
+    normalizeChatReply, splitLongBlock, ...visible, ...replyPlan,
     join, tmpdir, mkdtemp, writeFile, unlink, rmdir, outbox, parse429, detectOpenQuestion, renderEyes, shownSent,
     MaskedOverflowError: Reflect.get(preSendErrors, 'MaskedOverflowError') })
   if (!hasReplyCallbacks(replies)) throw new Error('Could not bind reply callbacks')
