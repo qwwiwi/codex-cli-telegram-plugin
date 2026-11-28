@@ -41,6 +41,7 @@ import { plainTextWithLinks, PreformattedDocumentError, splitMessage, splitPlain
 import { mask, maskString, render, type Entity, type VisibleText } from '../format/visible.js'
 import { isPlanV3, newPlan, planPieces, resumePlan, textBefore, type PlanV3 } from '../codex/reply-plan.js'
 import { parse429 } from './rate-limited-telegram-api.js'
+import { MaskFixedPointError } from './pre-send-error.js'
 import type { SendMessageOpts, SentMessage } from '../channel/tools.js'
 import type { Logger } from '../log.js'
 import type { OpenQuestionDetection } from './open-question.js'
@@ -391,7 +392,18 @@ export class Outbox {
             // The plan is masked again before every piece: a value registered while the reply waited, or since
             // its last piece landed, is masked, and a cut inside it moves to the start of its marker.
             const wasDocument = item.document === true
-            const plan = this.remasked(item)
+            let plan: PlanV3
+            try {
+              plan = this.remasked(item)
+            } catch (error) {
+              if (!(error instanceof MaskFixedPointError)) throw error
+              // A value registered during this flush that no marker can hide: this item alone is withheld (saved
+              // before anything else is sent) and the chat goes on with its next item.
+              this.withhold(item)
+              changed = true
+              this.persist()
+              break
+            }
             if (JSON.stringify(plan) !== JSON.stringify(item.plan) || (item.document === true) !== wasDocument) {
               item.plan = plan
               changed = true
@@ -686,27 +698,57 @@ export class Outbox {
     }
   }
 
-  // Every item masked with the current secrets; true when any changed.
+  // Every item masked with the current secrets; true when any changed. An item that cannot be masked is withheld on
+  // its own: the rest are still scrubbed and saved, and its listed text leaves the disk.
   private scrubItems(): boolean {
     let changed = false
     for (const item of this.items) {
-      // The shown text sent ahead of a deferred rest (its seam context) is masked at rest too.
-      const earlier = item.opts.sentBefore
-      if (typeof earlier === 'string') {
-        const masked = maskString(earlier, this.secrets)
-        if (masked !== earlier) {
-          item.opts = { ...item.opts, sentBefore: masked }
-          changed = true
-        }
+      try {
+        if (this.scrubItem(item)) changed = true
+      } catch (error) {
+        if (!(error instanceof MaskFixedPointError)) throw error
+        this.withhold(item)
+        changed = true
       }
-      if (this.scrubSnippet(item)) changed = true
-      const wasDocument = item.document === true
-      const plan = this.remasked(item)
-      if (JSON.stringify(plan) === JSON.stringify(item.plan) && (item.document === true) === wasDocument) continue
-      item.plan = plan
-      changed = true
     }
     return changed
+  }
+
+  // One item masked with the current secrets; true when that changed it. Throws MaskFixedPointError when a listed
+  // value survives masking.
+  private scrubItem(item: OutboxItem): boolean {
+    let changed = false
+    // The shown text sent ahead of a deferred rest (its seam context) is masked at rest too.
+    const earlier = item.opts.sentBefore
+    if (typeof earlier === 'string') {
+      const masked = maskString(earlier, this.secrets)
+      if (masked !== earlier) {
+        item.opts = { ...item.opts, sentBefore: masked }
+        changed = true
+      }
+    }
+    if (this.scrubSnippet(item)) changed = true
+    const wasDocument = item.document === true
+    const plan = this.remasked(item)
+    if (JSON.stringify(plan) === JSON.stringify(item.plan) && (item.document === true) === wasDocument) return changed
+    item.plan = plan
+    return true
+  }
+
+  // An item whose text no marker can hide (a listed value is the marker itself): its payload becomes an empty plan
+  // with no question and no seam context. It sends nothing and leaves the queue at the next flush; the warning names
+  // the item, never its text.
+  private withhold(item: OutboxItem): void {
+    item.plan = { v: 3, text: '', entities: [], cuts: [] }
+    item.sent = 0
+    delete item.document
+    delete item.question
+    const { sentBefore: _earlier, ...opts } = item.opts
+    item.opts = opts
+    this.log.warn('outbox item withheld: its text cannot be masked, nothing of it will be sent', {
+      chat_id: item.chatId,
+      id: item.id,
+    })
   }
 
   // The item's question snippet masked with the current secrets; true when that changed it.
@@ -721,7 +763,14 @@ export class Outbox {
   private persist(): void {
     try {
       // A snippet is a clip of shown text: masked again before every save, whichever item the save is for.
-      for (const item of this.items) this.scrubSnippet(item)
+      for (const item of this.items) {
+        try {
+          this.scrubSnippet(item)
+        } catch (error) {
+          if (!(error instanceof MaskFixedPointError)) throw error
+          this.withhold(item)
+        }
+      }
       mkdirSync(this.stateDir, { recursive: true, mode: 0o700 })
       // Atomic write: tmp + rename so a crash mid-write can't leave a
       // half-written (corrupt) outbox file.

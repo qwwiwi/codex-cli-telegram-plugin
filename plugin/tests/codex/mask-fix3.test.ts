@@ -1,6 +1,7 @@
-// v0.6.2 fix loop 1: a rescrub while an outbox piece is on the wire, and the seam of a tool reply on a 429 retry.
+// v0.6.2 fix loop 1: a rescrub while an outbox piece is on the wire, the seam of a tool reply on a 429 retry, and a
+// queued item whose text cannot be masked.
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Writable } from 'node:stream'
@@ -28,6 +29,10 @@ function capturedLog(): { log: ReturnType<typeof createLogger>; lines: string[] 
   const lines: string[] = []
   const stream = new Writable({ write(chunk, _encoding, done) { lines.push(String(chunk)); done() } })
   return { log: createLogger('mask-fix3-test', { stream }), lines }
+}
+
+function queueFile(dir: string): string {
+  return readFileSync(join(dir, 'outbox.json'), 'utf8')
 }
 
 // ─── 1. rescrub while a piece is on the wire ────────────────────────────────
@@ -125,3 +130,41 @@ test('[2] a word registered during the 429 backoff of piece 1 never spans the se
   expect(texts[2]!.endsWith('[REDACTED] tail')).toBe(true)
 })
 
+// ─── 3. a queued item whose text cannot be masked ───────────────────────────
+
+const LITERAL = '[REDACTED]'
+
+function unmaskableQueue(sendFn: OutboxSendFn): { outbox: Outbox; secrets: string[]; dir: string; lines: string[] } {
+  const dir = tempDir()
+  const secrets: string[] = []
+  const { log, lines } = capturedLog()
+  const outbox = new Outbox({ stateDir: dir, log, now: () => 0, secrets, sendFn })
+  outbox.enqueue('1', `ответ ${LITERAL} тут`, { ownerReply: true }, 0)
+  outbox.enqueue('2', 'другой чат', { ownerReply: true }, 0)
+  expect(queueFile(dir)).toContain(LITERAL)
+  // The marker literal itself is registered: no masking can hide it.
+  secrets.push(LITERAL)
+  return { outbox, secrets, dir, lines }
+}
+
+test('[3] rescrub withholds an item that cannot be masked and saves the rest without the listed text', () => {
+  const { outbox, dir, lines } = unmaskableQueue(async () => ({ message_id: 1 }))
+  outbox.rescrub()
+  expect(queueFile(dir)).not.toContain(LITERAL)
+  expect(outbox.snapshot().map(item => item.plan.text)).toEqual(['', 'другой чат'])
+  expect(lines.some(line => line.includes('withheld'))).toBe(true)
+  expect(lines.join('')).not.toContain(LITERAL)
+})
+
+test('[3] flushDue withholds an item that cannot be masked and keeps the other chats flowing', async () => {
+  const wire: { chat: string; text: string }[] = []
+  const { outbox, dir, lines } = unmaskableQueue(async (chat, text) => {
+    wire.push({ chat, text })
+    return { message_id: wire.length }
+  })
+  await outbox.flushDue(1_000)
+  expect(wire).toEqual([{ chat: '2', text: 'другой чат' }])
+  expect(queueFile(dir)).not.toContain(LITERAL)
+  expect(outbox.size()).toBe(0)
+  expect(lines.join('')).not.toContain(LITERAL)
+})
