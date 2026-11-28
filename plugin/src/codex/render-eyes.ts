@@ -28,7 +28,7 @@ export type ShownFormat = 'HTML' | 'plain' | 'document' | 'rich'
 
 /** The recorded form of what the safe wrapper reports it sent (MarkdownV2 is never an owner reply format). */
 export function shownSent(sent: SentText): { format: ShownFormat; text: string } {
-  return { format: sent.format === 'HTML' ? 'HTML' : 'plain', text: sent.text }
+  return { format: sent.format === 'HTML' || sent.format === 'rich' ? sent.format : 'plain', text: sent.text }
 }
 
 /** One message the owner got: its format, its text as sent and its Telegram message ID once known. */
@@ -523,6 +523,11 @@ export class RenderEyes {
   /** The newest diffs first, at most `limit`. */
   recent(limit = 5): RenderDiff[] {
     return this.diffs.slice(-limit).reverse()
+  }
+
+  /** An edit of a message this bridge run sent: its preview shows the payload the edit sent from now on. */
+  edited(messageId: number, sent: SentText): void {
+    if (this.messages.has(messageId)) this.messages.set(messageId, { ...shownSent(sent), messageId })
   }
 
   /** A part this bridge run sent to the owner, by its Telegram message ID. */

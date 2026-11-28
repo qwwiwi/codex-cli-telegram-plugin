@@ -10,7 +10,10 @@ import { normalizeChatReply } from '../../src/codex/continuation.js'
 import { ErrorJournal } from '../../src/codex/error-log.js'
 import { ownerTurn, stableTurnPrefix } from '../../src/codex/format-reminder.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
-import { RenderEyes, shownSent } from '../../src/codex/render-eyes.js'
+// A namespace import, so this file also loads against older sources that lack shownSent (red-then-green runs).
+import * as renderEyesModule from '../../src/codex/render-eyes.js'
+const { RenderEyes } = renderEyesModule
+const shownSent: unknown = Reflect.get(renderEyesModule, 'shownSent')
 import { renderPreview } from '../../src/codex/render-preview.js'
 import type { PartStatus } from '../../src/codex/reply-delivery.js'
 import { bridgeOrigin, mainOrigin, storedOrigin, type TurnOrigin } from '../../src/codex/turn-origin.js'
@@ -25,6 +28,9 @@ import { Outbox, type OutboxItem, type OutboxSent } from '../../src/safety/outbo
 import { parse429 } from '../../src/safety/rate-limited-telegram-api.js'
 import { redactSecrets } from '../../src/safety/redact.js'
 import { classifySendError } from '../../src/safety/reliable-telegram-api.js'
+import { createRichLatch } from '../../src/safety/rich-latch.js'
+// A namespace import, like render-eyes above: older sources lack MaskedOverflowError.
+import * as preSendErrors from '../../src/safety/pre-send-error.js'
 import { createSafeTelegramApi, redactOutboundText } from '../../src/safety/safe-telegram-api.js'
 import { fakeTelegramChat } from './fake-telegram-chat.js'
 
@@ -70,7 +76,7 @@ const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 't
     isTelegramHtmlParseError, normalizeChatReply, validateTelegramHtml, splitLongBlock, splitLongBlockLegacy,
     splitMessageLegacy, splitMessage, splitMessageFrom, splitPlainFallback, plainTextWithLinks,
     redactedRenderOffset, resumeMessagePlan, protectPlainFallbackCuts, TELEGRAM_MAX_MESSAGE, PreformattedDocumentError,
-    keepShownSecretsWhole, maskedPlainFallback, telegramTextLength, shownSent,
+    maskShownSecrets, maskAcrossCuts, maskedPlainFallback, telegramTextLength, shownSent, MaskedOverflowError,
     join, tmpdir, mkdtemp, writeFile, unlink, rmdir, ownerChat, outbox, parse429, detectOpenQuestion, renderEyes
   } = dependencies
   const sendsAsRich = () => false
@@ -95,7 +101,11 @@ const bindReplies = new Function('dependencies', new Bun.Transpiler({ loader: 't
   const parseTurnOrigin = () => undefined
   let onDeferredDelivery
   ${section(server, '    onDeferredDelivery = (item, id, sent) => {', '    function chatContext(')}
-  return { sendFinalText, sendReply, sendTextDocument, onDeferredDelivery }
+  // The agent's edit of a Rich Message, from the AgentChatActions options.
+  const { editRich } = {
+    ${section(server, '      editRich: async (id, text) => {', '\n    })\n    onDeferredDelivery')}
+  }
+  return { sendFinalText, sendReply, sendTextDocument, onDeferredDelivery, editRich }
 `))
 
 interface ReplyCallbacks {
@@ -105,6 +115,7 @@ interface ReplyCallbacks {
   sendTextDocument(api: Pick<TelegramApi, 'sendDocument'>, chat: string, body: string, target?: number):
     Promise<{ message_id: number; body: string }>
   onDeferredDelivery(item: Readonly<OutboxItem>, messageId: number, sent: OutboxSent): void
+  editRich(id: number, text: string): Promise<void>
 }
 
 function hasReplyCallbacks(value: unknown): value is ReplyCallbacks {
@@ -112,7 +123,8 @@ function hasReplyCallbacks(value: unknown): value is ReplyCallbacks {
     'sendFinalText' in value && typeof value.sendFinalText === 'function' &&
     'sendReply' in value && typeof value.sendReply === 'function' &&
     'sendTextDocument' in value && typeof value.sendTextDocument === 'function' &&
-    'onDeferredDelivery' in value && typeof value.onDeferredDelivery === 'function'
+    'onDeferredDelivery' in value && typeof value.onDeferredDelivery === 'function' &&
+    'editRich' in value && typeof value.editRich === 'function'
 }
 
 function delivery(inbox: CodexInbox, secrets: readonly string[], telegram: Partial<TelegramApi>,
@@ -120,7 +132,8 @@ function delivery(inbox: CodexInbox, secrets: readonly string[], telegram: Parti
   const replies: unknown = bindReplies({ inbox, secrets, telegram, log: { warn }, ownerChat: String(owner), ...chunk,
     classifySendError, redactOutboundText, redactSecrets, markdownToTelegramHtml, isTelegramHtmlParseError,
     normalizeChatReply, validateTelegramHtml, splitLongBlock, splitLongBlockLegacy, splitMessageLegacy,
-    join, tmpdir, mkdtemp, writeFile, unlink, rmdir, outbox, parse429, detectOpenQuestion, renderEyes, shownSent })
+    join, tmpdir, mkdtemp, writeFile, unlink, rmdir, outbox, parse429, detectOpenQuestion, renderEyes, shownSent,
+    MaskedOverflowError: Reflect.get(preSendErrors, 'MaskedOverflowError') })
   if (!hasReplyCallbacks(replies)) throw new Error('Could not bind reply callbacks')
   return replies
 }
@@ -615,6 +628,9 @@ function safeRecordingTelegram(secrets: readonly string[], options: { flood?: ()
     async sendMessage(_chat, text, opts) {
       if (options.flood?.()) throw { error_code: 429, parameters: { retry_after: 5 } }
       if (opts.parse_mode === 'HTML' && validateTelegramHtml(text).downgraded) throw new Error("can't parse entities")
+      // Telegram's limit, counted on what it shows: a longer message is refused for good.
+      const shown = opts.parse_mode === 'HTML' ? chunk.htmlToPlainText(text) : text
+      if (shown.length > chunk.TELEGRAM_MAX_MESSAGE) throw { error_code: 400, description: 'Bad Request: message is too long' }
       next += 1
       messages.push({ id: next, text, format: opts.parse_mode === 'HTML' ? 'HTML' : 'plain' })
       return { message_id: next }
@@ -714,3 +730,135 @@ test.each(shapes)('[R42] property: %s at every offset around a cut never reaches
     }
   }
 }, 120_000)
+
+// MASKME is a registered value; bold markup splits it, so source masking misses it and only the shown text holds it.
+const maskme = 'MASKME'
+const splitMaskme = 'MA**SK**ME'
+
+test.each([
+  ['a direct send', undefined],
+  ['a planned send', id],
+])('[R42] %s whose shown secret grows past the limit once masked goes as split plain text', async (_label, planned) => {
+  // 4,090 + 6 shown characters: within the limit before masking, 4,100 once MASKME reads [REDACTED].
+  const source = '!'.repeat(4090) + splitMaskme
+  expect(chunk.htmlToPlainText(markdownToTelegramHtml(source))).toHaveLength(chunk.TELEGRAM_MAX_MESSAGE)
+  const eyes = new RenderEyes({})
+  const { inbox } = readyReply(source, {})
+  const { messages, safe } = safeRecordingTelegram([maskme])
+  await delivery(inbox, [maskme], safe, undefined, undefined, eyes).sendFinalText(source, origin, false, id, planned)
+  expect(messages.length).toBeGreaterThan(1)
+  const joined = messages.map(message => message.text).join('')
+  expect(joined.includes(maskme)).toBe(false)
+  expect(joined).toBe('!'.repeat(4090) + '[REDACTED]')
+  for (const message of messages) {
+    expect(eyes.shown(message.id)).toEqual({ format: message.format, text: message.text, messageId: message.id })
+  }
+  if (planned !== undefined) expect(inbox.replyPart(id, 'text:0')).toBe('fallback')
+})
+
+test('[R42] a saved HTML part that masking grows past the limit goes as split plain text, not a refused send', async () => {
+  // A plan saved before shown-text masking: the wrapper masks MASKME and the plain text outgrows the message limit.
+  const part = '!'.repeat(4090) + 'MA<b>SK</b>ME'
+  expect(chunk.telegramTextLength(part)).toBe(chunk.TELEGRAM_MAX_MESSAGE)
+  const eyes = new RenderEyes({})
+  const { inbox } = readyReply('ignored', { rich: 'fallback' }, [part])
+  const { messages, safe } = safeRecordingTelegram([maskme])
+  await delivery(inbox, [maskme], safe, undefined, undefined, eyes).sendFinalText('ignored', origin, false, id, id)
+  expect(inbox.replyPart(id, 'text:0')).toBe('fallback')
+  expect(messages.map(message => message.text).join('')).toBe('!'.repeat(4090) + '[REDACTED]')
+  for (const message of messages) {
+    expect(message.format).toBe('plain')
+    expect(eyes.shown(message.id)).toEqual({ format: message.format, text: message.text, messageId: message.id })
+  }
+})
+
+test('[R42] a fresh reply plan never persists a secret the shown text joins', async () => {
+  const source = 'Ключ ' + splitMaskme + ' тут'
+  const { dir, inbox } = readyReply(source, {})
+  const { messages, safe } = safeRecordingTelegram([maskme])
+  await delivery(inbox, [maskme], safe).sendFinalText(source, origin, false, id, id)
+  const plan = new CodexInbox(dir, owner).replyPlan(id) ?? []
+  expect(plan.length).toBeGreaterThan(0)
+  for (const part of plan) expect(chunk.htmlToPlainText(part).includes(maskme)).toBe(false)
+  expect(messages.map(message => message.text)).toEqual(['Ключ [REDACTED] тут'])
+})
+
+test('[R42] a flooded HTML reply never queues a secret the shown text joins', async () => {
+  const source = 'Ключ ' + splitMaskme + ' тут'
+  const { dir, inbox } = readyReply(source, {})
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  const outbox = new Outbox({ stateDir: dir, log: createLogger('test', { stream: quiet }), now: () => 0,
+    sendFn: async () => ({ message_id: 90 }) })
+  const { safe } = safeRecordingTelegram([maskme], { flood: () => true })
+  expect(await delivery(inbox, [maskme], safe, undefined, outbox).sendFinalText(source, origin, false, id)).toBe(true)
+  expect(outbox.snapshot().length).toBeGreaterThan(0)
+  for (const item of outbox.snapshot()) expect(chunk.htmlToPlainText(item.text).includes(maskme)).toBe(false)
+  expect(readFileSync(join(dir, 'outbox.json'), 'utf8').includes('MA<b>SK</b>ME')).toBe(false)
+})
+
+test('[R42] a resumed plain fallback masks a pattern token across the saved cut it already sent', async () => {
+  // The saved part fails the validator, so it goes as plain text; its plain cut lands inside the Bearer value.
+  const part = '<b class="demo">x</b>' + 'а'.repeat(4084) + ' Bearer <b>' + bearerValue + '</b>'
+  const pieces = chunk.splitPlainFallback(part)
+  expect(pieces).toHaveLength(2)
+  expect(pieces[0]!.endsWith('Bearer Zq7')).toBe(true)
+  const { inbox } = readyReply('ignored', { rich: 'fallback', 'text:0': 'fallback', 'text:0:plain:0': 'sent' }, [part])
+  const { messages, safe } = safeRecordingTelegram([])
+  await delivery(inbox, [], safe).sendFinalText('ignored', origin, false, id, id)
+  expect(inbox.replyPart(id, 'text:0:plain:1')).toBe('sent')
+  expect(messages).toHaveLength(1)
+  for (const fragment of ['Kp2', 'Wm9X']) expect(messages[0]!.text.includes(fragment)).toBe(false)
+})
+
+test('[R42] an agent edit of a Rich Message goes through the safe wrapper and updates its preview', async () => {
+  const eyes = new RenderEyes({})
+  eyes.record({ source: 'old', parts: [{ format: 'rich', text: 'old', messageId: 70 }] })
+  const edits: string[] = []
+  const unused = async (): Promise<never> => { throw new Error('not used') }
+  const raw: TelegramApi = {
+    sendMessage: unused, sendRichMessage: unused, sendWidget: unused, editMessageText: unused,
+    setMessageReaction: unused, sendChatAction: unused, sendDocument: unused, sendPhoto: unused,
+    downloadFile: unused, deleteMessage: unused, answerGuestQuery: unused,
+    async editRichMessage(_chat, _id, markdown) { edits.push(markdown); return {} },
+  }
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  const safe = createSafeTelegramApi(raw, createLogger('test', { stream: quiet }), [maskme])
+  const { inbox } = readyReply('x', {})
+  await delivery(inbox, [maskme], safe, undefined, undefined, eyes).editRich(70, '| a |\n|---|\n| ' + maskme + ' |')
+  expect(edits).toEqual(['| a |\n|---|\n| [REDACTED] |'])
+  expect(eyes.shown(70)).toEqual({ format: 'rich', text: '| a |\n|---|\n| [REDACTED] |', messageId: 70 })
+})
+
+test('the key spike sends its fixed texts through the safe wrapper', async () => {
+  const sent: { text: string; markup: unknown }[] = []
+  let options: { api?: { sendMessage(chat: string, text: string, markup: { remove_keyboard: true }): Promise<unknown> } } = {}
+  const bind = new Function('dependencies', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+    const { keyspikePage, ownerId, log, KeySpike, safeTelegram } = dependencies
+    ${section(server, '  const keyspike = keyspikePage', '  const poller')}
+    return keyspike
+  `))
+  bind({ keyspikePage: 'https://example.com/k', ownerId: owner, log: { warn() {} }, safeTelegram: {
+    async sendMessage(_chat: string, text: string, opts: SendMessageOpts) {
+      sent.push({ text, markup: opts.reply_keyboard })
+      return { message_id: 1 }
+    },
+  }, KeySpike: class { constructor(value: typeof options) { options = value } } })
+  await options.api?.sendMessage(String(owner), 'Тест ключа', { remove_keyboard: true })
+  expect(sent).toEqual([{ text: 'Тест ключа', markup: { remove_keyboard: true } }])
+})
+
+test('[R42] a rich send reports the redacted Markdown it sent', async () => {
+  const unused = async (): Promise<never> => { throw new Error('not used') }
+  const bodies: string[] = []
+  const raw: TelegramApi = {
+    sendMessage: unused, sendWidget: unused, editMessageText: unused, setMessageReaction: unused,
+    sendChatAction: unused, sendDocument: unused, sendPhoto: unused, downloadFile: unused, deleteMessage: unused,
+    answerGuestQuery: unused,
+    async sendRichMessage(_chat, markdown) { bodies.push(markdown); return { message_id: 71 } },
+  }
+  const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
+  const safe = createSafeTelegramApi(raw, createLogger('test', { stream: quiet }), [maskme], createRichLatch())
+  const result = await safe.sendRichMessage(String(owner), 'Ключ ' + maskme, {})
+  expect(bodies).toEqual(['Ключ [REDACTED]'])
+  expect(result).toEqual({ message_id: 71, sent: { text: 'Ключ [REDACTED]', format: 'rich' } })
+})

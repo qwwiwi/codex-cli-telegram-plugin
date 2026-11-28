@@ -13,7 +13,7 @@ import { buildAutonomyHudLine, loadAutonomyState } from '../autonomy/store.js'
 import type { SendMessageOpts, SentMessage, TelegramApi } from '../channel/tools.js'
 import { getStatePaths, loadConfig, resolveAskGuardMode, resolveHudEnabled, resolveOutboxEnabled, RuntimeEnvSchema } from '../config.js'
 import {
-  keepShownSecretsWhole, maskedPlainFallback, plainTextWithLinks, PreformattedDocumentError, protectPlainFallbackCuts,
+  maskAcrossCuts, maskShownSecrets, maskedPlainFallback, plainTextWithLinks, PreformattedDocumentError, protectPlainFallbackCuts,
   redactedRenderOffset, resumeMessagePlan, splitMessage, splitMessageFrom, splitPlainFallback, TELEGRAM_MAX_MESSAGE,
   telegramTextLength,
 } from '../format/chunk.js'
@@ -26,6 +26,7 @@ import { Outbox, type OutboxOptions } from '../safety/outbox.js'
 import { validateTelegramHtml } from '../safety/html-validator.js'
 import { detectOpenQuestion } from '../safety/open-question.js'
 import { createOpenQuestionTick } from '../safety/open-question-sweep.js'
+import { MaskedOverflowError } from '../safety/pre-send-error.js'
 import { parse429 } from '../safety/rate-limited-telegram-api.js'
 import { classifySendError } from '../safety/reliable-telegram-api.js'
 import { redactSecrets } from '../safety/redact.js'
@@ -320,12 +321,12 @@ async function main(): Promise<void> {
   // Owner restart notices: the "back" notice goes out after the first successful poll (bot verified).
   let restartNotices: RestartNotices | undefined
   // S0 phone spike of the secret hand-over (off unless KROT_KEYSPIKE_URL is set): owner-only /keytest
-  // and the sealed web_app_data consumer. Fixed texts without user content, so bot.api is used directly.
+  // and the sealed web_app_data consumer. Fixed texts, still sent through the safe wrapper like every outbound text.
   const keyspikePage = keyspikeUrl(process.env.KROT_KEYSPIKE_URL)
   const keyspike = keyspikePage === undefined ? undefined : new KeySpike({
     url: keyspikePage, ownerId, log,
     api: {
-      sendMessage: (chatId, text, markup) => bot.api.sendMessage(chatId, text, { reply_markup: markup }),
+      sendMessage: (chatId, text, markup) => safeTelegram.sendMessage(chatId, text, { reply_keyboard: markup }),
       deleteMessage: async (chatId, messageId) => { await bot.api.deleteMessage(chatId, messageId) },
     },
   })
@@ -1307,10 +1308,13 @@ async function main(): Promise<void> {
         inbox.setReplyPlan(id, plainPlans.size === 0 ? parts :
           [...parts, fallbackPlanTag + encodeURIComponent(JSON.stringify(Object.fromEntries(plainPlans))) + fallbackPlanEnd])
       }
+      // Parts planned as the masked shown text of the reply: they go as its plain fallback, never as HTML.
+      const plainParts = new Set<string>()
+      const markPlain = (part: string): void => { plainParts.add(part) }
       function planParts(id?: number): string[] {
         if (id === undefined) {
           const html = markdownToTelegramHtml(text)
-          return keepShownSecretsWhole(splitMessage(html), html, plain => redactSecrets(plain, secrets))
+          return maskShownSecrets(splitMessage(html), html, plain => redactSecrets(plain, secrets), markPlain)
         }
         const redaction = { secrets, redact: (html: string) => redactOutboundText(html, 'HTML', secrets) }
         if (saved) {
@@ -1323,7 +1327,9 @@ async function main(): Promise<void> {
           savePlan(id, parts)
           return parts
         }
-        if (!inbox.replyPart(id, 'text:0')) return plannedTextParts(inbox, id, normalized, plain => redactSecrets(plain, secrets))
+        if (!inbox.replyPart(id, 'text:0')) {
+          return plannedTextParts(inbox, id, normalized, plain => redactSecrets(plain, secrets), markPlain)
+        }
         // Pre-plan receipts count cuts in the original stored reply. Recover those cuts before masking
         // currently configured values, which may change the length or push a line over the old limit.
         const original = markdownToTelegramHtml(splitLongBlockLegacy(normalizeChatReply(source)))
@@ -1352,7 +1358,8 @@ async function main(): Promise<void> {
           return await telegram.sendMessage(ownerChat, part, { ownerReply: true, parse_mode: 'HTML',
             ...(id === undefined ? {} : { reply_to_message_id: id }) })
         } catch (error) {
-          if (!isTelegramHtmlParseError(error)) throw error
+          // Refused HTML and an HTML part that masking grew past the limit both go through the split plain fallback.
+          if (!isTelegramHtmlParseError(error) && !(error instanceof MaskedOverflowError)) throw error
           return { fallback: true }
         }
       }
@@ -1365,7 +1372,7 @@ async function main(): Promise<void> {
               { ownerReply: true, ...(id === undefined ? {} : { reply_to_message_id: id }) }), replyTo),
             value => !('message_id' in value))
           if (result.value && 'message_id' in result.value) {
-            view.shown('rich', text, result.value.message_id)
+            view.sent(result.value, 'rich', text)
             agentChat.remember(result.value.message_id, true, true, true)
             await recordQuestion(result.value.message_id)
           }
@@ -1395,8 +1402,8 @@ async function main(): Promise<void> {
           const key = 'text:' + index
           const part = redactOutboundText(original, 'HTML', secrets)
           const target = index === 0 ? replyTo : undefined
-          const result = await deliver(key, () => withoutDeletedQuote(id => tryHtml(part, id), target),
-            value => 'fallback' in value)
+          const result = await deliver(key, () => plainParts.has(original) ? Promise.resolve({ fallback: true as const })
+            : withoutDeletedQuote(id => tryHtml(part, id), target), value => 'fallback' in value)
           if (result.value && 'message_id' in result.value) {
             view.sent(result.value, 'HTML', part)
             agentChat.remember(result.value.message_id, true, true)
@@ -1415,7 +1422,9 @@ async function main(): Promise<void> {
             plainPlans.set(index, pieces)
             savePlan(replyId, parts)
           }
-          for (const [subIndex, piece] of protectPlainFallbackCuts(pieces, secrets).entries()) {
+          // Saved pieces were masked one by one: mask them as one text across their cuts, slot by slot.
+          const slots = maskAcrossCuts(protectPlainFallbackCuts(pieces, secrets), plain => redactSecrets(plain, secrets))
+          for (const [subIndex, piece] of slots.entries()) {
             const sent = await deliver(key + ':plain:' + subIndex, async () => {
               if (!piece) return undefined
               const plain = redactSecrets(piece, secrets)
@@ -1450,7 +1459,7 @@ async function main(): Promise<void> {
         retryAfter = flood.retryAfter
       }
       if (rich && 'message_id' in rich) {
-        view.shown('rich', text, rich.message_id)
+        view.sent(rich, 'rich', text)
         agentChat.remember(rich.message_id, true, true, true)
         onSent?.(rich.message_id)
         await recordQuestion(rich.message_id)
@@ -1502,7 +1511,7 @@ async function main(): Promise<void> {
         for (const [index, part] of parts.entries()) {
           const first = index === 0
           const last = index === parts.length - 1
-          if (validateTelegramHtml(part).downgraded || telegramTextLength(part) > TELEGRAM_MAX_MESSAGE ||
+          if (plainParts.has(part) || validateTelegramHtml(part).downgraded || telegramTextLength(part) > TELEGRAM_MAX_MESSAGE ||
               !await sendOrDefer(part, 'HTML', first, last)) {
             view.brokenHtml()
             // Dropping the tags can join a token with its prefix (`Bearer <b>…</b>`), and a cut can split it: the
@@ -1546,7 +1555,7 @@ async function main(): Promise<void> {
         if (sendsAsRich(text, ownerChat, config.richMessages)) {
           const result = await telegram.sendRichMessage(ownerChat, text, quote)
           if ('message_id' in result) {
-            view.shown('rich', text, result.message_id)
+            view.sent(result, 'rich', text)
             view.finish()
             return { messageId: result.message_id, rich: true as const }
           }
@@ -1566,7 +1575,7 @@ async function main(): Promise<void> {
         const sent = singlePart
           ? await telegram.sendMessage(ownerChat, html, { ...quote, parse_mode: 'HTML' })
             .then(result => ({ result, format: 'HTML' as const }), error => {
-              if (!isTelegramHtmlParseError(error)) throw error
+              if (!isTelegramHtmlParseError(error) && !(error instanceof MaskedOverflowError)) throw error
               view.brokenHtml()
               return telegram.sendMessage(ownerChat, text, quote).then(result => ({ result, format: 'plain' as const }))
             })
@@ -1586,10 +1595,11 @@ async function main(): Promise<void> {
         }
         return done
       },
+      // Through the safe wrapper like every outbound text; the preview of the message shows what the edit sent.
       editRich: async (id, text) => {
-        await bot.api.raw.editMessageText({
-          chat_id: ownerChat, message_id: id, rich_message: { markdown: redactSecrets(text, secrets) },
-        })
+        if (telegram.editRichMessage === undefined) throw new Error('editRichMessage is not available on this transport')
+        const { sent } = await telegram.editRichMessage(ownerChat, id, redactSecrets(text, secrets))
+        renderEyes.edited(id, sent ?? { format: 'rich', text: redactSecrets(text, secrets) })
       },
     })
     onDeferredDelivery = (item, id, sent) => {

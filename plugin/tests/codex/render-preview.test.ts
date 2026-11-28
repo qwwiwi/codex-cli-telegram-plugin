@@ -3,7 +3,7 @@ import { inflateSync } from 'node:zlib'
 
 import { agentTools } from '../../src/codex/chat-actions.js'
 import { RenderEyes } from '../../src/codex/render-eyes.js'
-import { renderPreview, type PreviewToolResult } from '../../src/codex/render-preview.js'
+import { draftSend, renderPreview, type PreviewToolResult } from '../../src/codex/render-preview.js'
 import { markdownToTelegramHtml } from '../../src/format/html.js'
 
 const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
@@ -86,4 +86,11 @@ test('[R42] render_preview returns a Telegram-like PNG of a draft and of a sent 
   expect(unknown.contentItems).toHaveLength(1)
   const both = renderPreview({ message_id: 55, text: 'x' }, options)
   expect(both.success).toBe(false)
+})
+
+test('[R42] a draft never draws a secret that markup splits in the source', () => {
+  // The picture is drawn from these parts: the masked plain fallback, as the send delivers it.
+  expect(draftSend('Ключ MA**SK**ME тут', ['MASKME']).parts).toEqual([{ format: 'plain', text: 'Ключ [REDACTED] тут' }])
+  const preview = renderPreview({ text: 'Ключ MA**SK**ME тут' }, { shown: () => undefined, secrets: ['MASKME'] })
+  expect(JSON.parse(preview.contentItems[0].text)).toMatchObject({ formats: ['plain'] })
 })

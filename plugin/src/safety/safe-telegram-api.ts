@@ -24,6 +24,7 @@ import type {
   ChatAction,
   DownloadResult,
   EditOpts,
+  EditResult,
   InlineKeyboardLike,
   SendDocumentOpts,
   SendFileResult,
@@ -34,13 +35,13 @@ import type {
   SentMessage,
   TelegramApi,
 } from '../channel/tools.js'
-import { htmlToPlainText } from '../format/chunk.js'
+import { htmlToPlainText, TELEGRAM_MAX_MESSAGE, telegramTextLength } from '../format/chunk.js'
 import { escapeHtml, escapeHtmlAttr } from '../format/html.js'
 import { redactSecrets } from './redact.js'
 import { validateTelegramHtml } from './html-validator.js'
 import { richErrorClass } from '../format/rich.js'
 import type { RichLatch } from './rich-latch.js'
-import { WidgetPreSendError } from './pre-send-error.js'
+import { MaskedOverflowError, WidgetPreSendError } from './pre-send-error.js'
 
 /**
  * Walk an inline keyboard and redact every button's `text` and `url`
@@ -134,6 +135,11 @@ export function redactOutboundText(text: string, parseMode: 'MarkdownV2' | 'HTML
   return redactSecrets(text, parseMode === 'HTML' ? htmlSecretForms(secrets) : secrets)
 }
 
+// The length Telegram checks against its message limit: what it shows for HTML, the raw text otherwise.
+function shownLength(text: string, parseMode: 'MarkdownV2' | 'HTML' | undefined): number {
+  return parseMode === 'HTML' ? telegramTextLength(text) : text.length
+}
+
 export function createSafeTelegramApi(
   raw: TelegramApi,
   log: Logger,
@@ -177,6 +183,12 @@ export function createSafeTelegramApi(
     // The redaction choke point for every outgoing text: the result carries the payload actually sent.
     async sendMessage(chatId: string, text: string, opts: SendMessageOpts): Promise<SentMessage> {
       const { text: safeText, parseMode } = sanitize(text, opts.parse_mode)
+      // Masking can grow a message (`[REDACTED]` is longer than a short value) past the limit Telegram counts on
+      // what it shows. Refuse before the request so the caller splits the text instead of losing it to a 400.
+      if (shownLength(safeText, parseMode) > TELEGRAM_MAX_MESSAGE &&
+          shownLength(text, opts.parse_mode) <= TELEGRAM_MAX_MESSAGE) {
+        throw new MaskedOverflowError('the masked message is longer than Telegram allows; nothing was sent')
+      }
       // Rebuild opts without mutating caller's object.
       const safeOpts: SendMessageOpts = { ...opts }
       if (parseMode === undefined) {
@@ -227,7 +239,9 @@ export function createSafeTelegramApi(
       const redacted = redactSecrets(rawMarkdown, extraSecrets)
 
       try {
-        return await raw.sendRichMessage(chatId, redacted, opts)
+        const result = await raw.sendRichMessage(chatId, redacted, opts)
+        // Like sendMessage: a sent Rich Message carries the Markdown that actually went out.
+        return 'message_id' in result ? { ...result, sent: { text: redacted, format: 'rich' } } : result
       } catch (err) {
         const cls = richErrorClass(err)
         if (cls === 'capability') {
@@ -254,6 +268,14 @@ export function createSafeTelegramApi(
         // actually landed. Re-throw so the reply tool's outer try reports it.
         throw err
       }
+    },
+
+    // A Rich Message edit is redacted like a rich send and reports the Markdown it sent.
+    async editRichMessage(chatId: string, messageId: number, rawMarkdown: string): Promise<EditResult> {
+      if (raw.editRichMessage === undefined) throw new Error('editRichMessage is not available on this transport')
+      const redacted = redactSecrets(rawMarkdown, extraSecrets)
+      await raw.editRichMessage(chatId, messageId, redacted)
+      return { sent: { text: redacted, format: 'rich' } }
     },
 
     async editMessageText(chatId: string, messageId: number, text: string, opts: EditOpts): Promise<void> {

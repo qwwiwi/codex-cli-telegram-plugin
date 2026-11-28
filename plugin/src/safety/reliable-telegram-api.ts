@@ -82,6 +82,7 @@ import type {
   ChatAction,
   DownloadResult,
   EditOpts,
+  EditResult,
   SendDocumentOpts,
   SendMessageOpts,
   SendRichMessageOpts,
@@ -457,6 +458,11 @@ export function createReliableTelegramApi(
       const res = await raw.sendWidget(chatId, params)
       stampOutbound(chatId)
       return res
+    },
+
+    async editRichMessage(chatId: string, messageId: number, rawMarkdown: string): Promise<EditResult> {
+      if (raw.editRichMessage === undefined) throw new Error('editRichMessage is not available on this transport')
+      return raw.editRichMessage(chatId, messageId, rawMarkdown)
     },
 
     async editMessageText(chatId, messageId, text, editOpts: EditOpts): Promise<void> {
