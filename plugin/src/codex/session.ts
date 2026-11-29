@@ -89,13 +89,14 @@ export interface PublicProbe {
 }
 
 /** Who a Codex thread belongs to, as the permission hook asks it. */
-export type ThreadRole = 'owner' | 'agent' | 'public' | 'unknown'
+export type ThreadRole = 'owner' | 'agent' | 'public' | 'guest' | 'unknown'
 
 // Item types that are conversation, not a tool call.
 const conversationItems = new Set(['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'])
 
 export type PolicyApprovalRequest = ApprovalRequest & {
   kind: 'command' | 'file'
+  sessionId?: string
   operation?: { threadId: string; turnId: string; itemId: string }
 }
 
@@ -143,6 +144,11 @@ type Settings = {
   // A thread the bridge persisted as a guest discussion (a forwarded post). It is classified as a guest
   // before this session opens it again, so a late request from it never reaches owner approvals.
   guestThread?: (threadId: string) => boolean
+  // Persist a forward thread as soon as Codex returns its ID, before any turn can start.
+  onForwardThread?: (threadId: string) => void
+  // Root relay only (958 item 2): every persisted guest thread, pinned on the relay when it connects, so a
+  // fresh relay still refuses an owner-shaped reopen of a former forward thread.
+  relayGuestPins?: () => readonly string[]
 }
 
 /** A public thread whose folder or skills are outside its role's allowlist; it never gets a turn. */
@@ -262,7 +268,8 @@ export class CodexSession {
   private readonly sideThreads = new Map<string, string | undefined>()
   // Side threads opened for untrusted input (an agent turn or a forward discussion). They stay guest after
   // their turn ends: a late approval or a hook role lookup never treats them as the owner's.
-  private readonly guestThreads = new Set<string>()
+  private readonly agentSideThreads = new Set<string>()
+  private readonly forwardThreads = new Set<string>()
   // Owner sides fork the main thread until the App Server refuses a fork once.
   private forkSides = true
   // Last main-thread turn that finished; a fork during a running turn stops there.
@@ -292,9 +299,24 @@ export class CodexSession {
 
   async initialize(): Promise<void> {
     await this.rpc.initialize()
+    await this.pinRelayGuests()
     const account = await this.rpc.request('account/read', { refreshToken: false })
     if (object(account.account).type !== 'chatgpt') {
       throw new Error('This private pilot requires a managed ChatGPT login in Codex CLI')
+    }
+  }
+
+  // A relay without krot/guests/pin (an older install) refuses it: logged, and the bridge's own guest
+  // checks (isForwardThread) still hold; the relay pins every guest it sees opened from then on.
+  private async pinRelayGuests(): Promise<void> {
+    const guests = this.settings.relayGuestPins?.()
+    if (!guests) return
+    try {
+      for (let start = 0; start < guests.length; start += 1000) {
+        await this.rpc.request('krot/guests/pin', { threads: guests.slice(start, start + 1000) })
+      }
+    } catch {
+      this.settings.onWarning?.('The root relay did not take the guest thread pins; update codex-root-relay.py')
     }
   }
 
@@ -543,10 +565,11 @@ export class CodexSession {
     onStarted?: (threadId: string, turnId: string) => void, options: TurnOptions = {}): Promise<Result & { threadId: string; turnId?: string }> {
     const forward = options.forwardDiscussion === true
     const untrusted = options.untrusted || forward
-    // A guest thread never continues as an owner side, and an owner side never becomes a forward discussion.
-    if (reuse !== undefined && (reuse === this.threadId || this.sides.has(reuse) || (!forward && !this.sideThreads.has(reuse)) ||
-        (untrusted && this.sideThreads.has(reuse) && !this.isGuest(reuse)) || (!untrusted && this.isGuest(reuse)))) {
-      throw new Error('This side thread is not available')
+    if (reuse !== undefined) {
+      const known = this.sideThreads.has(reuse)
+      const guest = this.isForwardThread(reuse)
+      const permitted = forward ? !known || guest : known && !guest && this.agentSideThreads.has(reuse) === !!untrusted
+      if (!permitted || reuse === this.threadId || this.sides.has(reuse)) throw new Error('This side thread is not available')
     }
     // Model and effort are read together before the thread opens: a switch meanwhile never pairs one model with
     // another model's effort; it applies from the next turn.
@@ -559,7 +582,7 @@ export class CodexSession {
     try {
       if (reuse && !this.sideThreads.has(reuse)) {
         // Marked guest before the RPC: a request Codex sends while the thread loads is already declined.
-        this.markGuest(reuse)
+        this.markForwardThread(reuse)
         const resumed = await this.rpc.request('thread/resume', {
           threadId: reuse, excludeTurns: true, ...this.guestThreadParams(),
         })
@@ -677,13 +700,14 @@ export class CodexSession {
   /** The role of a thread for the permission hook; only the bridge's own threads are known. */
   threadRole(threadId: string): ThreadRole {
     if (this.publicThreads.has(threadId)) return 'public'
-    if (this.isGuest(threadId)) return 'agent'
+    if (this.isForwardThread(threadId)) return 'guest'
+    if (this.agentSideThreads.has(threadId)) return 'agent'
     if (threadId === this.threadId) return 'owner'
     const side = this.sides.get(threadId)
     if (side) return side.untrusted ? 'agent' : 'owner'
     if (this.sideThreads.has(threadId)) return 'owner'
     for (const turn of this.runningTurns()) {
-      if (turn.children.has(threadId)) return turn.untrusted ? 'agent' : 'owner'
+      if (turn.children.has(threadId)) return this.roleOfTurn(turn)
     }
     return 'unknown'
   }
@@ -711,7 +735,12 @@ export class CodexSession {
     const parents = this.runningTurns().filter(turn => turn.threadId === thread.sessionId &&
       (spawn.depth !== 1 || turn.threadId === thread.parentThreadId))
     if (parents.length !== 1) return 'unknown'
-    return parents[0]!.untrusted ? 'agent' : 'owner'
+    return this.roleOfTurn(parents[0]!)
+  }
+
+  private roleOfTurn(turn: Turn): ThreadRole {
+    if (this.isForwardThread(turn.threadId)) return 'guest'
+    return turn.untrusted ? 'agent' : 'owner'
   }
 
   /**
@@ -821,7 +850,8 @@ export class CodexSession {
     })
     const id = object(reply.thread).id
     if (typeof id !== 'string' || !id || id === this.threadId) throw new Error('Codex did not return a side thread ID')
-    if (untrusted) this.markGuest(id)
+    if (forward) this.markForwardThread(id)
+    else if (untrusted) this.markAgentSideThread(id)
     this.rememberSideThread(id, typeof reply.model === 'string' ? reply.model : fork ? undefined : model)
     return id
   }
@@ -832,16 +862,20 @@ export class CodexSession {
     return { cwd: this.settings.cwd, approvalPolicy: 'never', sandbox: 'read-only', config: { ...GUEST_THREAD_CONFIG } }
   }
 
-  private isGuest(threadId: string): boolean {
-    return this.guestThreads.has(threadId) || this.settings.guestThread?.(threadId) === true
+  private isForwardThread(threadId: string): boolean {
+    return this.forwardThreads.has(threadId) || this.settings.guestThread?.(threadId) === true
   }
 
-  private markGuest(threadId: string): void {
-    this.guestThreads.delete(threadId)
-    this.guestThreads.add(threadId)
-    // Bounded; an evicted forward thread stays guest through settings.guestThread (the persisted inbox).
-    const oldest = this.guestThreads.values().next()
-    if (this.guestThreads.size > 1024 && !oldest.done) this.guestThreads.delete(oldest.value)
+  private markForwardThread(threadId: string): void {
+    this.forwardThreads.add(threadId)
+    this.settings.onForwardThread?.(threadId)
+  }
+
+  private markAgentSideThread(threadId: string): void {
+    this.agentSideThreads.delete(threadId)
+    this.agentSideThreads.add(threadId)
+    const oldest = this.agentSideThreads.values().next()
+    if (this.agentSideThreads.size > 1024 && !oldest.done) this.agentSideThreads.delete(oldest.value)
   }
 
   private rememberSideThread(id: string, model: string | undefined): void {
@@ -1184,13 +1218,15 @@ export class CodexSession {
     }
   }
 
-  async requestPolicyApproval({ operation, ...request }: PolicyApprovalRequest): Promise<ApprovalDecision> {
+  async requestPolicyApproval({ sessionId, operation, ...request }: PolicyApprovalRequest): Promise<ApprovalDecision> {
     const approve = this.settings.approve
     if (!approve) return 'decline'
-    // A member or guest thread never reaches owner approval cards, running or not.
-    if (operation && this.publicThreads.has(operation.threadId)) return 'decline'
-    // A guest thread (agent input, forwarded post) never reaches them either, during or after its turn.
-    if (operation && this.isGuest(operation.threadId)) return 'decline'
+    // The hook can identify the session even when it has no turn or tool-use ID.
+    if (sessionId !== undefined && operation && sessionId !== operation.threadId) return 'decline'
+    const threadId = sessionId ?? operation?.threadId
+    // Unidentified (no session, no turn): nothing shows it is not a guest thread, so no owner card.
+    if (threadId === undefined) return 'decline'
+    if (this.publicThreads.has(threadId) || this.agentSideThreads.has(threadId) || this.isForwardThread(threadId)) return 'decline'
     if (!operation || !request.cwd) return approve(request)
     const matches = this.runningTurns().filter(turn => turn.threadId === operation.threadId)
       .flatMap(owner => [owner, ...owner.children.values()].filter(execution => execution.id === operation.turnId)

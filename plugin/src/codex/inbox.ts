@@ -12,6 +12,7 @@ import type { PartStatus } from './reply-delivery.js'
 import { isPlanV3, planFromLegacyParts, resumePlan, type PlanV3 } from './reply-plan.js'
 import { agentFramePrefix, agentProvenance, isProvenance, ownerProvenance, type Provenance } from './provenance.js'
 import { object } from './rpc.js'
+import { GuestStore, isGuestThreadId } from './guest-store.js'
 import {
   legacyOwnerOrigin, ownerOrigin, parseTurnOrigin, storedOrigin, withTurn, type StoredTurnOrigin, type TurnOrigin,
 } from './turn-origin.js'
@@ -19,9 +20,6 @@ import {
 const filename = 'codex-inbox.json'
 const limit = 16
 const forwardLimit = 32
-// Forward threads stay guest threads long after their discussion is evicted (see isGuestThread).
-const guestLimit = 512
-const waitLimit = 64
 // «последний» selects the newest forward only as a post selector: alone («о чём последний?») or before a post noun
 // («последний пост», "the latest forward"). "the last sentence" or «последнее предложение» keeps the focused post.
 const lastWord = '(?:последн(?:ий|яя|ее|его|юю|ем|ей|ему|ие|их)|latest|last)'
@@ -41,6 +39,10 @@ function isForwardGroup(messages: readonly Message[]): boolean {
 // Spoken input has no text before transcription; it follows the focused discussion like plain text.
 function isSpoken(message: Message): boolean {
   return !!(message.voice || message.video_note || message.audio)
+}
+
+function hasForwardQuestion(message: Message): boolean {
+  return !!(message.text ?? message.caption)?.trim() || isSpoken(message)
 }
 export type InboxReply = { text: string; files: string[]; replyTo?: number }
 type Work = { continuation?: ContinuationContext; lease?: LeaseTicket; mayRestartBridge?: true;
@@ -62,7 +64,7 @@ type Pending = { ready: Message[][]; albums: Record<string, Message[]>; accepted
   origins?: Record<string, Provenance>
   forwards?: ForwardDiscussion[]
   forwardFocus?: string
-  // Every thread a forward discussion ran on (bounded); such a thread is never classified as the owner's.
+  // Legacy: every forward thread opened by Codex. Read once into the guest store (guest-store.ts), never written.
   guests?: string[]
   // A plain message admitted while a forward waited or ran: message id → that forward's first message id.
   forwardWaits?: Record<string, number> }
@@ -70,12 +72,15 @@ type Pending = { ready: Message[][]; albums: Record<string, Message[]>; accepted
 export class CodexInbox {
   private state: Pending = { ready: [], albums: {}, accepted: [] }
   private upgradeNotice = false
+  // Every forward thread opened by Codex. Its role outlives the discussion routing history.
+  private readonly guests: GuestStore
 
   /**
    * @param secrets The live secret list: a saved reply (its source and its plan) is masked with it on load, before
    *                the first write, so the file never holds a value registered since it was saved.
    */
   constructor(private root: string, private ownerId: number, secrets?: ReadonlyArray<string>) {
+    this.guests = new GuestStore(root)
     try {
       const saved = JSON.parse(readFileSync(join(this.root, filename), 'utf8')) as Omit<Pending, 'followUp'> & {
         followUp?: Message | Message[]
@@ -91,14 +96,22 @@ export class CodexInbox {
             Array.isArray(group) && group.length > 0 && group.length <= 10 && group.every(msg => this.isOwner(msg)))) {
         throw new Error('Invalid Codex inbox')
       }
-      if (!Array.isArray(state.forwards) || !state.forwards.every(item => typeof item?.thread === 'string' &&
-          item.thread.length > 0 && Array.isArray(item.messages) && item.messages.every(Number.isSafeInteger))) {
+      const savedForwards = Array.isArray(state.forwards) ? state.forwards : undefined
+      const forwards = savedForwards?.filter(item => isGuestThreadId(item?.thread))
+      if (forwards?.every(item => Array.isArray(item.messages) && item.messages.every(Number.isSafeInteger))) {
+        state.forwards = forwards
+      } else {
         delete state.forwards
       }
       if (!state.forwards?.some(item => item.thread === state.forwardFocus)) delete state.forwardFocus
-      if (!Array.isArray(state.guests) || !state.guests.every(item => typeof item === 'string' && item.length > 0)) {
-        state.guests = state.forwards?.map(item => item.thread) ?? []
-      }
+      // Saved guests (a file from before the store) and every saved discussion move to the store first.
+      const savedGuests = Array.isArray(state.guests) ? state.guests : []
+      const legacyGuests = savedGuests.filter(isGuestThreadId)
+      const skippedIds = savedGuests.length - legacyGuests.length + (savedForwards?.length ?? 0) - (forwards?.length ?? 0)
+      if (skippedIds > 0) console.warn('Skipped invalid legacy guest or forward thread IDs in the Codex inbox: ' + skippedIds)
+      this.guests.add([...legacyGuests, ...(state.forwards ?? []).map(item => item.thread)])
+      const hadGuests = 'guests' in state
+      delete state.guests
       if (typeof state.forwardWaits !== 'object' || state.forwardWaits === null ||
           !Object.values(state.forwardWaits).every(Number.isSafeInteger)) delete state.forwardWaits
       // A file saved before provenance existed: only the webhook framed its input this way.
@@ -134,7 +147,7 @@ export class CodexInbox {
         state.active = withoutOwnerMetadata(state.active)
       }
       this.state = state
-      if (upgraded !== 'unchanged' || remasked) this.save(state)
+      if (upgraded !== 'unchanged' || remasked || hadGuests || skippedIds > 0) this.save(state)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
@@ -200,11 +213,10 @@ export class CodexInbox {
     return this.forwardBound([message])
   }
 
-  // True when a message group belongs to the forward lane: a forward itself, a follow-up of a saved discussion,
-  // or anything that arrives while a forward waits, assembles or runs. Such a group never steers the main turn.
+  // A forward or its follow-up never steers the main turn.
   private forwardBound(messages: readonly Message[]): boolean {
-    if (this.forwardRoute(messages) || this.state.forwardFocus) return true
-    return this.pendingForward(messages) !== undefined
+    return !!this.forwardRoute(messages) || (messages.some(hasForwardQuestion) &&
+      (this.state.forwardFocus !== undefined || this.pendingForward(messages) !== undefined))
   }
 
   // The newest forward in the queue, its album buffer or the active turn, other than `except` itself.
@@ -218,7 +230,16 @@ export class CodexInbox {
 
   /** True for a thread a forward discussion ran on, across restarts; such a thread is a guest thread for good. */
   isGuestThread(threadId: string): boolean {
-    return (this.state.guests ?? []).includes(threadId) || (this.state.forwards ?? []).some(item => item.thread === threadId)
+    return this.guests.has(threadId) || (this.state.forwards ?? []).some(item => item.thread === threadId)
+  }
+
+  /** Every guest thread, for the root relay's pin list. */
+  guestThreads(): string[] {
+    return this.guests.list()
+  }
+
+  registerGuestThread(threadId: string): void {
+    this.guests.add([threadId])
   }
 
   forwardRoute(messages: readonly Message[]): ForwardRoute | undefined {
@@ -237,13 +258,14 @@ export class CodexInbox {
     // An album's caption may sit on any item.
     const text = messages.map(item => (item.text ?? item.caption)?.trim()).find(Boolean)
     if (text && newTopic.test(text)) return undefined
+    if (!text && !messages.some(isSpoken)) return undefined
     // Admitted behind a forward that was still waiting or running: that forward's discussion, or none if it never began.
     const waited = messages.map(item => this.state.forwardWaits?.[String(item.message_id)]).find(id => id !== undefined)
     if (waited !== undefined) {
       const discussion = forwards.find(item => item.messages.includes(waited))
       return discussion ? { kind: 'follow-up', thread: discussion.thread } : { kind: 'follow-up', lost: true }
     }
-    if (!this.state.forwardFocus || (!text && !messages.some(isSpoken))) return undefined
+    if (!this.state.forwardFocus) return undefined
     const thread = text && latestForward.test(text) ? forwards.at(-1)?.thread : this.state.forwardFocus
     return thread ? { kind: 'follow-up', thread } : undefined
   }
@@ -333,12 +355,26 @@ export class CodexInbox {
     { forwardWaits?: Record<string, number> } {
     if (message.message_id <= 0 || isTelegramForward(message) || album.some(isTelegramForward) ||
         message.reply_to_message || provenance.origin !== 'owner') return {}
+    // A caption may arrive on a later album item. Only a captioned or spoken group uses the saved association.
+    if (!message.media_group_id && !hasForwardQuestion(message)) return {}
     const text = (message.text ?? message.caption)?.trim()
     if (text && newTopic.test(text)) return {}
-    const forward = this.pendingForward([message, ...album])
+    // "the latest post" picks its discussion when it runs (forwardRoute), never the resuming one.
+    const forward = this.pendingForward([message, ...album]) ??
+      (text && latestForward.test(text) ? undefined : this.resumingDiscussion())
     if (forward === undefined) return {}
-    const kept = Object.entries(this.state.forwardWaits ?? {}).slice(1 - waitLimit)
-    return { forwardWaits: { ...Object.fromEntries(kept), [String(message.message_id)]: forward } }
+    return { forwardWaits: { ...this.state.forwardWaits, [String(message.message_id)]: forward } }
+  }
+
+  // 958 item 5: the active owner turn is a follow-up of the focused discussion (its resume may still fail and
+  // clear the focus). A question admitted behind it belongs to that discussion: one of its message IDs.
+  private resumingDiscussion(): number | undefined {
+    const focus = this.state.forwardFocus
+    const active = this.state.active?.messages
+    if (!focus || !active?.length || this.provenance(active[0]!.message_id).origin !== 'owner') return undefined
+    const route = this.forwardRoute(active)
+    if (route?.kind !== 'follow-up' || route.thread !== focus) return undefined
+    return this.state.forwards?.find(item => item.thread === focus)?.messages[0]
   }
 
   sealAlbum(id: string): boolean {
@@ -403,8 +439,8 @@ export class CodexInbox {
     const messages = [...new Set([...(existing?.messages ?? []), ...active.messages.map(item => item.message_id)])].slice(-300)
     const next = existing ? forwards.map(item => item === existing ? { thread, messages } : item)
       : [...forwards.slice(1 - forwardLimit), { thread, messages }]
-    const guests = [...(this.state.guests ?? []).filter(item => item !== thread).slice(1 - guestLimit), thread]
-    this.save({ ...this.state, active: { ...active, outcome }, forwards: next, forwardFocus: thread, guests })
+    this.guests.add([thread])
+    this.save({ ...this.state, active: { ...active, outcome }, forwards: next, forwardFocus: thread })
   }
 
   complete(id: number, reply: InboxReply, continueGoal?: boolean, restartBridge?: boolean, restartVerification?: boolean): void {
@@ -508,9 +544,12 @@ export class CodexInbox {
   }
 
   private save(state: Pending): void {
-    // Keep origins only for messages the inbox still holds.
+    // Keep message-level metadata for as long as the inbox holds the message.
     const held = new Set(groups(state).flat().map(msg => String(msg.message_id)))
     state = { ...state, origins: Object.fromEntries(Object.entries(state.origins ?? {}).filter(([id]) => held.has(id))) }
+    if (state.forwardWaits) {
+      state.forwardWaits = Object.fromEntries(Object.entries(state.forwardWaits).filter(([id]) => held.has(id)))
+    }
     atomicWriteInRoot({ root: this.root }, filename, JSON.stringify(state) + '\n')
     this.state = state
   }

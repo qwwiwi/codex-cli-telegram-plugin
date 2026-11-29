@@ -222,15 +222,19 @@ test('renders reply, quote, external reply, bot, sender, dates and text_link as 
   const { deps } = fixture()
   const textLink = { type: 'text_link' as const, offset: 0, length: 4, url: 'https://example.org/post?q=1' }
   const origin = { type: 'channel' as const, date: 90, chat: channel, message_id: 30 }
-  const reply = { ...incoming({ from: author, text: 'Original ' + 'z '.repeat(250), forward_origin: origin }), message_id: 8 }
+  const original: Message & { text: string } = {
+    message_id: 8, date: 120, chat: ownerChat, from: author,
+    text: 'Original ' + 'z '.repeat(250), forward_origin: origin,
+  }
+  const reply = Object.assign(original, { reply_to_message: undefined }) satisfies NonNullable<Message['reply_to_message']>
   const input = await prepareInbound([incoming({
     text: 'link', edit_date: 121, author_signature: 'Signature', is_automatic_forward: true, via_bot: { ...author, is_bot: true },
-    entities: [textLink], reply_to_message: reply as NonNullable<Message['reply_to_message']>,
+    entities: [textLink], reply_to_message: reply,
     quote: { text: 'link', position: 4, is_manual: true, entities: [textLink] },
     external_reply: { origin, chat: channel, message_id: 30 },
   })], deps, bot)
   const data = metadata(input.text)[0]!
-  expect(data.reply_to_message.body.length).toBeLessThan(reply.text!.length)
+  expect(data.reply_to_message.body.length).toBeLessThan(reply.text.length)
   expect(data).toMatchObject({
     message_id: 15, date: 120, edit_date: 121, author_signature: 'Signature', is_automatic_forward: true,
     from: { first_name: 'Owner', username: '@owner' }, chat: { type: 'private', username: '@owner' },

@@ -18,7 +18,7 @@ export function isTelegramForward(message: unknown): boolean {
     legacyFields.some(field => message[field] != null))
 }
 
-function legacyOrigin(message: Record<string, unknown>) {
+function legacyOrigin(message: Record<string, unknown>): Record<string, unknown> | undefined {
   const date = message.forward_date
   if (message.forward_sender_name != null) {
     return { type: 'hidden_user', date, sender_user_name: message.forward_sender_name }
@@ -31,6 +31,7 @@ function legacyOrigin(message: Record<string, unknown>) {
       : { type: 'chat', date, sender_chat: chat, author_signature }
   }
   if (message.forward_from != null) return { type: 'user', date, sender_user: message.forward_from }
+  return undefined
 }
 
 /** The raw forward origin (modern, or rebuilt from legacy fields), unvalidated: a metadata projection reads each field. */

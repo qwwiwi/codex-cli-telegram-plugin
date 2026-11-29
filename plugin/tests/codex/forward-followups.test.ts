@@ -1,5 +1,5 @@
-import { expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { expect, spyOn, test } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
@@ -120,6 +120,107 @@ test('F1 (forward): a forward thread stays a guest thread after restart, even on
     expect(new CodexInbox(root, owner.id).isGuestThread('forward-thread')).toBe(true)
   }))
 
+test('Sol (b): the 513th forward leaves the oldest thread classified as guest after restart', () =>
+  withInbox((_, root) => {
+    writeFileSync(join(root, 'codex-inbox.json'), JSON.stringify({
+      ready: [], albums: {}, accepted: [], origins: {}, forwards: [],
+      guests: Array.from({ length: 512 }, (_, i) => 'thread-' + i),
+    }))
+    const inbox = new CodexInbox(root, owner.id)
+    expect(inbox.isGuestThread('thread-0')).toBe(true)
+    expect(take(inbox, message(513, 'Post', { forward_origin: origin }))).toEqual({ kind: 'forward' })
+    inbox.assignTurn(513, 'turn', 'thread-512')
+    inbox.finish(513)
+    const restarted = new CodexInbox(root, owner.id)
+    expect(restarted.isGuestThread('thread-0')).toBe(true)
+    expect(restarted.isGuestThread('thread-512')).toBe(true)
+  }))
+
+test('item 5: a question queued while a focused discussion resumes is bound at admission and survives a failed resume', () =>
+  withInbox((inbox, root) => {
+    const post = message(10, 'Post', { forward_origin: origin })
+    expect(take(inbox, post)).toEqual({ kind: 'forward' })
+    inbox.assignTurn(10, 'turn-1', 'forward-thread')
+    inbox.finish(10)
+    // The first question resumes the focused discussion; the second arrives before the resume answered.
+    expect(take(inbox, message(11, 'Кто автор?'))).toEqual({ kind: 'follow-up', thread: 'forward-thread' })
+    const second = message(12, 'А когда он это опубликовал?')
+    expect(inbox.receive(second, ownerProvenance)).toBe('accepted')
+    // The resume fails (server.ts): focus is cleared and the first question ends.
+    inbox.clearForwardFocus()
+    inbox.finish(11)
+    const restarted = new CodexInbox(root, owner.id)
+    expect(restarted.take()).toEqual([second])
+    expect(restarted.forwardRoute([second])).toEqual({ kind: 'follow-up', thread: 'forward-thread' })
+  }))
+
+test('item 5: with no discussion resuming, a plain message is not bound to the old focus', () => withInbox(inbox => {
+  const post = message(10, 'Post', { forward_origin: origin })
+  expect(take(inbox, post)).toEqual({ kind: 'forward' })
+  inbox.assignTurn(10, 'turn-1', 'forward-thread')
+  inbox.finish(10)
+  inbox.clearForwardFocus()
+  expect(take(inbox, message(11, 'Что у нас на завтра?'))).toBeUndefined()
+}))
+
+test('item 3: guest threads live in their own append-only store; inbox saves never rewrite them', () =>
+  withInbox((_, root) => {
+    // A file from before the store: its guests move to the store once and leave the inbox file.
+    writeFileSync(join(root, 'codex-inbox.json'), JSON.stringify({
+      ready: [], albums: {}, accepted: [], origins: {}, forwards: [{ thread: 'legacy-forward', messages: [1] }],
+      guests: Array.from({ length: 2000 }, (_, i) => 'thread-' + i),
+    }))
+    const inbox = new CodexInbox(root, owner.id)
+    const store = join(root, 'codex-guests.log')
+    expect(readFileSync(join(root, 'codex-inbox.json'), 'utf8')).not.toContain('thread-1999')
+    expect(inbox.isGuestThread('thread-0') && inbox.isGuestThread('thread-1999') && inbox.isGuestThread('legacy-forward')).toBe(true)
+    // An ordinary queue write costs the same however many guests exist.
+    const before = statSync(join(root, 'codex-inbox.json')).size
+    expect(inbox.receive(message(5, 'Привет'), ownerProvenance)).toBe('accepted')
+    expect(statSync(join(root, 'codex-inbox.json')).size - before).toBeLessThan(400)
+    // A new guest appends one line; a known one writes nothing.
+    const size = statSync(store).size
+    inbox.registerGuestThread('new-guest')
+    expect(statSync(store).size).toBe(size + 'new-guest\n'.length)
+    inbox.registerGuestThread('new-guest')
+    inbox.registerGuestThread('thread-7')
+    expect(statSync(store).size).toBe(size + 'new-guest\n'.length)
+    expect(readFileSync(join(root, 'codex-inbox.json'), 'utf8')).not.toContain('new-guest')
+    const restarted = new CodexInbox(root, owner.id)
+    expect(restarted.isGuestThread('new-guest') && restarted.isGuestThread('thread-1999')).toBe(true)
+    expect(restarted.isGuestThread('thread-2000')).toBe(false)
+    expect(restarted.guestThreads()).toHaveLength(2002)
+  }))
+
+test('958 tail: malformed legacy guest and forward IDs are skipped while valid discussions survive restart', () =>
+  withInbox((_, root) => {
+    const file = join(root, 'codex-inbox.json')
+    const badForward = 'x'.repeat(129)
+    writeFileSync(file, JSON.stringify({
+      ready: [], albums: {}, accepted: [], origins: {},
+      guests: ['legacy-guest', 'invalid guest', 'g'.repeat(129)],
+      forwards: [{ thread: badForward, messages: [10] }, { thread: 'legacy-forward', messages: [11] },
+        { thread: 'invalid forward', messages: [12] }],
+      forwardFocus: badForward,
+    }))
+    const warn = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const inbox = new CodexInbox(root, owner.id)
+      expect(inbox.guestThreads()).toEqual(['legacy-guest', 'legacy-forward'])
+      expect(inbox.isGuestThread(badForward)).toBe(false)
+      expect(inbox.forwardRoute([message(13, 'Plain question')])).toBeUndefined()
+      const saved = JSON.parse(readFileSync(file, 'utf8'))
+      expect(saved.guests).toBeUndefined()
+      expect(saved.forwards).toEqual([{ thread: 'legacy-forward', messages: [11] }])
+      expect(saved.forwardFocus).toBeUndefined()
+      expect(new CodexInbox(root, owner.id).guestThreads()).toEqual(['legacy-guest', 'legacy-forward'])
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0]?.[0]).toContain('invalid legacy guest or forward thread IDs')
+    } finally {
+      warn.mockRestore()
+    }
+  }))
+
 test('F2 (forward): "last sentence" after replying to the first forward keeps the replied post', () => withInbox(inbox => {
   const { first } = forwardTwo(inbox)
   const reply = message(12, 'What is this about?', { reply_to_message: first as NonNullable<Message['reply_to_message']> })
@@ -188,4 +289,50 @@ test('F3 (forward): a follow-up queued behind a forward that started selects its
   inbox.finish(10)
   expect(inbox.take()).toEqual([question])
   expect(inbox.forwardRoute([question])).toEqual({ kind: 'follow-up', thread: 'post-thread' })
+}))
+
+test('Sol (a): a held question keeps its forward association past 64 queued album items', () => withInbox((inbox, root) => {
+  const post = message(10, 'Post', { forward_origin: origin })
+  expect(take(inbox, post)).toEqual({ kind: 'forward' })
+  const question = message(11, 'What is it about?')
+  expect(inbox.receive(question, ownerProvenance)).toBe('accepted')
+  for (let album = 0; album < 7; album++) {
+    for (let item = 0; item < 10; item++) {
+      expect(inbox.receive(message(12 + 10 * album + item, 'Caption', { media_group_id: 'album-' + album }),
+        ownerProvenance)).toBe('accepted')
+    }
+    expect(inbox.sealAlbum('album-' + album)).toBe(true)
+  }
+  inbox.finish(post.message_id)
+  const restarted = new CodexInbox(root, owner.id)
+  expect(restarted.take()).toEqual([question])
+  expect(restarted.forwardRoute([question])).toEqual({ kind: 'follow-up', lost: true })
+}))
+
+test('Sol (c): a bare photo stays on the owner path when admitted during forward startup', () => withInbox(inbox => {
+  const post = message(10, 'Post', { forward_origin: origin })
+  expect(take(inbox, post)).toEqual({ kind: 'forward' })
+  const photo = message(11, '', { photo: [{ file_id: 'p', file_unique_id: 'p', width: 1, height: 1 }] } as Partial<Message>)
+  delete (photo as { text?: string }).text
+  expect(inbox.shouldQueueForward(photo)).toBe(false)
+  expect(inbox.receive(photo, ownerProvenance)).toBe('accepted')
+  inbox.assignTurn(post.message_id, 'turn', 'post-thread')
+  inbox.finish(post.message_id)
+  expect(inbox.take()).toEqual([photo])
+  expect(inbox.forwardRoute([photo])).toBeUndefined()
+}))
+
+test('Sol (c): a caption arriving on a later album item still binds the album to the failed forward', () => withInbox(inbox => {
+  const post = message(10, 'Post', { forward_origin: origin })
+  expect(take(inbox, post)).toEqual({ kind: 'forward' })
+  const photo = [{ file_id: 'p', file_unique_id: 'p', width: 1, height: 1 }]
+  const first = message(11, '', { media_group_id: 'photos', photo } as Partial<Message>)
+  delete (first as { text?: string }).text
+  expect(inbox.receive(first, ownerProvenance)).toBe('accepted')
+  inbox.finish(post.message_id)
+  const second = { ...first, message_id: 12, caption: 'Compare this with the post' } as Message
+  expect(inbox.receive(second, ownerProvenance)).toBe('accepted')
+  expect(inbox.claimAlbumFollowUp('photos')).toBeUndefined()
+  expect(inbox.sealAlbum('photos')).toBe(true)
+  expect(inbox.forwardRoute(inbox.take()!)).toEqual({ kind: 'follow-up', lost: true })
 }))

@@ -132,6 +132,8 @@ import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { codexAppServerCommand } from './native-memories.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
+import { bridgeThreadRole } from './thread-role.js'
+import { ForwardGuard } from './forward-guard.js'
 import { startupErrorMessage } from './startup-error.js'
 import {
   assertPublicHomesSafe, hookProofName, loadPublicPolicy, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary,
@@ -824,6 +826,7 @@ async function main(): Promise<void> {
       aroundMainOpen: open => brain.mainOpen(open),
       // A saved forward discussion stays a guest thread across restarts, before it is resumed again.
       guestThread: id => inbox.isGuestThread(id),
+      onForwardThread: id => inbox.registerGuestThread(id),
       onThread: id => {
         try { controls.remember(id) } catch (error) { warnError(error, 'Could not remember the Codex conversation') }
       },
@@ -969,6 +972,8 @@ async function main(): Promise<void> {
         return result
       },
       command,
+      // 958 item 2: a fresh root relay learns every persisted guest thread before the first thread opens.
+      ...(proxy ? { relayGuestPins: () => inbox.guestThreads() } : {}),
     }, () => {
       if (!stopping) process.exitCode = 1
       shutdown()
@@ -1049,6 +1054,8 @@ async function main(): Promise<void> {
     const publicProofCacheProblems: ProofCacheProblem[] = []
     // Thread-role denials the loopback endpoint answered; the hook proof of each role reads them.
     const hookDenials = new HookDenials()
+    // 958 item 1: forward discussions wait for the startup forward proof of the owner's permission hook.
+    const forwardGuard = new ForwardGuard()
     let publicRouter: PublicRouter | undefined
     if (publicRoot && publicPolicy && publicRuntime) {
       const policy = publicPolicy
@@ -3117,6 +3124,14 @@ async function main(): Promise<void> {
             inbox.finish(first.message_id)
             return
           }
+          // 958 item 1: without a proven permission hook a forward discussion would reach the owner's MCP servers ungated.
+          const forwardProblem = forward ? forwardGuard.problem : undefined
+          if (forwardProblem) {
+            inbox.clearForwardFocus()
+            await send(forwardProblem)
+            inbox.finish(first.message_id)
+            return
+          }
           let cancelled = false
           cancelMedia = () => { cancelled = true }
           const input = await prepareMessages(messages)
@@ -3230,7 +3245,9 @@ async function main(): Promise<void> {
             ...(editTarget ? ['Для редактирования верни только готовый новый текст цитируемого сообщения в нужном формате.'] : []),
           ], isolate ? '' : agentChatInstructions)
           // An isolated turn runs on a side thread: restart recovery must find it there, not in the main history.
+          let sideTurnStarted = false
           const saveSideTurn = (thread: string, turnId: string) => {
+            sideTurnStarted = true
             try { inbox.assignTurn(first.message_id, turnId, thread) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
           }
           const run = () => isolate
@@ -3240,11 +3257,12 @@ async function main(): Promise<void> {
           try {
             result = await brainTurn.run(run)
           } catch (error) {
-            if (!reuse) throw error
+            if (!forward || (!reuse && sideTurnStarted)) throw error
             inbox.clearForwardFocus()
-            warnError(error, 'Could not resume the forwarded Telegram discussion')
-            await recordBrainDelivery(brainTurn.ticket, { status: 'failed', error: 'Forward discussion unavailable' })
-            await send('Не удалось открыть обсуждение пересланного сообщения. Перешли нужный пост ещё раз.')
+            warnError(error, reuse ? 'Could not resume the forwarded Telegram discussion' : 'Could not start the forwarded Telegram discussion')
+            await recordBrainDelivery(brainTurn.ticket, { status: 'failed', error: 'Forward discussion unavailable' }, brainTurn, true)
+            await send(reuse ? 'Не удалось открыть обсуждение пересланного сообщения. Перешли нужный пост ещё раз.'
+              : 'Не удалось завершить задачу Codex.')
             inbox.finish(first.message_id)
             return
           }
@@ -3482,16 +3500,20 @@ async function main(): Promise<void> {
         }, ownerProvenance)
         if (outcome === 'accepted') startNext()
         return outcome
-      }, (approvals || accessEnv.enabled) && policyToken && /^[a-z0-9_-]{32,128}$/i.test(policyToken) &&
+      }, policyToken && /^[a-z0-9_-]{32,128}$/i.test(policyToken) &&
         policyToken !== env.TELEGRAM_WEBHOOK_TOKEN
         ? {
           token: policyToken,
           // Without approval cards (approval mode never) a confirm-tier call is declined, as before.
           request: request => stopping || !approvals ? Promise.resolve('decline')
             : session ? session.requestPolicyApproval(request) : approvals.request(request),
-          // The permission hook's --thread-role check (KROT_MULTIUSER=1 needs it; see multiuser-readiness.ts).
+          // The permission hook checks this in single-owner mode too, for forward discussions.
           // A subagent asked about before its turn/started is verified by thread/read (resolveThreadRole).
-          threadRole: threadId => session && !stopping ? session.resolveThreadRole(threadId) : 'unknown',
+          // B1: the persisted forward list is checked first, also before the session exists and while stopping.
+          threadRole: threadId => bridgeThreadRole(threadId, {
+            guest: id => forwardGuard.isProofThread(id) || inbox.isGuestThread(id), session, stopping,
+          }),
+          threadRoleReady: () => !!session && !stopping,
           multiuser: accessEnv.enabled,
           onDenied: threadId => hookDenials.record(threadId),
           ...(approvals && config.permission_gate.enabled ? { legacy: {
@@ -3589,6 +3611,13 @@ async function main(): Promise<void> {
         })
         .catch(() => log.error('The public hook proof failed; public roles stay disabled'))
     }
+    // 958 item 1: the owner's permission hook is the only gate on the MCP servers a forward discussion
+    // inherits; it must deny a guest proof call through the endpoint above first. Local and bounded, so
+    // awaited: a recovered forward is not refused only because the proof had not finished.
+    await forwardGuard.prove({
+      codexHome: ownerCodexHome, rootRelay: !!proxy, bun: process.execPath, denials: hookDenials, timeoutMs: 15_000,
+    })
+    if (forwardGuard.reason) log.warn('Forward discussions are off until a restart: ' + forwardGuard.reason)
     if (recoveringInbox) void resumeRecoveredInbox()
     startNext()
     await poller.start()

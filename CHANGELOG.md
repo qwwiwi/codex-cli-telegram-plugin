@@ -17,6 +17,10 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
   picks the newest forward when several came in.
 - A discussion of a forwarded post runs as a read-only guest thread, without
   approvals, chat tools or owner tools, also after a restart.
+- Forward discussions open only if the bridge verifies the permission hook at
+  startup. They are disabled under the root relay.
+- Threads with an unknown role are denied tool access while the bridge is
+  starting or stopping. Guest threads are recorded in a separate store.
 - If the discussion of a forward can no longer be opened, the bridge asks you to
   forward the post again.
 

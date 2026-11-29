@@ -19,6 +19,9 @@ MAX_PREVIEW_URL = 4_000_000
 PREVIEW_URL = re.compile(r"data:image/png;base64,[A-Za-z0-9+/]+={0,2}")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 THREAD_OPEN = {"thread/start", "thread/resume", "thread/fork"}
+# krot/guests/pin: thread IDs per request, and guest pins one relay connection may hold.
+MAX_GUEST_PINS = 10_000
+MAX_GUESTS = 1_000_000
 CHAT_TOOL_CALL = "item/tool/call"
 MCP_ELICITATION = "mcpServer/elicitation/request"
 # Match the hosted publishing tools previewed by mcp-approval.ts.
@@ -418,6 +421,13 @@ def inside_workspace(path, workspace):
             and os.path.normpath(path) == path and (path == workspace or path.startswith(workspace.rstrip("/") + "/")))
 
 
+def valid_guest_turn_policy(params):
+    policy = params.get("sandboxPolicy")
+    return (params.get("approvalPolicy") == "never" and isinstance(policy, dict)
+            and policy.keys() == {"type", "networkAccess"}
+            and policy["type"] == "readOnly" and policy["networkAccess"] is False)
+
+
 def valid_turn_policy(params, workspace):
     """Allow the workspace policy and read-only forward discussions with no network or approvals."""
     if "approvalPolicy" not in params and "sandboxPolicy" not in params:
@@ -426,8 +436,7 @@ def valid_turn_policy(params, workspace):
     if params.get("approvalPolicy") not in ("never", "on-request") or not isinstance(policy, dict):
         return False
     if policy.get("type") == "readOnly":
-        return (params["approvalPolicy"] == "never"
-                and policy.keys() == {"type", "networkAccess"} and policy["networkAccess"] is False)
+        return valid_guest_turn_policy(params)
     roots = policy.get("writableRoots")
     return (policy.keys() == {"type", "writableRoots", "networkAccess", "excludeTmpdirEnvVar", "excludeSlashTmp"}
             and policy["type"] == "workspaceWrite"
@@ -436,7 +445,7 @@ def valid_turn_policy(params, workspace):
             and all(inside_workspace(root, workspace) for root in roots))
 
 
-def allowed_request(message, opened, config, approval_threads=(), observed_workers=()):
+def allowed_request(message, opened, config, approval_threads=(), observed_workers=(), guest_opened=()):
     method = message.get("method")
     params = message.get("params", {})
     if method not in ALLOWED or not isinstance(params, dict) or not params.keys() <= ALLOWED[method]:
@@ -448,9 +457,11 @@ def allowed_request(message, opened, config, approval_threads=(), observed_worke
     if method in THREAD_OPEN:
         # A forward discussion (third-party content) opens read-only, without approvals or chat tools and with the
         # exact guest config (tools off), never as a fork. Only it may carry a config; it must carry exactly that one.
+        overrides = params.get("config")
         guest = (method != "thread/fork" and params.get("approvalPolicy") == "never"
                  and params.get("sandbox") == "read-only" and "dynamicTools" not in params
-                 and params.get("config") == GUEST_THREAD_CONFIG)
+                 and isinstance(overrides, dict) and overrides == GUEST_THREAD_CONFIG
+                 and all(type(value) is type(GUEST_THREAD_CONFIG[key]) for key, value in overrides.items()))
         owner = (params.get("approvalPolicy") == "on-request" and params.get("sandbox") == "workspace-write"
                  and "config" not in params)
         return (
@@ -459,7 +470,8 @@ def allowed_request(message, opened, config, approval_threads=(), observed_worke
             and ("dynamicTools" not in params or params["dynamicTools"] in (CHAT_TOOLS, CHAT_TOOLS_WITHOUT_WIDGET_SEND))
             and (method == "thread/start" or
                  (isinstance(params.get("threadId"), str) and 0 < len(params["threadId"]) <= 128
-                  and params.get("excludeTurns") is True))
+                  and params.get("excludeTurns") is True
+                  and (guest or params["threadId"] not in guest_opened)))
             and (method != "thread/fork" or
                  (params["threadId"] in opened and params.get("ephemeral", True) is True
                   and ("lastTurnId" not in params or (isinstance(params["lastTurnId"], str)
@@ -510,7 +522,8 @@ def allowed_request(message, opened, config, approval_threads=(), observed_worke
         inputs = params.get("input")
         if method == "turn/start":
             return (valid_turn_input(inputs, config.telegram_inbox, MAX_MESSAGE)
-                    and valid_turn_policy(params, config.workspace))
+                    and (valid_guest_turn_policy(params) if thread in guest_opened
+                         else valid_turn_policy(params, config.workspace)))
         turn = params.get("expectedTurnId")
         client_id = params.get("clientUserMessageId")
         return (isinstance(turn, str) and 0 < len(turn) <= 128 and isinstance(client_id, str)
@@ -547,6 +560,7 @@ async def relay(config):
     pending = {}
     requests = {}
     opened = set()
+    guest_opened = set()
     observed_workers = {}
     restart_task = None
     spool = MediaSpool(config.telegram_inbox)
@@ -576,19 +590,40 @@ async def relay(config):
                             restart_task = asyncio.create_task(restart_backend(unit))
                         write({"id": message_id, "result": {"scheduled": unit is not None}})
                     continue
+                if message.get("method") == "krot/guests/pin":
+                    # The bridge's persisted forward threads, sent when it connects: a relay started after a
+                    # guest was opened still refuses an owner-shaped reopen of it. A pin only ever narrows.
+                    params = message.get("params")
+                    threads = params.get("threads") if isinstance(params, dict) and params.keys() == {"threads"} else None
+                    if (type(message_id) is int and isinstance(threads, list) and len(threads) <= MAX_GUEST_PINS
+                            and all(isinstance(thread, str) and 0 < len(thread) <= 128 for thread in threads)
+                            and len(guest_opened) + len(threads) <= MAX_GUESTS):
+                        guest_opened.update(threads)
+                        write({"id": message_id, "result": {"pinned": len(guest_opened)}})
+                    elif "id" in message:
+                        write({"id": message_id, "error": {"code": -32601, "message": "Krot relay denied request"}})
+                    continue
                 if "method" in message:
                     method = message["method"]
                     approval_threads = {
                         thread for method, thread, _ in pending.values() if method in APPROVALS
                     }
-                    accepted = allowed_request(message, opened, config, approval_threads, observed_workers)
+                    accepted = allowed_request(message, opened, config, approval_threads, observed_workers, guest_opened)
                     if accepted and method in ("turn/start", "turn/steer"):
                         try:
                             message["params"]["input"] = spool.stage(message["params"]["input"])
                         except (OSError, ValueError):
                             accepted = False
-                    if accepted and "id" in message and (method in THREAD_OPEN or method == "thread/turns/list"):
-                        requests[message_id] = (method, message["params"].get("threadId"))
+                    if accepted and method in THREAD_OPEN:
+                        thread = message["params"].get("threadId")
+                        guest = "config" in message["params"]
+                        # Pin a known resume ID before forwarding it, so another request cannot race the reply.
+                        if guest and method == "thread/resume":
+                            guest_opened.add(thread)
+                        if "id" in message:
+                            requests[message_id] = (method, (thread, guest))
+                    if accepted and "id" in message and method == "thread/turns/list":
+                        requests[message_id] = (method, message["params"]["threadId"])
                     if accepted and "id" in message and method == "thread/read":
                         thread = message["params"]["threadId"]
                         if thread not in opened:
@@ -652,11 +687,14 @@ async def relay(config):
                     method, scope = requests.pop(message["id"])
                     result = message.get("result")
                     if method in THREAD_OPEN:
+                        expected_id, guest = scope
                         thread = as_dict(as_dict(result).get("thread"))
                         thread_id = thread.get("id")
                         if (isinstance(thread_id, str) and 0 < len(thread_id) <= 128 and thread.get("cwd") == config.workspace
-                                and (thread_id == scope if method == "thread/resume" else thread_id not in opened)):
+                                and (thread_id == expected_id if method == "thread/resume" else thread_id not in opened)):
                             opened.add(thread_id)
+                            if guest:
+                                guest_opened.add(thread_id)
                         else:
                             message = {"id": message["id"], "error": {"code": -32601, "message": "Krot relay denied thread result"}}
                     elif isinstance(result, dict):

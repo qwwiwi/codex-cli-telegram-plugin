@@ -183,6 +183,24 @@ assert not allowed_request({'method': 'thread/start', 'params': dict(guest, appr
   expect(check.exitCode).toBe(0)
 })
 
+test('N2: the relay rejects numeric substitutes for boolean guest config values', () => {
+  const check = Bun.spawnSync(['python3', '-B', '-c', `
+import runpy
+import sys
+${localConfig}
+
+relay = runpy.run_path(sys.argv[1])
+guest = {'cwd':config.workspace, 'approvalPolicy':'never', 'sandbox':'read-only'}
+expected = relay['GUEST_THREAD_CONFIG']
+def accepts(overrides):
+    return relay['allowed_request']({'method':'thread/start', 'params':dict(guest, config=overrides)}, set(), config)
+assert accepts(expected)
+for substitute in (0, 0.0):
+    assert not accepts(dict(expected, **{'features.shell_tool':substitute})), 'accepted a non-boolean feature value'
+`, relay], { stderr: 'pipe' })
+  expect(check.exitCode, check.stderr.toString()).toBe(0)
+})
+
 test('root relay scopes turn input and controls to the configured inbox and opened threads', () => {
   const check = Bun.spawnSync(['python3', '-B', '-c', `
 from pathlib import Path
@@ -339,7 +357,7 @@ assert not valid_decision({'action':'acceptForSession', 'content':{}})
   expect(check.exitCode).toBe(0)
 })
 
-test('root relay forwards an MCP decision once for its matching pending RPC ID', () => {
+test('root relay forwards an MCP decision once for its pending RPC ID and pins guest thread permissions (N3)', () => {
   const check = Bun.spawnSync(['python3', '-B', '-c', `
 import asyncio
 from contextlib import ExitStack
@@ -406,12 +424,74 @@ async def check():
             client({'id':20, 'method':'krot/background/stop', 'params':{}})
             assert await take(to_client) == {'id':20, 'result':{'scheduled':False}}
             spawn.assert_not_called()
+            # Item 2: a fresh relay learns the bridge's persisted guests on connect; a pin only ever narrows.
+            owner_resume = {'cwd':config.workspace, 'excludeTurns':True, 'approvalPolicy':'on-request',
+                            'sandbox':'workspace-write'}
+            for bad in ({'threads':'former-guest'}, {'threads':['x' * 129]}, {'threads':[7]}, {'threads':[''], 'extra':1},
+                        {'threads':['ok'] * 10001}):
+                client({'id':21, 'method':'krot/guests/pin', 'params':bad})
+                response = await take(to_client)
+                assert response['id'] == 21 and 'error' in response, 'accepted a malformed pin list'
+            client({'id':22, 'method':'krot/guests/pin', 'params':{'threads':['former-guest', 'another-guest']}})
+            assert await take(to_client) == {'id':22, 'result':{'pinned':2}}
+            for method in ('thread/resume', 'thread/fork'):
+                client({'id':23, 'method':method, 'params':dict(owner_resume, threadId='former-guest')})
+                client({'id':99, 'method':'test/barrier'})
+                response = await take(to_client)
+                assert response['id'] == 23 and 'error' in response, 'owner reopen of a pinned former guest: ' + method
+                assert (await take(to_client))['id'] == 99
+                assert socket.to_server.empty()
             opening = {'id':10, 'method':'thread/start', 'params':{
                 'cwd':config.workspace, 'approvalPolicy':'on-request', 'sandbox':'workspace-write'}}
             client(opening)
             assert await take(socket.to_server) == opening
             socket.from_server.put_nowait({'id':10, 'result':{'thread':{'id':'thread', 'cwd':config.workspace}}})
             assert (await take(to_client))['id'] == 10
+            guest = {'cwd':config.workspace, 'approvalPolicy':'never', 'sandbox':'read-only',
+                     'config':source['GUEST_THREAD_CONFIG']}
+            for ident, method, thread, extra in (
+                (30, 'thread/start', 'guest-started', {}),
+                (31, 'thread/resume', 'guest-resumed', {'threadId':'guest-resumed', 'excludeTurns':True}),
+                (32, 'thread/resume', 'guest-started', {'threadId':'guest-started', 'excludeTurns':True}),
+            ):
+                opening = {'id':ident, 'method':method, 'params':dict(guest, **extra)}
+                client(opening)
+                assert await take(socket.to_server) == opening
+                result = {'id':ident, 'result':{'thread':{'id':thread, 'cwd':config.workspace}}}
+                socket.from_server.put_nowait(result)
+                assert await take(to_client) == result
+                if ident == 30:
+                    # Item 6: the thread/start result alone pins a guest, before any guest resume of it (step 32).
+                    for method in ('thread/resume', 'thread/fork'):
+                        client({'id':35, 'method':method, 'params':{'threadId':'guest-started', 'cwd':config.workspace,
+                            'excludeTurns':True, 'approvalPolicy':'on-request', 'sandbox':'workspace-write'}})
+                        client({'id':99, 'method':'test/barrier'})
+                        response = await take(to_client)
+                        assert response['id'] == 35 and 'error' in response, 'owner reopen of a started guest: ' + method
+                        assert (await take(to_client))['id'] == 99
+                        assert socket.to_server.empty()
+            text = [{'type':'text', 'text':'Discuss the post.', 'text_elements':[]}]
+            for thread in ('guest-started', 'guest-resumed'):
+                turn = {'id':33, 'method':'turn/start', 'params':{'threadId':thread, 'input':text,
+                    'approvalPolicy':'never', 'sandboxPolicy':{'type':'readOnly', 'networkAccess':False}}}
+                client(turn)
+                assert await take(socket.to_server) == turn
+                writable = {'type':'workspaceWrite', 'writableRoots':[config.workspace], 'networkAccess':True,
+                            'excludeTmpdirEnvVar':False, 'excludeSlashTmp':False}
+                owner = {'threadId':thread, 'cwd':config.workspace, 'excludeTurns':True,
+                         'approvalPolicy':'on-request', 'sandbox':'workspace-write'}
+                for method, params in (
+                    ('thread/resume', owner),
+                    ('thread/fork', owner),
+                    ('turn/start', dict(turn['params'], sandboxPolicy=writable)),
+                    ('turn/start', dict(turn['params'], approvalPolicy='on-request', sandboxPolicy=writable)),
+                ):
+                    client({'id':34, 'method':method, 'params':params})
+                    client({'id':99, 'method':'test/barrier'})
+                    response = await take(to_client)
+                    assert response['id'] == 34 and 'error' in response, 'accepted guest permission change: ' + method
+                    assert (await take(to_client))['id'] == 99
+                    assert socket.to_server.empty()
             for ident, method, extra, returned in (
                 (11, 'thread/start', {}, {'id':'other', 'cwd':'/elsewhere'}),
                 (12, 'thread/resume', {'threadId':'saved', 'excludeTurns':True}, {'id':'other', 'cwd':config.workspace}),

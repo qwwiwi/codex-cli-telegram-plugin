@@ -1,9 +1,12 @@
 import { expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 import { classifyTurn, ownerOrigin, ownerWords } from '../../src/codex/turn-origin.js'
-import { turnIntent } from '../../src/codex/provenance.js'
+import { ownerProvenance, turnIntent } from '../../src/codex/provenance.js'
+import { CodexInbox } from '../../src/codex/inbox.js'
+import { CodexSession } from '../../src/codex/session.js'
 import type { MediaInput } from '../../src/codex/media.js'
 
 // Bind the production server callbacks without starting a Telegram poller.
@@ -19,9 +22,11 @@ const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transform
   const { message, prepareMessages, stopSide, startTurn, finishInbox, warnError,
     classifyOrigin, ownerOrigin = origin => origin, turnIntent = () => ({}), ownerWords = () => undefined,
     forwardRoute = () => undefined, recordMemory = async () => {}, complete = () => {},
-    journalInput = () => {}, startSideTurn = startTurn, sent = async () => {} } = deps
+    journalInput = () => {}, startSideTurn = startTurn, sent = async () => {}, realInbox } = deps
   const noop = () => {}
-  let task, cancelMedia, mainStartedAt, stopEpoch = 0
+  let task, cancelMedia, mainStartedAt, recoveringInbox, recoveryTimer, stopEpoch = 0
+  const setTimeout = () => {}
+  const inboxRetryDelay = () => 1000
   const stopping = false, goalActive = false, ownerId = 42, selfRestartEnabled = false
   const restartHandoff = undefined, goalStarting = undefined, proxy = false
   const bridgeRestart = { cancel: noop }
@@ -32,8 +37,10 @@ const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transform
   const send = sent, finishMirror = noop, hudAnchor = { refresh: noop }
   const admission = { blocker: () => false }, queueNotices = { pickedUp: noop }, controls = {}
   const isRestartVerificationMessage = () => false
+  // 958 item 1: the startup forward proof passed.
+  const forwardGuard = { problem: undefined }
   const ready = [[message]]
-  const inbox = {
+  const inbox = realInbox ?? {
     take: () => ready.shift(), cancelContinuation: noop, clearForwardFocus: noop, forwardRoute, provenance: () => ({ origin: 'owner' }),
     start: noop, finish: finishInbox, complete,
   }
@@ -61,6 +68,7 @@ const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transform
   ${section('    function startNext()', '    for (const [id, messages] of Object.entries(inbox.recoveredAlbums))')}
   return action => {
     if (action === 'stop') return stop()
+    if (action === 'pending') return task
     startNext()
     return task
   }
@@ -157,31 +165,71 @@ test('a forwarded command and its follow-up never reach either owner memory writ
   }
 })
 
-test('F3 (forward): a follow-up whose forward never started asks for a resend and never reaches the owner session', async () => {
-  const message: Message = {
-    message_id: 2, date: 1,
+test('N5: the inbox dispatch asks for a resend after forward startup fails without starting any turn', async () => {
+  const post: Message = {
+    message_id: 1, date: 1,
     chat: { id: 42, type: 'private', first_name: 'Owner' },
     from: { id: 42, is_bot: false, first_name: 'Owner' },
-    text: 'О чём он?',
+    text: 'A forwarded post',
+    forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'Hidden author' },
   }
+  const { forward_origin: _origin, ...ownerMessage } = post
+  const question: Message = { ...ownerMessage, message_id: 2, text: 'О чём он?' }
+  const root = mkdtempSync(join(tmpdir(), 'krot-forward-dispatch-'))
   const attempts: string[] = []
   const sent: string[] = []
-  const finished: number[] = []
   const warnings: unknown[] = []
+  const opening = Promise.withResolvers<void>()
+  const startup = Promise.withResolvers<never>()
+  const startupError = new Error('thread/start failed')
+  const inbox = new CodexInbox(root, 42)
+  const session = new CodexSession({
+    cwd: root, stateFile: join(root, 'thread.json'), env: process.env,
+    command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
+  }, () => {})
+  const fakeRpc = {
+    close: () => {},
+    request: (method: string) => {
+      attempts.push(method)
+      if (method !== 'thread/start') throw new Error('Unexpected RPC: ' + method)
+      opening.resolve()
+      return startup.promise
+    },
+  }
+  const internals = session as unknown as { rpc: { close(): void } }
+  internals.rpc.close()
+  internals.rpc = fakeRpc
   const run = bind({
-    message, classifyOrigin: classifyTurn, ownerOrigin, ownerWords, turnIntent,
-    forwardRoute: () => ({ kind: 'follow-up', lost: true }),
-    prepareMessages: async () => { attempts.push('prepare'); return { kind: 'input', text: message.text, images: [] } },
-    startTurn: async () => { attempts.push('main'); return { status: 'completed', text: 'Ответ' } },
-    startSideTurn: async () => { attempts.push('side'); return { status: 'completed', text: 'Ответ', threadId: 'x' } },
+    realInbox: inbox, classifyOrigin: classifyTurn, ownerOrigin, ownerWords, turnIntent,
+    prepareMessages: async ([message]: Message[]) => {
+      attempts.push('prepare:' + message!.message_id)
+      return { kind: 'input', text: message!.text, images: [] }
+    },
+    startTurn: session.run.bind(session),
+    startSideTurn: session.runSide.bind(session),
     recordMemory: async () => { attempts.push('legacy memory') },
     sent: async (text: string) => { sent.push(text) },
-    finishInbox: (id: number) => { finished.push(id) },
     warnError: (error: unknown) => { warnings.push(error) },
   })
-  await run('message')
-  expect(warnings).toEqual([])
-  expect(attempts).toEqual([])
-  expect(sent).toEqual(['Не удалось открыть обсуждение пересланного сообщения. Перешли нужный пост ещё раз.'])
-  expect(finished).toEqual([2])
+  try {
+    expect(inbox.receive(post, ownerProvenance)).toBe('accepted')
+    const forward = run('message')
+    await Promise.race([opening.promise, forward])
+    expect(attempts).toEqual(['prepare:1', 'thread/start'])
+    expect(inbox.receive(question, ownerProvenance)).toBe('accepted')
+    startup.reject(startupError)
+    await forward
+    await run('pending')
+    expect(sent).toEqual([
+      'Не удалось завершить задачу Codex.',
+      'Не удалось открыть обсуждение пересланного сообщения. Перешли нужный пост ещё раз.',
+    ])
+    expect(warnings).toEqual([startupError])
+    expect(attempts).toEqual(['prepare:1', 'thread/start'])
+    expect(inbox.active).toBeUndefined()
+    expect(inbox.take()).toBeUndefined()
+  } finally {
+    session.close()
+    rmSync(root, { recursive: true, force: true })
+  }
 })
