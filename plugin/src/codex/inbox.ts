@@ -327,7 +327,7 @@ export class CodexInbox {
     return 'accepted'
   }
 
-  /** The reserved side is about to open its Codex thread: from now on a restart cannot re-run it safely. */
+  /** The reserved side is about to send turn/start: from now on a restart cannot re-run it safely. */
   sendingSide(id: number): void {
     const key = String(id)
     const side = this.state.sides?.[key]

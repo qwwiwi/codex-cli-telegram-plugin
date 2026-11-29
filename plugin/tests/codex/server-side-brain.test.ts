@@ -12,6 +12,7 @@ import { foreignProvenance, hasForeignReply, hasMemoryCue } from '../../src/code
 import { formatReminder, sideOwnerTurn } from '../../src/codex/format-reminder.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { prepareInbound } from '../../src/codex/media.js'
+import { recoverInterruptedWork } from '../../src/codex/side-recovery.js'
 import { hideLeaseCompletions } from '../../src/codex/lease.js'
 import { SideRegistry, busyNotice, parallelSettings, routeWhileBusy, sideInstructions, taskTitle } from '../../src/codex/parallel.js'
 import { agentBody, ownerProvenance } from '../../src/codex/provenance.js'
@@ -254,6 +255,54 @@ test('[R03] a new message never overtakes a queued message that can run as a sid
     expect(sideStarts.map(request => String(prompt(request)).includes(waiting.text))).toEqual([true])
     expect(inbox.isQueued(waiting.message_id)).toBe(false)
     expect(inbox.isQueued(newer.message_id)).toBe(true)
+  }, undefined, true, 2)
+})
+
+// The bridge restarts here: a new process reads the inbox file and settles what was in flight.
+async function restartRecovery(root: string): Promise<{ inbox: CodexInbox; notices: string[] }> {
+  const inbox = new CodexInbox(root, ownerId)
+  const notices: string[] = []
+  await recoverInterruptedWork(inbox, {
+    send: async notice => { notices.push(notice.text) }, deadLetter: () => {},
+    log: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+  })
+  return { inbox, notices }
+}
+
+test('[R03] a restart while a promoted side is still opening its thread puts the message back in the queue', async () => {
+  await withBusyMain(async ({ admit, inbox, requests, mainThread, root }) => {
+    const waiting = ownerMessage(2, 'Queued before the fork side-wait')
+    expect(inbox.receive(waiting, ownerProvenance, false, { waitForSide: true })).toBe('accepted')
+    await admit(ownerMessage(3, 'Arrived later side-wait'))
+    // thread/fork is held: nothing has been sent to Codex for this message yet.
+    await waitForCount(() => requests('thread/fork').length, 1)
+    expect(inbox.isQueued(waiting.message_id)).toBe(false)
+    expect(requests('turn/start').filter(request => request.threadId !== mainThread)).toHaveLength(0)
+    const after = await restartRecovery(root)
+    expect(after.inbox.isQueued(waiting.message_id)).toBe(true)
+    expect(after.inbox.sideJobs).toEqual([])
+    expect(after.notices.join('\n')).toContain('снова в очереди')
+  }, undefined, true, 2)
+})
+
+test('[R03] a restart after a side turn/start was sent never re-queues the message', async () => {
+  await withBusyMain(async ({ admit, inbox, requests, mainThread, openSideFork, completeFirstSide, root }) => {
+    const waiting = ownerMessage(2, 'Queued before the fork side-hold')
+    expect(inbox.receive(waiting, ownerProvenance, false, { waitForSide: true })).toBe('accepted')
+    await admit(ownerMessage(3, 'Arrived later side-wait'))
+    await waitForCount(() => requests('thread/fork').length, 1)
+    openSideFork()
+    // turn/start went out; Codex has not answered it yet.
+    await waitForCount(() => requests('turn/start').filter(request => request.threadId !== mainThread &&
+      String(prompt(request)).includes(waiting.text)).length, 1)
+    expect(inbox.isStartingSide(waiting.message_id)).toBe(true)
+    const after = await restartRecovery(root)
+    expect(after.inbox.isQueued(waiting.message_id)).toBe(false)
+    expect(after.inbox.sideJobs).toEqual([])
+    expect(after.notices.join('\n')).not.toContain('снова в очереди')
+    expect(after.notices.join('\n')).toContain('не удалось подтвердить')
+    completeFirstSide()
+    await waitForCount(() => Number(inbox.sideJobs.every(job => job.id !== waiting.message_id)), 1)
   }, undefined, true, 2)
 })
 
