@@ -19,6 +19,9 @@ MAX_PREVIEW_URL = 4_000_000
 PREVIEW_URL = re.compile(r"data:image/png;base64,[A-Za-z0-9+/]+={0,2}")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 THREAD_OPEN = {"thread/start", "thread/resume", "thread/fork"}
+# krot/guests/pin: thread IDs per request, and guest pins one relay connection may hold.
+MAX_GUEST_PINS = 10_000
+MAX_GUESTS = 1_000_000
 CHAT_TOOL_CALL = "item/tool/call"
 MCP_ELICITATION = "mcpServer/elicitation/request"
 # Match the hosted publishing tools previewed by mcp-approval.ts.
@@ -585,6 +588,19 @@ async def relay(config):
                         if unit is not None and restart_task is None:
                             restart_task = asyncio.create_task(restart_backend(unit))
                         write({"id": message_id, "result": {"scheduled": unit is not None}})
+                    continue
+                if message.get("method") == "krot/guests/pin":
+                    # The bridge's persisted forward threads, sent when it connects: a relay started after a
+                    # guest was opened still refuses an owner-shaped reopen of it. A pin only ever narrows.
+                    params = message.get("params")
+                    threads = params.get("threads") if isinstance(params, dict) and params.keys() == {"threads"} else None
+                    if (type(message_id) is int and isinstance(threads, list) and len(threads) <= MAX_GUEST_PINS
+                            and all(isinstance(thread, str) and 0 < len(thread) <= 128 for thread in threads)
+                            and len(guest_opened) + len(threads) <= MAX_GUESTS):
+                        guest_opened.update(threads)
+                        write({"id": message_id, "result": {"pinned": len(guest_opened)}})
+                    elif "id" in message:
+                        write({"id": message_id, "error": {"code": -32601, "message": "Krot relay denied request"}})
                     continue
                 if "method" in message:
                     method = message["method"]

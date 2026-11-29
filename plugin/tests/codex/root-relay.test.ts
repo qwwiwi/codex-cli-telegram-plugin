@@ -422,6 +422,23 @@ async def check():
             client({'id':20, 'method':'krot/background/stop', 'params':{}})
             assert await take(to_client) == {'id':20, 'result':{'scheduled':False}}
             spawn.assert_not_called()
+            # Item 2: a fresh relay learns the bridge's persisted guests on connect; a pin only ever narrows.
+            owner_resume = {'cwd':config.workspace, 'excludeTurns':True, 'approvalPolicy':'on-request',
+                            'sandbox':'workspace-write'}
+            for bad in ({'threads':'former-guest'}, {'threads':['x' * 129]}, {'threads':[7]}, {'threads':[''], 'extra':1},
+                        {'threads':['ok'] * 10001}):
+                client({'id':21, 'method':'krot/guests/pin', 'params':bad})
+                response = await take(to_client)
+                assert response['id'] == 21 and 'error' in response, 'accepted a malformed pin list'
+            client({'id':22, 'method':'krot/guests/pin', 'params':{'threads':['former-guest', 'another-guest']}})
+            assert await take(to_client) == {'id':22, 'result':{'pinned':2}}
+            for method in ('thread/resume', 'thread/fork'):
+                client({'id':23, 'method':method, 'params':dict(owner_resume, threadId='former-guest')})
+                client({'id':99, 'method':'test/barrier'})
+                response = await take(to_client)
+                assert response['id'] == 23 and 'error' in response, 'owner reopen of a pinned former guest: ' + method
+                assert (await take(to_client))['id'] == 99
+                assert socket.to_server.empty()
             opening = {'id':10, 'method':'thread/start', 'params':{
                 'cwd':config.workspace, 'approvalPolicy':'on-request', 'sandbox':'workspace-write'}}
             client(opening)

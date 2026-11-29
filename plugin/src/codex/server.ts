@@ -963,7 +963,8 @@ async function main(): Promise<void> {
         void result.then(value => sideDeliveries.record(key, value), () => undefined)
         return result
       },
-      ...(proxy ? { command: ['/usr/bin/sudo', '-n', '--', proxy] } : {}),
+      // 958 item 2: a fresh root relay learns every persisted guest thread before the first thread opens.
+      ...(proxy ? { command: ['/usr/bin/sudo', '-n', '--', proxy], relayGuestPins: () => inbox.guestThreads() } : {}),
     }, () => {
       if (!stopping) process.exitCode = 1
       shutdown()

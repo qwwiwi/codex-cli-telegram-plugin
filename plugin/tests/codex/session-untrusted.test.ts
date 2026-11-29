@@ -346,6 +346,35 @@ test('N4: a guest hook request with only a session ID never reaches owner approv
   expect(asked).toEqual([])
 })
 
+test('item 2: on connect the session pins every persisted guest thread on the root relay, in bounded chunks', async () => {
+  const rpc = new HeldRpc()
+  const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-pins-'))
+  dirs.push(cwd)
+  const guests = Array.from({ length: 2500 }, (_, i) => 'guest-' + i)
+  const session = new CodexSession({
+    cwd, stateFile: join(cwd, 'thread.json'), env: process.env, sandbox: 'workspace-write',
+    command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
+    relayGuestPins: () => guests,
+  }, () => {})
+  sessions.push(session)
+  const internals = session as unknown as SessionInternals
+  internals.rpc.close()
+  internals.rpc = rpc
+  await session.initialize()
+  const pins = rpc.calls.filter(call => call.method === 'krot/guests/pin')
+  expect(pins.map(call => (call.params as { threads: string[] }).threads.length)).toEqual([1000, 1000, 500])
+  expect(pins.flatMap(call => (call.params as { threads: string[] }).threads)).toEqual(guests)
+  // Before any thread opens.
+  expect(rpc.methods().filter(method => method.startsWith('thread/'))).toEqual([])
+})
+
+test('item 2: without the root relay the session sends no pin request', async () => {
+  const rpc = new HeldRpc()
+  const { session } = fixture(rpc)
+  await session.initialize()
+  expect(rpc.methods()).not.toContain('krot/guests/pin')
+})
+
 test('item 4: a hook request with neither a session ID nor a turn ID is declined before any owner card', async () => {
   const asked: ApprovalRequest[] = []
   const rpc = new HeldRpc()

@@ -144,6 +144,9 @@ type Settings = {
   guestThread?: (threadId: string) => boolean
   // Persist a forward thread as soon as Codex returns its ID, before any turn can start.
   onForwardThread?: (threadId: string) => void
+  // Root relay only (958 item 2): every persisted guest thread, pinned on the relay when it connects, so a
+  // fresh relay still refuses an owner-shaped reopen of a former forward thread.
+  relayGuestPins?: () => readonly string[]
 }
 
 /** A public thread whose folder or skills are outside its role's allowlist; it never gets a turn. */
@@ -294,9 +297,24 @@ export class CodexSession {
 
   async initialize(): Promise<void> {
     await this.rpc.initialize()
+    await this.pinRelayGuests()
     const account = await this.rpc.request('account/read', { refreshToken: false })
     if (object(account.account).type !== 'chatgpt') {
       throw new Error('This private pilot requires a managed ChatGPT login in Codex CLI')
+    }
+  }
+
+  // A relay without krot/guests/pin (an older install) refuses it: logged, and the bridge's own guest
+  // checks (isForwardThread) still hold; the relay pins every guest it sees opened from then on.
+  private async pinRelayGuests(): Promise<void> {
+    const guests = this.settings.relayGuestPins?.()
+    if (!guests) return
+    try {
+      for (let start = 0; start < guests.length; start += 1000) {
+        await this.rpc.request('krot/guests/pin', { threads: guests.slice(start, start + 1000) })
+      }
+    } catch {
+      this.settings.onWarning?.('The root relay did not take the guest thread pins; update codex-root-relay.py')
     }
   }
 
