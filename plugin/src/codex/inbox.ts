@@ -311,13 +311,16 @@ export class CodexInbox {
     const { accepted, ready, sides } = this.state
     if (sides?.[key]) return 'duplicate'
     let nextReady = ready
+    let followUpIndex = this.state.followUpIndex
     if (queued) {
       const index = this.state.queuedSides?.includes(id) ? ready.findIndex(group => group[0]?.message_id === id) : -1
       if (index < 0) return 'duplicate'
       nextReady = ready.slice()
       nextReady.splice(index, 1)
+      if (followUpIndex !== undefined && index < followUpIndex) followUpIndex--
     } else if (accepted.includes(id)) return 'duplicate'
     this.save({ ...this.state, ready: nextReady, accepted: queued ? accepted : [...accepted.slice(-299), id],
+      ...(followUpIndex === undefined ? {} : { followUpIndex }),
       sides: { ...sides, [key]: { messages: [message], unconfirmed: true } },
       origins: this.withOrigin(message, provenance) })
     return 'accepted'
@@ -354,8 +357,18 @@ export class CodexInbox {
     if (!side) return
     const sides = { ...this.state.sides }
     delete sides[String(id)]
-    const ready = enqueue ? [...this.state.ready, side.messages] : this.state.ready
-    this.save({ ...this.state, sides, ready })
+    if (!enqueue) {
+      this.save({ ...this.state, sides })
+      return
+    }
+    // Back in the queue in arrival order: before the first later owner message.
+    const ready = this.state.ready.slice()
+    const later = id > 0 ? ready.findIndex(group => group[0]!.message_id > id) : -1
+    const at = later < 0 ? ready.length : later
+    ready.splice(at, 0, side.messages)
+    const followUpIndex = this.state.followUpIndex
+    this.save({ ...this.state, sides, ready,
+      ...(followUpIndex !== undefined && at < followUpIndex ? { followUpIndex: followUpIndex + 1 } : {}) })
   }
 
   finishFollowUp(id: number, enqueue = false): void {
