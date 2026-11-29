@@ -19,14 +19,28 @@ import {
 const filename = 'codex-inbox.json'
 const limit = 16
 const forwardLimit = 32
-const latestForward = /(?:^|[^\p{L}])(?:последн(?:ий|яя|ее|его|юю|ем|ей)|latest|last)(?![\p{L}])/iu
+// Forward threads stay guest threads long after their discussion is evicted (see isGuestThread).
+const guestLimit = 512
+const waitLimit = 64
+// «последний» selects the newest forward only as a post selector: alone («о чём последний?») or before a post noun
+// («последний пост», "the latest forward"). "the last sentence" or «последнее предложение» keeps the focused post.
+const lastWord = '(?:последн(?:ий|яя|ее|его|юю|ем|ей|ему|ие|их)|latest|last)'
+const postNoun = '(?:пост(?:а|у|ом|е|ы|ов)?|сообщени\\p{L}*|пересланн\\p{L}*|форвард\\p{L}*|репост\\p{L}*|' +
+  'posts?|messages?|forward\\p{L}*|one)'
+const latestForward = new RegExp('(?:^|[^\\p{L}])' + lastWord + '(?:\\s+' + postNoun + '(?![\\p{L}])|\\s*(?:[?!.,;:)]|$))', 'iu')
 const newTopic = /^(?:новая тема|другая тема|другой вопрос|new topic)(?:$|[\s:,.!?—-])/iu
 
 type ForwardDiscussion = { thread: string; messages: number[] }
-export type ForwardRoute = { kind: 'forward' } | { kind: 'follow-up'; thread?: string }
+// `lost`: the message was admitted behind a forward whose discussion never started; the owner is asked to resend.
+export type ForwardRoute = { kind: 'forward' } | { kind: 'follow-up'; thread?: string; lost?: true }
 
 function isForwardGroup(messages: readonly Message[]): boolean {
   return messages.some(isTelegramForward)
+}
+
+// Spoken input has no text before transcription; it follows the focused discussion like plain text.
+function isSpoken(message: Message): boolean {
+  return !!(message.voice || message.video_note || message.audio)
 }
 export type InboxReply = { text: string; files: string[]; replyTo?: number }
 type Work = { continuation?: ContinuationContext; lease?: LeaseTicket; mayRestartBridge?: true;
@@ -47,7 +61,11 @@ type Pending = { ready: Message[][]; albums: Record<string, Message[]>; accepted
   // Who wrote each held message, keyed by message id. Missing means "not the owner".
   origins?: Record<string, Provenance>
   forwards?: ForwardDiscussion[]
-  forwardFocus?: string }
+  forwardFocus?: string
+  // Every thread a forward discussion ran on (bounded); such a thread is never classified as the owner's.
+  guests?: string[]
+  // A plain message admitted while a forward waited or ran: message id → that forward's first message id.
+  forwardWaits?: Record<string, number> }
 
 export class CodexInbox {
   private state: Pending = { ready: [], albums: {}, accepted: [] }
@@ -78,6 +96,11 @@ export class CodexInbox {
         delete state.forwards
       }
       if (!state.forwards?.some(item => item.thread === state.forwardFocus)) delete state.forwardFocus
+      if (!Array.isArray(state.guests) || !state.guests.every(item => typeof item === 'string' && item.length > 0)) {
+        state.guests = state.forwards?.map(item => item.thread) ?? []
+      }
+      if (typeof state.forwardWaits !== 'object' || state.forwardWaits === null ||
+          !Object.values(state.forwardWaits).every(Number.isSafeInteger)) delete state.forwardWaits
       // A file saved before provenance existed: only the webhook framed its input this way.
       const legacy = !state.origins
       if (!state.origins) {
@@ -174,9 +197,28 @@ export class CodexInbox {
 
   /** Forward discussions are serialized through the inbox, including while an album is assembling. */
   shouldQueueForward(message: Message): boolean {
-    if (this.forwardRoute([message]) || this.state.forwardFocus) return true
-    return [this.state.active?.messages ?? [], ...this.state.ready, ...Object.values(this.state.albums)]
-      .some(isForwardGroup)
+    return this.forwardBound([message])
+  }
+
+  // True when a message group belongs to the forward lane: a forward itself, a follow-up of a saved discussion,
+  // or anything that arrives while a forward waits, assembles or runs. Such a group never steers the main turn.
+  private forwardBound(messages: readonly Message[]): boolean {
+    if (this.forwardRoute(messages) || this.state.forwardFocus) return true
+    return this.pendingForward(messages) !== undefined
+  }
+
+  // The newest forward in the queue, its album buffer or the active turn, other than `except` itself.
+  private pendingForward(except: readonly Message[] = []): number | undefined {
+    const own = new Set(except.map(item => item.message_id))
+    const ids = [this.state.active?.messages ?? [], ...this.state.ready, ...Object.values(this.state.albums)]
+      .filter(group => isForwardGroup(group) && !group.some(item => own.has(item.message_id)))
+      .map(group => Math.min(...group.map(item => item.message_id)))
+    return ids.length ? Math.max(...ids) : undefined
+  }
+
+  /** True for a thread a forward discussion ran on, across restarts; such a thread is a guest thread for good. */
+  isGuestThread(threadId: string): boolean {
+    return (this.state.guests ?? []).includes(threadId) || (this.state.forwards ?? []).some(item => item.thread === threadId)
   }
 
   forwardRoute(messages: readonly Message[]): ForwardRoute | undefined {
@@ -184,7 +226,7 @@ export class CodexInbox {
     if (!first || first.message_id <= 0) return undefined
     if (isForwardGroup(messages)) return { kind: 'forward' }
     const forwards = this.state.forwards ?? []
-    const reply = first.reply_to_message
+    const reply = messages.find(item => item.reply_to_message)?.reply_to_message
     if (reply) {
       if (reply.chat.id !== first.chat.id) return undefined
       const known = forwards.find(item => item.messages.includes(reply.message_id))
@@ -192,9 +234,17 @@ export class CodexInbox {
       if (isTelegramForward(reply)) return { kind: 'follow-up' }
       return undefined
     }
-    const text = first.text?.trim()
-    if (!text || newTopic.test(text) || !this.state.forwardFocus) return undefined
-    const thread = latestForward.test(text) ? forwards.at(-1)?.thread : this.state.forwardFocus
+    // An album's caption may sit on any item.
+    const text = messages.map(item => (item.text ?? item.caption)?.trim()).find(Boolean)
+    if (text && newTopic.test(text)) return undefined
+    // Admitted behind a forward that was still waiting or running: that forward's discussion, or none if it never began.
+    const waited = messages.map(item => this.state.forwardWaits?.[String(item.message_id)]).find(id => id !== undefined)
+    if (waited !== undefined) {
+      const discussion = forwards.find(item => item.messages.includes(waited))
+      return discussion ? { kind: 'follow-up', thread: discussion.thread } : { kind: 'follow-up', lost: true }
+    }
+    if (!this.state.forwardFocus || (!text && !messages.some(isSpoken))) return undefined
+    const thread = text && latestForward.test(text) ? forwards.at(-1)?.thread : this.state.forwardFocus
     return thread ? { kind: 'follow-up', thread } : undefined
   }
 
@@ -262,17 +312,33 @@ export class CodexInbox {
     if (count >= limit && (!group || !Object.hasOwn(this.state.albums, group))) return 'full'
     const accepted = [...this.state.accepted.slice(-299), message.message_id]
     const origins = this.withOrigin(message, provenance)
+    const existing = group && Object.hasOwn(this.state.albums, group) ? this.state.albums[group]! : []
+    if (group && existing.length >= 10) return 'full'
+    const forwardWaits = this.withForwardWait(message, existing, provenance)
     if (group) {
-      const existing = Object.hasOwn(this.state.albums, group) ? this.state.albums[group]! : []
-      if (existing.length >= 10) return 'full'
-      this.save({ ...this.state, accepted, origins, albums: { ...this.state.albums, [group]: [...existing, message] } })
+      this.save({ ...this.state, accepted, origins, ...forwardWaits,
+        albums: { ...this.state.albums, [group]: [...existing, message] } })
     } else {
       const ready = prioritize ? [[message], ...this.state.ready] : [...this.state.ready, [message]]
       const followUpIndex = this.state.followUpIndex
-      this.save({ ...this.state, accepted, ready, origins,
+      this.save({ ...this.state, accepted, ready, origins, ...forwardWaits,
         ...(prioritize && followUpIndex !== undefined ? { followUpIndex: followUpIndex + 1 } : {}) })
     }
     return 'accepted'
+  }
+
+  // Persisted at admission: a plain owner message behind a waiting or running forward belongs to that forward,
+  // so a forward whose start fails leaves it with no discussion (lost), never with the owner session.
+  private withForwardWait(message: Message, album: readonly Message[], provenance: Provenance):
+    { forwardWaits?: Record<string, number> } {
+    if (message.message_id <= 0 || isTelegramForward(message) || album.some(isTelegramForward) ||
+        message.reply_to_message || provenance.origin !== 'owner') return {}
+    const text = (message.text ?? message.caption)?.trim()
+    if (text && newTopic.test(text)) return {}
+    const forward = this.pendingForward([message, ...album])
+    if (forward === undefined) return {}
+    const kept = Object.entries(this.state.forwardWaits ?? {}).slice(1 - waitLimit)
+    return { forwardWaits: { ...Object.fromEntries(kept), [String(message.message_id)]: forward } }
   }
 
   sealAlbum(id: string): boolean {
@@ -280,7 +346,9 @@ export class CodexInbox {
   }
 
   claimAlbumFollowUp(id: string): Message[] | undefined {
-    if (this.state.followUp || (Object.hasOwn(this.state.albums, id) && isForwardGroup(this.state.albums[id]!))) return
+    // A forward album, or an album that follows a forward (reply, caption, focus or a waiting forward), runs in
+    // the forward lane: never as a steer of the main turn.
+    if (this.state.followUp || (Object.hasOwn(this.state.albums, id) && this.forwardBound(this.state.albums[id]!))) return
     return this.moveAlbum(id, true)
   }
 
@@ -335,7 +403,8 @@ export class CodexInbox {
     const messages = [...new Set([...(existing?.messages ?? []), ...active.messages.map(item => item.message_id)])].slice(-300)
     const next = existing ? forwards.map(item => item === existing ? { thread, messages } : item)
       : [...forwards.slice(1 - forwardLimit), { thread, messages }]
-    this.save({ ...this.state, active: { ...active, outcome }, forwards: next, forwardFocus: thread })
+    const guests = [...(this.state.guests ?? []).filter(item => item !== thread).slice(1 - guestLimit), thread]
+    this.save({ ...this.state, active: { ...active, outcome }, forwards: next, forwardFocus: thread, guests })
   }
 
   complete(id: number, reply: InboxReply, continueGoal?: boolean, restartBridge?: boolean, restartVerification?: boolean): void {
@@ -396,7 +465,11 @@ export class CodexInbox {
 
   finish(id: number): void {
     const { active, ...pending } = this.state
-    if (active?.messages[0]?.message_id === id) this.save(pending)
+    if (active?.messages[0]?.message_id !== id) return
+    const done = new Set(active.messages.map(item => String(item.message_id)))
+    const waits = pending.forwardWaits && Object.entries(pending.forwardWaits).filter(([key]) => !done.has(key))
+    const { forwardWaits: _waits, ...rest } = pending
+    this.save(waits?.length ? { ...rest, forwardWaits: Object.fromEntries(waits) } : rest)
   }
 
   cancelContinuation(): void {

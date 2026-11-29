@@ -810,6 +810,8 @@ async function main(): Promise<void> {
       // The one registration point of the owner's main thread (A1, N2): resume, start, fork and archive.
       onMain: id => brain.registerOwnerMain(id),
       aroundMainOpen: open => brain.mainOpen(open),
+      // A saved forward discussion stays a guest thread across restarts, before it is resumed again.
+      guestThread: id => inbox.isGuestThread(id),
       onThread: id => {
         try { controls.remember(id) } catch (error) { warnError(error, 'Could not remember the Codex conversation') }
       },
@@ -3087,6 +3089,13 @@ async function main(): Promise<void> {
           const sender = inbox.provenance(first.message_id)
           const forward = sender.origin === 'owner' ? inbox.forwardRoute(messages) : undefined
           if (sender.origin === 'owner' && first.message_id > 0 && forward?.kind !== 'follow-up') inbox.clearForwardFocus()
+          // Admitted behind a forward whose discussion never started: neither the owner session nor a fresh guest
+          // thread without the post can answer it.
+          if (forward?.kind === 'follow-up' && forward.lost) {
+            await send('Не удалось открыть обсуждение пересланного сообщения. Перешли нужный пост ещё раз.')
+            inbox.finish(first.message_id)
+            return
+          }
           let cancelled = false
           cancelMedia = () => { cancelled = true }
           const input = await prepareMessages(messages)

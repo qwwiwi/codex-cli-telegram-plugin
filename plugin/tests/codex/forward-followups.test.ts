@@ -91,3 +91,101 @@ test('forwards and follow-ups cannot reach owner memory or task permissions with
     })).toMatchObject({ ownerTurn: false, mayRestartBridge: false, clearPendingOwnerTask: false })
   }
 })
+
+function forwardTwo(inbox: CodexInbox) {
+  const first = message(10, 'First post', { forward_origin: origin })
+  const second = message(11, 'Second post', { forward_origin: { ...origin, message_id: 41 } })
+  for (const [post, thread] of [[first, 'first-post'], [second, 'second-post']] as const) {
+    expect(take(inbox, post)).toEqual({ kind: 'forward' })
+    inbox.assignTurn(post.message_id, 'turn', thread)
+    inbox.finish(post.message_id)
+  }
+  return { first, second }
+}
+
+test('F1 (forward): a forward thread stays a guest thread after restart, even once its discussion is evicted', () =>
+  withInbox((inbox, root) => {
+    expect(take(inbox, message(10, 'Post', { forward_origin: origin }))).toEqual({ kind: 'forward' })
+    inbox.assignTurn(10, 'turn', 'forward-thread')
+    inbox.finish(10)
+    expect(inbox.isGuestThread('forward-thread')).toBe(true)
+    expect(inbox.isGuestThread('main-thread')).toBe(false)
+    const restarted = new CodexInbox(root, owner.id)
+    expect(restarted.isGuestThread('forward-thread')).toBe(true)
+    for (let id = 11; id < 11 + 40; id++) {
+      expect(take(restarted, message(id, 'Post ' + id, { forward_origin: { ...origin, message_id: id } }))).toEqual({ kind: 'forward' })
+      restarted.assignTurn(id, 'turn', 'thread-' + id)
+      restarted.finish(id)
+    }
+    expect(new CodexInbox(root, owner.id).isGuestThread('forward-thread')).toBe(true)
+  }))
+
+test('F2 (forward): "last sentence" after replying to the first forward keeps the replied post', () => withInbox(inbox => {
+  const { first } = forwardTwo(inbox)
+  const reply = message(12, 'What is this about?', { reply_to_message: first as NonNullable<Message['reply_to_message']> })
+  expect(take(inbox, reply)).toEqual({ kind: 'follow-up', thread: 'first-post' })
+  inbox.assignTurn(12, 'turn', 'first-post')
+  inbox.finish(12)
+  expect(take(inbox, message(13, 'What was the last sentence?'))).toEqual({ kind: 'follow-up', thread: 'first-post' })
+  inbox.finish(13)
+  expect(take(inbox, message(14, 'Какое последнее предложение?'))).toEqual({ kind: 'follow-up', thread: 'first-post' })
+  inbox.finish(14)
+  expect(take(inbox, message(15, 'А о чём последний пост?'))).toEqual({ kind: 'follow-up', thread: 'second-post' })
+  inbox.finish(15)
+  expect(take(inbox, message(16, 'And the latest forward?'))).toEqual({ kind: 'follow-up', thread: 'second-post' })
+}))
+
+test('F2 (forward): a voice note and a captioned photo follow the focused discussion', () => withInbox(inbox => {
+  forwardTwo(inbox)
+  const voice = message(12, '', { voice: { file_id: 'v', file_unique_id: 'v', duration: 2 } } as Partial<Message>)
+  delete (voice as { text?: string }).text
+  expect(take(inbox, voice)).toEqual({ kind: 'follow-up', thread: 'second-post' })
+  inbox.finish(12)
+  const photo = message(13, '', { photo: [{ file_id: 'p', file_unique_id: 'p', width: 1, height: 1 }],
+    caption: 'Это тот же автор?' } as Partial<Message>)
+  delete (photo as { text?: string }).text
+  expect(take(inbox, photo)).toEqual({ kind: 'follow-up', thread: 'second-post' })
+}))
+
+test('F2 (forward): a captioned follow-up album is never claimed to steer the main turn', () => withInbox(inbox => {
+  forwardTwo(inbox)
+  const photo = [{ file_id: 'p', file_unique_id: 'p', width: 1, height: 1 }]
+  const a = message(12, '', { media_group_id: 'qa', photo, caption: 'Сравни с постом' } as Partial<Message>)
+  const b = message(13, '', { media_group_id: 'qa', photo } as Partial<Message>)
+  for (const item of [a, b]) {
+    delete (item as { text?: string }).text
+    expect(inbox.receive(item, ownerProvenance)).toBe('accepted')
+  }
+  expect(inbox.claimAlbumFollowUp('qa')).toBeUndefined()
+  expect(inbox.sealAlbum('qa')).toBe(true)
+  const album = inbox.take()!
+  expect(album.map(item => item.message_id)).toEqual([12, 13])
+  expect(inbox.forwardRoute(album)).toEqual({ kind: 'follow-up', thread: 'second-post' })
+}))
+
+test('F3 (forward): a follow-up queued behind a forward whose startup failed never routes to the owner', () =>
+  withInbox((inbox, root) => {
+    const post = message(10, 'Post', { forward_origin: origin })
+    expect(inbox.receive(post, ownerProvenance)).toBe('accepted')
+    expect(inbox.take()).toEqual([post])
+    const question = message(11, 'О чём он?')
+    expect(inbox.shouldQueueForward(question)).toBe(true)
+    expect(inbox.receive(question, ownerProvenance)).toBe('accepted')
+    // The forward's thread/start failed: no assignTurn.
+    inbox.finish(10)
+    const restarted = new CodexInbox(root, owner.id)
+    expect(restarted.take()).toEqual([question])
+    expect(restarted.forwardRoute([question])).toEqual({ kind: 'follow-up', lost: true })
+  }))
+
+test('F3 (forward): a follow-up queued behind a forward that started selects its discussion', () => withInbox(inbox => {
+  const post = message(10, 'Post', { forward_origin: origin })
+  expect(inbox.receive(post, ownerProvenance)).toBe('accepted')
+  expect(inbox.take()).toEqual([post])
+  const question = message(11, 'О чём он?')
+  expect(inbox.receive(question, ownerProvenance)).toBe('accepted')
+  inbox.assignTurn(10, 'turn', 'post-thread')
+  inbox.finish(10)
+  expect(inbox.take()).toEqual([question])
+  expect(inbox.forwardRoute([question])).toEqual({ kind: 'follow-up', thread: 'post-thread' })
+}))

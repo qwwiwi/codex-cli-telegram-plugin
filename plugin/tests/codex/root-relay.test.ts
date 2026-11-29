@@ -100,6 +100,14 @@ assert allowed_request({'method': 'thread/fork', 'params': dict(fork, ephemeral=
 assert not allowed_request({'method': 'thread/fork', 'params': dict(fork, ephemeral=False)}, opened, config)
 assert not allowed_request({'method': 'thread/start', 'params': dict(params, ephemeral=True)}, opened, config)
 assert not allowed_request({'method': 'thread/fork', 'params': dict(fork, ephemeral=True, threadId='other')}, opened, config)
+# A forward discussion opens and resumes read-only, without approvals and without the owner tool catalog.
+guest = {'cwd': config.workspace, 'approvalPolicy': 'never', 'sandbox': 'read-only'}
+assert allowed_request({'method': 'thread/start', 'params': guest}, opened, config), 'forward start'
+assert allowed_request({'method': 'thread/resume', 'params': dict(guest, threadId='thread', excludeTurns=True)}, opened, config), 'forward resume'
+assert not allowed_request({'method': 'thread/start', 'params': dict(guest, dynamicTools=tools)}, opened, config), 'forward tools'
+assert not allowed_request({'method': 'thread/fork', 'params': dict(guest, threadId='thread', excludeTurns=True)}, opened, config), 'forward fork'
+assert not allowed_request({'method': 'thread/start', 'params': dict(guest, sandbox='workspace-write')}, opened, config), 'never+write'
+assert not allowed_request({'method': 'thread/start', 'params': dict(guest, approvalPolicy='on-request')}, opened, config), 'read-only+approvals'
 
 call = {
     'threadId': 'thread', 'turnId': 'turn', 'callId': 'call', 'namespace': None,

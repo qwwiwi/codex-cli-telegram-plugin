@@ -19,7 +19,7 @@ const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transform
   const { message, prepareMessages, stopSide, startTurn, finishInbox, warnError,
     classifyOrigin, ownerOrigin = origin => origin, turnIntent = () => ({}), ownerWords = () => undefined,
     forwardRoute = () => undefined, recordMemory = async () => {}, complete = () => {},
-    journalInput = () => {}, startSideTurn = startTurn } = deps
+    journalInput = () => {}, startSideTurn = startTurn, sent = async () => {} } = deps
   const noop = () => {}
   let task, cancelMedia, mainStartedAt, stopEpoch = 0
   const stopping = false, goalActive = false, ownerId = 42, selfRestartEnabled = false
@@ -29,7 +29,7 @@ const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transform
   const questions = { cancel: noop }, approvals = undefined, sides = { size: 1 }
   const codex = { stopSide, sideRunning: sides.size, stop: async () => false, run: startTurn, runSide: startSideTurn }
   const work = { begin: noop, finish: noop, hasBackground: false }
-  const send = async () => {}, finishMirror = noop, hudAnchor = { refresh: noop }
+  const send = sent, finishMirror = noop, hudAnchor = { refresh: noop }
   const admission = { blocker: () => false }, queueNotices = { pickedUp: noop }, controls = {}
   const isRestartVerificationMessage = () => false
   const ready = [[message]]
@@ -153,4 +153,33 @@ test('a forwarded command and its follow-up never reach either owner memory writ
     expect(sidePrompts[0]).toContain('уточни, какой пост имеется в виду')
     expect(observed).toEqual([undefined])
   }
+})
+
+test('F3 (forward): a follow-up whose forward never started asks for a resend and never reaches the owner session', async () => {
+  const message: Message = {
+    message_id: 2, date: 1,
+    chat: { id: 42, type: 'private', first_name: 'Owner' },
+    from: { id: 42, is_bot: false, first_name: 'Owner' },
+    text: 'О чём он?',
+  }
+  const attempts: string[] = []
+  const sent: string[] = []
+  const finished: number[] = []
+  const warnings: unknown[] = []
+  const run = bind({
+    message, classifyOrigin: classifyTurn, ownerOrigin, ownerWords, turnIntent,
+    forwardRoute: () => ({ kind: 'follow-up', lost: true }),
+    prepareMessages: async () => { attempts.push('prepare'); return { kind: 'input', text: message.text, images: [] } },
+    startTurn: async () => { attempts.push('main'); return { status: 'completed', text: 'Ответ' } },
+    startSideTurn: async () => { attempts.push('side'); return { status: 'completed', text: 'Ответ', threadId: 'x' } },
+    recordMemory: async () => { attempts.push('legacy memory') },
+    sent: async (text: string) => { sent.push(text) },
+    finishInbox: (id: number) => { finished.push(id) },
+    warnError: (error: unknown) => { warnings.push(error) },
+  })
+  await run('message')
+  expect(warnings).toEqual([])
+  expect(attempts).toEqual([])
+  expect(sent).toEqual(['Не удалось открыть обсуждение пересланного сообщения. Перешли нужный пост ещё раз.'])
+  expect(finished).toEqual([2])
 })

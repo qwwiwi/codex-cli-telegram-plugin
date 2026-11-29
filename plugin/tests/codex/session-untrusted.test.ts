@@ -257,10 +257,67 @@ test('resumes an isolated forward discussion on a fresh connection without forki
     return result
   })()])).toMatchObject({ status: 'completed', threadId: 'forward-thread' })
   expect(rpc.calls.find(call => call.method === 'thread/resume')?.params).toEqual({
-    cwd, threadId: 'forward-thread', excludeTurns: true, approvalPolicy: 'on-request', sandbox: 'workspace-write',
+    cwd, threadId: 'forward-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'read-only',
   })
   expect(rpc.methods()).not.toContain('thread/fork')
   expect(turnStarts(rpc)[0]).toMatchObject({ threadId: 'forward-thread', approvalPolicy: 'never',
     sandboxPolicy: { type: 'readOnly', networkAccess: false } })
   expect(session.currentThread).toBeNull()
+})
+
+test('F1 (forward): a forward thread stays guest after its turn completes and a late policy request is declined', async () => {
+  const rpc = new HeldRpc()
+  const asked: ApprovalRequest[] = []
+  const { session, complete, cwd } = fixture(rpc, { sandbox: 'workspace-write',
+    approve: async request => { asked.push(request); return 'accept' } })
+  const run = session.runSide('Пересланный пост', [], undefined, undefined, { untrusted: true, forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const threadId = String(turnStarts(rpc)[0]!.threadId)
+  complete(threadId, 'turn-1')
+  expect((await run).status).toBe('completed')
+  expect(session.threadRole(threadId)).toBe('agent')
+  expect(await session.resolveThreadRole(threadId)).toBe('agent')
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd,
+    operation: { threadId, turnId: 'turn-1', itemId: 'i1' } })).toBe('decline')
+  expect(asked).toEqual([])
+})
+
+test('F1 (forward): a forward thread opens read-only without approvals or the owner tool catalog', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc, { sandbox: 'workspace-write', approve: async () => 'accept',
+    chatAction: async () => ({ contentItems: [{ type: 'inputText', text: 'ok' }], success: true }) })
+  const run = session.runSide('Пересланный пост', [], undefined, undefined, { untrusted: true, forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  complete(String(turnStarts(rpc)[0]!.threadId), 'turn-1')
+  await run
+  expect(rpc.methods()).not.toContain('thread/fork')
+  expect(rpc.calls.find(call => call.method === 'thread/start')?.params).toEqual({
+    cwd, approvalPolicy: 'never', sandbox: 'read-only',
+  })
+})
+
+test('F1 (forward): a persisted forward thread is guest on a fresh session before and after it resumes', async () => {
+  const rpc = new HeldRpc()
+  const asked: ApprovalRequest[] = []
+  const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-guest-'))
+  dirs.push(cwd)
+  const session = new CodexSession({
+    cwd, stateFile: join(cwd, 'thread.json'), env: process.env, sandbox: 'workspace-write',
+    command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
+    approve: async request => { asked.push(request); return 'accept' },
+    guestThread: id => id === 'forward-thread',
+  }, () => {})
+  sessions.push(session)
+  const internals = session as unknown as SessionInternals
+  internals.rpc.close()
+  internals.rpc = rpc
+  expect(session.threadRole('forward-thread')).toBe('agent')
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd,
+    operation: { threadId: 'forward-thread', turnId: 'turn-0', itemId: 'i1' } })).toBe('decline')
+  const run = session.runSide('Из какого канала?', [], 'forward-thread', undefined, { untrusted: true, forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  internals.receive({ method: 'turn/completed', params: { threadId: 'forward-thread', turn: { id: 'turn-1', status: 'completed' } } })
+  await run
+  expect(session.threadRole('forward-thread')).toBe('agent')
+  expect(asked).toEqual([])
 })

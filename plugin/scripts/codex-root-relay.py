@@ -438,10 +438,13 @@ def allowed_request(message, opened, config, approval_threads=(), observed_worke
             "experimentalApi": True, "requestAttestation": False,
         }
     if method in THREAD_OPEN:
+        # A forward discussion (third-party content) opens read-only, without approvals or chat tools, never as a fork.
+        guest = (method != "thread/fork" and params.get("approvalPolicy") == "never"
+                 and params.get("sandbox") == "read-only" and "dynamicTools" not in params)
+        owner = params.get("approvalPolicy") == "on-request" and params.get("sandbox") == "workspace-write"
         return (
             params.get("cwd") == config.workspace
-            and params.get("approvalPolicy") == "on-request"
-            and params.get("sandbox") == "workspace-write"
+            and (owner or guest)
             and ("dynamicTools" not in params or params["dynamicTools"] == CHAT_TOOLS)
             and (method == "thread/start" or
                  (isinstance(params.get("threadId"), str) and 0 < len(params["threadId"]) <= 128
