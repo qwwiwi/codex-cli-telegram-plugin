@@ -57,7 +57,8 @@ type Outcome = { stage: 'claimed' } | { stage: 'running'; turnId?: string; threa
 type Active = { messages: Message[]; outcome: Outcome; work?: Work; origin?: StoredTurnOrigin }
 // A side turn is reserved before startup and kept until it finishes.
 // `unconfirmed`: turn/start hasn't answered, or recovery couldn't write a follow-up's dead letter.
-export type SideJob = { messages: Message[]; thread?: string; unconfirmed?: true; origin?: StoredTurnOrigin }
+// `notSent`: a reservation nothing has been sent to Codex for yet; recovery puts it back in the queue.
+export type SideJob = { messages: Message[]; thread?: string; unconfirmed?: true; notSent?: true; origin?: StoredTurnOrigin }
 type Pending = { ready: Message[][]; albums: Record<string, Message[]>; accepted: number[]; active?: Active;
   followUp?: Message[]; followUpIndex?: number; sides?: Record<string, SideJob>;
   queuedSides?: number[];
@@ -321,9 +322,18 @@ export class CodexInbox {
     } else if (accepted.includes(id)) return 'duplicate'
     this.save({ ...this.state, ready: nextReady, accepted: queued ? accepted : [...accepted.slice(-299), id],
       ...(followUpIndex === undefined ? {} : { followUpIndex }),
-      sides: { ...sides, [key]: { messages: [message], unconfirmed: true } },
+      sides: { ...sides, [key]: { messages: [message], unconfirmed: true, notSent: true } },
       origins: this.withOrigin(message, provenance) })
     return 'accepted'
+  }
+
+  /** The reserved side is about to open its Codex thread: from now on a restart cannot re-run it safely. */
+  sendingSide(id: number): void {
+    const key = String(id)
+    const side = this.state.sides?.[key]
+    if (!side?.notSent) return
+    const { notSent: _notSent, ...sending } = side
+    this.save({ ...this.state, sides: { ...this.state.sides, [key]: sending } })
   }
 
   isStartingSide(id: number): boolean {

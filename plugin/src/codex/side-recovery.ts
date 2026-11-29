@@ -1,5 +1,7 @@
 // Recovery of work that was in flight when the bridge stopped: an uncertain
 // follow-up, side turns still starting, and side turns Codex accepted.
+// A side reservation nothing was sent to Codex for goes back to the queue, so
+// a message taken from the queue survives the restart.
 //
 // Rules: a notice never quotes a synthetic (non-positive) message id, so it is
 // sent as plain text; a notice Telegram refuses is logged and never blocks
@@ -37,7 +39,15 @@ export async function recoverInterruptedWork(inbox: CodexInbox, deps: RecoveryDe
   }
   for (const job of jobs) {
     const first = job.messages[0]
-    if (!first || await settle(inbox, first, job.unconfirmed ? 'unconfirmed' : 'interrupted', deps)) {
+    if (first && job.unconfirmed && job.notSent) {
+      inbox.finishSide(job.id, true)
+      if (first.message_id > 0 && inbox.provenance(first.message_id).origin === 'owner') {
+        await notify(deps, { text: 'После перезапуска параллельная задача не успела начаться. Сообщение снова в очереди.',
+          replyTo: first.message_id })
+      }
+      continue
+    }
+    if (!first || await settle(inbox, first, job.unconfirmed ? 'unconfirmed' : 'interrupted', deps, 'side')) {
       inbox.finishSide(job.id)
     }
   }
@@ -46,7 +56,7 @@ export async function recoverInterruptedWork(inbox: CodexInbox, deps: RecoveryDe
 // False when an agent message could not be kept in the dead-letter store:
 // its inbox record is then the only copy and must stay.
 async function settle(inbox: CodexInbox, message: Message, stage: 'unconfirmed' | 'interrupted',
-  deps: RecoveryDeps): Promise<boolean> {
+  deps: RecoveryDeps, kind: 'followUp' | 'side' = 'followUp'): Promise<boolean> {
   const id = message.message_id
   const provenance = inbox.provenance(id)
   let text: string
@@ -65,14 +75,21 @@ async function settle(inbox: CodexInbox, message: Message, stage: 'unconfirmed' 
       ? what + ': после перезапуска не удалось подтвердить, взял ли его Codex.'
       : what + ': после перезапуска параллельная задача прервалась, результат не получен.') + where
   } else {
-    text = stage === 'unconfirmed'
-      ? 'После перезапуска не удалось подтвердить, дошло ли это уточнение до Codex.'
-      : 'После перезапуска параллельная задача прервалась, результат не получен. Проверь, что уже выполнено, прежде чем запускать её снова.'
+    text = stage === 'interrupted'
+      ? 'После перезапуска параллельная задача прервалась, результат не получен. Проверь, что уже выполнено, прежде чем запускать её снова.'
+      : kind === 'side'
+        ? 'После перезапуска не удалось подтвердить, начал ли Codex эту параллельную задачу. Проверь, что уже выполнено, прежде чем запускать её снова.'
+        : 'После перезапуска не удалось подтвердить, дошло ли это уточнение до Codex.'
   }
+  await notify(deps, { text, ...(id > 0 && provenance.origin === 'owner' ? { replyTo: id } : {}) })
+  return kept
+}
+
+// A notice Telegram refuses is logged and never blocks clearing the record.
+async function notify(deps: RecoveryDeps, notice: RecoveryNotice): Promise<void> {
   try {
-    await deps.send({ text, ...(id > 0 && provenance.origin === 'owner' ? { replyTo: id } : {}) })
+    await deps.send(notice)
   } catch {
     deps.log.warn('Could not send a recovery notice; clearing the record anyway')
   }
-  return kept
 }

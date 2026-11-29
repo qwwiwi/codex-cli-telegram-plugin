@@ -2540,6 +2540,8 @@ async function main(): Promise<void> {
             await send(input.text)
             return
           }
+          // Past this point the turn may reach Codex: a restart settles the record instead of re-queuing it.
+          inbox.sendingSide(id)
           const isolated = sideOrigin.isolate
           const summary = isolated ? { title: 'основная задача', elapsedMs: 0 } : mainSummary()
           // R42: the render note belongs to the owner's own words. Provenance decides, with Brain on or off (off,

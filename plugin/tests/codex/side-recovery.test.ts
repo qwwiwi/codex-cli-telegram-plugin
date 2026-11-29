@@ -55,16 +55,25 @@ function crashedInbox(setup: (inbox: CodexInbox) => void): { dir: string; inbox:
 test('F3: crash before turn/start answered – plain notice, record cleared and the queue drains despite Telegram failing', async () => {
   const { inbox } = crashedInbox(inbox => {
     inbox.beginFollowUp(message(-5, frameAgentMessage('Verify the summary.', 'swarm')), agentProvenance('swarm'))
-    inbox.beginSide(message(7, 'First side still opening'), ownerProvenance)
-    inbox.beginSide(message(8, 'Second side still opening'), ownerProvenance)
+    // A queued message taken by a side that never got to turn/start, and a side whose turn/start may have gone.
+    inbox.receive(message(7, 'Queued side still opening'), ownerProvenance, false, { waitForSide: true })
+    inbox.beginSide(message(7, 'Queued side still opening'), ownerProvenance, true)
+    inbox.beginSide(message(8, 'Second side sending'), ownerProvenance)
+    inbox.sendingSide(8)
     inbox.receive(message(6, 'следующая задача'), ownerProvenance)
   })
   const { deps, notices, letters } = failingDeps()
   await recoverInterruptedWork(inbox, deps)
   expect(notices.map(notice => notice.replyTo)).toEqual([undefined, 7, 8])
   expect(notices[0]!.text).toContain('swarm')
+  expect(notices[1]!.text).toContain('снова в очереди')
+  expect(notices[2]!.text).toContain('параллельную задачу')
+  expect(notices.map(notice => notice.text).join('\n')).not.toContain('уточнение')
   expect(inbox.uncertainFollowUp).toBeUndefined()
   expect(inbox.sideJobs).toEqual([])
+  // The side that never reached Codex is recoverable: it waits in the queue for the main thread.
+  expect(inbox.isQueued(7)).toBe(true)
+  expect(inbox.isQueued(8)).toBe(false)
   expect(letters).toEqual([{ agent: 'swarm', messageId: -5, stage: 'unconfirmed',
     text: frameAgentMessage('Verify the summary.', 'swarm') }])
   expect(inbox.take()?.[0]?.message_id).toBe(6)
