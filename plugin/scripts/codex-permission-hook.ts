@@ -4,9 +4,8 @@ import { assessPolicy, policyHookOutput } from '../src/codex/legacy-policy.js'
 import { object } from '../src/codex/rpc.js'
 import { askThreadRole } from '../src/codex/thread-role.js'
 
-// --thread-role (KROT_MULTIUSER=1): before the policy, ask the bridge whose
-// thread this is; anything but an explicit allow (a member or guest thread,
-// an unknown thread, an unreachable bridge) denies the tool call.
+// Check the bridge before the YAML policy. Forward discussions have no tools.
+// --thread-role also requires an explicit allow for every other thread.
 const publicDenied = 'Инструменты недоступны в этом чате.'
 
 function readToken(tokenFile: string | undefined): string | undefined {
@@ -24,17 +23,15 @@ async function main(): Promise<ReturnType<typeof policyHookOutput>> {
     const input = object(JSON.parse(await Bun.stdin.text()))
     const port = Number(portText)
     const validPort = Number.isInteger(port) && port >= 1 && port <= 65535
-    if (roleCheck) {
-      const token = readToken(tokenFile)
-      if (!validPort || !token || !await askThreadRole(port, token, input.session_id)) {
-        return policyHookOutput(false, publicDenied)
-      }
+    const token = validPort ? readToken(tokenFile) : undefined
+    const role = token ? await askThreadRole(port, token, input.session_id) : undefined
+    if (role?.role === 'guest' || role?.role === 'public' || (roleCheck && role?.allow !== true)) {
+      return policyHookOutput(false, publicDenied)
     }
     const verdict = assessPolicy(readFileSync(policyFile, 'utf8'), input, scope,
       process.env.KROT_CODEX_APPROVAL_MODE === 'risky')
     if (verdict.tier !== 'confirm') return policyHookOutput(verdict.tier === 'allow', verdict.reason)
-    const token = readToken(tokenFile)
-    if (!token || !validPort) return policyHookOutput(false)
+    if (!token) return policyHookOutput(false)
     const { command } = object(input.tool_input)
     const target = typeof command === 'string' ? command : JSON.stringify(input.tool_input)
     const { session_id: threadId, turn_id: turnId, tool_use_id: itemId } = input
@@ -45,7 +42,7 @@ async function main(): Promise<ReturnType<typeof policyHookOutput>> {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(125_000),
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
       body: JSON.stringify({ kind: input.tool_name === 'apply_patch' ? 'file' : 'command',
-        target, cwd: input.cwd, reason: verdict.reason, operation }),
+        target, cwd: input.cwd, reason: verdict.reason, sessionId: threadId, operation }),
     })
     return policyHookOutput(result.ok && object(await result.json()).decision === 'accept')
   } catch {

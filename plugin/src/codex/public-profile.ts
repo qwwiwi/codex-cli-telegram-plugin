@@ -24,7 +24,7 @@ export const PUBLIC_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.fr
 )
 
 // thread/start and thread/resume `config` of a forward discussion on the owner's app-server: the same features off
-// and no web search. MCP servers it cannot remove (see above); the read-only, approval-free policy covers them.
+// and no web search. The permission hook denies guest tool calls, including calls to inherited MCP servers.
 // The root relay admits exactly this map (codex-root-relay.py GUEST_THREAD_CONFIG).
 export const GUEST_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.freeze({
   ...PUBLIC_THREAD_CONFIG, web_search: 'disabled',

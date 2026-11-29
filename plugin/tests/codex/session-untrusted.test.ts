@@ -6,6 +6,7 @@ import { isAbsolute, join } from 'node:path'
 import { object, type CodexEvent, type CodexServerRequest, type Json } from '../../src/codex/rpc.js'
 import { CodexSession, type ApprovalRequest } from '../../src/codex/session.js'
 import { GUEST_THREAD_CONFIG } from '../../src/codex/public-profile.js'
+import { CodexInbox } from '../../src/codex/inbox.js'
 
 const dirs: string[] = []
 const sessions: CodexSession[] = []
@@ -68,6 +69,7 @@ function fixture(rpc: HeldRpc, options: {
   chatAction?: (key: string, args: unknown, current: () => boolean, tool: string) =>
     Promise<{ contentItems: [{ type: 'inputText'; text: string }]; success: boolean }>
   sandbox?: 'workspace-write' | 'danger-full-access'
+  onForwardThread?: (id: string) => void
 } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-untrusted-'))
   dirs.push(cwd)
@@ -76,6 +78,7 @@ function fixture(rpc: HeldRpc, options: {
     command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
     ...(options.approve ? { approve: options.approve } : {}),
     ...(options.chatAction ? { chatAction: options.chatAction } : {}),
+    ...(options.onForwardThread ? { onForwardThread: options.onForwardThread } : {}),
   }, () => {})
   sessions.push(session)
   const internals = session as unknown as SessionInternals
@@ -277,8 +280,8 @@ test('F1 (forward): a forward thread stays guest after its turn completes and a 
   const threadId = String(turnStarts(rpc)[0]!.threadId)
   complete(threadId, 'turn-1')
   expect((await run).status).toBe('completed')
-  expect(session.threadRole(threadId)).toBe('agent')
-  expect(await session.resolveThreadRole(threadId)).toBe('agent')
+  expect(session.threadRole(threadId)).toBe('guest')
+  expect(await session.resolveThreadRole(threadId)).toBe('guest')
   expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd,
     operation: { threadId, turnId: 'turn-1', itemId: 'i1' } })).toBe('decline')
   expect(asked).toEqual([])
@@ -315,13 +318,61 @@ test('F1 (forward): a persisted forward thread is guest on a fresh session befor
   const internals = session as unknown as SessionInternals
   internals.rpc.close()
   internals.rpc = rpc
-  expect(session.threadRole('forward-thread')).toBe('agent')
+  expect(session.threadRole('forward-thread')).toBe('guest')
   expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd,
     operation: { threadId: 'forward-thread', turnId: 'turn-0', itemId: 'i1' } })).toBe('decline')
   const run = session.runSide('Из какого канала?', [], 'forward-thread', undefined, { untrusted: true, forwardDiscussion: true })
   await until(() => turnStarts(rpc).length === 1)
   internals.receive({ method: 'turn/completed', params: { threadId: 'forward-thread', turn: { id: 'turn-1', status: 'completed' } } })
   await run
-  expect(session.threadRole('forward-thread')).toBe('agent')
+  expect(session.threadRole('forward-thread')).toBe('guest')
   expect(asked).toEqual([])
+})
+
+test('N4: a guest hook request with only a session ID never reaches owner approval', async () => {
+  const asked: ApprovalRequest[] = []
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc, {
+    approve: async request => { asked.push(request); return 'accept' },
+  })
+  const run = session.runSide('Forwarded post', [], undefined, undefined, { forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const threadId = String(turnStarts(rpc)[0]!.threadId)
+  complete(threadId, 'turn-1')
+  await run
+  expect(await session.requestPolicyApproval({
+    kind: 'command', target: 'id', cwd, sessionId: threadId,
+  })).toBe('decline')
+  expect(asked).toEqual([])
+})
+
+test('N3: an agent side turn cannot reuse a forward thread with workspace permissions', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete } = fixture(rpc)
+  const forward = session.runSide('Forwarded post', [], undefined, undefined, { forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const threadId = String(turnStarts(rpc)[0]!.threadId)
+  complete(threadId, 'turn-1')
+  await forward
+  const reuse = session.runSide('Agent input', [], threadId, undefined, { untrusted: true })
+    .then(() => 'accepted', () => 'declined')
+  // Release the fixture if an unexpected turn starts.
+  if (turnStarts(rpc).length > 1) complete(threadId, 'turn-2')
+  expect(await reuse).toBe('declined')
+  expect(turnStarts(rpc)).toHaveLength(1)
+})
+
+test('Sol (b): a forward thread is persisted before turn/start responds', async () => {
+  const rpc = new HeldRpc(new Set(['turn/start']))
+  const { session, cwd, complete } = fixture(rpc, {
+    onForwardThread: id => new CodexInbox(cwd, 42).registerGuestThread(id),
+  })
+  const run = session.runSide('Forwarded post', [], undefined, undefined, { forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const threadId = String(turnStarts(rpc)[0]!.threadId)
+  const persisted = new CodexInbox(cwd, 42).isGuestThread(threadId)
+  rpc.release('turn/start')
+  complete(threadId, 'turn-1')
+  await run
+  expect(persisted).toBe(true)
 })

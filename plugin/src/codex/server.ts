@@ -812,6 +812,7 @@ async function main(): Promise<void> {
       aroundMainOpen: open => brain.mainOpen(open),
       // A saved forward discussion stays a guest thread across restarts, before it is resumed again.
       guestThread: id => inbox.isGuestThread(id),
+      onForwardThread: id => inbox.registerGuestThread(id),
       onThread: id => {
         try { controls.remember(id) } catch (error) { warnError(error, 'Could not remember the Codex conversation') }
       },
@@ -3209,7 +3210,9 @@ async function main(): Promise<void> {
             ...(editTarget ? ['Для редактирования верни только готовый новый текст цитируемого сообщения в нужном формате.'] : []),
           ], isolate ? '' : agentChatInstructions)
           // An isolated turn runs on a side thread: restart recovery must find it there, not in the main history.
+          let sideTurnStarted = false
           const saveSideTurn = (thread: string, turnId: string) => {
+            sideTurnStarted = true
             try { inbox.assignTurn(first.message_id, turnId, thread) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
           }
           const run = () => isolate
@@ -3219,11 +3222,12 @@ async function main(): Promise<void> {
           try {
             result = await brainTurn.run(run)
           } catch (error) {
-            if (!reuse) throw error
+            if (!forward || (!reuse && sideTurnStarted)) throw error
             inbox.clearForwardFocus()
-            warnError(error, 'Could not resume the forwarded Telegram discussion')
-            await recordBrainDelivery(brainTurn.ticket, { status: 'failed', error: 'Forward discussion unavailable' })
-            await send('Не удалось открыть обсуждение пересланного сообщения. Перешли нужный пост ещё раз.')
+            warnError(error, reuse ? 'Could not resume the forwarded Telegram discussion' : 'Could not start the forwarded Telegram discussion')
+            await recordBrainDelivery(brainTurn.ticket, { status: 'failed', error: 'Forward discussion unavailable' }, brainTurn, true)
+            await send(reuse ? 'Не удалось открыть обсуждение пересланного сообщения. Перешли нужный пост ещё раз.'
+              : 'Не удалось завершить задачу Codex.')
             inbox.finish(first.message_id)
             return
           }
@@ -3458,14 +3462,14 @@ async function main(): Promise<void> {
         }, ownerProvenance)
         if (outcome === 'accepted') startNext()
         return outcome
-      }, (approvals || accessEnv.enabled) && policyToken && /^[a-z0-9_-]{32,128}$/i.test(policyToken) &&
+      }, policyToken && /^[a-z0-9_-]{32,128}$/i.test(policyToken) &&
         policyToken !== env.TELEGRAM_WEBHOOK_TOKEN
         ? {
           token: policyToken,
           // Without approval cards (approval mode never) a confirm-tier call is declined, as before.
           request: request => stopping || !approvals ? Promise.resolve('decline')
             : session ? session.requestPolicyApproval(request) : approvals.request(request),
-          // The permission hook's --thread-role check (KROT_MULTIUSER=1 needs it; see multiuser-readiness.ts).
+          // The permission hook checks this in single-owner mode too, for forward discussions.
           // A subagent asked about before its turn/started is verified by thread/read (resolveThreadRole).
           threadRole: threadId => session && !stopping ? session.resolveThreadRole(threadId) : 'unknown',
           multiuser: accessEnv.enabled,

@@ -219,18 +219,22 @@ export async function startExternalTasks(port: number, token: string, chatId: st
           if (outcome.disconnected) return
           return reply(res, 200, { status: outcome.timedOut ? 'timeout' : outcome.result === 'accept' ? 'allow' : 'deny' })
         }
-        const { kind, target, cwd, reason, operation } = object(raw)
+        const { kind, target, cwd, reason, sessionId, operation } = object(raw)
         if ((kind !== 'command' && kind !== 'file') || typeof target !== 'string' || !target.trim() ||
             target.length > 3000 || (cwd !== undefined && (typeof cwd !== 'string' || cwd.length > 1000))) {
           return reply(res, 400, { decision: 'decline' })
         }
         const { threadId, turnId, itemId } = object(operation)
         const validId = (id: unknown): id is string => typeof id === 'string' && /^[\w:-]{1,128}$/u.test(id)
+        if (sessionId !== undefined && (!validId(sessionId) || (operation !== undefined && sessionId !== threadId))) {
+          return reply(res, 400, { decision: 'decline' })
+        }
         if (operation !== undefined && (!validId(threadId) || !validId(turnId) || !validId(itemId))) {
           return reply(res, 400, { decision: 'decline' })
         }
         const decision = await approvalRoute.request({ kind, target, ...(typeof cwd === 'string' ? { cwd } : {}),
           ...(typeof reason === 'string' ? { reason: reason.slice(0, 400) } : {}),
+          ...(sessionId === undefined ? {} : { sessionId }),
           ...(validId(threadId) && validId(turnId) && validId(itemId) ? { operation: { threadId, turnId, itemId } } : {}) })
         return reply(res, 200, { decision })
       }

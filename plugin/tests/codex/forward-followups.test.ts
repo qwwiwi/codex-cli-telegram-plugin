@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
@@ -120,6 +120,22 @@ test('F1 (forward): a forward thread stays a guest thread after restart, even on
     expect(new CodexInbox(root, owner.id).isGuestThread('forward-thread')).toBe(true)
   }))
 
+test('Sol (b): the 513th forward leaves the oldest thread classified as guest after restart', () =>
+  withInbox((_, root) => {
+    writeFileSync(join(root, 'codex-inbox.json'), JSON.stringify({
+      ready: [], albums: {}, accepted: [], origins: {}, forwards: [],
+      guests: Array.from({ length: 512 }, (_, i) => 'thread-' + i),
+    }))
+    const inbox = new CodexInbox(root, owner.id)
+    expect(inbox.isGuestThread('thread-0')).toBe(true)
+    expect(take(inbox, message(513, 'Post', { forward_origin: origin }))).toEqual({ kind: 'forward' })
+    inbox.assignTurn(513, 'turn', 'thread-512')
+    inbox.finish(513)
+    const restarted = new CodexInbox(root, owner.id)
+    expect(restarted.isGuestThread('thread-0')).toBe(true)
+    expect(restarted.isGuestThread('thread-512')).toBe(true)
+  }))
+
 test('F2 (forward): "last sentence" after replying to the first forward keeps the replied post', () => withInbox(inbox => {
   const { first } = forwardTwo(inbox)
   const reply = message(12, 'What is this about?', { reply_to_message: first as NonNullable<Message['reply_to_message']> })
@@ -188,4 +204,50 @@ test('F3 (forward): a follow-up queued behind a forward that started selects its
   inbox.finish(10)
   expect(inbox.take()).toEqual([question])
   expect(inbox.forwardRoute([question])).toEqual({ kind: 'follow-up', thread: 'post-thread' })
+}))
+
+test('Sol (a): a held question keeps its forward association past 64 queued album items', () => withInbox((inbox, root) => {
+  const post = message(10, 'Post', { forward_origin: origin })
+  expect(take(inbox, post)).toEqual({ kind: 'forward' })
+  const question = message(11, 'What is it about?')
+  expect(inbox.receive(question, ownerProvenance)).toBe('accepted')
+  for (let album = 0; album < 7; album++) {
+    for (let item = 0; item < 10; item++) {
+      expect(inbox.receive(message(12 + 10 * album + item, 'Caption', { media_group_id: 'album-' + album }),
+        ownerProvenance)).toBe('accepted')
+    }
+    expect(inbox.sealAlbum('album-' + album)).toBe(true)
+  }
+  inbox.finish(post.message_id)
+  const restarted = new CodexInbox(root, owner.id)
+  expect(restarted.take()).toEqual([question])
+  expect(restarted.forwardRoute([question])).toEqual({ kind: 'follow-up', lost: true })
+}))
+
+test('Sol (c): a bare photo stays on the owner path when admitted during forward startup', () => withInbox(inbox => {
+  const post = message(10, 'Post', { forward_origin: origin })
+  expect(take(inbox, post)).toEqual({ kind: 'forward' })
+  const photo = message(11, '', { photo: [{ file_id: 'p', file_unique_id: 'p', width: 1, height: 1 }] } as Partial<Message>)
+  delete (photo as { text?: string }).text
+  expect(inbox.shouldQueueForward(photo)).toBe(false)
+  expect(inbox.receive(photo, ownerProvenance)).toBe('accepted')
+  inbox.assignTurn(post.message_id, 'turn', 'post-thread')
+  inbox.finish(post.message_id)
+  expect(inbox.take()).toEqual([photo])
+  expect(inbox.forwardRoute([photo])).toBeUndefined()
+}))
+
+test('Sol (c): a caption arriving on a later album item still binds the album to the failed forward', () => withInbox(inbox => {
+  const post = message(10, 'Post', { forward_origin: origin })
+  expect(take(inbox, post)).toEqual({ kind: 'forward' })
+  const photo = [{ file_id: 'p', file_unique_id: 'p', width: 1, height: 1 }]
+  const first = message(11, '', { media_group_id: 'photos', photo } as Partial<Message>)
+  delete (first as { text?: string }).text
+  expect(inbox.receive(first, ownerProvenance)).toBe('accepted')
+  inbox.finish(post.message_id)
+  const second = { ...first, message_id: 12, caption: 'Compare this with the post' } as Message
+  expect(inbox.receive(second, ownerProvenance)).toBe('accepted')
+  expect(inbox.claimAlbumFollowUp('photos')).toBeUndefined()
+  expect(inbox.sealAlbum('photos')).toBe(true)
+  expect(inbox.forwardRoute(inbox.take()!)).toEqual({ kind: 'follow-up', lost: true })
 }))
