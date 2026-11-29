@@ -1197,8 +1197,9 @@ export class CodexSession {
     // The hook can identify the session even when it has no turn or tool-use ID.
     if (sessionId !== undefined && operation && sessionId !== operation.threadId) return 'decline'
     const threadId = sessionId ?? operation?.threadId
-    if (threadId !== undefined && (this.publicThreads.has(threadId) || this.agentSideThreads.has(threadId) ||
-        this.isForwardThread(threadId))) return 'decline'
+    // Unidentified (no session, no turn): nothing shows it is not a guest thread, so no owner card.
+    if (threadId === undefined) return 'decline'
+    if (this.publicThreads.has(threadId) || this.agentSideThreads.has(threadId) || this.isForwardThread(threadId)) return 'decline'
     if (!operation || !request.cwd) return approve(request)
     const matches = this.runningTurns().filter(turn => turn.threadId === operation.threadId)
       .flatMap(owner => [owner, ...owner.children.values()].filter(execution => execution.id === operation.turnId)

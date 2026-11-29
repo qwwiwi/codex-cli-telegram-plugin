@@ -346,6 +346,17 @@ test('N4: a guest hook request with only a session ID never reaches owner approv
   expect(asked).toEqual([])
 })
 
+test('item 4: a hook request with neither a session ID nor a turn ID is declined before any owner card', async () => {
+  const asked: ApprovalRequest[] = []
+  const rpc = new HeldRpc()
+  const { session, cwd } = fixture(rpc, {
+    approve: async request => { asked.push(request); return 'accept' },
+  })
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd })).toBe('decline')
+  expect(await session.requestPolicyApproval({ kind: 'file', target: '*** Begin Patch', cwd })).toBe('decline')
+  expect(asked).toEqual([])
+})
+
 test('N3: an agent side turn cannot reuse a forward thread with workspace permissions', async () => {
   const rpc = new HeldRpc()
   const { session, complete } = fixture(rpc)
