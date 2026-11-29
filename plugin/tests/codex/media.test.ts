@@ -222,10 +222,11 @@ test('renders reply, quote, external reply, bot, sender, dates and text_link as 
   const { deps } = fixture()
   const textLink = { type: 'text_link' as const, offset: 0, length: 4, url: 'https://example.org/post?q=1' }
   const origin = { type: 'channel' as const, date: 90, chat: channel, message_id: 30 }
-  const reply = {
+  const original: Message & { text: string } = {
     message_id: 8, date: 120, chat: ownerChat, from: author,
     text: 'Original ' + 'z '.repeat(250), forward_origin: origin,
-  } satisfies NonNullable<Message['reply_to_message']>
+  }
+  const reply = Object.assign(original, { reply_to_message: undefined }) satisfies NonNullable<Message['reply_to_message']>
   const input = await prepareInbound([incoming({
     text: 'link', edit_date: 121, author_signature: 'Signature', is_automatic_forward: true, via_bot: { ...author, is_bot: true },
     entities: [textLink], reply_to_message: reply,
