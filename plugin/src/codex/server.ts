@@ -1000,7 +1000,11 @@ async function main(): Promise<void> {
       turnActive: () => Boolean(task || work.busy || codex.isRunning || goalActive || externalQuestion || recoveringInbox ||
         recoveringGoal || deliveringGoal || sides.size > 0 || admission.claiming),
       sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
-      onIdle: () => startNext(),
+      // The main thread may still be busy (startNext then returns): free side slots take queued messages anyway.
+      onIdle: () => {
+        startNext()
+        startQueuedSides()
+      },
       restart: plannedRestart,
       trialPending: () => trialPending,
       recordAttempt: recordUpdateAttempt,
