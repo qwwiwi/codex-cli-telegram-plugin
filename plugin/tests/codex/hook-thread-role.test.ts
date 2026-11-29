@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { startExternalTasks } from '../../src/codex/external.js'
-import { threadToolAccess } from '../../src/codex/thread-role.js'
+import { bridgeThreadRole, threadToolAccess } from '../../src/codex/thread-role.js'
+import type { ThreadRole } from '../../src/codex/session.js'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -130,12 +131,51 @@ test('S4: with --thread-role the hook denies every tool of a public thread and a
   }
 })
 
-test('S4: with --thread-role an unreachable bridge means deny; without it the hook is unchanged', async () => {
+test('B1: with a bridge configured, a missing role answer means deny in both modes (a guest forward thread never falls to YAML)', async () => {
   const { policy, tokenFile } = files()
-  const preload = join(dirname(policy), 'unreachable.ts')
-  writeFileSync(preload, "globalThis.fetch = async () => { throw new Error('Bridge is unavailable') }")
-  expect(denied(await runHook([policy, '9', tokenFile, '--thread-role'], call('Bash', 'main'), preload))).toBe(true)
-  expect(denied(await runHook([policy, '9', tokenFile], call('Bash', 'main'), preload))).toBe(false)
+  const dir = dirname(policy)
+  const answers: Record<string, string> = {
+    unreachable: "globalThis.fetch = async () => { throw new Error('Bridge is unavailable') }",
+    // KROT_CODEX_POLICY_TOKEN unset (or equal to the webhook token): the route does not exist.
+    notFound: "globalThis.fetch = async () => Response.json({ error: 'not found' }, { status: 404 })",
+    serverError: "globalThis.fetch = async () => new Response('x', { status: 500 })",
+    badJson: "globalThis.fetch = async () => new Response('{', { status: 200 })",
+    noAllow: "globalThis.fetch = async () => Response.json({ role: 'owner' })",
+  }
+  for (const [name, source] of Object.entries(answers)) {
+    const preload = join(dir, name + '.ts')
+    writeFileSync(preload, source)
+    for (const tool of ['mcp__notes__read', 'Bash']) {
+      for (const args of [[policy, '9', tokenFile, 'main'], [policy, '9', tokenFile, 'main', '--thread-role']]) {
+        const output = await runHook(args, call(tool, 'forward-thread'), preload)
+        expect(denied(output), name + ' ' + tool + ' ' + args.length + ': ' + JSON.stringify(output)).toBe(true)
+        expect(JSON.stringify(output), name).toContain('мост')
+      }
+    }
+  }
+  const preload = join(dir, 'answer.ts')
+  // Multi-user on: the bridge denies an unknown thread; the legacy command must not run YAML for it either.
+  writeFileSync(preload, "globalThis.fetch = async () => Response.json({ role: 'unknown', allow: false })")
+  expect(denied(await runHook([policy, '9', tokenFile, 'main'], call('mcp__notes__read', 'forward-thread'), preload))).toBe(true)
+  // A thread the hook cannot name has no role either.
+  writeFileSync(preload, "globalThis.fetch = async () => Response.json({ role: 'owner', allow: true })")
+  expect(denied(await runHook([policy, '9', tokenFile, 'main'], { ...call('Bash', 'main'), session_id: undefined }, preload))).toBe(true)
+  // A thread the bridge vouches for keeps the YAML policy (single-owner `unknown` is the bridge's allow too).
+  expect(denied(await runHook([policy, '9', tokenFile, 'main'], call('Bash', 'main'), preload))).toBe(false)
+  writeFileSync(preload, "globalThis.fetch = async () => Response.json({ role: 'unknown', allow: true })")
+  expect(denied(await runHook([policy, '9', tokenFile, 'main'], call('Bash', 'main'), preload))).toBe(false)
+})
+
+test('B1: with no bridge configured only --thread-role denies; the plain YAML hook has no forward threads to guard', async () => {
+  const { policy } = files()
+  expect(denied(await runHook([policy, '', '', 'main', '--thread-role'], call('Bash', 'main')))).toBe(true)
+  expect(denied(await runHook([policy], call('Bash', 'main')))).toBe(false)
+  // A port or token file that cannot be used is a misconfigured bridge: deny, never the YAML policy.
+  const bad = join(dirname(policy), 'short-token')
+  writeFileSync(bad, 'short\n')
+  expect(denied(await runHook([policy, '9', bad, 'main'], call('mcp__notes__read', 'forward-thread')))).toBe(true)
+  expect(denied(await runHook([policy, '0', bad, 'main'], call('mcp__notes__read', 'forward-thread')))).toBe(true)
+  expect(denied(await runHook([policy, 'port'], call('mcp__notes__read', 'forward-thread')))).toBe(true)
 })
 
 test('S4 R4: the bridge reports every thread-role denial it answers, never an allow (the startup hook proof reads it)', async () => {
@@ -156,4 +196,27 @@ test('S4 R4: the bridge reports every thread-role denial it answers, never an al
   } finally {
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections?.() })
   }
+})
+
+test('B1: the bridge answers a persisted forward thread as guest before anything else, also while stopping', async () => {
+  const guests = new Set(['forward-old'])
+  const resolved: string[] = []
+  const session = {
+    threadRole: (id: string): ThreadRole => id === 'child-of-forward' ? 'guest' : id === 'main' ? 'owner' : 'unknown',
+    resolveThreadRole: async (id: string): Promise<ThreadRole> => { resolved.push(id); return id === 'main' ? 'owner' : 'unknown' },
+  }
+  const ask = (id: string, stopping: boolean, withSession = true) =>
+    bridgeThreadRole(id, { guest: thread => guests.has(thread), session: withSession ? session : undefined, stopping })
+  expect(await ask('forward-old', false)).toBe('guest')
+  expect(await ask('forward-old', true)).toBe('guest')
+  expect(await ask('forward-old', false, false)).toBe('guest')
+  expect(resolved).toEqual([])
+  // While stopping, no thread/read; a guest the session still knows in memory stays a guest.
+  expect(await ask('child-of-forward', true)).toBe('guest')
+  expect(await ask('main', true)).toBe('unknown')
+  expect(resolved).toEqual([])
+  expect(await ask('main', false)).toBe('owner')
+  expect(await ask('other', false, false)).toBe('unknown')
+  // A failing guest store fails closed.
+  expect(await bridgeThreadRole('x', { guest: () => { throw Error('disk') }, session, stopping: false })).toBe('guest')
 })

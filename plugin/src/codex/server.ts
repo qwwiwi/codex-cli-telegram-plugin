@@ -129,6 +129,7 @@ import { QueueNotices } from './queue-notice.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
+import { bridgeThreadRole } from './thread-role.js'
 import { startupErrorMessage } from './startup-error.js'
 import {
   assertPublicHomesSafe, hookProofName, loadPublicPolicy, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary,
@@ -3471,7 +3472,8 @@ async function main(): Promise<void> {
             : session ? session.requestPolicyApproval(request) : approvals.request(request),
           // The permission hook checks this in single-owner mode too, for forward discussions.
           // A subagent asked about before its turn/started is verified by thread/read (resolveThreadRole).
-          threadRole: threadId => session && !stopping ? session.resolveThreadRole(threadId) : 'unknown',
+          // B1: the persisted forward list is checked first, also before the session exists and while stopping.
+          threadRole: threadId => bridgeThreadRole(threadId, { guest: id => inbox.isGuestThread(id), session, stopping }),
           multiuser: accessEnv.enabled,
           onDenied: threadId => hookDenials.record(threadId),
           ...(approvals && config.permission_gate.enabled ? { legacy: {

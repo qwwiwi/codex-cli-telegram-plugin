@@ -5,8 +5,13 @@ import { object } from '../src/codex/rpc.js'
 import { askThreadRole } from '../src/codex/thread-role.js'
 
 // Check the bridge before the YAML policy. Forward discussions have no tools.
-// --thread-role also requires an explicit allow for every other thread.
+// With a bridge configured (port and token), the YAML policy applies only to a thread the
+// bridge vouches for (allow: true); no answer means deny, so a guest forward thread never
+// falls back to the owner's policy. --thread-role also denies when no bridge is configured.
+// A YAML-only command (no port, no token file) never asks the bridge, so the bridge's startup
+// hook proof fails and it does not open forward discussions as Codex threads.
 const publicDenied = 'Инструменты недоступны в этом чате.'
+const bridgeDenied = 'Инструменты заблокированы: мост не подтвердил этот чат (мост недоступен или остановлен).'
 
 function readToken(tokenFile: string | undefined): string | undefined {
   if (!tokenFile || !isAbsolute(tokenFile)) return
@@ -25,9 +30,10 @@ async function main(): Promise<ReturnType<typeof policyHookOutput>> {
     const validPort = Number.isInteger(port) && port >= 1 && port <= 65535
     const token = validPort ? readToken(tokenFile) : undefined
     const role = token ? await askThreadRole(port, token, input.session_id) : undefined
-    if (role?.role === 'guest' || role?.role === 'public' || (roleCheck && role?.allow !== true)) {
-      return policyHookOutput(false, publicDenied)
-    }
+    if (role?.role === 'guest' || role?.role === 'public') return policyHookOutput(false, publicDenied)
+    // A port or token file given but unusable is a bridge configured wrong, not "no bridge".
+    const bridgeConfigured = Boolean(portText || tokenFile)
+    if ((bridgeConfigured || roleCheck) && role?.allow !== true) return policyHookOutput(false, bridgeDenied)
     const verdict = assessPolicy(readFileSync(policyFile, 'utf8'), input, scope,
       process.env.KROT_CODEX_APPROVAL_MODE === 'risky')
     if (verdict.tier !== 'confirm') return policyHookOutput(verdict.tier === 'allow', verdict.reason)
