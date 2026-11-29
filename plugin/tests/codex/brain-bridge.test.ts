@@ -75,11 +75,12 @@ const runMainInput = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).t
   const ownerId = 42, brainScope = 'test', verification = false, stopping = false, epoch = 0, stopEpoch = 0
   const bot = { botInfo: { id: 7 } }
   const messages = [first], sender = ownerProvenance
+  const forward = first.forward_origin ? { kind: 'forward' } : undefined
   ${section('    const brainKey =', '    function brainRecovery(')}
   return (async () => {
     let brainTurn
-    ${section("          if (sender.origin === 'agent') {\n            await runAgentTurn(first, input.text, sender, epoch)", '          const isolate = turnOrigin.isolate')}
-    ${section('          const voiceError = first.voice', '          const prompt = ownerTurn(')}
+    ${section('          const confirmedVoice =', '          const isolate = turnOrigin.isolate')}
+    ${section('          const voiceError = first.voice', '          const prompt =')}
     return onTurn(turnOrigin, brainTurn)
   })()
 `))

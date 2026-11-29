@@ -52,11 +52,11 @@ test('the role is derived from the input: agent is guest, side is side, an isola
   expect(classifyTurn([text], OWNER, ownerProvenance, { brain: true, key: 'k' }).role).toBe('owner')
 })
 
-test('O1-15 with Brain off an owner forward runs on the main thread with the owner role', () => {
+test('with Brain off a Telegram forward still runs in an isolated thread', () => {
   const forward = message(6, { text: 'Пересланное', forward_origin: { type: 'hidden_user', sender_user_name: 'X', date: 1 } })
   const origin = classifyTurn([forward], OWNER, ownerProvenance, { brain: false, key: 'test:6' })
-  expect(origin).toMatchObject({ role: 'owner', isolate: false, origin: 'owner-forward' })
-  expect(ownerOrigin(origin)).toBeDefined()
+  expect(origin).toMatchObject({ role: 'guest', isolate: true, origin: 'owner-forward' })
+  expect(ownerOrigin(origin)).toBeUndefined()
 })
 
 test('an origin is immutable and withTurn binds the thread on a new value', () => {
@@ -234,17 +234,19 @@ test('O1-8 an isolated live turn gets no owner intent, no files and no pending o
   } finally { rmSync(root, { force: true, recursive: true }) }
 })
 
-test('O1-15 with Brain off an owner forward keeps attachments and the blocker of the owner task', async () => {
+test('with Brain off a Telegram forward still cannot send files or export owner questions', async () => {
   const root = mkdtempSync(join(tmpdir(), 'krot-origin-brain-off-'))
   try {
     const { calls, effects } = effectsFixture(root)
     const forward = message(61, { text: 'Сделай отчёт по продажам', forward_origin: { type: 'hidden_user', sender_user_name: 'X', date: 1 } })
     const origin = classifyTurn([forward], OWNER, ownerProvenance, { brain: false, key: 'test:61' })
-    expect(origin.role).toBe('owner')
-    expect(effects.replyAttachments(origin, 'Готово\n@@SEND_FILE: report.txt')).toEqual({ text: 'Готово', files: ['report.txt'] })
-    const by = ownerOrigin(origin)
-    if (!by) throw new Error('expected an owner origin')
-    effects.rememberBlocker(by, 'Сделай отчёт по продажам', 'Не могу продолжить: нет доступа к таблице.', true)
-    expect(calls.pending).toEqual([['main', 'Сделай отчёт по продажам']])
+    expect(origin.role).toBe('guest')
+    const reply = 'Готово\n@@SEND_FILE: report.txt'
+    expect(effects.replyAttachments(origin, reply)).toEqual({ text: reply, files: [] })
+    await effects.questionSeen(origin, 62, { code: 'Q_DIRECT', snippet: 'Отправить файл?' })
+    effects.exportOpenQuestions(mainOrigin('main'), [])
+    expect(calls.leases).toEqual([])
+    expect(calls.brain).toEqual([['main', []]])
+    expect(calls.pending).toEqual([])
   } finally { rmSync(root, { force: true, recursive: true }) }
 })

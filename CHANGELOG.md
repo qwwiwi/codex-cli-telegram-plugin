@@ -3,6 +3,23 @@
 Fork of Krotov-plugin by Pavel Krotov (Apache-2.0, see [NOTICE](NOTICE)); fork point
 upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANGES.md).
 
+## v0.6.3 – 2026-11-29
+
+[Release notes in English and Russian](docs/releases/v0.6.3.md).
+
+- A forwarded post keeps its origin: the channel, chat or person it came from,
+  the original date, the author signature and a link to the original post when
+  Telegram provides one.
+- Codex also receives the rest of the forward's Telegram metadata: formatting
+  entities, quotes, media details and album grouping.
+- A follow-up question about a forward stays with that forward, whether it comes
+  as text, a caption, a reply to the post or a voice message. "The last one"
+  picks the newest forward when several came in.
+- A discussion of a forwarded post runs as a read-only guest thread, without
+  approvals, chat tools or owner tools, also after a restart.
+- If the discussion of a forward can no longer be opened, the bridge asks you to
+  forward the post again.
+
 ## v0.6.2 – 2026-11-28
 
 [Release notes in English and Russian](docs/releases/v0.6.2.md).

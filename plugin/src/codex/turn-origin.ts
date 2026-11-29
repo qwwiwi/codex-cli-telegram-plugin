@@ -9,6 +9,7 @@ import type { Message } from 'grammy/types'
 import { z } from 'zod'
 
 import { BrainOriginSchema, InputKindSchema, type BrainOrigin, type InputKind } from '../../../codex-brain/src/contract.js'
+import { isTelegramForward } from '../telegram/forward.js'
 import { classifyBrainOrigin, type BrainClassification } from './brain-origin.js'
 import type { Provenance } from './provenance.js'
 
@@ -55,12 +56,13 @@ export const StoredTurnOriginSchema = z.object({
 export type StoredTurnOrigin = z.infer<typeof StoredTurnOriginSchema>
 
 export interface ClassifyOptions {
-  /** Brain is enabled: only then does foreign text run isolated. */
+  /** Brain also isolates pasted quotes and other foreign provenance. */
   brain: boolean
   key: string
   side?: boolean
   confirmedVoice?: string | undefined
   continuation?: boolean
+  forwardFollowUp?: boolean
   /** Side only: the reply target is the bot's answer from the verified owner side thread the reply reuses. */
   trustedReply?: boolean
   /** Main only: the receiving bot, whose own replies preserve direct origin. */
@@ -119,8 +121,11 @@ export function classifyTurn(messages: readonly Message[], ownerId: number, send
     ...(index === 0 && options.confirmedVoice !== undefined ? { confirmedVoice: options.confirmedVoice } : {}),
   }))
   const chosen = leastTrusted(items)
-  const isolate = options.brain && chosen.isolate
   const fields: Fields = { key: options.key, messageId: first.message_id, origin: chosen.origin, inputKind: chosen.inputKind }
+  if (!agent && (options.forwardFollowUp || messages.some(isTelegramForward))) {
+    return foreign({ ...fields, origin: 'owner-forward' }, 'guest', true)
+  }
+  const isolate = options.brain && chosen.isolate
   if (agent || isolate) return foreign(fields, 'guest', isolate)
   if (options.side) return foreign(fields, 'side', isolate)
   return owner(fields)

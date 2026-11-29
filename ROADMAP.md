@@ -43,6 +43,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release details. The v0.2.0 and v0.3 change
 - **v0.6.0** improved multi-user history recovery, coordinated updates with startup recovery, and strengthened masking in plain-text fallbacks.
 - **v0.6.1** improved masking and resumable delivery, and switched tables and widgets to formatted text.
 - **v0.6.2** refreshed masking for queued replies and handled values that span message boundaries.
+- **v0.6.3** kept the origin and Telegram metadata of forwarded posts and kept follow-up questions with their forward.
 
 ## Next (v0.7.0)
 

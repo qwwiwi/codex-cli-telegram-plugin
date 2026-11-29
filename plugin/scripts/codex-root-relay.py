@@ -119,14 +119,21 @@ RENDER_PREVIEW_TOOL = {
 CHAT_TOOLS = [CHAT_TOOL, *COMPONENT_TOOLS, RENDER_PREVIEW_TOOL]
 CHAT_TOOLS_WITHOUT_WIDGET_SEND = [tool for tool in CHAT_TOOLS if tool["name"] != "send_component"]
 CHAT_TOOLS_BY_NAME = {tool["name"]: tool for tool in CHAT_TOOLS}
+# The exact config a forward discussion thread is opened with. Match public-profile.ts (GUEST_THREAD_CONFIG).
+GUEST_FEATURES_OFF = (
+    "shell_tool", "unified_exec", "apply_patch_freeform", "browser_use", "computer_use", "apps", "plugins",
+    "image_generation", "multi_agent", "multi_agent_v2", "enable_fanout", "view_image", "request_permissions_tool",
+    "code_mode", "code_mode_only",
+)
+GUEST_THREAD_CONFIG = {**{"features." + name: False for name in GUEST_FEATURES_OFF}, "web_search": "disabled"}
 ALLOWED = {
     "initialize": {"clientInfo", "capabilities"},
     "initialized": set(),
     "account/read": {"refreshToken"},
     "account/rateLimits/read": set(),
     "model/list": {"limit", "includeHidden"},
-    "thread/start": {"cwd", "approvalPolicy", "sandbox", "model", "dynamicTools"},
-    "thread/resume": {"cwd", "approvalPolicy", "sandbox", "model", "threadId", "excludeTurns"},
+    "thread/start": {"cwd", "approvalPolicy", "sandbox", "model", "dynamicTools", "config"},
+    "thread/resume": {"cwd", "approvalPolicy", "sandbox", "model", "threadId", "excludeTurns", "config"},
     "thread/fork": {"cwd", "approvalPolicy", "sandbox", "threadId", "excludeTurns", "ephemeral", "lastTurnId"},
     "thread/compact/start": {"threadId"},
     "thread/inject_items": {"threadId", "items"},
@@ -412,17 +419,15 @@ def inside_workspace(path, workspace):
 
 
 def valid_turn_policy(params, workspace):
-    """A turn override is either absent or the restricted workspace-write shape.
-
-    approvalPolicy "never" is the agent turn; "on-request" restores the owner
-    policy the relay opens every thread with. Both write only inside the
-    configured workspace; full access and any other shape are refused.
-    """
+    """Allow the workspace policy and read-only forward discussions with no network or approvals."""
     if "approvalPolicy" not in params and "sandboxPolicy" not in params:
         return True
     policy = params.get("sandboxPolicy")
     if params.get("approvalPolicy") not in ("never", "on-request") or not isinstance(policy, dict):
         return False
+    if policy.get("type") == "readOnly":
+        return (params["approvalPolicy"] == "never"
+                and policy.keys() == {"type", "networkAccess"} and policy["networkAccess"] is False)
     roots = policy.get("writableRoots")
     return (policy.keys() == {"type", "writableRoots", "networkAccess", "excludeTmpdirEnvVar", "excludeSlashTmp"}
             and policy["type"] == "workspaceWrite"
@@ -441,10 +446,16 @@ def allowed_request(message, opened, config, approval_threads=(), observed_worke
             "experimentalApi": True, "requestAttestation": False,
         }
     if method in THREAD_OPEN:
+        # A forward discussion (third-party content) opens read-only, without approvals or chat tools and with the
+        # exact guest config (tools off), never as a fork. Only it may carry a config; it must carry exactly that one.
+        guest = (method != "thread/fork" and params.get("approvalPolicy") == "never"
+                 and params.get("sandbox") == "read-only" and "dynamicTools" not in params
+                 and params.get("config") == GUEST_THREAD_CONFIG)
+        owner = (params.get("approvalPolicy") == "on-request" and params.get("sandbox") == "workspace-write"
+                 and "config" not in params)
         return (
             params.get("cwd") == config.workspace
-            and params.get("approvalPolicy") == "on-request"
-            and params.get("sandbox") == "workspace-write"
+            and (owner or guest)
             and ("dynamicTools" not in params or params["dynamicTools"] in (CHAT_TOOLS, CHAT_TOOLS_WITHOUT_WIDGET_SEND))
             and (method == "thread/start" or
                  (isinstance(params.get("threadId"), str) and 0 < len(params["threadId"]) <= 128
