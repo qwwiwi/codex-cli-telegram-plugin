@@ -441,6 +441,16 @@ async def check():
                 result = {'id':ident, 'result':{'thread':{'id':thread, 'cwd':config.workspace}}}
                 socket.from_server.put_nowait(result)
                 assert await take(to_client) == result
+                if ident == 30:
+                    # Item 6: the thread/start result alone pins a guest, before any guest resume of it (step 32).
+                    for method in ('thread/resume', 'thread/fork'):
+                        client({'id':35, 'method':method, 'params':{'threadId':'guest-started', 'cwd':config.workspace,
+                            'excludeTurns':True, 'approvalPolicy':'on-request', 'sandbox':'workspace-write'}})
+                        client({'id':99, 'method':'test/barrier'})
+                        response = await take(to_client)
+                        assert response['id'] == 35 and 'error' in response, 'owner reopen of a started guest: ' + method
+                        assert (await take(to_client))['id'] == 99
+                        assert socket.to_server.empty()
             text = [{'type':'text', 'text':'Discuss the post.', 'text_elements':[]}]
             for thread in ('guest-started', 'guest-resumed'):
                 turn = {'id':33, 'method':'turn/start', 'params':{'threadId':thread, 'input':text,
