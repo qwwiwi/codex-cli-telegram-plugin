@@ -1,4 +1,5 @@
 import type { Message } from 'grammy/types'
+import { isTelegramForward } from '../telegram/forward.js'
 
 const marker = '[[KROT_SELF_RESTART]]'
 const verificationMarker = '[[KROT_SELF_RESTART_VERIFY]]'
@@ -18,7 +19,7 @@ function restartRequestTail(text: string | undefined, directBackend: boolean): s
 }
 
 export function restartOwnerText(message: Message, voiceTranscript?: string): string | undefined {
-  if (message.message_id <= 0 || message.forward_origin || message.reply_to_message) return undefined
+  if (message.message_id <= 0 || isTelegramForward(message) || message.reply_to_message) return undefined
   return message.text ?? (message.voice ? voiceTranscript : undefined)
 }
 

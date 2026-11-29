@@ -23,6 +23,15 @@ export const PUBLIC_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.fr
   Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => ['features.' + name, false])),
 )
 
+// thread/start and thread/resume `config` of a forward discussion on the owner's app-server: the same features off
+// and no web search. Inherited MCP servers stay reachable here; the permission hook is their only gate. So the
+// bridge opens forward discussions only after its startup forward proof showed that the owner's hook denies a
+// guest call (forward-guard.ts); a hook-less or YAML-only install gets a refusal notice instead.
+// The root relay admits exactly this map (codex-root-relay.py GUEST_THREAD_CONFIG).
+export const GUEST_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.freeze({
+  ...PUBLIC_THREAD_CONFIG, web_search: 'disabled',
+})
+
 /** Web search of a public thread (Codex 0.172 `web_search`): guests always disabled, members live only when allowed. */
 export type PublicWebSearch = 'disabled' | 'live'
 

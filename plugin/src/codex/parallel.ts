@@ -9,7 +9,7 @@
 //      default «уточнение, поправка, к задаче, стоп») goes to the main turn.
 //   4. Everything else starts a fresh side thread, if fewer than
 //      KROT_CODEX_MAX_PARALLEL threads (main included, default 2) are running;
-//      otherwise it is queued for the main thread and the owner is told what runs.
+//      otherwise it queues until a side or the main thread can take it.
 
 import { agentTurnInstructions, type Provenance } from './provenance.js'
 

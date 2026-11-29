@@ -1,7 +1,16 @@
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const emit = (message: object) => process.stdout.write(JSON.stringify(message) + '\n')
+function afterFile(path: string, callback: () => void): void {
+  const timer = setInterval(() => {
+    if (!existsSync(path)) return
+    clearInterval(timer)
+    callback()
+  }, 10)
+  timer.unref()
+}
+
 let threadId = ''
 let turnNumber = 0
 let activeTurn = ''
@@ -13,6 +22,7 @@ let repeatedApproval: { prefix: string; results: Map<string, string> } | undefin
 const sideThreads = new Set<string>()
 let mainWaiting = false
 let sideTurnNumber = 0
+let heldFirstSideFork = false
 let pendingSideApproval: { id: string; threadId: string; turnId: string } | undefined
 const goalState: { current: { objective: string; status: string; origin: string } | null } = { current: null }
 
@@ -126,7 +136,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       const side = crypto.randomUUID()
       if (mainWaiting) sideThreads.add(side)
       else threadId = side
-      respond({ thread: { id: side, ephemeral: params.ephemeral === true, forkedFromId: params.threadId }, model: 'gpt-test' })
+      const result = { thread: { id: side, ephemeral: params.ephemeral === true, forkedFromId: params.threadId }, model: 'gpt-test' }
+      const gate = process.env.KROT_FAKE_SIDE_FORK_GATE
+      if (mainWaiting && gate && !heldFirstSideFork) {
+        heldFirstSideFork = true
+        afterFile(gate, () => respond(result))
+      } else {
+        respond(result)
+      }
       break
     }
     case 'thread/turns/list':
@@ -184,6 +201,25 @@ for await (const line of createInterface({ input: process.stdin })) {
         const side = params.threadId
         const turnId = 'side-turn-' + ++sideTurnNumber
         const text = params.input[0].text
+        // A side turn Codex refuses: turn/start errors and the turn never starts.
+        if (text.endsWith('side-fail')) {
+          emit({ id, error: { code: -32603, message: 'Side turn refused' } })
+          break
+        }
+        // A side turn whose turn/start Codex answers only once the complete gate opens: a restart meanwhile
+        // finds a turn that was sent but never confirmed.
+        const holdGate = process.env.KROT_FAKE_SIDE_COMPLETE_GATE
+        if (holdGate && text.endsWith('side-hold')) {
+          afterFile(holdGate, () => {
+            emit({ method: 'turn/started', params: { threadId: side, turn: { id: turnId } } })
+            respond({ turn: { id: turnId } })
+            emit({ method: 'item/completed', params: {
+              threadId: side, turnId, item: { type: 'agentMessage', phase: 'final_answer', text: 'side: ' + text },
+            } })
+            emit({ method: 'turn/completed', params: { threadId: side, turn: { id: turnId, status: 'completed' } } })
+          })
+          break
+        }
         // A side turn reports as a fresh thread would: started, usage, then its answer.
         emit({ method: 'turn/started', params: { threadId: side, turn: { id: turnId } } })
         emit({ method: 'thread/tokenUsage/updated', params: {
@@ -197,10 +233,15 @@ for await (const line of createInterface({ input: process.stdin })) {
             threadId: side, turnId, itemId: 'side-item', command: 'printf side', cwd: '/workspace',
           } })
         } else if (!text.endsWith('side-wait')) {
-          emit({ method: 'item/completed', params: {
-            threadId: side, turnId, item: { type: 'agentMessage', phase: 'final_answer', text: 'side: ' + text },
-          } })
-          emit({ method: 'turn/completed', params: { threadId: side, turn: { id: turnId, status: 'completed' } } })
+          const complete = () => {
+            emit({ method: 'item/completed', params: {
+              threadId: side, turnId, item: { type: 'agentMessage', phase: 'final_answer', text: 'side: ' + text },
+            } })
+            emit({ method: 'turn/completed', params: { threadId: side, turn: { id: turnId, status: 'completed' } } })
+          }
+          const gate = process.env.KROT_FAKE_SIDE_COMPLETE_GATE
+          if (gate && text.endsWith('side-release')) afterFile(gate, complete)
+          else complete()
         }
         break
       }

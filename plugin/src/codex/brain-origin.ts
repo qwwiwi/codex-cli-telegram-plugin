@@ -1,5 +1,6 @@
 import type { BrainOrigin, InputKind } from '../../../codex-brain/src/contract.js'
 import { hasMemoryCue } from '../../../codex-brain/src/cue.js'
+import { isTelegramForward } from '../telegram/forward.js'
 import { isOwnBotReply } from '../prompt/build.js'
 
 // The cue the hook pack uses too (one shared pattern).
@@ -62,7 +63,7 @@ export function isOwnerPrivateChat(owner: number, from: MessageOrigin['from'], c
  * Reply metadata and the target it embeds are checked separately by hasForeignReply.
  */
 export function hasForeignText(message: ReplyTarget): boolean {
-  return !!(message.forward_origin || message.is_automatic_forward ||
+  return (isTelegramForward(message) ||
     [...(message.entities ?? []), ...(message.caption_entities ?? [])]
       .some(entity => entity.type === 'blockquote' || entity.type === 'expandable_blockquote'))
 }

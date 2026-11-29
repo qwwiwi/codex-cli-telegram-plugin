@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Message } from 'grammy/types'
+import { isTelegramForward } from '../telegram/forward.js'
 
 const continuationMarker = /(?:^|\r?\n)KROT_CONTINUE_[a-f0-9-]{36}\s*$/u
 export type ContinuationContext = { marker: string; objective: string; statusQuestion?: string }
@@ -74,7 +75,7 @@ export function ownerTaskContinuationInput(text: string | undefined): boolean {
 }
 
 export function directOwnerTask(message: Message, transcript?: string, editing = false): string | undefined {
-  if (editing || message.forward_origin) return
+  if (editing || isTelegramForward(message)) return
   return (message.text ?? message.caption ?? (message.voice ? transcript : undefined))?.trim() || undefined
 }
 

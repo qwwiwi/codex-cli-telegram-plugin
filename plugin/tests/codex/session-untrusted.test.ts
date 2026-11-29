@@ -5,6 +5,8 @@ import { isAbsolute, join } from 'node:path'
 
 import { object, type CodexEvent, type CodexServerRequest, type Json } from '../../src/codex/rpc.js'
 import { CodexSession, type ApprovalRequest } from '../../src/codex/session.js'
+import { GUEST_THREAD_CONFIG } from '../../src/codex/public-profile.js'
+import { CodexInbox } from '../../src/codex/inbox.js'
 
 const dirs: string[] = []
 const sessions: CodexSession[] = []
@@ -49,6 +51,7 @@ class HeldRpc {
 
   private answer(method: string): Json {
     if (method === 'account/read') return { account: { type: 'chatgpt' } }
+    if (method === 'thread/resume') return { thread: { id: 'forward-thread' }, model: 'gpt-test' }
     if (method === 'thread/start') return { thread: { id: 'thread-' + this.calls.length }, model: 'gpt-test' }
     if (method === 'turn/start') return { turn: { id: 'turn-' + ++this.turns } }
     return {}
@@ -67,6 +70,7 @@ function fixture(rpc: HeldRpc, options: {
     Promise<{ contentItems: [{ type: 'inputText'; text: string }]; success: boolean }>
   sandbox?: 'workspace-write' | 'danger-full-access'
   widgetsAvailable?: () => boolean
+  onForwardThread?: (id: string) => void
 } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-untrusted-'))
   dirs.push(cwd)
@@ -76,6 +80,7 @@ function fixture(rpc: HeldRpc, options: {
     ...(options.approve ? { approve: options.approve } : {}),
     ...(options.chatAction ? { chatAction: options.chatAction } : {}),
     ...(options.widgetsAvailable ? { widgetsAvailable: options.widgetsAvailable } : {}),
+    ...(options.onForwardThread ? { onForwardThread: options.onForwardThread } : {}),
   }, () => {})
   sessions.push(session)
   const internals = session as unknown as SessionInternals
@@ -268,4 +273,171 @@ test('new owner and side threads omit send_component when widgets are unavailabl
     expect(Array.isArray(tools) ? tools.map(tool => object(tool).name) : tools)
       .toEqual(['telegram_action', 'update_component', 'component_schema', 'render_preview'])
   }
+})
+
+test('resumes an isolated forward discussion on a fresh connection without forking owner history', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc, { sandbox: 'workspace-write', approve: async () => 'accept' })
+  const result = session.runSide('Из какого канала?', [], 'forward-thread', undefined,
+    { forwardDiscussion: true }).catch(error => error)
+  expect(await Promise.race([result, (async () => {
+    await until(() => turnStarts(rpc).length > 0)
+    complete('forward-thread', 'turn-1')
+    return result
+  })()])).toMatchObject({ status: 'completed', threadId: 'forward-thread' })
+  expect(rpc.calls.find(call => call.method === 'thread/resume')?.params).toEqual({
+    cwd, threadId: 'forward-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'read-only',
+    config: { ...GUEST_THREAD_CONFIG },
+  })
+  expect(rpc.methods()).not.toContain('thread/fork')
+  expect(turnStarts(rpc)[0]).toMatchObject({ threadId: 'forward-thread', approvalPolicy: 'never',
+    sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+  expect(session.currentThread).toBeNull()
+})
+
+test('F1 (forward): a forward thread stays guest after its turn completes and a late policy request is declined', async () => {
+  const rpc = new HeldRpc()
+  const asked: ApprovalRequest[] = []
+  const { session, complete, cwd } = fixture(rpc, { sandbox: 'workspace-write',
+    approve: async request => { asked.push(request); return 'accept' } })
+  const run = session.runSide('Пересланный пост', [], undefined, undefined, { untrusted: true, forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const threadId = String(turnStarts(rpc)[0]!.threadId)
+  complete(threadId, 'turn-1')
+  expect((await run).status).toBe('completed')
+  expect(session.threadRole(threadId)).toBe('guest')
+  expect(await session.resolveThreadRole(threadId)).toBe('guest')
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd,
+    operation: { threadId, turnId: 'turn-1', itemId: 'i1' } })).toBe('decline')
+  expect(asked).toEqual([])
+})
+
+test('F1 (forward): a forward thread opens read-only without approvals or the owner tool catalog', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc, { sandbox: 'workspace-write', approve: async () => 'accept',
+    chatAction: async () => ({ contentItems: [{ type: 'inputText', text: 'ok' }], success: true }) })
+  const run = session.runSide('Пересланный пост', [], undefined, undefined, { untrusted: true, forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  complete(String(turnStarts(rpc)[0]!.threadId), 'turn-1')
+  await run
+  expect(rpc.methods()).not.toContain('thread/fork')
+  expect(rpc.calls.find(call => call.method === 'thread/start')?.params).toEqual({
+    cwd, approvalPolicy: 'never', sandbox: 'read-only', config: { ...GUEST_THREAD_CONFIG },
+  })
+  expect(GUEST_THREAD_CONFIG).toMatchObject({ 'features.shell_tool': false, 'features.unified_exec': false,
+    'features.apply_patch_freeform': false, 'features.multi_agent': false, web_search: 'disabled' })
+})
+
+test('F1 (forward): a persisted forward thread is guest on a fresh session before and after it resumes', async () => {
+  const rpc = new HeldRpc()
+  const asked: ApprovalRequest[] = []
+  const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-guest-'))
+  dirs.push(cwd)
+  const session = new CodexSession({
+    cwd, stateFile: join(cwd, 'thread.json'), env: process.env, sandbox: 'workspace-write',
+    command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
+    approve: async request => { asked.push(request); return 'accept' },
+    guestThread: id => id === 'forward-thread',
+  }, () => {})
+  sessions.push(session)
+  const internals = session as unknown as SessionInternals
+  internals.rpc.close()
+  internals.rpc = rpc
+  expect(session.threadRole('forward-thread')).toBe('guest')
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd,
+    operation: { threadId: 'forward-thread', turnId: 'turn-0', itemId: 'i1' } })).toBe('decline')
+  const run = session.runSide('Из какого канала?', [], 'forward-thread', undefined, { untrusted: true, forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  internals.receive({ method: 'turn/completed', params: { threadId: 'forward-thread', turn: { id: 'turn-1', status: 'completed' } } })
+  await run
+  expect(session.threadRole('forward-thread')).toBe('guest')
+  expect(asked).toEqual([])
+})
+
+test('N4: a guest hook request with only a session ID never reaches owner approval', async () => {
+  const asked: ApprovalRequest[] = []
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc, {
+    approve: async request => { asked.push(request); return 'accept' },
+  })
+  const run = session.runSide('Forwarded post', [], undefined, undefined, { forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const threadId = String(turnStarts(rpc)[0]!.threadId)
+  complete(threadId, 'turn-1')
+  await run
+  expect(await session.requestPolicyApproval({
+    kind: 'command', target: 'id', cwd, sessionId: threadId,
+  })).toBe('decline')
+  expect(asked).toEqual([])
+})
+
+test('item 2: on connect the session pins every persisted guest thread on the root relay, in bounded chunks', async () => {
+  const rpc = new HeldRpc()
+  const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-pins-'))
+  dirs.push(cwd)
+  const guests = Array.from({ length: 2500 }, (_, i) => 'guest-' + i)
+  const session = new CodexSession({
+    cwd, stateFile: join(cwd, 'thread.json'), env: process.env, sandbox: 'workspace-write',
+    command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
+    relayGuestPins: () => guests,
+  }, () => {})
+  sessions.push(session)
+  const internals = session as unknown as SessionInternals
+  internals.rpc.close()
+  internals.rpc = rpc
+  await session.initialize()
+  const pins = rpc.calls.filter(call => call.method === 'krot/guests/pin')
+  expect(pins.map(call => (call.params as { threads: string[] }).threads.length)).toEqual([1000, 1000, 500])
+  expect(pins.flatMap(call => (call.params as { threads: string[] }).threads)).toEqual(guests)
+  // Before any thread opens.
+  expect(rpc.methods().filter(method => method.startsWith('thread/'))).toEqual([])
+})
+
+test('item 2: without the root relay the session sends no pin request', async () => {
+  const rpc = new HeldRpc()
+  const { session } = fixture(rpc)
+  await session.initialize()
+  expect(rpc.methods()).not.toContain('krot/guests/pin')
+})
+
+test('item 4: a hook request with neither a session ID nor a turn ID is declined before any owner card', async () => {
+  const asked: ApprovalRequest[] = []
+  const rpc = new HeldRpc()
+  const { session, cwd } = fixture(rpc, {
+    approve: async request => { asked.push(request); return 'accept' },
+  })
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd })).toBe('decline')
+  expect(await session.requestPolicyApproval({ kind: 'file', target: '*** Begin Patch', cwd })).toBe('decline')
+  expect(asked).toEqual([])
+})
+
+test('N3: an agent side turn cannot reuse a forward thread with workspace permissions', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete } = fixture(rpc)
+  const forward = session.runSide('Forwarded post', [], undefined, undefined, { forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const threadId = String(turnStarts(rpc)[0]!.threadId)
+  complete(threadId, 'turn-1')
+  await forward
+  const reuse = session.runSide('Agent input', [], threadId, undefined, { untrusted: true })
+    .then(() => 'accepted', () => 'declined')
+  // Release the fixture if an unexpected turn starts.
+  if (turnStarts(rpc).length > 1) complete(threadId, 'turn-2')
+  expect(await reuse).toBe('declined')
+  expect(turnStarts(rpc)).toHaveLength(1)
+})
+
+test('Sol (b): a forward thread is persisted before turn/start responds', async () => {
+  const rpc = new HeldRpc(new Set(['turn/start']))
+  const { session, cwd, complete } = fixture(rpc, {
+    onForwardThread: id => new CodexInbox(cwd, 42).registerGuestThread(id),
+  })
+  const run = session.runSide('Forwarded post', [], undefined, undefined, { forwardDiscussion: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const threadId = String(turnStarts(rpc)[0]!.threadId)
+  const persisted = new CodexInbox(cwd, 42).isGuestThread(threadId)
+  rpc.release('turn/start')
+  complete(threadId, 'turn-1')
+  await run
+  expect(persisted).toBe(true)
 })
