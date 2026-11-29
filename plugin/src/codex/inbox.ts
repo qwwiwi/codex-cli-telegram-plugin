@@ -12,7 +12,7 @@ import type { PartStatus } from './reply-delivery.js'
 import { isPlanV3, planFromLegacyParts, resumePlan, type PlanV3 } from './reply-plan.js'
 import { agentFramePrefix, agentProvenance, isProvenance, ownerProvenance, type Provenance } from './provenance.js'
 import { object } from './rpc.js'
-import { GuestStore } from './guest-store.js'
+import { GuestStore, isGuestThreadId } from './guest-store.js'
 import {
   legacyOwnerOrigin, ownerOrigin, parseTurnOrigin, storedOrigin, withTurn, type StoredTurnOrigin, type TurnOrigin,
 } from './turn-origin.js'
@@ -96,13 +96,19 @@ export class CodexInbox {
             Array.isArray(group) && group.length > 0 && group.length <= 10 && group.every(msg => this.isOwner(msg)))) {
         throw new Error('Invalid Codex inbox')
       }
-      if (!Array.isArray(state.forwards) || !state.forwards.every(item => typeof item?.thread === 'string' &&
-          item.thread.length > 0 && Array.isArray(item.messages) && item.messages.every(Number.isSafeInteger))) {
+      const savedForwards = Array.isArray(state.forwards) ? state.forwards : undefined
+      const forwards = savedForwards?.filter(item => isGuestThreadId(item?.thread))
+      if (forwards?.every(item => Array.isArray(item.messages) && item.messages.every(Number.isSafeInteger))) {
+        state.forwards = forwards
+      } else {
         delete state.forwards
       }
       if (!state.forwards?.some(item => item.thread === state.forwardFocus)) delete state.forwardFocus
       // Saved guests (a file from before the store) and every saved discussion move to the store first.
-      const legacyGuests = Array.isArray(state.guests) ? state.guests.filter(item => typeof item === 'string' && item.length > 0) : []
+      const savedGuests = Array.isArray(state.guests) ? state.guests : []
+      const legacyGuests = savedGuests.filter(isGuestThreadId)
+      const skippedIds = savedGuests.length - legacyGuests.length + (savedForwards?.length ?? 0) - (forwards?.length ?? 0)
+      if (skippedIds > 0) console.warn('Skipped invalid legacy guest or forward thread IDs in the Codex inbox: ' + skippedIds)
       this.guests.add([...legacyGuests, ...(state.forwards ?? []).map(item => item.thread)])
       const hadGuests = 'guests' in state
       delete state.guests
@@ -141,7 +147,7 @@ export class CodexInbox {
         state.active = withoutOwnerMetadata(state.active)
       }
       this.state = state
-      if (upgraded !== 'unchanged' || remasked || hadGuests) this.save(state)
+      if (upgraded !== 'unchanged' || remasked || hadGuests || skippedIds > 0) this.save(state)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }

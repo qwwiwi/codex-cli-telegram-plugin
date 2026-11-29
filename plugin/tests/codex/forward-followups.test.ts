@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -190,6 +190,35 @@ test('item 3: guest threads live in their own append-only store; inbox saves nev
     expect(restarted.isGuestThread('new-guest') && restarted.isGuestThread('thread-1999')).toBe(true)
     expect(restarted.isGuestThread('thread-2000')).toBe(false)
     expect(restarted.guestThreads()).toHaveLength(2002)
+  }))
+
+test('958 tail: malformed legacy guest and forward IDs are skipped while valid discussions survive restart', () =>
+  withInbox((_, root) => {
+    const file = join(root, 'codex-inbox.json')
+    const badForward = 'x'.repeat(129)
+    writeFileSync(file, JSON.stringify({
+      ready: [], albums: {}, accepted: [], origins: {},
+      guests: ['legacy-guest', 'invalid guest', 'g'.repeat(129)],
+      forwards: [{ thread: badForward, messages: [10] }, { thread: 'legacy-forward', messages: [11] },
+        { thread: 'invalid forward', messages: [12] }],
+      forwardFocus: badForward,
+    }))
+    const warn = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const inbox = new CodexInbox(root, owner.id)
+      expect(inbox.guestThreads()).toEqual(['legacy-guest', 'legacy-forward'])
+      expect(inbox.isGuestThread(badForward)).toBe(false)
+      expect(inbox.forwardRoute([message(13, 'Plain question')])).toBeUndefined()
+      const saved = JSON.parse(readFileSync(file, 'utf8'))
+      expect(saved.guests).toBeUndefined()
+      expect(saved.forwards).toEqual([{ thread: 'legacy-forward', messages: [11] }])
+      expect(saved.forwardFocus).toBeUndefined()
+      expect(new CodexInbox(root, owner.id).guestThreads()).toEqual(['legacy-guest', 'legacy-forward'])
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0]?.[0]).toContain('invalid legacy guest or forward thread IDs')
+    } finally {
+      warn.mockRestore()
+    }
   }))
 
 test('F2 (forward): "last sentence" after replying to the first forward keeps the replied post', () => withInbox(inbox => {

@@ -60,7 +60,7 @@ async function prove(hookLine: (dir: string, port: number) => string | undefined
     if (!address || typeof address === 'string') throw Error('Missing local address')
     const home = codexHome(dir => hookLine(dir, address.port))
     expect(guard.problem).toContain('проверка')
-    await guard.prove({ codexHome: home, bun: process.execPath, denials, timeoutMs: 20_000 })
+    await guard.prove({ codexHome: home, rootRelay: false, bun: process.execPath, denials, timeoutMs: 20_000 })
     return guard
   } finally {
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections?.() })
@@ -74,6 +74,28 @@ test('item 1: forward discussions open only after the owner hook denied a guest 
   const guard = await prove((dir, port) => command(dir, port))
   expect(guard.problem).toBeUndefined()
   expect(guard.reason).toBeUndefined()
+})
+
+test('958 tail: root-relay forwards stay off even if the bridge-local hook proof passes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'krot-relay-forward-'))
+  dirs.push(dir)
+  const script = join(dir, 'codex-permission-hook.ts')
+  writeFileSync(script, 'console.log(JSON.stringify({ hookSpecificOutput: { permissionDecision: "deny" } }))')
+  writeFileSync(join(dir, 'hooks.json'), JSON.stringify({
+    hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command:
+      ['/usr/bin/bun', script, '/fixture/policy.yaml', '8092', '/fixture/token'].join(' ') }] }] },
+  }))
+  const direct = new ForwardGuard()
+  const proxied = new ForwardGuard()
+  const denials = new HookDenials()
+  denials.seen = id => direct.isProofThread(id) || proxied.isProofThread(id)
+  const input = { codexHome: dir, bun: process.execPath, denials, timeoutMs: 5_000 }
+  await direct.prove({ ...input, rootRelay: false })
+  expect(direct.problem).toBeUndefined()
+  const relayInput = { ...input, rootRelay: true }
+  await proxied.prove(relayInput)
+  expect(proxied.problem).toBeDefined()
+  expect(proxied.reason).toContain('root relay')
 })
 
 test('item 1: a hook that never reaches this bridge, a YAML-only hook or no hook keeps forward discussions off', async () => {

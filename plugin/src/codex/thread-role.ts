@@ -12,11 +12,12 @@ export const THREAD_ROLE_PATH = '/hooks/thread-role'
 /**
  * Whether a thread may run tools. With multi-user on, only threads the bridge
  * can vouch for (the owner's own, his subagents, agent turns) may. Public
- * threads and forward discussions are denied in either mode.
+ * threads and forward discussions are denied in either mode. Single-owner
+ * mode permits an unknown thread only while the bridge session is running.
  */
-export function threadToolAccess(role: ThreadRole, multiuser: boolean): boolean {
+export function threadToolAccess(role: ThreadRole, multiuser: boolean, bridgeRunning = true): boolean {
   if (role === 'public' || role === 'guest') return false
-  if (!multiuser) return true
+  if (!multiuser) return role !== 'unknown' || bridgeRunning
   return role === 'owner' || role === 'agent'
 }
 

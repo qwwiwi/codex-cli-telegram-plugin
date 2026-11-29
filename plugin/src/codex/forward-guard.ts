@@ -15,17 +15,21 @@ const PENDING = 'Обсуждение пересланных сообщений 
 const REFUSED = 'Обсуждение пересланных сообщений выключено: мост не убедился, что хук разрешений Codex ' +
   'запрещает инструменты в таком чате. Настройте codex-permission-hook с портом и файлом токена ' +
   '(docs/claude-compatibility.md) и перезапустите мост.'
+const REFUSED_RELAY = 'Обсуждение пересланных сообщений выключено: мост не может проверить хук разрешений ' +
+  'на сервере Codex, запущенном через root relay.'
 
 export interface ForwardProofInput {
-  /** The owner CODEX_HOME whose config.toml or hooks.json names the permission hook. */
+  /** The direct app-server's CODEX_HOME whose config.toml or hooks.json names the permission hook. */
   codexHome: string
+  /** The root relay does not attest to the app-server's hook configuration. */
+  rootRelay: boolean
   /** The bridge's own bun (process.execPath): the hook runs on it, never on the executable the config names. */
   bun: string
   denials: HookDenials
   timeoutMs: number
 }
 
-type State = { kind: 'pending' } | { kind: 'ready' } | { kind: 'refused'; reason: string }
+type State = { kind: 'pending' } | { kind: 'ready' } | { kind: 'refused'; reason: string; problem: string }
 
 export class ForwardGuard {
   private state: State = { kind: 'pending' }
@@ -33,7 +37,7 @@ export class ForwardGuard {
 
   /** Undefined once the proof passed; otherwise the owner notice of a refused forward discussion. */
   get problem(): string | undefined {
-    return this.state.kind === 'ready' ? undefined : this.state.kind === 'pending' ? PENDING : REFUSED
+    return this.state.kind === 'ready' ? undefined : this.state.kind === 'pending' ? PENDING : this.state.problem
   }
 
   /** Why the proof failed, for the log; undefined while pending or after a pass. */
@@ -49,9 +53,13 @@ export class ForwardGuard {
   /** Runs the proof once; never throws. Any failure leaves forward discussions refused until a restart. */
   async prove(input: ForwardProofInput): Promise<void> {
     if (this.state.kind !== 'pending') return
+    if (input.rootRelay) {
+      this.state = { kind: 'refused', reason: 'Cannot verify the root relay app-server hook configuration', problem: REFUSED_RELAY }
+      return
+    }
     const reason = await this.run(input).catch((error: unknown) =>
       'The forward hook proof failed: ' + (error instanceof Error ? error.message : String(error)))
-    this.state = reason === undefined ? { kind: 'ready' } : { kind: 'refused', reason }
+    this.state = reason === undefined ? { kind: 'ready' } : { kind: 'refused', reason, problem: REFUSED }
   }
 
   private async run(input: ForwardProofInput): Promise<string | undefined> {

@@ -3488,6 +3488,7 @@ async function main(): Promise<void> {
           threadRole: threadId => bridgeThreadRole(threadId, {
             guest: id => forwardGuard.isProofThread(id) || inbox.isGuestThread(id), session, stopping,
           }),
+          threadRoleReady: () => !!session && !stopping,
           multiuser: accessEnv.enabled,
           onDenied: threadId => hookDenials.record(threadId),
           ...(approvals && config.permission_gate.enabled ? { legacy: {
@@ -3582,7 +3583,9 @@ async function main(): Promise<void> {
     // 958 item 1: the owner's permission hook is the only gate on the MCP servers a forward discussion
     // inherits; it must deny a guest proof call through the endpoint above first. Local and bounded, so
     // awaited: a recovered forward is not refused only because the proof had not finished.
-    await forwardGuard.prove({ codexHome: ownerCodexHome, bun: process.execPath, denials: hookDenials, timeoutMs: 15_000 })
+    await forwardGuard.prove({
+      codexHome: ownerCodexHome, rootRelay: !!proxy, bun: process.execPath, denials: hookDenials, timeoutMs: 15_000,
+    })
     if (forwardGuard.reason) log.warn('Forward discussions are off until a restart: ' + forwardGuard.reason)
     if (recoveringInbox) void resumeRecoveredInbox()
     startNext()

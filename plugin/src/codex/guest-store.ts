@@ -9,6 +9,10 @@ export const GUEST_STORE_FILE = 'codex-guests.log'
 // The thread IDs the thread-role endpoint and the root relay accept are at most 128 characters.
 const THREAD_ID = /^\S{1,128}$/u
 
+export function isGuestThreadId(id: unknown): id is string {
+  return typeof id === 'string' && THREAD_ID.test(id)
+}
+
 export class GuestStore {
   private readonly ids = new Set<string>()
   private readonly path: string
@@ -26,7 +30,7 @@ export class GuestStore {
     }
     // A torn last line (a crash mid-append) is a prefix of an ID whose turn never started; it is harmless.
     this.torn = text.length > 0 && !text.endsWith('\n')
-    for (const line of text.split('\n')) if (THREAD_ID.test(line)) this.ids.add(line)
+    for (const line of text.split('\n')) if (isGuestThreadId(line)) this.ids.add(line)
   }
 
   has(threadId: string): boolean {
@@ -45,8 +49,7 @@ export class GuestStore {
   add(threadIds: Iterable<string>): void {
     const fresh = [...new Set(threadIds)].filter(id => !this.ids.has(id))
     if (!fresh.length) return
-    const invalid = fresh.find(id => !THREAD_ID.test(id))
-    if (invalid !== undefined) throw new Error('Invalid guest thread ID')
+    if (fresh.some(id => !isGuestThreadId(id))) throw new Error('Invalid guest thread ID')
     mkdirSync(this.root, { recursive: true, mode: 0o700 })
     const fd = openSync(this.path, 'a', 0o600)
     try {

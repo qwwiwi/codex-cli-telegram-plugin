@@ -55,6 +55,22 @@ test('N1: the bridge denies guest tools even in single-owner mode', () => {
   expect(threadToolAccess('guest', false)).toBe(false)
 })
 
+test('958 tail: single-owner tool access denies an unknown thread before startup and during shutdown', async () => {
+  const session = {
+    threadRole: (): ThreadRole => 'unknown',
+    resolveThreadRole: async (id: string): Promise<ThreadRole> => id === 'main' ? 'owner' : 'unknown',
+  }
+  const ask = async (id: string, sources: { session: typeof session | undefined; stopping: boolean }) => {
+    const role = await bridgeThreadRole(id, { guest: () => false, ...sources })
+    return { role, allow: threadToolAccess(role, false, !!sources.session && !sources.stopping) }
+  }
+  const starting = await ask('untracked-child', { session: undefined, stopping: false })
+  const stopping = await ask('untracked-child', { session, stopping: true })
+  expect([starting, stopping]).toEqual([{ role: 'unknown', allow: false }, { role: 'unknown', allow: false }])
+  expect(await ask('main', { session, stopping: false })).toEqual({ role: 'owner', allow: true })
+  expect(await ask('other', { session, stopping: false })).toEqual({ role: 'unknown', allow: true })
+})
+
 test('N1: the legacy hook command denies guest MCP and write tools before its allow policy', async () => {
   const { policy, tokenFile } = files()
   const preload = join(dirname(policy), 'role.ts')
