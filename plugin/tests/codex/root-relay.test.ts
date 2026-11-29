@@ -514,6 +514,9 @@ def policy(**changes):
 def turn(**params):
     return allowed({'method': 'turn/start', 'params': {'threadId': 'thread', 'input': text, **params}}, opened, config)
 
+assert turn(approvalPolicy='never', sandboxPolicy={'type': 'readOnly', 'networkAccess': False}), 'forward discussion'
+assert not turn(approvalPolicy='never', sandboxPolicy={'type': 'readOnly', 'networkAccess': True}), 'forward network'
+assert not turn(approvalPolicy='on-request', sandboxPolicy={'type': 'readOnly', 'networkAccess': False}), 'forward approval'
 assert turn(approvalPolicy='never', sandboxPolicy=policy()), 'agent turn'
 assert turn(approvalPolicy='never', sandboxPolicy=policy(writableRoots=[config.workspace + '/sub'])), 'sub root'
 assert turn(approvalPolicy='on-request', sandboxPolicy=policy()), 'owner restore'

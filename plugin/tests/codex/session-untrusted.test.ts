@@ -49,6 +49,7 @@ class HeldRpc {
 
   private answer(method: string): Json {
     if (method === 'account/read') return { account: { type: 'chatgpt' } }
+    if (method === 'thread/resume') return { thread: { id: 'forward-thread' }, model: 'gpt-test' }
     if (method === 'thread/start') return { thread: { id: 'thread-' + this.calls.length }, model: 'gpt-test' }
     if (method === 'turn/start') return { turn: { id: 'turn-' + ++this.turns } }
     return {}
@@ -243,4 +244,23 @@ test('[R12][R13] a trusted Codex thread is offered the component tools and their
   expect(routed).toEqual([['component_schema', { component: 'kpi' }]])
   complete(threadId, 'turn-1')
   expect((await run).status).toBe('completed')
+})
+
+test('resumes an isolated forward discussion on a fresh connection without forking owner history', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc, { sandbox: 'workspace-write', approve: async () => 'accept' })
+  const result = session.runSide('Из какого канала?', [], 'forward-thread', undefined,
+    { forwardDiscussion: true }).catch(error => error)
+  expect(await Promise.race([result, (async () => {
+    await until(() => turnStarts(rpc).length > 0)
+    complete('forward-thread', 'turn-1')
+    return result
+  })()])).toMatchObject({ status: 'completed', threadId: 'forward-thread' })
+  expect(rpc.calls.find(call => call.method === 'thread/resume')?.params).toEqual({
+    cwd, threadId: 'forward-thread', excludeTurns: true, approvalPolicy: 'on-request', sandbox: 'workspace-write',
+  })
+  expect(rpc.methods()).not.toContain('thread/fork')
+  expect(turnStarts(rpc)[0]).toMatchObject({ threadId: 'forward-thread', approvalPolicy: 'never',
+    sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+  expect(session.currentThread).toBeNull()
 })

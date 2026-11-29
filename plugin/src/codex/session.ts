@@ -48,6 +48,8 @@ export type CodexSandboxPolicy =
 // reaches owner approval cards, owner questions or Telegram chat actions.
 export interface TurnOptions {
   untrusted?: boolean
+  /** A saved forward discussion may resume on another connection. Its turns are read-only. */
+  forwardDiscussion?: boolean
 }
 
 // A model from the App Server's model/list with the reasoning efforts it accepts.
@@ -531,7 +533,9 @@ export class CodexSession {
   // `onStarted` fires once Codex accepted the turn.
   async runSide(text: string, imagePaths: readonly string[] = [], reuse?: string,
     onStarted?: (threadId: string, turnId: string) => void, options: TurnOptions = {}): Promise<Result & { threadId: string; turnId?: string }> {
-    if (reuse !== undefined && (!this.sideThreads.has(reuse) || this.sides.has(reuse))) {
+    const forward = options.forwardDiscussion === true
+    const untrusted = options.untrusted || forward
+    if (reuse !== undefined && (reuse === this.threadId || this.sides.has(reuse) || (!forward && !this.sideThreads.has(reuse)))) {
       throw new Error('This side thread is not available')
     }
     // Model and effort are read together before the thread opens: a switch meanwhile never pairs one model with
@@ -543,7 +547,14 @@ export class CodexSession {
     this.startingSides.add(starting)
     let threadId: string
     try {
-      threadId = reuse ?? await this.openSideThread(model, !!options.untrusted)
+      if (reuse && !this.sideThreads.has(reuse)) {
+        const resumed = await this.rpc.request('thread/resume', {
+          threadId: reuse, cwd: this.settings.cwd, excludeTurns: true, ...this.permissions(),
+        })
+        if (object(resumed.thread).id !== reuse) throw new Error('Codex did not return the saved side thread')
+        this.rememberSideThread(reuse, typeof resumed.model === 'string' ? resumed.model : undefined)
+      }
+      threadId = reuse ?? await this.openSideThread(model, !!untrusted)
     } finally {
       this.startingSides.delete(starting)
     }
@@ -552,7 +563,7 @@ export class CodexSession {
     const completed = new Promise<Result>(resolve => { finish = resolve })
     const turn: Turn = {
       threadId, stop: false, toolItems: 0, lastText: '', fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
-      ...(options.untrusted ? { untrusted: true as const } : {}),
+      ...(untrusted ? { untrusted: true as const } : {}),
     }
     this.sides.set(threadId, turn)
     try {
@@ -561,7 +572,9 @@ export class CodexSession {
         threadId,
         ...(sendModel ? { model } : {}),
         ...(effort ? { effort } : {}),
-        ...this.turnPermissions(threadId, !!options.untrusted),
+        ...(forward
+          ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
+          : this.turnPermissions(threadId, !!untrusted)),
         input: [
           { type: 'text', text, text_elements: [] },
           ...imagePaths.map(path => ({ type: 'localImage', path })),
@@ -794,13 +807,17 @@ export class CodexSession {
     })
     const id = object(reply.thread).id
     if (typeof id !== 'string' || !id || id === this.threadId) throw new Error('Codex did not return a side thread ID')
-    this.sideThreads.set(id, typeof reply.model === 'string' ? reply.model : fork ? undefined : model)
+    this.rememberSideThread(id, typeof reply.model === 'string' ? reply.model : fork ? undefined : model)
+    return id
+  }
+
+  private rememberSideThread(id: string, model: string | undefined): void {
+    this.sideThreads.set(id, model)
     if (this.sideThreads.size > 64) {
       for (const old of this.sideThreads.keys()) {
-        if (!this.sides.has(old)) { this.sideThreads.delete(old); break }
+        if (old !== id && !this.sides.has(old)) { this.sideThreads.delete(old); break }
       }
     }
-    return id
   }
 
   // An ephemeral fork of the main thread shares its prompt prefix and, per the

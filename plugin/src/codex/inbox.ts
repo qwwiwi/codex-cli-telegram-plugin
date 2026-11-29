@@ -5,6 +5,7 @@ import { atomicWriteInRoot } from '../autonomy/store.js'
 import { PreformattedDocumentError } from '../format/chunk.js'
 import { MaskFixedPointError } from '../safety/pre-send-error.js'
 import { redactSecrets } from '../safety/redact.js'
+import { isTelegramForward } from '../telegram/forward.js'
 import type { ContinuationContext } from './continuation.js'
 import type { LeaseTicket } from './lease.js'
 import type { PartStatus } from './reply-delivery.js'
@@ -17,6 +18,16 @@ import {
 
 const filename = 'codex-inbox.json'
 const limit = 16
+const forwardLimit = 32
+const latestForward = /(?:^|[^\p{L}])(?:последн(?:ий|яя|ее|его|юю|ем|ей)|latest|last)(?![\p{L}])/iu
+const newTopic = /^(?:новая тема|другая тема|другой вопрос|new topic)(?:$|[\s:,.!?—-])/iu
+
+type ForwardDiscussion = { thread: string; messages: number[] }
+export type ForwardRoute = { kind: 'forward' } | { kind: 'follow-up'; thread?: string }
+
+function isForwardGroup(messages: readonly Message[]): boolean {
+  return messages.some(isTelegramForward)
+}
 export type InboxReply = { text: string; files: string[]; replyTo?: number }
 type Work = { continuation?: ContinuationContext; lease?: LeaseTicket; mayRestartBridge?: true;
   verificationEligible?: true; voiceTaskText?: string }
@@ -34,7 +45,9 @@ export type SideJob = { messages: Message[]; thread?: string; unconfirmed?: true
 type Pending = { ready: Message[][]; albums: Record<string, Message[]>; accepted: number[]; active?: Active;
   followUp?: Message[]; followUpIndex?: number; sides?: Record<string, SideJob>;
   // Who wrote each held message, keyed by message id. Missing means "not the owner".
-  origins?: Record<string, Provenance> }
+  origins?: Record<string, Provenance>
+  forwards?: ForwardDiscussion[]
+  forwardFocus?: string }
 
 export class CodexInbox {
   private state: Pending = { ready: [], albums: {}, accepted: [] }
@@ -60,6 +73,11 @@ export class CodexInbox {
             Array.isArray(group) && group.length > 0 && group.length <= 10 && group.every(msg => this.isOwner(msg)))) {
         throw new Error('Invalid Codex inbox')
       }
+      if (!Array.isArray(state.forwards) || !state.forwards.every(item => typeof item?.thread === 'string' &&
+          item.thread.length > 0 && Array.isArray(item.messages) && item.messages.every(Number.isSafeInteger))) {
+        delete state.forwards
+      }
+      if (!state.forwards?.some(item => item.thread === state.forwardFocus)) delete state.forwardFocus
       // A file saved before provenance existed: only the webhook framed its input this way.
       const legacy = !state.origins
       if (!state.origins) {
@@ -154,6 +172,47 @@ export class CodexInbox {
     return this.state.origins?.[String(id)] ?? agentProvenance('unknown')
   }
 
+  /** Forward discussions are serialized through the inbox, including while an album is assembling. */
+  shouldQueueForward(message: Message): boolean {
+    if (this.forwardRoute([message]) || this.state.forwardFocus) return true
+    return [this.state.active?.messages ?? [], ...this.state.ready, ...Object.values(this.state.albums)]
+      .some(isForwardGroup)
+  }
+
+  forwardRoute(messages: readonly Message[]): ForwardRoute | undefined {
+    const first = messages[0]
+    if (!first || first.message_id <= 0) return undefined
+    if (isForwardGroup(messages)) return { kind: 'forward' }
+    const forwards = this.state.forwards ?? []
+    const reply = first.reply_to_message
+    if (reply) {
+      if (reply.chat.id !== first.chat.id) return undefined
+      const known = forwards.find(item => item.messages.includes(reply.message_id))
+      if (known) return { kind: 'follow-up', thread: known.thread }
+      if (isTelegramForward(reply)) return { kind: 'follow-up' }
+      return undefined
+    }
+    const text = first.text?.trim()
+    if (!text || newTopic.test(text) || !this.state.forwardFocus) return undefined
+    const thread = latestForward.test(text) ? forwards.at(-1)?.thread : this.state.forwardFocus
+    return thread ? { kind: 'follow-up', thread } : undefined
+  }
+
+  clearForwardFocus(): void {
+    if (!this.state.forwardFocus) return
+    const { forwardFocus: _focus, ...rest } = this.state
+    this.save(rest)
+  }
+
+  /** Alias a bot answer to the same discussion as the inbound message and album fragments. */
+  rememberForwardAnswer(inputId: number, answerId: number): void {
+    const forwards = this.state.forwards
+    if (!forwards || !Number.isSafeInteger(answerId) || answerId <= 0) return
+    const item = forwards.find(item => item.messages.includes(inputId))
+    if (item) this.save({ ...this.state, forwards: forwards.map(entry => entry === item
+      ? { ...entry, messages: [...entry.messages.slice(-299), answerId] } : entry) })
+  }
+
   beginFollowUp(message: Message, provenance: Provenance): 'accepted' | 'duplicate' | 'full' {
     if (!this.isOwner(message)) throw new Error('Codex inbox owner mismatch')
     if (this.state.accepted.includes(message.message_id)) return 'duplicate'
@@ -221,7 +280,7 @@ export class CodexInbox {
   }
 
   claimAlbumFollowUp(id: string): Message[] | undefined {
-    if (this.state.followUp) return
+    if (this.state.followUp || (Object.hasOwn(this.state.albums, id) && isForwardGroup(this.state.albums[id]!))) return
     return this.moveAlbum(id, true)
   }
 
@@ -231,14 +290,19 @@ export class CodexInbox {
     const albums = { ...this.state.albums }
     delete albums[id]
     const ordered = [...group].sort((a, b) => a.message_id - b.message_id)
-    this.save(followUp ? { ...this.state, albums, followUp: ordered, followUpIndex: this.state.ready.length }
-      : { ...this.state, albums, ready: [...this.state.ready, ordered] })
+    const ready = this.state.ready.slice()
+    const before = isForwardGroup(ordered) ? ready.findIndex(batch => batch[0]!.message_id > ordered[0]!.message_id) : -1
+    if (!followUp) ready.splice(before < 0 ? ready.length : before, 0, ordered)
+    this.save(followUp ? { ...this.state, albums, followUp: ordered, followUpIndex: ready.length }
+      : { ...this.state, albums, ready })
     return ordered
   }
 
   take(): Message[] | undefined {
     if (this.state.active || this.state.followUp) return undefined
     const [group, ...ready] = this.state.ready
+    if (group && group[0]!.message_id > 0 && Object.values(this.state.albums).some(album =>
+      isForwardGroup(album) && album.some(item => item.message_id < group[0]!.message_id))) return undefined
     if (group) this.save({ ...this.state, ready, active: { messages: group, outcome: { stage: 'claimed' } } })
     return group
   }
@@ -258,7 +322,20 @@ export class CodexInbox {
   }
 
   assignTurn(id: number, turnId: string, thread?: string): void {
-    this.updateActive(id, { stage: 'running', turnId, ...(thread === undefined ? {} : { thread }) })
+    const active = this.state.active
+    if (active?.messages[0]?.message_id !== id) return
+    const route = thread && this.provenance(id).origin === 'owner' ? this.forwardRoute(active.messages) : undefined
+    const outcome = { stage: 'running' as const, turnId, ...(thread === undefined ? {} : { thread }) }
+    if (!route || !thread) {
+      this.updateActive(id, outcome)
+      return
+    }
+    const forwards = this.state.forwards ?? []
+    const existing = forwards.find(item => item.thread === thread)
+    const messages = [...new Set([...(existing?.messages ?? []), ...active.messages.map(item => item.message_id)])].slice(-300)
+    const next = existing ? forwards.map(item => item === existing ? { thread, messages } : item)
+      : [...forwards.slice(1 - forwardLimit), { thread, messages }]
+    this.save({ ...this.state, active: { ...active, outcome }, forwards: next, forwardFocus: thread })
   }
 
   complete(id: number, reply: InboxReply, continueGoal?: boolean, restartBridge?: boolean, restartVerification?: boolean): void {

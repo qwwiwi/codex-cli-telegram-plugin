@@ -411,17 +411,15 @@ def inside_workspace(path, workspace):
 
 
 def valid_turn_policy(params, workspace):
-    """A turn override is either absent or the restricted workspace-write shape.
-
-    approvalPolicy "never" is the agent turn; "on-request" restores the owner
-    policy the relay opens every thread with. Both write only inside the
-    configured workspace; full access and any other shape are refused.
-    """
+    """Allow the workspace policy and read-only forward discussions with no network or approvals."""
     if "approvalPolicy" not in params and "sandboxPolicy" not in params:
         return True
     policy = params.get("sandboxPolicy")
     if params.get("approvalPolicy") not in ("never", "on-request") or not isinstance(policy, dict):
         return False
+    if policy.get("type") == "readOnly":
+        return (params["approvalPolicy"] == "never"
+                and policy.keys() == {"type", "networkAccess"} and policy["networkAccess"] is False)
     roots = policy.get("writableRoots")
     return (policy.keys() == {"type", "writableRoots", "networkAccess", "excludeTmpdirEnvVar", "excludeSlashTmp"}
             and policy["type"] == "workspaceWrite"

@@ -74,12 +74,13 @@ const runMainInput = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).t
   const { brain, first, input, ownerProvenance, classifyTurn, hasMemoryCue, ownerWords, questions, onTurn } = deps
   const ownerId = 42, brainScope = 'test', verification = false, stopping = false, epoch = 0, stopEpoch = 0
   const bot = { botInfo: { id: 7 } }
-  const messages = [first], inbox = { provenance: () => ownerProvenance }
+  const messages = [first], sender = ownerProvenance
+  const forward = first.forward_origin ? { kind: 'forward' } : undefined
   ${section('    const brainKey =', '    function brainRecovery(')}
   return (async () => {
     let brainTurn
-    ${section('          const sender = inbox.provenance(first.message_id)', '          const isolate = turnOrigin.isolate')}
-    ${section('          const voiceError = first.voice', '          const prompt = ownerTurn(')}
+    ${section('          const confirmedVoice =', '          const isolate = turnOrigin.isolate')}
+    ${section('          const voiceError = first.voice', '          const prompt =')}
     return onTurn(turnOrigin, brainTurn)
   })()
 `))
