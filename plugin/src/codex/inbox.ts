@@ -327,12 +327,19 @@ export class CodexInbox {
     return this.state.sides?.[String(id)]?.unconfirmed === true
   }
 
-  /** Codex accepted the reserved side turn. */
+  /** Codex accepted the reserved side turn, or the side turn of the uncertain follow-up. */
   startSide(id: number, thread: string, origin: TurnOrigin): void {
-    const side = this.state.sides?.[String(id)]
-    if (!side?.unconfirmed) return
-    this.save({ ...this.state, sides: { ...this.state.sides,
-      [String(id)]: { messages: side.messages, thread, origin: storedOrigin(origin) } } })
+    const key = String(id)
+    const side = this.state.sides?.[key]
+    if (side?.unconfirmed) {
+      this.save({ ...this.state, sides: { ...this.state.sides,
+        [key]: { messages: side.messages, thread, origin: storedOrigin(origin) } } })
+      return
+    }
+    const { followUp, followUpIndex: _index, ...pending } = this.state
+    if (side || followUp?.[0]?.message_id !== id) return
+    this.save({ ...pending, sides: { ...pending.sides,
+      [key]: { messages: followUp, thread, origin: storedOrigin(origin) } } })
   }
 
   /** Moves the uncertain follow-up out of the queue's way, keeping its record as a side job. */
