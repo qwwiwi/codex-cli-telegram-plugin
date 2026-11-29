@@ -201,6 +201,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         const side = params.threadId
         const turnId = 'side-turn-' + ++sideTurnNumber
         const text = params.input[0].text
+        // A side turn Codex refuses: turn/start errors and the turn never starts.
+        if (text.endsWith('side-fail')) {
+          emit({ id, error: { code: -32603, message: 'Side turn refused' } })
+          break
+        }
         // A side turn reports as a fresh thread would: started, usage, then its answer.
         emit({ method: 'turn/started', params: { threadId: side, turn: { id: turnId } } })
         emit({ method: 'thread/tokenUsage/updated', params: {

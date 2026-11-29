@@ -111,6 +111,8 @@ async function withBusyMain(check: (fixture: {
   sideRunning: () => number
   completeFirstSide: () => void
   mainRunning: () => boolean
+  root: string
+  errors: string[]
 }) => Promise<void>, mainMessage: Message = ownerMessage(1, mainTitle), formatReminderOn = true,
   maxParallel?: number): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'server-side-brain-'))
@@ -182,7 +184,7 @@ async function withBusyMain(check: (fixture: {
       const { admit } = handlers(() => {}, errors)
       await check({ side, requests, mainThread: codex.currentThread, brain, sentReplies, renderEyes,
         admit, inbox, openSideFork, sideRunning: () => codex.sideRunning,
-        completeFirstSide: () => writeFileSync(completeGate, ''), mainRunning: () => codex.isRunning })
+        completeFirstSide: () => writeFileSync(completeGate, ''), mainRunning: () => codex.isRunning, root, errors })
       expect(errors).toEqual([])
     } finally {
       openSideFork()
@@ -237,6 +239,29 @@ test.each([7, 8])('[R03] cap %i admits a burst while the first side fork is stil
     expect(sideRunning()).toBe(cap - 1)
     expect(mainRunning()).toBe(true)
   }, undefined, true, cap)
+})
+
+test('[R03] a side Codex refuses goes back to the main queue once, in arrival order, and frees its slot', async () => {
+  await withBusyMain(async ({ admit, inbox, requests, mainThread, openSideFork, sideRunning, root, errors }) => {
+    const refused = ownerMessage(3, 'Independent question side-fail')
+    const later = ownerMessage(4, 'уточнение: add the totals')
+    await admit(refused)
+    await waitForCount(() => requests('thread/fork').length, 1)
+    // A correction that arrived while the side was opening waits for the main thread.
+    await admit(later)
+    openSideFork()
+    await waitForCount(() => Number(inbox.isQueued(refused.message_id)), 1)
+    await waitForCount(() => Number(inbox.sideJobs.length === 0 && sideRunning() === 0), 1)
+    const sideStarts = requests('turn/start').filter(request => request.threadId !== mainThread)
+    expect(sideStarts.filter(request => String(prompt(request)).includes(refused.text))).toHaveLength(1)
+    const saved = object(JSON.parse(readFileSync(join(root, 'codex-inbox.json'), 'utf8')))
+    const ready = Array.isArray(saved.ready) ? saved.ready.map(group => Array.isArray(group) ? object(group[0]).message_id : 0) : []
+    expect(ready).toEqual([refused.message_id, later.message_id])
+    // Not offered to a side again: only the main thread takes it now.
+    expect(inbox.queuedSideMessages).toEqual([])
+    expect(errors.filter(error => error.startsWith('Could not finish a parallel Codex turn'))).toHaveLength(1)
+    errors.length = 0
+  }, undefined, true, 2)
 })
 
 test('[R02] default Brain gives an owner side turn the live main task title, step and elapsed time', async () => {
