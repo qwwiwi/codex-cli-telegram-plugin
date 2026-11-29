@@ -353,9 +353,22 @@ export class CodexInbox {
     if (!message.media_group_id && !hasForwardQuestion(message)) return {}
     const text = (message.text ?? message.caption)?.trim()
     if (text && newTopic.test(text)) return {}
-    const forward = this.pendingForward([message, ...album])
+    // "the latest post" picks its discussion when it runs (forwardRoute), never the resuming one.
+    const forward = this.pendingForward([message, ...album]) ??
+      (text && latestForward.test(text) ? undefined : this.resumingDiscussion())
     if (forward === undefined) return {}
     return { forwardWaits: { ...this.state.forwardWaits, [String(message.message_id)]: forward } }
+  }
+
+  // 958 item 5: the active owner turn is a follow-up of the focused discussion (its resume may still fail and
+  // clear the focus). A question admitted behind it belongs to that discussion: one of its message IDs.
+  private resumingDiscussion(): number | undefined {
+    const focus = this.state.forwardFocus
+    const active = this.state.active?.messages
+    if (!focus || !active?.length || this.provenance(active[0]!.message_id).origin !== 'owner') return undefined
+    const route = this.forwardRoute(active)
+    if (route?.kind !== 'follow-up' || route.thread !== focus) return undefined
+    return this.state.forwards?.find(item => item.thread === focus)?.messages[0]
   }
 
   sealAlbum(id: string): boolean {

@@ -136,6 +136,33 @@ test('Sol (b): the 513th forward leaves the oldest thread classified as guest af
     expect(restarted.isGuestThread('thread-512')).toBe(true)
   }))
 
+test('item 5: a question queued while a focused discussion resumes is bound at admission and survives a failed resume', () =>
+  withInbox((inbox, root) => {
+    const post = message(10, 'Post', { forward_origin: origin })
+    expect(take(inbox, post)).toEqual({ kind: 'forward' })
+    inbox.assignTurn(10, 'turn-1', 'forward-thread')
+    inbox.finish(10)
+    // The first question resumes the focused discussion; the second arrives before the resume answered.
+    expect(take(inbox, message(11, 'Кто автор?'))).toEqual({ kind: 'follow-up', thread: 'forward-thread' })
+    const second = message(12, 'А когда он это опубликовал?')
+    expect(inbox.receive(second, ownerProvenance)).toBe('accepted')
+    // The resume fails (server.ts): focus is cleared and the first question ends.
+    inbox.clearForwardFocus()
+    inbox.finish(11)
+    const restarted = new CodexInbox(root, owner.id)
+    expect(restarted.take()).toEqual([second])
+    expect(restarted.forwardRoute([second])).toEqual({ kind: 'follow-up', thread: 'forward-thread' })
+  }))
+
+test('item 5: with no discussion resuming, a plain message is not bound to the old focus', () => withInbox(inbox => {
+  const post = message(10, 'Post', { forward_origin: origin })
+  expect(take(inbox, post)).toEqual({ kind: 'forward' })
+  inbox.assignTurn(10, 'turn-1', 'forward-thread')
+  inbox.finish(10)
+  inbox.clearForwardFocus()
+  expect(take(inbox, message(11, 'Что у нас на завтра?'))).toBeUndefined()
+}))
+
 test('item 3: guest threads live in their own append-only store; inbox saves never rewrite them', () =>
   withInbox((_, root) => {
     // A file from before the store: its guests move to the store once and leave the inbox file.
