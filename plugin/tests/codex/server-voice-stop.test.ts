@@ -36,6 +36,8 @@ const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transform
   const work = { begin: noop, finish: noop, hasBackground: false }
   const send = sent, finishMirror = noop, hudAnchor = { refresh: noop }
   const admission = { blocker: () => false }, queueNotices = { pickedUp: noop }, controls = {}
+  // Parallel side promotion is outside this harness: startNext's call to it is a no-op here.
+  const startQueuedSides = () => false
   const isRestartVerificationMessage = () => false
   // 958 item 1: the startup forward proof passed.
   const forwardGuard = { problem: undefined }
