@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -37,6 +37,14 @@ test('item 1: the owner hook command is found with or without --thread-role, a Y
   expect(ownerPermissionHookCommand(codexHome(() => flagged))).toBe(flagged)
   expect(() => ownerPermissionHookCommand(codexHome(() => '/opt/bun /opt/krot/codex-permission-hook.js /opt/p.yaml'))).toThrow()
   expect(() => ownerPermissionHookCommand(codexHome(() => undefined))).toThrow()
+  // Codex would not call a hook matched to Bash only for an MCP tool, nor any hook with hooks switched off.
+  const narrow = codexHome(() => undefined)
+  writeFileSync(join(narrow, 'config.toml'), '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\n' +
+    'type = "command"\ncommand = ' + JSON.stringify(plain) + '\n')
+  expect(() => ownerPermissionHookCommand(narrow)).toThrow()
+  const off = codexHome(() => plain)
+  writeFileSync(join(off, 'config.toml'), '[features]\nhooks = false\n\n' + readFileSync(join(off, 'config.toml'), 'utf8'))
+  expect(() => ownerPermissionHookCommand(off)).toThrow()
 })
 
 /** Runs the startup forward proof against a real thread-role endpoint; `hookLine` gets the fixture folder and the port. */

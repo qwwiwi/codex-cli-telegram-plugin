@@ -37,6 +37,8 @@ const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transform
   const send = sent, finishMirror = noop, hudAnchor = { refresh: noop }
   const admission = { blocker: () => false }, queueNotices = { pickedUp: noop }, controls = {}
   const isRestartVerificationMessage = () => false
+  // 958 item 1: the startup forward proof passed.
+  const forwardGuard = { problem: undefined }
   const ready = [[message]]
   const inbox = realInbox ?? {
     take: () => ready.shift(), cancelContinuation: noop, clearForwardFocus: noop, forwardRoute, provenance: () => ({ origin: 'owner' }),

@@ -320,11 +320,13 @@ function validHookCommand(command: string, roleFlag: RoleFlag = 'required'): boo
   return core.length === 5 || NAME.test(core[5]!)
 }
 
-// Command strings of every PreToolUse handler of one hooks table; other events are ignored.
-function preToolUseCommands(hooks: unknown): string[] {
+// Command strings of every PreToolUse handler of one hooks table; other events are ignored. With
+// `everyTool`, only groups whose matcher covers every tool (absent or "*"), MCP calls included.
+function preToolUseCommands(hooks: unknown, everyTool = false): string[] {
   const groups = record(hooks).PreToolUse
   if (!Array.isArray(groups)) return []
-  return groups.flatMap(group => {
+  return groups.filter(group => !everyTool || record(group).matcher === undefined || record(group).matcher === '*')
+    .flatMap(group => {
     const handlers = record(group).hooks
     return Array.isArray(handlers) ? handlers.map(record)
       .filter(handler => handler.type === 'command' && typeof handler.command === 'string')
@@ -340,7 +342,12 @@ function preToolUseCommands(hooks: unknown): string[] {
  * not exactly one such command, or one of them has another shape.
  */
 function ownerHookCommand(ownerCodexHome: string, ownerConfig: Record<string, unknown>, roleFlag: RoleFlag = 'required'): string {
-  const commands = preToolUseCommands(ownerConfig.hooks)
+  // The forward proof (optional flag) runs the command itself, so it must also show Codex calls it for every tool.
+  const everyTool = roleFlag === 'optional'
+  if (everyTool && record(ownerConfig.features).hooks === false) {
+    throw new PublicHomeError('Codex hooks are switched off (features.hooks = false) in the owner Codex config')
+  }
+  const commands = preToolUseCommands(ownerConfig.hooks, everyTool)
   const hooksJsonPath = join(ownerCodexHome, 'hooks.json')
   if (existsSync(hooksJsonPath)) {
     let parsed: unknown
@@ -349,7 +356,7 @@ function ownerHookCommand(ownerCodexHome: string, ownerConfig: Record<string, un
     } catch {
       throw new PublicHomeError('Cannot read the owner Codex hooks file ' + hooksJsonPath)
     }
-    commands.push(...preToolUseCommands(record(parsed).hooks))
+    commands.push(...preToolUseCommands(record(parsed).hooks, everyTool))
   }
   const ours = [...new Set(commands.filter(command => command.includes(HOOK_MARK)))]
   const invalid = ours.filter(command => !validHookCommand(command, roleFlag))
