@@ -393,6 +393,8 @@ Off by default; on with `KROT_CODEX_PARALLEL=1` (`codex/parallel.ts`). While the
 3. A message that starts with a correction word goes to the main turn. The word must be whole and at the start, case does not matter. Defaults: `уточнение`, `поправка`, `к задаче`, `стоп`; set your own with `KROT_CODEX_CORRECTION_WORDS`.
 4. Anything else starts a side thread (`thread/start` and `turn/start` on a new thread in the same app-server) if fewer than `KROT_CODEX_MAX_PARALLEL` threads run (main included, 1 to 8, default 2). Otherwise it is queued and the owner gets a notice listing what runs.
 
+Side starts reserve their slots in the inbox before opening a Codex thread. At cap 8, up to seven sides can be starting or running alongside the main turn. When a side finishes while the main turn is busy, the bridge checks the queue for messages that can use the freed slot. The main thread still takes queued messages when it becomes available.
+
 **How a side turn works.** Its instructions tell Codex what the main thread is doing, not to touch the main task's files, and that a real correction should be sent as a reply or start with a correction word. Side threads do not change `codex-thread.json`, the HUD or the status bubble. `/stop` interrupts them together with the main turn.
 
 **Older side replies.** `KROT_CODEX_SIDE_REPLY=1` is a separate, older feature (`codex/side-reply.ts`). It answers a short side question (for example one starting with «быстрый вопрос:») with a one-off query, timeout 25 s, without starting a thread.

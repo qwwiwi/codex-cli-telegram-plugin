@@ -1,5 +1,5 @@
 // Recovery of work that was in flight when the bridge stopped: an uncertain
-// follow-up (turn/start sent, no answer yet) and side turns Codex accepted.
+// follow-up, side turns still starting, and side turns Codex accepted.
 //
 // Rules: a notice never quotes a synthetic (non-positive) message id, so it is
 // sent as plain text; a notice Telegram refuses is logged and never blocks

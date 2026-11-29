@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
@@ -13,7 +13,7 @@ import { formatReminder, sideOwnerTurn } from '../../src/codex/format-reminder.j
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { prepareInbound } from '../../src/codex/media.js'
 import { hideLeaseCompletions } from '../../src/codex/lease.js'
-import { SideRegistry, sideInstructions, taskTitle } from '../../src/codex/parallel.js'
+import { SideRegistry, busyNotice, parallelSettings, routeWhileBusy, sideInstructions, taskTitle } from '../../src/codex/parallel.js'
 import { agentBody, ownerProvenance } from '../../src/codex/provenance.js'
 import { RenderEyes, renderNote } from '../../src/codex/render-eyes.js'
 import { object } from '../../src/codex/rpc.js'
@@ -35,14 +35,17 @@ function section(start: string, end: string): string {
 const bindSide = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
   const { brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, ownerOrigin, redactSecrets, taskTitle,
     agentBody, SideStatusCard, sideFirstStage, sideThinking, sideInstructions, sideOwnerTurn, hasMemoryCue,
-    hideLeaseCompletions, sideEndNotice, warnError, sideDone, prepareMessages, sentReplies, formatReminderOn, renderEyes,
-    foreignProvenance, hasForeignReply } = deps
+    hideLeaseCompletions, sideEndNotice, warnError, onSideDone, prepareMessages, sentReplies, formatReminderOn, renderEyes,
+    foreignProvenance, hasForeignReply, ownerProvenance, routeWhileBusy, busyNotice, parallel } = deps
   const brainScope = 'test', stopEpoch = 0, stopping = false, hudReady = false, goalActive = false
+  const resetting = false, recoveringInbox = false, recoveringGoal = false, deliveringGoal = false
+  const task = true, approvals = undefined, selfRestartEnabled = false
   const secrets = [], mainStartedAt = Date.now() - 180_000, ownerChat = String(ownerId)
   const plans = [{ content: 'Check the migration', status: 'in_progress' }]
   const sideCards = new Map()
   const agentChatInstructions = '', chatContext = () => ''
-  const log = { info: () => {} }, send = async () => {}
+  const log = { info: () => {} }, send = async text => { throw new Error(text) }
+  const queueNotices = { notify: async () => {}, pickedUp: async () => {} }
   const sendFinalText = async (text, _origin, _files, _replyTo, _inboxId, onSent) => {
     const delivered = await telegram.sendMessage(ownerChat, text, {})
     sentReplies.push(delivered.message_id)
@@ -50,12 +53,17 @@ const bindSide = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).trans
     return false
   }
   const recordBrainDelivery = async (ticket, outcome) => { if (ticket) await brain.turnDelivered(ticket, outcome) }
-  const startNext = () => {}, resumeInbox = () => {}
+  const startNext = () => { if (sides.size === 0) onSideDone() }, resumeInbox = () => {}
   const admission = { blocker: () => undefined }
   ${section('    const brainKey =', '    function brainRecovery(')}
-  ${section('    function mainSummary()', '    function sideDone()')}
-  ${section('    function launchSide(', '    // Owner Telegram input only.')}
-  return launchSide
+  ${section('    function mainSummary()', '    // Owner Telegram input only.')}
+  ${section('    async function queueWhileBusy(', '    async function steerClaimed(')}
+  async function admit(message) {
+    const ctx = { message }, action = undefined, text = message.text?.trim(), hasInput = !!text
+    ${section('      if (parallel.enabled && !action', '      if (!brain.enabled && !action')}
+    if (inbox.receive(message, ownerProvenance) !== 'accepted') throw new Error('Message was not admitted')
+  }
+  return { launchSide, admit }
 `))
 
 const ownerId = 42
@@ -97,12 +105,26 @@ async function withBusyMain(check: (fixture: {
   brain: ReturnType<typeof createBrainBridge>
   sentReplies: readonly number[]
   renderEyes: RenderEyes
-}) => Promise<void>, mainMessage: Message = ownerMessage(1, mainTitle), formatReminderOn = true): Promise<void> {
+  admit: (message: Message) => Promise<void>
+  inbox: CodexInbox
+  openSideFork: () => void
+  sideRunning: () => number
+  completeFirstSide: () => void
+  mainRunning: () => boolean
+}) => Promise<void>, mainMessage: Message = ownerMessage(1, mainTitle), formatReminderOn = true,
+  maxParallel?: number): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'server-side-brain-'))
   const rpcLog = join(root, 'rpc.jsonl')
+  const gate = join(root, 'open-side-fork')
+  const completeGate = join(root, 'complete-first-side')
+  const openSideFork = () => writeFileSync(gate, '')
+  const parallel = parallelSettings({ KROT_CODEX_PARALLEL: '1', KROT_CODEX_MAX_PARALLEL: String(maxParallel) })
   const brain = createBrainBridge({ brainHome: join(root, 'brain'), scope: 'test' })
   const codex = new CodexSession({
-    cwd: root, stateFile: join(root, 'thread.json'), env: { KROT_FAKE_LOG: rpcLog },
+    cwd: root, stateFile: join(root, 'thread.json'),
+    env: { KROT_FAKE_LOG: rpcLog, ...(maxParallel === undefined ? {} : {
+      KROT_FAKE_SIDE_FORK_GATE: gate, KROT_FAKE_SIDE_COMPLETE_GATE: completeGate,
+    }) },
     command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts')],
     onMain: id => brain.registerOwnerMain(id), aroundMainOpen: open => brain.mainOpen(open),
   }, () => {})
@@ -134,25 +156,37 @@ async function withBusyMain(check: (fixture: {
       // The main turn started with its classified origin, as the main path records it.
       inbox.start(mainMessage.message_id, classifyTurn([mainMessage], ownerId, ownerProvenance,
         { brain: true, key: 'test:' + mainMessage.message_id }))
+      const handlers = (onSideDone: () => void, errors: string[]) => {
+        const bound: unknown = bindSide({
+          brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, ownerOrigin, redactSecrets,
+          taskTitle, agentBody, SideStatusCard, sideFirstStage, sideThinking, sideInstructions, sideOwnerTurn,
+          hasMemoryCue, hideLeaseCompletions, sideEndNotice, onSideDone, prepareMessages, sentReplies,
+          formatReminderOn, renderEyes, foreignProvenance, hasForeignReply, ownerProvenance, routeWhileBusy, busyNotice, parallel,
+          warnError: (error: unknown, text: string) => { errors.push(`${text}: ${String(error)}`) },
+        })
+        return bound as {
+          launchSide: (message: Message, reuse: string | undefined, provenance: typeof ownerProvenance) => boolean
+          admit: (message: Message) => Promise<void>
+        }
+      }
       const side = async (message: Message, reuse?: string) => {
         const done = Promise.withResolvers<void>()
         const errors: string[] = []
-        const launch: unknown = bindSide({
-          brain, codex, inbox, ownerId, sides, sideDeliveries, telegram, classifyTurn, ownerOrigin, redactSecrets,
-          taskTitle, agentBody, SideStatusCard, sideFirstStage, sideThinking, sideInstructions, sideOwnerTurn,
-          hasMemoryCue, hideLeaseCompletions, sideEndNotice, sideDone: done.resolve, prepareMessages, sentReplies,
-          formatReminderOn, renderEyes, foreignProvenance, hasForeignReply,
-          warnError: (error: unknown, text: string) => { errors.push(`${text}: ${String(error)}`) },
-        })
-        if (typeof launch !== 'function') throw new Error('Could not bind the server side callback')
-        expect(launch(message, reuse, ownerProvenance)).toBe(true)
+        expect(handlers(done.resolve, errors).launchSide(message, reuse, ownerProvenance)).toBe(true)
         await done.promise
         expect(errors).toEqual([])
       }
       const requests = (method: string) => readFileSync(rpcLog, 'utf8').trim().split('\n')
         .map(line => object(JSON.parse(line))).filter(entry => entry.method === method).map(entry => object(entry.params))
-      await check({ side, requests, mainThread: codex.currentThread, brain, sentReplies, renderEyes })
+      const errors: string[] = []
+      const { admit } = handlers(() => {}, errors)
+      await check({ side, requests, mainThread: codex.currentThread, brain, sentReplies, renderEyes,
+        admit, inbox, openSideFork, sideRunning: () => codex.sideRunning,
+        completeFirstSide: () => writeFileSync(completeGate, ''), mainRunning: () => codex.isRunning })
+      expect(errors).toEqual([])
     } finally {
+      openSideFork()
+      await codex.stopSide()
       await codex.stop()
       await main
     }
@@ -165,6 +199,45 @@ async function withBusyMain(check: (fixture: {
 function prompt(params: Record<string, unknown> | undefined): unknown {
   return Array.isArray(params?.input) ? object(params.input[0]).text : undefined
 }
+
+async function waitForCount(count: () => number, expected: number): Promise<void> {
+  for (let i = 0; i < 200 && count() < expected; i++) await Bun.sleep(10)
+  expect(count()).toBe(expected)
+}
+
+test.each([7, 8])('[R03] cap %i admits a burst while the first side fork is still opening', async cap => {
+  await withBusyMain(async ({ admit, inbox, requests, mainThread, openSideFork, sideRunning, completeFirstSide, mainRunning }) => {
+    const burst = Array.from({ length: cap }, (_, index) =>
+      ownerMessage(index + 2, 'Independent question ' + index + (index === 0 ? ' side-release' : ' side-wait')))
+    const first = burst[0]!
+    const overflow = burst.at(-1)!
+    const sideStarts = () => requests('turn/start').filter(request => request.threadId !== mainThread)
+    await admit(first)
+    await waitForCount(() => requests('thread/fork').length, 1)
+    expect(sideStarts()).toHaveLength(0)
+    for (const message of burst.slice(1)) await admit(message)
+    await admit(first)
+    expect(burst.filter(message => inbox.isQueued(message.message_id)).map(message => message.message_id))
+      .toEqual([overflow.message_id])
+
+    openSideFork()
+    await waitForCount(() => inbox.sideJobs.filter(job => job.thread).length, cap - 1)
+    expect(sideRunning()).toBe(cap - 1)
+    expect(new Set(sideStarts().map(request => request.threadId)).size).toBe(cap - 1)
+    for (const message of burst.slice(0, -1)) {
+      expect(sideStarts().filter(request => String(prompt(request)).includes(message.text))).toHaveLength(1)
+    }
+    expect(inbox.isQueued(overflow.message_id)).toBe(true)
+    expect(mainRunning()).toBe(true)
+
+    completeFirstSide()
+    await waitForCount(() => sideStarts().filter(request => String(prompt(request)).includes(overflow.text)).length, 1)
+    await waitForCount(() => inbox.sideJobs.filter(job => job.id === overflow.message_id && job.thread).length, 1)
+    expect(inbox.isQueued(overflow.message_id)).toBe(false)
+    expect(sideRunning()).toBe(cap - 1)
+    expect(mainRunning()).toBe(true)
+  }, undefined, true, cap)
+})
 
 test('[R02] default Brain gives an owner side turn the live main task title, step and elapsed time', async () => {
   await withBusyMain(async ({ side, requests }) => {
