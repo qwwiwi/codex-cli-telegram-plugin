@@ -52,6 +52,11 @@ export interface TurnOptions {
   forwardDiscussion?: boolean
 }
 
+export interface SideTurnOptions extends TurnOptions {
+  /** Runs synchronously right before turn/start is sent; a throw stops the turn before it reaches Codex. */
+  beforeTurnStart?: () => void
+}
+
 // A model from the App Server's model/list with the reasoning efforts it accepts.
 export interface CodexModel {
   name: string
@@ -562,7 +567,7 @@ export class CodexSession {
   // thread and an untrusted (agent) side starts a fresh one.
   // `onStarted` fires once Codex accepted the turn.
   async runSide(text: string, imagePaths: readonly string[] = [], reuse?: string,
-    onStarted?: (threadId: string, turnId: string) => void, options: TurnOptions = {}): Promise<Result & { threadId: string; turnId?: string }> {
+    onStarted?: (threadId: string, turnId: string) => void, options: SideTurnOptions = {}): Promise<Result & { threadId: string; turnId?: string }> {
     const forward = options.forwardDiscussion === true
     const untrusted = options.untrusted || forward
     if (reuse !== undefined) {
@@ -603,6 +608,7 @@ export class CodexSession {
     this.sides.set(threadId, turn)
     try {
       const sendModel = !!model && model !== this.sideThreads.get(threadId)
+      options.beforeTurnStart?.()
       const response = await this.rpc.request('turn/start', {
         threadId,
         ...(sendModel ? { model } : {}),

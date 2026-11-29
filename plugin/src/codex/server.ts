@@ -2554,8 +2554,6 @@ async function main(): Promise<void> {
             if (notifyOwner) await send(input.text)
             return
           }
-          // Past this point the turn may reach Codex: a restart settles the record instead of re-queuing it.
-          inbox.sendingSide(id)
           const isolated = sideOrigin.isolate
           const summary = isolated ? { title: 'основная задача', elapsedMs: 0 } : mainSummary()
           // R42: the render note belongs to the owner's own words. Provenance decides, with Brain on or off (off,
@@ -2576,7 +2574,12 @@ async function main(): Promise<void> {
               sideCards.set(thread, card)
             }
             release(thread)
-          }, { untrusted: agent || isolated }))
+          }, {
+            untrusted: agent || isolated,
+            // Cleared right before turn/start: from then on the turn may reach Codex and a restart settles the
+            // record instead of re-queuing it; any restart before (attachments, thread/fork) re-queues the message.
+            beforeTurnStart: () => inbox.sendingSide(id),
+          }))
           if (stopping) return
           // Stopped while the side thread was still opening: Codex never took the turn.
           if (!started) release()

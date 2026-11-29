@@ -206,6 +206,20 @@ for await (const line of createInterface({ input: process.stdin })) {
           emit({ id, error: { code: -32603, message: 'Side turn refused' } })
           break
         }
+        // A side turn whose turn/start Codex answers only once the complete gate opens: a restart meanwhile
+        // finds a turn that was sent but never confirmed.
+        const holdGate = process.env.KROT_FAKE_SIDE_COMPLETE_GATE
+        if (holdGate && text.endsWith('side-hold')) {
+          afterFile(holdGate, () => {
+            emit({ method: 'turn/started', params: { threadId: side, turn: { id: turnId } } })
+            respond({ turn: { id: turnId } })
+            emit({ method: 'item/completed', params: {
+              threadId: side, turnId, item: { type: 'agentMessage', phase: 'final_answer', text: 'side: ' + text },
+            } })
+            emit({ method: 'turn/completed', params: { threadId: side, turn: { id: turnId, status: 'completed' } } })
+          })
+          break
+        }
         // A side turn reports as a fresh thread would: started, usage, then its answer.
         emit({ method: 'turn/started', params: { threadId: side, turn: { id: turnId } } })
         emit({ method: 'thread/tokenUsage/updated', params: {
