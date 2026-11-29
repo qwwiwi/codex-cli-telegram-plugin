@@ -55,11 +55,12 @@ type Outcome = { stage: 'claimed' } | { stage: 'running'; turnId?: string; threa
     textPlan?: PlanV3 }
 // `origin`: the turn origin classified when the turn started; a record without one is a guest's.
 type Active = { messages: Message[]; outcome: Outcome; work?: Work; origin?: StoredTurnOrigin }
-// A side turn Codex accepted (turn/start answered); kept until the side turn finishes.
-// `unconfirmed`: a follow-up held by recovery because its dead letter could not be written.
+// A side turn is reserved before startup and kept until it finishes.
+// `unconfirmed`: turn/start hasn't answered, or recovery couldn't write a follow-up's dead letter.
 export type SideJob = { messages: Message[]; thread?: string; unconfirmed?: true; origin?: StoredTurnOrigin }
 type Pending = { ready: Message[][]; albums: Record<string, Message[]>; accepted: number[]; active?: Active;
   followUp?: Message[]; followUpIndex?: number; sides?: Record<string, SideJob>;
+  queuedSides?: number[];
   // Who wrote each held message, keyed by message id. Missing means "not the owner".
   origins?: Record<string, Provenance>
   forwards?: ForwardDiscussion[]
@@ -96,6 +97,8 @@ export class CodexInbox {
             Array.isArray(group) && group.length > 0 && group.length <= 10 && group.every(msg => this.isOwner(msg)))) {
         throw new Error('Invalid Codex inbox')
       }
+      if (state.queuedSides !== undefined &&
+          (!Array.isArray(state.queuedSides) || !state.queuedSides.every(Number.isSafeInteger))) delete state.queuedSides
       const savedForwards = Array.isArray(state.forwards) ? state.forwards : undefined
       const forwards = savedForwards?.filter(item => isGuestThreadId(item?.thread))
       if (forwards?.every(item => Array.isArray(item.messages) && item.messages.every(Number.isSafeInteger))) {
@@ -184,11 +187,17 @@ export class CodexInbox {
     return this.state.followUp?.[0]
   }
 
-  /** Side turns Codex accepted before the bridge stopped. */
+  /** Reserved and running side turns, including unfinished work from before a restart. */
   get sideJobs(): Array<Omit<SideJob, 'origin'> & { id: number; origin: TurnOrigin }> {
     return Object.entries(this.state.sides ?? {}).map(([id, side]) => ({
       ...side, id: Number(id), origin: parseTurnOrigin(side.origin, Number(id)),
     }))
+  }
+
+  /** Side-eligible messages that waited for capacity, in inbox order. */
+  get queuedSideMessages(): Message[] {
+    const queued = new Set(this.state.queuedSides)
+    return this.state.ready.flatMap(([message]) => message && queued.has(message.message_id) ? [message] : [])
   }
 
   /** The origin of the active turn, bound to the thread and turn saved for it; a record without one is a guest's. */
@@ -294,12 +303,36 @@ export class CodexInbox {
     return 'accepted'
   }
 
-  /** Codex accepted the side turn of the uncertain follow-up: keep it as a side job until it finishes. */
+  /** Reserve a side before its first await, including when moving it out of the queue. */
+  beginSide(message: Message, provenance: Provenance, queued = false): 'accepted' | 'duplicate' {
+    if (!this.isOwner(message)) throw new Error('Codex inbox owner mismatch')
+    const id = message.message_id
+    const key = String(id)
+    const { accepted, ready, sides } = this.state
+    if (sides?.[key]) return 'duplicate'
+    let nextReady = ready
+    if (queued) {
+      const index = this.state.queuedSides?.includes(id) ? ready.findIndex(group => group[0]?.message_id === id) : -1
+      if (index < 0) return 'duplicate'
+      nextReady = ready.slice()
+      nextReady.splice(index, 1)
+    } else if (accepted.includes(id)) return 'duplicate'
+    this.save({ ...this.state, ready: nextReady, accepted: queued ? accepted : [...accepted.slice(-299), id],
+      sides: { ...sides, [key]: { messages: [message], unconfirmed: true } },
+      origins: this.withOrigin(message, provenance) })
+    return 'accepted'
+  }
+
+  isStartingSide(id: number): boolean {
+    return this.state.sides?.[String(id)]?.unconfirmed === true
+  }
+
+  /** Codex accepted the reserved side turn. */
   startSide(id: number, thread: string, origin: TurnOrigin): void {
-    const { followUp, followUpIndex: _index, ...pending } = this.state
-    if (followUp?.[0]?.message_id !== id) return
-    this.save({ ...pending, sides: { ...pending.sides,
-      [String(id)]: { messages: followUp, thread, origin: storedOrigin(origin) } } })
+    const side = this.state.sides?.[String(id)]
+    if (!side?.unconfirmed) return
+    this.save({ ...this.state, sides: { ...this.state.sides,
+      [String(id)]: { messages: side.messages, thread, origin: storedOrigin(origin) } } })
   }
 
   /** Moves the uncertain follow-up out of the queue's way, keeping its record as a side job. */
@@ -309,11 +342,13 @@ export class CodexInbox {
     this.save({ ...pending, sides: { ...pending.sides, [String(id)]: { messages: followUp, unconfirmed: true } } })
   }
 
-  finishSide(id: number): void {
+  finishSide(id: number, enqueue = false): void {
+    const side = this.state.sides?.[String(id)]
+    if (!side) return
     const sides = { ...this.state.sides }
-    if (!Object.hasOwn(sides, String(id))) return
     delete sides[String(id)]
-    this.save({ ...this.state, sides })
+    const ready = enqueue ? [...this.state.ready, side.messages] : this.state.ready
+    this.save({ ...this.state, sides, ready })
   }
 
   finishFollowUp(id: number, enqueue = false): void {
@@ -325,7 +360,8 @@ export class CodexInbox {
     }
   }
 
-  receive(message: Message, provenance: Provenance, prioritize = false): 'accepted' | 'duplicate' | 'full' {
+  receive(message: Message, provenance: Provenance, prioritize = false, options?: { waitForSide: true }):
+    'accepted' | 'duplicate' | 'full' {
     if (!this.isOwner(message)) throw new Error('Codex inbox owner mismatch')
     if (this.state.accepted.includes(message.message_id)) return 'duplicate'
     const group = message.media_group_id
@@ -344,6 +380,7 @@ export class CodexInbox {
       const ready = prioritize ? [[message], ...this.state.ready] : [...this.state.ready, [message]]
       const followUpIndex = this.state.followUpIndex
       this.save({ ...this.state, accepted, ready, origins, ...forwardWaits,
+        ...(options?.waitForSide ? { queuedSides: [...(this.state.queuedSides ?? []), message.message_id] } : {}),
         ...(prioritize && followUpIndex !== undefined ? { followUpIndex: followUpIndex + 1 } : {}) })
     }
     return 'accepted'
@@ -549,6 +586,10 @@ export class CodexInbox {
     state = { ...state, origins: Object.fromEntries(Object.entries(state.origins ?? {}).filter(([id]) => held.has(id))) }
     if (state.forwardWaits) {
       state.forwardWaits = Object.fromEntries(Object.entries(state.forwardWaits).filter(([id]) => held.has(id)))
+    }
+    if (state.queuedSides?.length) {
+      const ready = new Set(state.ready.map(group => group[0]!.message_id))
+      state.queuedSides = state.queuedSides.filter(id => ready.has(id))
     }
     atomicWriteInRoot({ root: this.root }, filename, JSON.stringify(state) + '\n')
     this.state = state

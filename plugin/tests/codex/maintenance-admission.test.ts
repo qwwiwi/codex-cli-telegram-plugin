@@ -37,7 +37,7 @@ function bind(maintenance: boolean) {
       compact: () => { events.push('codex.compact'); return Promise.resolve('completed') },
     },
     work: { begin: () => { events.push('work.begin') }, finish: () => undefined },
-    inbox: { beginFollowUp: () => { events.push('inbox.beginFollowUp'); return 'accepted' } },
+    inbox: { beginSide: () => { events.push('inbox.beginSide'); return 'accepted' } },
   }
   const bound: unknown = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
     const { admission, send, codex, work, inbox } = deps
@@ -74,5 +74,5 @@ test('[S9] a parallel side turn is not launched under the maintenance reservatio
   expect(blocked.events).toEqual([])
   const open = bind(false)
   expect(open.launchSide({ message_id: 5 }, undefined, { origin: 'owner' })).toBe(true)
-  expect(open.events).toEqual(['inbox.beginFollowUp'])
+  expect(open.events).toEqual(['inbox.beginSide'])
 })

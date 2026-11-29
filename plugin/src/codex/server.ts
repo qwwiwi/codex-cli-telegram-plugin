@@ -2466,8 +2466,29 @@ async function main(): Promise<void> {
       }
     }
 
-    function sideDone(): void {
+    function startQueuedSides(): void {
+      if (!parallel.enabled || resetting || recoveringInbox || recoveringGoal || deliveringGoal ||
+          !(task || goalActive || codex.isRunning) || admission.blocker() === 'maintenance') return
+      for (const message of inbox.queuedSideMessages) {
+        if (1 + sides.size >= parallel.maxParallel) break
+        if (inbox.shouldQueueForward(message)) continue
+        const decision = routeWhileBusy({ text: message.text?.trim() ?? message.caption,
+          replyTo: message.reply_to_message?.message_id }, { ...parallel, sides })
+        if (decision.route !== 'side') continue
+        try {
+          if (launchSide(message, decision.thread, inbox.provenance(message.message_id), true)) {
+            void queueNotices.pickedUp(message.message_id)
+          }
+        } catch (error) {
+          warnError(error, 'Could not claim a queued parallel turn')
+          break
+        }
+      }
+    }
+
+    function sideDone(epoch: number): void {
       if (stopping) return
+      if (epoch === stopEpoch) startQueuedSides()
       if (!task && !goalActive && !codex.isRunning && codex.sideRunning === 0) approvals?.cancelAll()
       if (hudReady) hudAnchor.refresh()
       startNext()
@@ -2476,12 +2497,11 @@ async function main(): Promise<void> {
 
     // Starts a side turn for one message; false leaves it to the usual path.
     // The record stays in the inbox until the side turn finished (see side-recovery.ts).
-    function launchSide(message: Message, reuse: string | undefined, provenance: Provenance): boolean {
+    function launchSide(message: Message, reuse: string | undefined, provenance: Provenance, queued = false): boolean {
       // Under the maintenance reservation the message takes the usual path: it waits in the inbox.
       if (admission.blocker() === 'maintenance') return false
-      const outcome = inbox.beginFollowUp(message, provenance)
+      const outcome = inbox.beginSide(message, provenance, queued)
       if (outcome === 'duplicate') return true
-      if (outcome !== 'accepted') return false
       if (hudReady) hudAnchor.ownerMessage()
       const id = message.message_id
       const epoch = stopEpoch
@@ -2499,28 +2519,26 @@ async function main(): Promise<void> {
       card?.show(sideFirstStage(message))
       let cardThread: string | undefined
       void (async () => {
-        // A reply to the bot's answer from the verified owner side thread it reuses brings nothing new into that
-        // fork; any other reply target that is not the owner's own words isolates the turn (see brain-origin.ts).
-        const target = message.reply_to_message
-        const trustedReply = brainEnabled && !agent && reuse !== undefined && target?.from?.is_bot === true &&
-          sides.threadOf(target.message_id) === reuse && await brain.isSafeSide(reuse, 'side').catch(() => false)
-        const sideOrigin = classifyTurn([message], ownerId, provenance,
-          { brain: brainEnabled, key: brainKey(message), side: true, ...(trustedReply ? { trustedReply } : {}) })
         let started = false
         let brainTurn: BrainExecution | undefined
-        // `thread` set: Codex accepted the turn, keep it as a side job; unset: drop the follow-up.
-        const release = (thread?: string) => {
-          if (started) return
-          started = true
-          if (inbox.uncertainFollowUp?.message_id === id) {
-            if (thread) inbox.startSide(id, thread, sideOrigin)
-            else inbox.finishFollowUp(id, false)
-          }
-          startNext()
-        }
         try {
+          // A reply to the bot's answer from the verified owner side thread it reuses brings nothing new into that
+          // fork; any other reply target that is not the owner's own words isolates the turn (see brain-origin.ts).
+          const target = message.reply_to_message
+          const trustedReply = brainEnabled && !agent && reuse !== undefined && target?.from?.is_bot === true &&
+            sides.threadOf(target.message_id) === reuse && await brain.isSafeSide(reuse, 'side').catch(() => false)
+          const sideOrigin = classifyTurn([message], ownerId, provenance,
+            { brain: brainEnabled, key: brainKey(message), side: true, ...(trustedReply ? { trustedReply } : {}) })
+          // `thread` set: Codex accepted the turn, keep it as a side job; unset: release the reservation.
+          const release = (thread?: string) => {
+            if (started) return
+            started = true
+            if (thread) inbox.startSide(id, thread, sideOrigin)
+            else inbox.finishSide(id)
+            startNext()
+          }
           const input = await prepareMessages([message])
-          if (stopping || inbox.uncertainFollowUp?.message_id !== id) return
+          if (stopping || !inbox.isStartingSide(id)) return
           if (epoch !== stopEpoch) {
             // The owner stopped work while the attachment was being prepared.
             release()
@@ -2596,20 +2614,19 @@ async function main(): Promise<void> {
           warnError(error, 'Could not finish a parallel Codex turn', { area: 'side-turn', messageId: id })
           await recordBrainDelivery(brainTurn?.ticket, { status: 'failed', error: 'Side turn failed' }, brainTurn, !agent)
           if (stopping) return
-          if (!started && inbox.uncertainFollowUp?.message_id === id) {
-            // Codex never took it: queue it for the main thread as before.
-            started = true
-            inbox.finishFollowUp(id, true)
+          if (!started && inbox.isStartingSide(id)) {
+            // Codex never took it: put it back in the main queue.
+            inbox.finishSide(id, true)
             resumeInbox(message)
           } else if (notifyOwner && epoch === stopEpoch) {
             await send('Не удалось завершить параллельную задачу.').catch(() => undefined)
           }
         } finally {
-          // On shutdown the side job stays saved for recovery after the restart.
-          if (!stopping) settleSide()
+          // Keep records for recovery on shutdown or if the startup transition could not be saved.
+          if (!stopping && !inbox.isStartingSide(id)) settleSide()
           sides.end(id)
           if (cardThread !== undefined && sideCards.get(cardThread) === card) sideCards.delete(cardThread)
-          sideDone()
+          sideDone(epoch)
           // The answer (or the notice) is in the chat now: the status card goes away.
           await card?.close()
         }
@@ -2620,7 +2637,7 @@ async function main(): Promise<void> {
     // Owner Telegram input only.
     async function queueWhileBusy(message: Message): Promise<void> {
       try {
-        const outcome = inbox.receive(message, ownerProvenance)
+        const outcome = inbox.receive(message, ownerProvenance, false, { waitForSide: true })
         if (outcome === 'full') {
           await send('Очередь заполнена. Отправь это сообщение позже.')
           return
@@ -2866,15 +2883,15 @@ async function main(): Promise<void> {
       if (parallel.enabled && !action && !ctx.message.media_group_id && (task || goalActive || codex.isRunning) &&
           hasInput) {
         const decision = routeWhileBusy({ text: text ?? ctx.message.caption, replyTo: ctx.message.reply_to_message?.message_id },
-          { keywords: parallel.keywords, maxParallel: parallel.maxParallel, sides })
-        if (decision.route === 'queue') {
-          await queueWhileBusy(ctx.message)
-          return
-        }
+          { ...parallel, sides })
         if (decision.route === 'side') {
           try {
             if (launchSide(ctx.message, decision.thread, ownerProvenance)) return
           } catch (error) { warnError(error, 'Could not persist the Telegram message for a parallel turn') }
+        }
+        if (decision.route !== 'main') {
+          await queueWhileBusy(ctx.message)
+          return
         }
       }
       if (!brain.enabled && !action && text && !forwarded && !ctx.message.reply_to_message &&

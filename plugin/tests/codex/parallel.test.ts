@@ -74,7 +74,7 @@ test('[R02] the queue notice and side note say what is running', () => {
   expect(sideInstructions({ title: 'x'.repeat(500), elapsedMs: 0 }, ownerProvenance).length).toBeLessThan(1500)
 })
 
-test('[R03] at the largest cap seven side threads run next to the main one and the eighth message waits', () => {
+test('routing at cap 8 allows seven side reservations alongside the main turn', () => {
   const { maxParallel } = parallelSettings({ KROT_CODEX_PARALLEL: '1', KROT_CODEX_MAX_PARALLEL: '8' })
   expect(maxParallel).toBe(8)
   const sides = new SideRegistry()

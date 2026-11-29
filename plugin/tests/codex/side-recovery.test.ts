@@ -55,14 +55,16 @@ function crashedInbox(setup: (inbox: CodexInbox) => void): { dir: string; inbox:
 test('F3: crash before turn/start answered – plain notice, record cleared and the queue drains despite Telegram failing', async () => {
   const { inbox } = crashedInbox(inbox => {
     inbox.beginFollowUp(message(-5, frameAgentMessage('Verify the summary.', 'swarm')), agentProvenance('swarm'))
+    inbox.beginSide(message(7, 'First side still opening'), ownerProvenance)
+    inbox.beginSide(message(8, 'Second side still opening'), ownerProvenance)
     inbox.receive(message(6, 'следующая задача'), ownerProvenance)
   })
   const { deps, notices, letters } = failingDeps()
   await recoverInterruptedWork(inbox, deps)
-  expect(notices.length).toBe(1)
-  expect(notices[0]!.replyTo).toBeUndefined()
+  expect(notices.map(notice => notice.replyTo)).toEqual([undefined, 7, 8])
   expect(notices[0]!.text).toContain('swarm')
   expect(inbox.uncertainFollowUp).toBeUndefined()
+  expect(inbox.sideJobs).toEqual([])
   expect(letters).toEqual([{ agent: 'swarm', messageId: -5, stage: 'unconfirmed',
     text: frameAgentMessage('Verify the summary.', 'swarm') }])
   expect(inbox.take()?.[0]?.message_id).toBe(6)
@@ -70,7 +72,7 @@ test('F3: crash before turn/start answered – plain notice, record cleared and 
 
 test('F3: crash after turn/start – the side job survives the restart and is settled without blocking', async () => {
   const { dir, inbox } = crashedInbox(inbox => {
-    inbox.beginFollowUp(message(-8, frameAgentMessage('Собери отчёт', 'swarm')), agentProvenance('swarm'))
+    inbox.beginSide(message(-8, frameAgentMessage('Собери отчёт', 'swarm')), agentProvenance('swarm'))
     inbox.startSide(-8, 'side-thread', bridgeOrigin('side-thread'))
     inbox.receive(message(9, 'следующая задача'), ownerProvenance)
   })
@@ -99,9 +101,9 @@ test('off mode retains the lost agent message without sending a recovery notice'
 
 test('F3: an owner side job is quoted, and a finished side job leaves no record', async () => {
   const { inbox } = crashedInbox(inbox => {
-    inbox.beginFollowUp(message(11, 'Отдельный вопрос'), ownerProvenance)
+    inbox.beginSide(message(11, 'Отдельный вопрос'), ownerProvenance)
     inbox.startSide(11, 'side-a', bridgeOrigin('side-a'))
-    inbox.beginFollowUp(message(12, 'Готово'), ownerProvenance)
+    inbox.beginSide(message(12, 'Готово'), ownerProvenance)
     inbox.startSide(12, 'side-b', bridgeOrigin('side-b'))
     inbox.finishSide(12)
   })
@@ -124,7 +126,7 @@ function deniedDeadLetter() {
 
 test('a side job whose dead letter cannot be written keeps its record and does not block the queue', async () => {
   const { dir, inbox } = crashedInbox(inbox => {
-    inbox.beginFollowUp(message(-8, frameAgentMessage('Собери отчёт', 'swarm')), agentProvenance('swarm'))
+    inbox.beginSide(message(-8, frameAgentMessage('Собери отчёт', 'swarm')), agentProvenance('swarm'))
     inbox.startSide(-8, 'side-thread', bridgeOrigin('side-thread'))
     inbox.receive(message(9, 'следующая задача'), ownerProvenance)
   })
