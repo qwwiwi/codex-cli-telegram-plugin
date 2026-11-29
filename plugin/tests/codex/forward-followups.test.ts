@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
@@ -134,6 +134,35 @@ test('Sol (b): the 513th forward leaves the oldest thread classified as guest af
     const restarted = new CodexInbox(root, owner.id)
     expect(restarted.isGuestThread('thread-0')).toBe(true)
     expect(restarted.isGuestThread('thread-512')).toBe(true)
+  }))
+
+test('item 3: guest threads live in their own append-only store; inbox saves never rewrite them', () =>
+  withInbox((_, root) => {
+    // A file from before the store: its guests move to the store once and leave the inbox file.
+    writeFileSync(join(root, 'codex-inbox.json'), JSON.stringify({
+      ready: [], albums: {}, accepted: [], origins: {}, forwards: [{ thread: 'legacy-forward', messages: [1] }],
+      guests: Array.from({ length: 2000 }, (_, i) => 'thread-' + i),
+    }))
+    const inbox = new CodexInbox(root, owner.id)
+    const store = join(root, 'codex-guests.log')
+    expect(readFileSync(join(root, 'codex-inbox.json'), 'utf8')).not.toContain('thread-1999')
+    expect(inbox.isGuestThread('thread-0') && inbox.isGuestThread('thread-1999') && inbox.isGuestThread('legacy-forward')).toBe(true)
+    // An ordinary queue write costs the same however many guests exist.
+    const before = statSync(join(root, 'codex-inbox.json')).size
+    expect(inbox.receive(message(5, 'Привет'), ownerProvenance)).toBe('accepted')
+    expect(statSync(join(root, 'codex-inbox.json')).size - before).toBeLessThan(400)
+    // A new guest appends one line; a known one writes nothing.
+    const size = statSync(store).size
+    inbox.registerGuestThread('new-guest')
+    expect(statSync(store).size).toBe(size + 'new-guest\n'.length)
+    inbox.registerGuestThread('new-guest')
+    inbox.registerGuestThread('thread-7')
+    expect(statSync(store).size).toBe(size + 'new-guest\n'.length)
+    expect(readFileSync(join(root, 'codex-inbox.json'), 'utf8')).not.toContain('new-guest')
+    const restarted = new CodexInbox(root, owner.id)
+    expect(restarted.isGuestThread('new-guest') && restarted.isGuestThread('thread-1999')).toBe(true)
+    expect(restarted.isGuestThread('thread-2000')).toBe(false)
+    expect(restarted.guestThreads()).toHaveLength(2002)
   }))
 
 test('F2 (forward): "last sentence" after replying to the first forward keeps the replied post', () => withInbox(inbox => {

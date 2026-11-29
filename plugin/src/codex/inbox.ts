@@ -12,6 +12,7 @@ import type { PartStatus } from './reply-delivery.js'
 import { isPlanV3, planFromLegacyParts, resumePlan, type PlanV3 } from './reply-plan.js'
 import { agentFramePrefix, agentProvenance, isProvenance, ownerProvenance, type Provenance } from './provenance.js'
 import { object } from './rpc.js'
+import { GuestStore } from './guest-store.js'
 import {
   legacyOwnerOrigin, ownerOrigin, parseTurnOrigin, storedOrigin, withTurn, type StoredTurnOrigin, type TurnOrigin,
 } from './turn-origin.js'
@@ -63,7 +64,7 @@ type Pending = { ready: Message[][]; albums: Record<string, Message[]>; accepted
   origins?: Record<string, Provenance>
   forwards?: ForwardDiscussion[]
   forwardFocus?: string
-  // Every forward thread opened by Codex. Its role outlives the discussion routing history.
+  // Legacy: every forward thread opened by Codex. Read once into the guest store (guest-store.ts), never written.
   guests?: string[]
   // A plain message admitted while a forward waited or ran: message id → that forward's first message id.
   forwardWaits?: Record<string, number> }
@@ -71,12 +72,15 @@ type Pending = { ready: Message[][]; albums: Record<string, Message[]>; accepted
 export class CodexInbox {
   private state: Pending = { ready: [], albums: {}, accepted: [] }
   private upgradeNotice = false
+  // Every forward thread opened by Codex. Its role outlives the discussion routing history.
+  private readonly guests: GuestStore
 
   /**
    * @param secrets The live secret list: a saved reply (its source and its plan) is masked with it on load, before
    *                the first write, so the file never holds a value registered since it was saved.
    */
   constructor(private root: string, private ownerId: number, secrets?: ReadonlyArray<string>) {
+    this.guests = new GuestStore(root)
     try {
       const saved = JSON.parse(readFileSync(join(this.root, filename), 'utf8')) as Omit<Pending, 'followUp'> & {
         followUp?: Message | Message[]
@@ -97,9 +101,11 @@ export class CodexInbox {
         delete state.forwards
       }
       if (!state.forwards?.some(item => item.thread === state.forwardFocus)) delete state.forwardFocus
-      if (!Array.isArray(state.guests) || !state.guests.every(item => typeof item === 'string' && item.length > 0)) {
-        state.guests = state.forwards?.map(item => item.thread) ?? []
-      }
+      // Saved guests (a file from before the store) and every saved discussion move to the store first.
+      const legacyGuests = Array.isArray(state.guests) ? state.guests.filter(item => typeof item === 'string' && item.length > 0) : []
+      this.guests.add([...legacyGuests, ...(state.forwards ?? []).map(item => item.thread)])
+      const hadGuests = 'guests' in state
+      delete state.guests
       if (typeof state.forwardWaits !== 'object' || state.forwardWaits === null ||
           !Object.values(state.forwardWaits).every(Number.isSafeInteger)) delete state.forwardWaits
       // A file saved before provenance existed: only the webhook framed its input this way.
@@ -135,7 +141,7 @@ export class CodexInbox {
         state.active = withoutOwnerMetadata(state.active)
       }
       this.state = state
-      if (upgraded !== 'unchanged' || remasked) this.save(state)
+      if (upgraded !== 'unchanged' || remasked || hadGuests) this.save(state)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
@@ -218,12 +224,16 @@ export class CodexInbox {
 
   /** True for a thread a forward discussion ran on, across restarts; such a thread is a guest thread for good. */
   isGuestThread(threadId: string): boolean {
-    return (this.state.guests ?? []).includes(threadId) || (this.state.forwards ?? []).some(item => item.thread === threadId)
+    return this.guests.has(threadId) || (this.state.forwards ?? []).some(item => item.thread === threadId)
+  }
+
+  /** Every guest thread, for the root relay's pin list. */
+  guestThreads(): string[] {
+    return this.guests.list()
   }
 
   registerGuestThread(threadId: string): void {
-    if (this.isGuestThread(threadId)) return
-    this.save({ ...this.state, guests: [...(this.state.guests ?? []), threadId] })
+    this.guests.add([threadId])
   }
 
   forwardRoute(messages: readonly Message[]): ForwardRoute | undefined {
@@ -410,8 +420,8 @@ export class CodexInbox {
     const messages = [...new Set([...(existing?.messages ?? []), ...active.messages.map(item => item.message_id)])].slice(-300)
     const next = existing ? forwards.map(item => item === existing ? { thread, messages } : item)
       : [...forwards.slice(1 - forwardLimit), { thread, messages }]
-    const guests = this.state.guests?.includes(thread) ? this.state.guests : [...(this.state.guests ?? []), thread]
-    this.save({ ...this.state, active: { ...active, outcome }, forwards: next, forwardFocus: thread, guests })
+    this.guests.add([thread])
+    this.save({ ...this.state, active: { ...active, outcome }, forwards: next, forwardFocus: thread })
   }
 
   complete(id: number, reply: InboxReply, continueGoal?: boolean, restartBridge?: boolean, restartVerification?: boolean): void {
