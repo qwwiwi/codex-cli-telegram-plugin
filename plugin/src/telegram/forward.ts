@@ -33,6 +33,11 @@ function legacyOrigin(message: Record<string, unknown>) {
   if (message.forward_from != null) return { type: 'user', date, sender_user: message.forward_from }
 }
 
+/** The raw forward origin (modern, or rebuilt from legacy fields), unvalidated: a metadata projection reads each field. */
+export function rawForwardOrigin(message: unknown): unknown {
+  return isPlainObject(message) ? message.forward_origin ?? legacyOrigin(message) : undefined
+}
+
 /**
  * Pull `forward_origin` (Bot API 7.0 MessageOrigin) off an inbound message and
  * narrow it to the shape prompt/build.ts consumes.
