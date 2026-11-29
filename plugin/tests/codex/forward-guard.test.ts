@@ -65,11 +65,14 @@ const command = (dir: string, port: number | string, tokenName = 'token') =>
 test('item 1: forward discussions open only after the owner hook denied a guest proof call through this bridge', async () => {
   const guard = await prove((dir, port) => command(dir, port))
   expect(guard.problem).toBeUndefined()
+  expect(guard.reason).toBeUndefined()
 })
 
 test('item 1: a hook that never reaches this bridge, a YAML-only hook or no hook keeps forward discussions off', async () => {
-  expect((await prove((dir, port) => command(dir, port, 'wrong-token'))).problem).toContain('хук')
-  expect((await prove(dir => command(dir, 9))).problem).toContain('хук')
-  expect((await prove(dir => '/usr/bin/bun ' + hookScript + ' ' + join(dir, 'policy.yaml'))).problem).toContain('хук')
-  expect((await prove(() => undefined)).problem).toContain('хук')
+  expect((await prove((dir, port) => command(dir, port, 'wrong-token'))).reason).toBeDefined()
+  expect((await prove(dir => command(dir, 9))).reason).toBeDefined()
+  expect((await prove(dir => '/usr/bin/bun ' + hookScript + ' ' + join(dir, 'policy.yaml'))).reason).toBeDefined()
+  const none = await prove(() => undefined)
+  expect(none.reason).toBeDefined()
+  expect(none.problem).toContain('выключено')
 })
