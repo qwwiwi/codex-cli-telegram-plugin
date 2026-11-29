@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { agentTools } from '../../src/codex/chat-actions.js'
 import { CodexSession } from '../../src/codex/session.js'
+import { GUEST_THREAD_CONFIG } from '../../src/codex/public-profile.js'
 
 const relay = join(import.meta.dir, '../../scripts/codex-root-relay.py')
 const localConfig = `
@@ -100,14 +101,6 @@ assert allowed_request({'method': 'thread/fork', 'params': dict(fork, ephemeral=
 assert not allowed_request({'method': 'thread/fork', 'params': dict(fork, ephemeral=False)}, opened, config)
 assert not allowed_request({'method': 'thread/start', 'params': dict(params, ephemeral=True)}, opened, config)
 assert not allowed_request({'method': 'thread/fork', 'params': dict(fork, ephemeral=True, threadId='other')}, opened, config)
-# A forward discussion opens and resumes read-only, without approvals and without the owner tool catalog.
-guest = {'cwd': config.workspace, 'approvalPolicy': 'never', 'sandbox': 'read-only'}
-assert allowed_request({'method': 'thread/start', 'params': guest}, opened, config), 'forward start'
-assert allowed_request({'method': 'thread/resume', 'params': dict(guest, threadId='thread', excludeTurns=True)}, opened, config), 'forward resume'
-assert not allowed_request({'method': 'thread/start', 'params': dict(guest, dynamicTools=tools)}, opened, config), 'forward tools'
-assert not allowed_request({'method': 'thread/fork', 'params': dict(guest, threadId='thread', excludeTurns=True)}, opened, config), 'forward fork'
-assert not allowed_request({'method': 'thread/start', 'params': dict(guest, sandbox='workspace-write')}, opened, config), 'never+write'
-assert not allowed_request({'method': 'thread/start', 'params': dict(guest, approvalPolicy='on-request')}, opened, config), 'read-only+approvals'
 
 call = {
     'threadId': 'thread', 'turnId': 'turn', 'callId': 'call', 'namespace': None,
@@ -149,6 +142,41 @@ assert not valid_chat_result({'success':True, 'contentItems':[facts, {'type':'in
 assert not valid_chat_result({'success':True, 'contentItems':[facts, {'type':'inputImage','imageUrl':'data:image/png;base64,' + 'A' * 4_000_001}]})
 assert not valid_chat_result({'success':True, 'contentItems':[facts, facts]})
 `, relay], { stdin: Buffer.from(JSON.stringify(agentTools)), stderr: 'pipe' })
+  expect(check.stderr.toString()).toBe('')
+  expect(check.exitCode).toBe(0)
+})
+
+test('F1 (forward): root relay admits a forward thread only read-only, tool-free and with the exact guest config', () => {
+  const check = Bun.spawnSync(['python3', '-B', '-c', `
+import json
+import runpy
+import sys
+${localConfig}
+
+relay = runpy.run_path(sys.argv[1])
+allowed_request = relay['allowed_request']
+expected = json.load(sys.stdin)
+assert relay['GUEST_THREAD_CONFIG'] == expected, 'relay guest config drifted from public-profile.ts'
+opened = {'thread'}
+guest = {'cwd': config.workspace, 'approvalPolicy': 'never', 'sandbox': 'read-only', 'config': expected}
+resume = dict(guest, threadId='thread', excludeTurns=True)
+owner = {'cwd': config.workspace, 'approvalPolicy': 'on-request', 'sandbox': 'workspace-write'}
+assert allowed_request({'method': 'thread/start', 'params': guest}, opened, config), 'forward start'
+assert allowed_request({'method': 'thread/resume', 'params': resume}, opened, config), 'forward resume'
+assert allowed_request({'method': 'thread/start', 'params': owner}, opened, config), 'owner start'
+bare = dict(guest)
+del bare['config']
+assert not allowed_request({'method': 'thread/start', 'params': bare}, opened, config), 'forward without config'
+assert not allowed_request({'method': 'thread/start', 'params': dict(owner, config=expected)}, opened, config), 'owner with config'
+flipped = dict(expected, **{'features.shell_tool': True})
+assert not allowed_request({'method': 'thread/start', 'params': dict(guest, config=flipped)}, opened, config), 'shell on'
+extra = dict(expected, model_provider='other')
+assert not allowed_request({'method': 'thread/start', 'params': dict(guest, config=extra)}, opened, config), 'extra key'
+assert not allowed_request({'method': 'thread/start', 'params': dict(guest, dynamicTools=[])}, opened, config), 'forward tools'
+assert not allowed_request({'method': 'thread/fork', 'params': resume}, opened, config), 'forward fork'
+assert not allowed_request({'method': 'thread/start', 'params': dict(guest, sandbox='workspace-write')}, opened, config), 'never+write'
+assert not allowed_request({'method': 'thread/start', 'params': dict(guest, approvalPolicy='on-request')}, opened, config), 'read-only+approvals'
+`, relay], { stdin: Buffer.from(JSON.stringify(GUEST_THREAD_CONFIG)), stderr: 'pipe' })
   expect(check.stderr.toString()).toBe('')
   expect(check.exitCode).toBe(0)
 })

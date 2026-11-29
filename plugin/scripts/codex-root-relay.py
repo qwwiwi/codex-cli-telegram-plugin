@@ -118,14 +118,21 @@ RENDER_PREVIEW_TOOL = {
 # The exact dynamicTools list a trusted thread is opened with. Match chat-actions.ts (agentTools).
 CHAT_TOOLS = [CHAT_TOOL, *COMPONENT_TOOLS, RENDER_PREVIEW_TOOL]
 CHAT_TOOLS_BY_NAME = {tool["name"]: tool for tool in CHAT_TOOLS}
+# The exact config a forward discussion thread is opened with. Match public-profile.ts (GUEST_THREAD_CONFIG).
+GUEST_FEATURES_OFF = (
+    "shell_tool", "unified_exec", "apply_patch_freeform", "browser_use", "computer_use", "apps", "plugins",
+    "image_generation", "multi_agent", "multi_agent_v2", "enable_fanout", "view_image", "request_permissions_tool",
+    "code_mode", "code_mode_only",
+)
+GUEST_THREAD_CONFIG = {**{"features." + name: False for name in GUEST_FEATURES_OFF}, "web_search": "disabled"}
 ALLOWED = {
     "initialize": {"clientInfo", "capabilities"},
     "initialized": set(),
     "account/read": {"refreshToken"},
     "account/rateLimits/read": set(),
     "model/list": {"limit", "includeHidden"},
-    "thread/start": {"cwd", "approvalPolicy", "sandbox", "model", "dynamicTools"},
-    "thread/resume": {"cwd", "approvalPolicy", "sandbox", "model", "threadId", "excludeTurns"},
+    "thread/start": {"cwd", "approvalPolicy", "sandbox", "model", "dynamicTools", "config"},
+    "thread/resume": {"cwd", "approvalPolicy", "sandbox", "model", "threadId", "excludeTurns", "config"},
     "thread/fork": {"cwd", "approvalPolicy", "sandbox", "threadId", "excludeTurns", "ephemeral", "lastTurnId"},
     "thread/compact/start": {"threadId"},
     "thread/inject_items": {"threadId", "items"},
@@ -438,10 +445,13 @@ def allowed_request(message, opened, config, approval_threads=(), observed_worke
             "experimentalApi": True, "requestAttestation": False,
         }
     if method in THREAD_OPEN:
-        # A forward discussion (third-party content) opens read-only, without approvals or chat tools, never as a fork.
+        # A forward discussion (third-party content) opens read-only, without approvals or chat tools and with the
+        # exact guest config (tools off), never as a fork. Only it may carry a config; it must carry exactly that one.
         guest = (method != "thread/fork" and params.get("approvalPolicy") == "never"
-                 and params.get("sandbox") == "read-only" and "dynamicTools" not in params)
-        owner = params.get("approvalPolicy") == "on-request" and params.get("sandbox") == "workspace-write"
+                 and params.get("sandbox") == "read-only" and "dynamicTools" not in params
+                 and params.get("config") == GUEST_THREAD_CONFIG)
+        owner = (params.get("approvalPolicy") == "on-request" and params.get("sandbox") == "workspace-write"
+                 and "config" not in params)
         return (
             params.get("cwd") == config.workspace
             and (owner or guest)

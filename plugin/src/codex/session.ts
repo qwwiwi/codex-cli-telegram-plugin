@@ -8,7 +8,7 @@ import type { PreviewToolResult } from './render-preview.js'
 import { isRoutineServerCommand } from './server-approval-policy.js'
 import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
-import { publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
+import { GUEST_THREAD_CONFIG, publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
 import { publicSkillsProblem, type PublicAllow } from './multiuser-readiness.js'
 
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel'
@@ -823,9 +823,10 @@ export class CodexSession {
     return id
   }
 
-  // thread/start and thread/resume parameters of a forward discussion: read-only, no approvals, no client tools.
-  private guestThreadParams(): { cwd: string; approvalPolicy: 'never'; sandbox: 'read-only' } {
-    return { cwd: this.settings.cwd, approvalPolicy: 'never', sandbox: 'read-only' }
+  // thread/start and thread/resume parameters of a forward discussion: read-only, no approvals, no client tools,
+  // and the owner's shell, patch, subagent, image and web tools switched off (GUEST_THREAD_CONFIG).
+  private guestThreadParams(): { cwd: string; approvalPolicy: 'never'; sandbox: 'read-only'; config: Record<string, unknown> } {
+    return { cwd: this.settings.cwd, approvalPolicy: 'never', sandbox: 'read-only', config: { ...GUEST_THREAD_CONFIG } }
   }
 
   private isGuest(threadId: string): boolean {

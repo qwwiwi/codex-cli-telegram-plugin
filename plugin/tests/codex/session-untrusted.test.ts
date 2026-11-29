@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path'
 
 import { object, type CodexEvent, type CodexServerRequest, type Json } from '../../src/codex/rpc.js'
 import { CodexSession, type ApprovalRequest } from '../../src/codex/session.js'
+import { GUEST_THREAD_CONFIG } from '../../src/codex/public-profile.js'
 
 const dirs: string[] = []
 const sessions: CodexSession[] = []
@@ -258,6 +259,7 @@ test('resumes an isolated forward discussion on a fresh connection without forki
   })()])).toMatchObject({ status: 'completed', threadId: 'forward-thread' })
   expect(rpc.calls.find(call => call.method === 'thread/resume')?.params).toEqual({
     cwd, threadId: 'forward-thread', excludeTurns: true, approvalPolicy: 'never', sandbox: 'read-only',
+    config: { ...GUEST_THREAD_CONFIG },
   })
   expect(rpc.methods()).not.toContain('thread/fork')
   expect(turnStarts(rpc)[0]).toMatchObject({ threadId: 'forward-thread', approvalPolicy: 'never',
@@ -292,8 +294,10 @@ test('F1 (forward): a forward thread opens read-only without approvals or the ow
   await run
   expect(rpc.methods()).not.toContain('thread/fork')
   expect(rpc.calls.find(call => call.method === 'thread/start')?.params).toEqual({
-    cwd, approvalPolicy: 'never', sandbox: 'read-only',
+    cwd, approvalPolicy: 'never', sandbox: 'read-only', config: { ...GUEST_THREAD_CONFIG },
   })
+  expect(GUEST_THREAD_CONFIG).toMatchObject({ 'features.shell_tool': false, 'features.unified_exec': false,
+    'features.apply_patch_freeform': false, 'features.multi_agent': false, web_search: 'disabled' })
 })
 
 test('F1 (forward): a persisted forward thread is guest on a fresh session before and after it resumes', async () => {
