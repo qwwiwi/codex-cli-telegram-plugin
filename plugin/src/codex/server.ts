@@ -130,6 +130,7 @@ import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
 import { bridgeThreadRole } from './thread-role.js'
+import { ForwardGuard } from './forward-guard.js'
 import { startupErrorMessage } from './startup-error.js'
 import {
   assertPublicHomesSafe, hookProofName, loadPublicPolicy, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary,
@@ -1043,6 +1044,8 @@ async function main(): Promise<void> {
     const publicProofCacheProblems: ProofCacheProblem[] = []
     // Thread-role denials the loopback endpoint answered; the hook proof of each role reads them.
     const hookDenials = new HookDenials()
+    // 958 item 1: forward discussions wait for the startup forward proof of the owner's permission hook.
+    const forwardGuard = new ForwardGuard()
     let publicRouter: PublicRouter | undefined
     if (publicRoot && publicPolicy && publicRuntime) {
       const policy = publicPolicy
@@ -3098,6 +3101,14 @@ async function main(): Promise<void> {
             inbox.finish(first.message_id)
             return
           }
+          // 958 item 1: without a proven permission hook a forward discussion would reach the owner's MCP servers ungated.
+          const forwardProblem = forward ? forwardGuard.problem : undefined
+          if (forwardProblem) {
+            inbox.clearForwardFocus()
+            await send(forwardProblem)
+            inbox.finish(first.message_id)
+            return
+          }
           let cancelled = false
           cancelMedia = () => { cancelled = true }
           const input = await prepareMessages(messages)
@@ -3473,7 +3484,9 @@ async function main(): Promise<void> {
           // The permission hook checks this in single-owner mode too, for forward discussions.
           // A subagent asked about before its turn/started is verified by thread/read (resolveThreadRole).
           // B1: the persisted forward list is checked first, also before the session exists and while stopping.
-          threadRole: threadId => bridgeThreadRole(threadId, { guest: id => inbox.isGuestThread(id), session, stopping }),
+          threadRole: threadId => bridgeThreadRole(threadId, {
+            guest: id => forwardGuard.isProofThread(id) || inbox.isGuestThread(id), session, stopping,
+          }),
           multiuser: accessEnv.enabled,
           onDenied: threadId => hookDenials.record(threadId),
           ...(approvals && config.permission_gate.enabled ? { legacy: {
@@ -3565,6 +3578,11 @@ async function main(): Promise<void> {
         })
         .catch(() => log.error('The public hook proof failed; public roles stay disabled'))
     }
+    // 958 item 1: the owner's permission hook is the only gate on the MCP servers a forward discussion
+    // inherits; it must deny a guest proof call through the endpoint above first. Local and bounded, so
+    // awaited: a recovered forward is not refused only because the proof had not finished.
+    await forwardGuard.prove({ codexHome: ownerCodexHome, bun: process.execPath, denials: hookDenials, timeoutMs: 15_000 })
+    if (forwardGuard.reason) log.warn('Forward discussions are off until a restart: ' + forwardGuard.reason)
     if (recoveringInbox) void resumeRecoveredInbox()
     startNext()
     await poller.start()

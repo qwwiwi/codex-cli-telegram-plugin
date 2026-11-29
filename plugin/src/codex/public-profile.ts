@@ -24,7 +24,9 @@ export const PUBLIC_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.fr
 )
 
 // thread/start and thread/resume `config` of a forward discussion on the owner's app-server: the same features off
-// and no web search. The permission hook denies guest tool calls, including calls to inherited MCP servers.
+// and no web search. Inherited MCP servers stay reachable here; the permission hook is their only gate. So the
+// bridge opens forward discussions only after its startup forward proof showed that the owner's hook denies a
+// guest call (forward-guard.ts); a hook-less or YAML-only install gets a refusal notice instead.
 // The root relay admits exactly this map (codex-root-relay.py GUEST_THREAD_CONFIG).
 export const GUEST_THREAD_CONFIG: Readonly<Record<string, unknown>> = Object.freeze({
   ...PUBLIC_THREAD_CONFIG, web_search: 'disabled',

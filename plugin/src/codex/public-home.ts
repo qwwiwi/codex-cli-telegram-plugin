@@ -296,22 +296,28 @@ const HOOK_TIMEOUT_SEC = 135
 const PLAIN_ARG = /^[A-Za-z0-9_./@+=:-]+$/u
 const HOOK_SCRIPT = /^codex-permission-hook\.(js|ts)$/u
 
+/** Whether the hook command must end with --thread-role (public homes) or may (forward discussions, item 1). */
+type RoleFlag = 'required' | 'optional'
+
 /**
  * The permission hook command, when it has exactly the shape the bridge runs:
- * `<abs bun> <abs .../codex-permission-hook.js|ts> <abs policy> <port> <abs token file> [scope] --thread-role`.
+ * `<abs bun> <abs .../codex-permission-hook.js|ts> <abs policy> <port> <abs token file> [scope] --thread-role`
+ * (the flag optional with `roleFlag` optional).
  */
-function validHookCommand(command: string): boolean {
+function validHookCommand(command: string, roleFlag: RoleFlag = 'required'): boolean {
   const args = command.split(' ')
-  if (args.length !== 6 && args.length !== 7) return false
+  const flagged = args[args.length - 1] === HOOK_ROLE_FLAG
+  if (!flagged && roleFlag === 'required') return false
+  const core = flagged ? args.slice(0, -1) : args
+  if (core.length !== 5 && core.length !== 6) return false
   if (!args.every(arg => PLAIN_ARG.test(arg))) return false
-  const [bin, script, policy, port, token] = args as [string, string, string, string, string]
+  const [bin, script, policy, port, token] = core as [string, string, string, string, string]
   const absolute = (path: string) => path.startsWith('/') && !path.split('/').includes('..')
   if (![bin, script, policy, token].every(absolute)) return false
   if (!HOOK_SCRIPT.test(script.slice(script.lastIndexOf('/') + 1))) return false
   const portNumber = Number(port)
   if (!/^\d{1,5}$/u.test(port) || portNumber < 1 || portNumber > 65535) return false
-  if (args.length === 7 && !NAME.test(args[5]!)) return false
-  return args[args.length - 1] === HOOK_ROLE_FLAG
+  return core.length === 5 || NAME.test(core[5]!)
 }
 
 // Command strings of every PreToolUse handler of one hooks table; other events are ignored.
@@ -333,7 +339,7 @@ function preToolUseCommands(hooks: unknown): string[] {
  * every other owner hook are fixed or left out, and no hooks.json is written. Throws when there is
  * not exactly one such command, or one of them has another shape.
  */
-function ownerHookCommand(ownerCodexHome: string, ownerConfig: Record<string, unknown>): string {
+function ownerHookCommand(ownerCodexHome: string, ownerConfig: Record<string, unknown>, roleFlag: RoleFlag = 'required'): string {
   const commands = preToolUseCommands(ownerConfig.hooks)
   const hooksJsonPath = join(ownerCodexHome, 'hooks.json')
   if (existsSync(hooksJsonPath)) {
@@ -346,21 +352,43 @@ function ownerHookCommand(ownerCodexHome: string, ownerConfig: Record<string, un
     commands.push(...preToolUseCommands(record(parsed).hooks))
   }
   const ours = [...new Set(commands.filter(command => command.includes(HOOK_MARK)))]
-  const invalid = ours.filter(command => !validHookCommand(command))
+  const invalid = ours.filter(command => !validHookCommand(command, roleFlag))
   if (invalid.length) {
     throw new PublicHomeError('The ' + HOOK_MARK + ' PreToolUse command of the owner Codex config is not of the form ' +
-      '"/abs/bun /abs/codex-permission-hook.js /abs/policy.yaml <port> /abs/token-file [scope] --thread-role" ' +
-      '(plain arguments, nothing else); public homes run only that permission hook')
+      '"/abs/bun /abs/codex-permission-hook.js /abs/policy.yaml <port> /abs/token-file [scope] ' +
+      (roleFlag === 'required' ? '--thread-role' : '[--thread-role]') + '" ' +
+      '(plain arguments, nothing else); ' + (roleFlag === 'required' ? 'public homes run only that permission hook'
+        : 'forward discussions need a hook that asks the bridge'))
   }
   if (ours.length > 1) {
     throw new PublicHomeError('The owner Codex config has ' + ours.length + ' different ' + HOOK_MARK +
       ' PreToolUse commands; keep one so the public homes get the permission hook the owner runs')
   }
   if (!ours.length) {
-    throw new PublicHomeError('The owner Codex config (config.toml or hooks.json) has no PreToolUse ' + HOOK_MARK +
-      ' permission hook with ' + HOOK_ROLE_FLAG + '; public homes carry it as the second layer, so multi-user mode cannot start')
+    throw new PublicHomeError(roleFlag === 'required'
+      ? 'The owner Codex config (config.toml or hooks.json) has no PreToolUse ' + HOOK_MARK +
+        ' permission hook with ' + HOOK_ROLE_FLAG + '; public homes carry it as the second layer, so multi-user mode cannot start'
+      : 'The owner Codex config (config.toml or hooks.json) has no PreToolUse ' + HOOK_MARK + ' permission hook')
   }
   return ours[0]!
+}
+
+function readOwnerConfig(ownerCodexHome: string): Record<string, unknown> {
+  const ownerConfigPath = join(ownerCodexHome, 'config.toml')
+  if (!existsSync(ownerConfigPath)) return {}
+  try {
+    return record(Bun.TOML.parse(readFileSync(ownerConfigPath, 'utf8')))
+  } catch {
+    throw new PublicHomeError('Cannot read the owner Codex config ' + ownerConfigPath)
+  }
+}
+
+/**
+ * The owner's one codex-permission-hook PreToolUse command (config.toml or hooks.json), --thread-role
+ * optional: the command the startup forward proof runs (forward-guard.ts). Throws like ownerHookCommand.
+ */
+export function ownerPermissionHookCommand(ownerCodexHome: string): string {
+  return ownerHookCommand(ownerCodexHome, readOwnerConfig(ownerCodexHome), 'optional')
 }
 
 /** What the permission hook of a public home runs on; `bun` and `codexBuild` are part of the home hash. */
@@ -509,15 +537,7 @@ export function preparePublicHome(input: {
     if (!available.includes(skill)) throw new PublicHomeError('Public skill "' + skill + '" for ' + role + ' is not in ' + policy.skillsDir)
   }
   // The owner's config.toml is read for the permission hook command only, never for MCP servers.
-  const ownerConfigPath = join(ownerCodexHome, 'config.toml')
-  let ownerConfig: Record<string, unknown> = {}
-  if (existsSync(ownerConfigPath)) {
-    try {
-      ownerConfig = record(Bun.TOML.parse(readFileSync(ownerConfigPath, 'utf8')))
-    } catch {
-      throw new PublicHomeError('Cannot read the owner Codex config ' + ownerConfigPath)
-    }
-  }
+  const ownerConfig = readOwnerConfig(ownerCodexHome)
   const hookCommand = trustedHookCommand(ownerHookCommand(ownerCodexHome, ownerConfig), input.runtime)
   // MCP: only listed servers defined in the public allowlist, credentials only when marked public_safe.
   const mcpLines: string[] = []
