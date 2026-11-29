@@ -241,6 +241,22 @@ test.each([7, 8])('[R03] cap %i admits a burst while the first side fork is stil
   }, undefined, true, cap)
 })
 
+test('[R03] a new message never overtakes a queued message that can run as a side', async () => {
+  await withBusyMain(async ({ admit, inbox, requests, mainThread, openSideFork }) => {
+    // Waiting for a side slot from before a restart: no side runs, so the slot is free.
+    const waiting = ownerMessage(2, 'Queued before the restart side-wait')
+    const newer = ownerMessage(3, 'Arrived after the restart side-wait')
+    expect(inbox.receive(waiting, ownerProvenance, false, { waitForSide: true })).toBe('accepted')
+    await admit(newer)
+    openSideFork()
+    await waitForCount(() => inbox.sideJobs.filter(job => job.id === waiting.message_id && job.thread).length, 1)
+    const sideStarts = requests('turn/start').filter(request => request.threadId !== mainThread)
+    expect(sideStarts.map(request => String(prompt(request)).includes(waiting.text))).toEqual([true])
+    expect(inbox.isQueued(waiting.message_id)).toBe(false)
+    expect(inbox.isQueued(newer.message_id)).toBe(true)
+  }, undefined, true, 2)
+})
+
 test('[R03] a side Codex refuses goes back to the main queue once, in arrival order, and frees its slot', async () => {
   await withBusyMain(async ({ admit, inbox, requests, mainThread, openSideFork, sideRunning, root, errors }) => {
     const refused = ownerMessage(3, 'Independent question side-fail')

@@ -2466,9 +2466,11 @@ async function main(): Promise<void> {
       }
     }
 
-    function startQueuedSides(): void {
+    // Starts queued side-eligible messages in inbox order while side slots are free.
+    // False when they cannot start now, so a newer message must not take a slot ahead of them.
+    function startQueuedSides(): boolean {
       if (!parallel.enabled || resetting || recoveringInbox || recoveringGoal || deliveringGoal ||
-          !(task || goalActive || codex.isRunning) || admission.blocker() === 'maintenance') return
+          !(task || goalActive || codex.isRunning) || admission.blocker() === 'maintenance') return false
       for (const message of inbox.queuedSideMessages) {
         if (1 + sides.size >= parallel.maxParallel) break
         if (inbox.shouldQueueForward(message)) continue
@@ -2481,9 +2483,10 @@ async function main(): Promise<void> {
           }
         } catch (error) {
           warnError(error, 'Could not claim a queued parallel turn')
-          break
+          return false
         }
       }
+      return true
     }
 
     function sideDone(epoch: number): void {
@@ -2884,8 +2887,13 @@ async function main(): Promise<void> {
       const turnId = codex.steerableTurn
       if (parallel.enabled && !action && !ctx.message.media_group_id && (task || goalActive || codex.isRunning) &&
           hasInput) {
-        const decision = routeWhileBusy({ text: text ?? ctx.message.caption, replyTo: ctx.message.reply_to_message?.message_id },
-          { ...parallel, sides })
+        const route = () => routeWhileBusy({ text: text ?? ctx.message.caption,
+          replyTo: ctx.message.reply_to_message?.message_id }, { ...parallel, sides })
+        let decision = route()
+        // Messages already waiting for a side slot go first: a newer message never overtakes them.
+        if (decision.route === 'side' && inbox.queuedSideMessages.length > 0) {
+          decision = startQueuedSides() ? route() : { route: 'queue' }
+        }
         if (decision.route === 'side') {
           try {
             if (launchSide(ctx.message, decision.thread, ownerProvenance)) return
@@ -3110,6 +3118,8 @@ async function main(): Promise<void> {
       }
       const first = messages?.[0]
       if (!messages || !first) {
+        // Main is busy or idle with nothing to claim: free side slots may still take queued messages.
+        startQueuedSides()
         if (selfRestartEnabled) void bridgeRestart.check()
         return
       }
@@ -3402,6 +3412,8 @@ async function main(): Promise<void> {
           recoveryTimer = setTimeout(() => { void resumeRecoveredInbox() }, inboxRetryDelay())
         } else startNext()
       })
+      // The main turn is claimed: queued messages behind it may run as sides meanwhile.
+      startQueuedSides()
     }
 
     for (const [id, messages] of Object.entries(inbox.recoveredAlbums)) {
