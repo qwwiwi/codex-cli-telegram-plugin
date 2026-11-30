@@ -17,6 +17,21 @@ export interface CodexServerRequest extends CodexEvent {
   id: number | string
 }
 
+export type CodexRpcErrorKind = 'rejected' | 'timeout' | 'closed'
+
+/** Why a request failed: Codex answered with an error, nobody answered in time, or the connection is gone. */
+export class CodexRpcError extends Error {
+  constructor(
+    readonly kind: CodexRpcErrorKind,
+    message: string,
+    readonly code?: number,
+    readonly rpcMessage?: string,
+  ) {
+    super(message)
+    this.name = 'CodexRpcError'
+  }
+}
+
 type Pending = {
   resolve: (value: Json) => void
   reject: (error: Error) => void
@@ -66,7 +81,15 @@ export class CodexRpc {
         if (!request) return
         this.pending.delete(message.id)
         clearTimeout(request.timer)
-        if ('error' in message) request.reject(new Error('Codex rejected the request'))
+        if ('error' in message) {
+          const failure = object(message.error)
+          request.reject(new CodexRpcError(
+            'rejected',
+            'Codex rejected the request',
+            typeof failure.code === 'number' ? failure.code : undefined,
+            typeof failure.message === 'string' ? failure.message : undefined,
+          ))
+        }
         else request.resolve(object(message.result))
       } catch {
         this.close()
@@ -82,17 +105,19 @@ export class CodexRpc {
     this.write({ method: 'initialized' })
   }
 
-  request(method: string, params: Json, nonFatalTimeoutMs?: number): Promise<Json> {
-    if (this.stopped) return Promise.reject(new Error('Codex App Server has stopped'))
+  /**
+   * Sends one request. Without `nonFatalTimeoutMs` an unanswered request closes the connection after
+   * `fatalTimeoutMs`: it fails with kind `timeout`, every other pending request with kind `closed`.
+   */
+  request(method: string, params: Json, nonFatalTimeoutMs?: number, fatalTimeoutMs = 30_000): Promise<Json> {
+    if (this.stopped) return Promise.reject(new CodexRpcError('closed', 'Codex App Server has stopped'))
     const id = this.nextId++
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new CodexRpcError('timeout', 'Codex did not answer the request'))
         if (nonFatalTimeoutMs === undefined) this.close()
-        else {
-          this.pending.delete(id)
-          reject(new Error('Codex did not answer the request'))
-        }
-      }, nonFatalTimeoutMs ?? 30_000)
+      }, nonFatalTimeoutMs ?? fatalTimeoutMs)
       this.pending.set(id, { resolve, reject, timer })
       this.write({ id, method, params })
     })
@@ -104,7 +129,7 @@ export class CodexRpc {
     this.child.kill()
     for (const request of this.pending.values()) {
       clearTimeout(request.timer)
-      request.reject(new Error('Connection to Codex App Server closed'))
+      request.reject(new CodexRpcError('closed', 'Connection to Codex App Server closed'))
     }
     this.pending.clear()
     this.onClose()
