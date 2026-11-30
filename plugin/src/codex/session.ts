@@ -968,7 +968,13 @@ export class CodexSession {
     }
   }
 
+  /** Single session S3b: the owner stopped the work; a subagent that ends later starts no turn of its own. */
+  forgetSubagents(): void {
+    this.subagents.clear()
+  }
+
   async stop(): Promise<boolean> {
+    this.forgetSubagents()
     if (!this.isRunning) return false
     const turn = this.active ?? this.goalTurn
     if (!turn) {
@@ -976,8 +982,6 @@ export class CodexSession {
       return true
     }
     turn.stop = true
-    // The owner stopped the work: a subagent that ends later starts no turn of its own.
-    this.subagents.clear()
     if (turn.id) {
       await this.rpc.request('turn/interrupt', { threadId: turn.threadId, turnId: turn.id })
     }
@@ -1195,10 +1199,12 @@ export class CodexSession {
     const status = object(params.turn).status
     if (status !== 'completed' && status !== 'failed') return
     const path = this.subagents.get(threadId)?.path
+    const turnId = object(params.turn).id
     // One wake per finished subagent turn; a later followup_task turn registers it again.
     this.subagents.delete(threadId)
     try {
-      this.settings.onSubagentFinished?.({ threadId, ...(path ? { path } : {}), status })
+      this.settings.onSubagentFinished?.({ threadId, ...(typeof turnId === 'string' ? { turnId } : {}),
+        ...(path ? { path } : {}), status })
     } catch {
       // The bridge's handler logs its own failures; an event never breaks the session.
     }

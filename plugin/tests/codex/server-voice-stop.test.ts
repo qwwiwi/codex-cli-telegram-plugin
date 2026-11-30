@@ -23,7 +23,7 @@ const rawBind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transf
     classifyOrigin, ownerOrigin = origin => origin, turnIntent = () => ({}), ownerWords = () => undefined,
     forwardRoute = () => undefined, recordMemory = async () => {}, complete = () => {},
     journalInput = () => {}, startSideTurn = startTurn, sent = async () => {}, realInbox, isTelegramForward,
-    finishOrdinaryReply = async () => {},
+    finishOrdinaryReply = async () => {}, forgotten = [],
     ownerTurn = (_, parts) => parts.filter(Boolean).join(String.fromCharCode(10)) } = deps
   const noop = () => {}
   let task, cancelMedia, mainStartedAt, recoveringInbox, recoveryTimer, stopEpoch = 0
@@ -34,7 +34,8 @@ const rawBind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transf
   const bridgeRestart = { cancel: noop }
   const ownerEffects = { withdrawPendingTask: noop, rememberBlocker: noop, replyAttachments: (_, text) => ({ text, files: [] }) }
   const questions = { cancel: noop }, approvals = undefined, sides = { size: 1 }
-  const codex = { stopSide, sideRunning: sides.size, stop: async () => false, run: startTurn, runSide: startSideTurn }
+  const codex = { stopSide, sideRunning: sides.size, stop: async () => false, run: startTurn, runSide: startSideTurn,
+    forgetSubagents: () => { forgotten.push(true) } }
   const work = { begin: noop, finish: noop, hasBackground: false }
   const send = sent, finishMirror = noop, hudAnchor = { refresh: noop }
   const admission = { blocker: () => false }, queueNotices = { pickedUp: noop }, controls = {}
@@ -90,6 +91,7 @@ test('/stop prevents a transcribed owner voice from starting a turn while the si
   const sideStop = Promise.withResolvers<boolean>()
   const finished: number[] = []
   const warnings: unknown[] = []
+  const forgotten: boolean[] = []
   let transcribing = false
   let turnStarts = 0
   const run: unknown = bind({
@@ -108,6 +110,7 @@ test('/stop prevents a transcribed owner voice from starting a turn while the si
     },
     finishInbox: (id: number) => { finished.push(id) },
     warnError: (error: unknown) => { warnings.push(error) },
+    forgotten,
   })
   if (typeof run !== 'function') throw new Error('Could not bind the server voice and stop callbacks')
 
@@ -121,6 +124,8 @@ test('/stop prevents a transcribed owner voice from starting a turn while the si
     expect(warnings).toEqual([])
     expect(turnStarts).toBe(0)
     expect(finished).toEqual([message.message_id])
+    // S3b: /stop during attachment preparation never reaches codex.stop(), yet it forgets the subagents.
+    expect(forgotten).toEqual([true])
   } finally {
     sideStop.resolve(true)
     await stop
@@ -140,10 +145,13 @@ test('S1: a forwarded command runs on the main thread, never a side thread, and 
   const replies: string[] = []
   const warnings: unknown[] = []
   const observed: unknown[] = []
+  const options: unknown[] = []
   const run = bind({
     message, classifyOrigin: classifyTurn, ownerOrigin, ownerWords, turnIntent,
     prepareMessages: async () => ({ kind: 'input', text: 'Пересланное сообщение: данные третьей стороны', images: [] }),
-    startTurn: async (prompt: string) => { attempts.push('main'); prompts.push(prompt); return { status: 'completed', text: 'Ответ' } },
+    startTurn: async (prompt: string, _images: unknown, _save: unknown, turnOptions: unknown) => {
+      attempts.push('main'); prompts.push(prompt); options.push(turnOptions); return { status: 'completed', text: 'Ответ' }
+    },
     startSideTurn: async () => { attempts.push('side'); return { status: 'completed', text: 'Ответ', threadId: 'side' } },
     journalInput: (_message: unknown, _origin: unknown, input: unknown) => { observed.push(input) },
     recordMemory: async () => { attempts.push('legacy memory') },
@@ -154,6 +162,8 @@ test('S1: a forwarded command runs on the main thread, never a side thread, and 
   expect(warnings).toEqual([])
   expect(attempts).toEqual(['main'])
   expect(prompts[0]).toContain('Пересланное сообщение: данные третьей стороны')
+  // S1b: the forward's turn is restricted (approvals never, every approval declined); see session-untrusted.
+  expect(options).toEqual([{ untrusted: true }])
   expect(replies).toEqual(['Ответ'])
   expect(observed).toEqual([undefined])
 })
@@ -176,7 +186,10 @@ test('S1: a forward and the question after it both run as main-thread turns of t
   const run = bind({
     realInbox: inbox, classifyOrigin: classifyTurn, ownerOrigin, ownerWords, turnIntent,
     prepareMessages: async ([message]: Message[]) => ({ kind: 'input', text: message!.text, images: [] }),
-    startTurn: async (prompt: string) => { attempts.push('main:' + prompt); return { status: 'completed', text: 'Ответ' } },
+    startTurn: async (prompt: string, _images: unknown, _save: unknown, turnOptions: { untrusted?: boolean }) => {
+      attempts.push('main:' + prompt + (turnOptions.untrusted ? ':restricted' : ''))
+      return { status: 'completed', text: 'Ответ' }
+    },
     startSideTurn: async () => { attempts.push('side'); return { status: 'completed', text: 'Ответ', threadId: 'side' } },
     finishOrdinaryReply: async () => {
       const id = inbox.active?.messages[0]?.message_id
@@ -193,7 +206,7 @@ test('S1: a forward and the question after it both run as main-thread turns of t
     await run('pending')
     expect(warnings).toEqual([])
     expect(sent).toEqual([])
-    expect(attempts).toEqual(['main:A forwarded post', 'main:О чём он?'])
+    expect(attempts).toEqual(['main:A forwarded post:restricted', 'main:О чём он?'])
     expect(inbox.active).toBeUndefined()
     expect(inbox.guestThreads()).toEqual([])
   } finally {

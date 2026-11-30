@@ -125,7 +125,7 @@ import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from '
 import { QueueNotices } from './queue-notice.js'
 import { steerWhileBusy } from './busy-routing.js'
 import {
-  isSubagentWake, silentWakeReply, SUBAGENT_WAKE_AGENT, subagentWakeMessage, type SubagentFinished,
+  isSubagentWake, recoveredWakeReply, silentWakeReply, SUBAGENT_WAKE_AGENT, subagentWakeMessage, type SubagentFinished,
 } from './subagent-wake.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
@@ -2102,6 +2102,8 @@ async function main(): Promise<void> {
       stopEpoch++
       cancelPendingBridgeRestart()
       inbox.cancelContinuation()
+      // A subagent that ends after /stop wakes nothing, also when no main turn was running.
+      codex.forgetSubagents()
       ownerEffects.withdrawPendingTask(codex.currentThread)
       approvals?.cancelAll()
       questions.cancel()
@@ -3135,7 +3137,9 @@ async function main(): Promise<void> {
             ...(foreignTurn ? [] : [renderEyes.takeNote()].filter(Boolean)), input.text,
             ...(editTarget ? ['Для редактирования верни только готовый новый текст цитируемого сообщения в нужном формате.'] : []),
           ], foreignTurn ? '' : agentChatInstructions)
-          let result = await brainTurn.run(() => codex.run(prompt, input.images, saveTurn))
+          // S1b: a forward or other foreign-origin turn runs restricted (approvals never, every approval declined);
+          // the owner's next own turn gets his configured mode back (session.ts turnPermissions).
+          let result = await brainTurn.run(() => codex.run(prompt, input.images, saveTurn, foreignTurn ? { untrusted: true } : {}))
           await agentChat.flush()
           for (let count = 0; count < 4 && !stopping && epoch === stopEpoch && result.status === 'completed'; count++) {
             const requested = !forwarded && !editTarget && question.take(result.text)
@@ -3152,7 +3156,8 @@ async function main(): Promise<void> {
               return
             }
             const followUp = questionFollowUpTurn(formatReminderOn, foreignTurn ? '' : leases.instructions(), answers)
-            result = await brain.execution(turnOrigin.role).run(() => codex.run(followUp, [], saveTurn))
+            result = await brain.execution(turnOrigin.role).run(() =>
+              codex.run(followUp, [], saveTurn, foreignTurn ? { untrusted: true } : {}))
           }
           await agentChat.flush()
           if (stopping) return
@@ -3306,11 +3311,16 @@ async function main(): Promise<void> {
               main: async () => (await codex.recentTurns()).turns,
               side: thread => codex.sideTurns(thread),
             })
-            const answer = savedTurnAnswer(turn)
-            if (typeof answer === 'string') {
+            const saved = savedTurnAnswer(turn)
+            const original = active.messages[0]!
+            // A recovered subagent wake speaks only when its saved answer says something (no notice either).
+            const wake = isSubagentWake(original, inbox.provenance(original.message_id))
+            const answer = wake ? recoveredWakeReply(typeof saved === 'string' ? saved : undefined) : saved
+            if (wake && answer === undefined) {
+              log.info('A recovered subagent wake had nothing to send', { area: 'subagent-wake' })
+            } else if (typeof answer === 'string') {
               for (const message of active.messages) acknowledge(message)
               const targetId = active.messages[0]?.reply_to_message?.message_id
-              const original = active.messages[0]!
               // Every saved owner capability below needs a saved owner provenance and an owner turn origin;
               // an agent's, an isolated forward's or an unknown record gets none of them.
               const by = inbox.provenance(original.message_id).origin === 'owner'
@@ -3414,8 +3424,8 @@ async function main(): Promise<void> {
     // One marked service input wakes the main thread; Codex reads the result from its mailbox and reports it.
     function wakeOnSubagent(event: SubagentFinished): void {
       if (stopping) return
-      // A turn that runs, or a message about to run, reads the subagent's result from the mailbox itself.
-      if (task || goalActive || codex.isRunning || inbox.active || inbox.size > 0) return
+      // Queued even while the bridge still finishes a turn or holds other messages: it runs after them, in order.
+      // If one of them already reported the result, Codex answers NO_REPLY and nothing is sent.
       try {
         const outcome = inbox.receive(subagentWakeMessage(event, ownerId), agentProvenance(SUBAGENT_WAKE_AGENT, true))
         if (outcome === 'accepted') startNext()
