@@ -371,6 +371,19 @@ test('R4-1: when the owner mode cannot be restored, /goal is refused instead of 
   expect(rpc.methods()).toContain('thread/goal/set')
 })
 
+test('R4-1 review: /goal while an untrusted turn runs is refused before any restore reaches that turn', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete } = fixture(rpc)
+  const agent = session.run('forwarded post', [], undefined, { untrusted: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const thread = String(turnStarts(rpc)[0]!.threadId)
+  await expect(session.setGoal(thread, 'active', 'Ship the release')).rejects.toThrow()
+  expect(settingsUpdates(rpc)).toEqual([])
+  expect(rpc.methods()).not.toContain('thread/goal/set')
+  complete(thread, 'turn-1')
+  await agent
+})
+
 // R4-2: the production permission hook asks the production role endpoint about this session's turns.
 const hookScript = join(import.meta.dir, '..', '..', 'scripts', 'codex-permission-hook.ts')
 const policyToken = 'q'.repeat(40)

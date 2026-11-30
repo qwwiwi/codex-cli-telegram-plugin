@@ -395,6 +395,8 @@ export class CodexSession {
     // thread/goal/set takes no sandbox or approval fields (ThreadGoalSetParams): an active goal starts its turns
     // with the thread settings, which the last untrusted turn may have left restricted. Restore them first; a
     // refused restore refuses the goal rather than running it read-only.
+    // Never during an untrusted turn: Codex applies settings per step, so that turn would gain the owner mode.
+    if (status === 'active' && this.active?.untrusted) throw new MainTurnBusyError()
     if (status === 'active') await this.restoreOwnerMode(threadId)
     await this.rpc.request('thread/goal/set', {
       threadId, status, origin,

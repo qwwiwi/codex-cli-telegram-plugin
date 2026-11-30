@@ -12,6 +12,11 @@ const READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS'])
 const READ_AGENT_TOOL = /^(?:(?:collaboration|multi_agent_v1)(?:__|[._:])?)?(?:wait_agent|list_agents)$/
 // Shell tool names that carry one command line in tool_input.command.
 const SHELL_TOOLS = new Set(['Bash', 'shell', 'shell_command', 'exec_command', 'local_shell'])
+const RG_SHORT = /^-[nilcwvsSFxHhoLuABCegmtTNIU0-9]+$/
+const RG_LONG = new RegExp('^--(?:line-number|ignore-case|files-with-matches|files-without-match|count|word-regexp|' +
+  'invert-match|case-sensitive|smart-case|fixed-strings|line-regexp|hidden|no-ignore|files|no-heading|heading|' +
+  'with-filename|no-filename|only-matching|follow|multiline|json|vimgrep|column|' +
+  '(?:glob|iglob|type|type-not|max-count|context|after-context|before-context|max-depth|regexp|max-filesize)(?:=.*)?)$')
 // Commands that only read or search files, each with the options that would make it run or write something.
 const READ_COMMANDS = new Map<string, (option: string) => boolean>([
   ['cat', () => true],
@@ -22,14 +27,21 @@ const READ_COMMANDS = new Map<string, (option: string) => boolean>([
   ['stat', () => true],
   ['pwd', () => true],
   ['grep', () => true],
-  // --pre runs a program on every file; -z/--search-zip runs decompressors.
-  ['rg', option => !/^--(?:pre|search-zip)(?:=|$)/.test(option) && !/^-[^-]*z/.test(option)],
+  // Only known reading options: --pre, --hostname-bin and -z/--search-zip run programs.
+  ['rg', option => RG_SHORT.test(option) || RG_LONG.test(option)],
   ['find', option => !/^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/.test(option)],
 ])
 // Shell syntax that chains, redirects or substitutes: never a single plain read.
 const SHELL_SYNTAX = /[;&|<>$`\n\r]/
 
-/** The words of a command line with quotes removed, or undefined when a quote is left open. */
+// Characters the shell keeps as they are outside quotes: no escapes, brace expansion, globs or tilde, which the
+// shell would turn into other words (an option) after this check.
+const PLAIN = /[\w./:=@%+,-]/
+
+/**
+ * The words of a command line with quotes removed, or undefined when a quote is left open or a word holds
+ * anything the shell would expand: outside quotes only PLAIN characters, inside double quotes no backslash.
+ */
 function words(command: string): string[] | undefined {
   const result: string[] = []
   let current: string | undefined
@@ -37,6 +49,7 @@ function words(command: string): string[] | undefined {
   for (const char of command) {
     if (quote) {
       if (char === quote) quote = undefined
+      else if (quote === '"' && char === '\\') return undefined
       else current += char
     } else if (char === '"' || char === "'") {
       quote = char
@@ -44,8 +57,10 @@ function words(command: string): string[] | undefined {
     } else if (char === ' ' || char === '\t') {
       if (current !== undefined) result.push(current)
       current = undefined
-    } else {
+    } else if (PLAIN.test(char)) {
       current = (current ?? '') + char
+    } else {
+      return undefined
     }
   }
   if (quote) return undefined

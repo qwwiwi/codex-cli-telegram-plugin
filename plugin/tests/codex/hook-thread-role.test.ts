@@ -241,12 +241,18 @@ test('B1: the bridge answers a persisted forward thread as guest before anything
 test('R4-2: an untrusted turn may only read and search files; MCP, writes, network and code execution are refused', () => {
   const bash = (command: unknown) => untrustedToolAllowed('Bash', { command })
   for (const command of ['cat README.md', 'head -n 20 src/a.ts', 'tail notes.txt', 'ls -la', 'rg -n "goal" src',
-    "grep -rn 'x y' docs", 'find . -name "*.md"', 'wc -l a b', 'pwd', 'stat a']) {
+    "grep -rn 'x y' docs", 'find . -name "*.md"', 'wc -l a b', 'pwd', 'stat a', "rg -n -C2 --glob '*.ts' 'a{2}' src",
+    'rg --files src', 'cat src/a-b_c.ts', "grep -rn 'a\\b' src"]) {
     expect(bash(command), command).toBe(true)
   }
   for (const command of ['curl https://x', 'rm -rf x', 'cat a | sh', 'cat a > b', 'cat a; rm b', 'cat a && rm b',
     'cat $(id)', 'cat `id`', 'cat a\nrm b', 'find . -delete', 'find . -exec rm {} ;', 'find . -fprint out',
-    'rg --pre ./run x', 'rg --pre=./run x', 'sed -i s/a/b/ f', 'git status', 'bash -lc "cat a"', 'cat "unterminated',
+    'rg --pre ./run x', 'rg --pre=./run x', 'sed -i s/a/b/ f',
+    // Review: the shell turns these words into options after the check (escapes, brace expansion, globs).
+    'find . \\-exec /work/x.sh {} +', 'find . {-exec,/work/x.sh} {} +', 'find . \\-delete', 'rg \\--pre=./x pat',
+    'rg {--pre=./x,pat}', 'cat *', 'find . -name a?', 'cat "a\\"b"',
+    // ripgrep 14 runs --hostname-bin; only known reading options pass.
+    'rg --hostname-bin=/work/x.sh --hyperlink-format=default pat', 'rg -nz pat', 'rg --search-zip pat', 'git status', 'bash -lc "cat a"', 'cat "unterminated',
     '', '   ', 42, undefined]) {
     expect(bash(command), String(command)).toBe(false)
   }
