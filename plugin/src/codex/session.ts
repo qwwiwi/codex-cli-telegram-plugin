@@ -885,7 +885,9 @@ export class CodexSession {
       case 'sendGoalSet': {
         const request = effect.token !== undefined ? this.goalRequests.get(effect.token) : undefined
         void this.rpc.request('thread/goal/set', {
-          threadId, status: effect.status, origin: request?.origin ?? 'automatic',
+          // The gate's own pause (T41) is sent as the owner's: the root relay admits origin automatic only for an
+          // active goal with an objective.
+          threadId, status: effect.status, origin: request?.origin ?? 'user',
           ...(request?.objective ? { objective: request.objective, tokenBudget: null } : {}),
         }).then(() => { if (effect.token !== undefined) back({ type: 'goalSetOk', token: effect.token }) },
           (error: unknown) => {
