@@ -72,12 +72,14 @@ function fixture(rpc: HeldRpc, options: {
   approve?: (request: ApprovalRequest) => Promise<'accept' | 'decline' | 'cancel'>
   chatAction?: (key: string, args: unknown, current: () => boolean, tool: string) =>
     Promise<{ contentItems: [{ type: 'inputText'; text: string }]; success: boolean }>
-  sandbox?: 'workspace-write' | 'danger-full-access'
+  // 'unset': KROT_CODEX_SANDBOX is not set, so the session gets no sandbox (server.ts startupSandbox).
+  sandbox?: 'workspace-write' | 'danger-full-access' | 'unset'
 } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-untrusted-'))
   dirs.push(cwd)
+  const sandbox = options.sandbox ?? 'danger-full-access'
   const session = new CodexSession({
-    cwd, stateFile: join(cwd, 'thread.json'), env: process.env, sandbox: options.sandbox ?? 'danger-full-access',
+    cwd, stateFile: join(cwd, 'thread.json'), env: process.env, ...(sandbox === 'unset' ? {} : { sandbox }),
     command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
     ...(options.approve ? { approve: options.approve } : {}),
     ...(options.chatAction ? { chatAction: options.chatAction } : {}),
@@ -470,4 +472,64 @@ test('R4-2: the subagent wake turn runs read-only, may still read the mailbox an
   } finally {
     await bridge.close()
   }
+})
+
+// The owner mode is the configured one (KROT_CODEX_SANDBOX, approvals as configured), never a fixed
+// workspaceWrite: the owner may run his agent with danger-full-access on purpose.
+test('owner mode: with danger-full-access every owner turn and every restore send dangerFullAccess, forwards stay readOnly', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete } = fixture(rpc, { sandbox: 'danger-full-access' })
+  const owner = session.run('owner input')
+  await until(() => turnStarts(rpc).length === 1)
+  const thread = String(turnStarts(rpc)[0]!.threadId)
+  expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } })
+  complete(thread, 'turn-1')
+  await owner
+  const forward = session.run('forwarded post', [], undefined, { untrusted: true })
+  await until(() => turnStarts(rpc).length === 2)
+  expect(turnStarts(rpc)[1]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+  // Nothing restores the mode while the forward runs.
+  expect(settingsUpdates(rpc)).toEqual([])
+  complete(thread, 'turn-2')
+  await forward
+  expect(settingsUpdates(rpc)).toEqual([
+    { threadId: thread, approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } },
+  ])
+  rpc.calls.splice(0)
+  await session.setGoal(thread, 'active', 'Ship the release')
+  const methods = rpc.methods()
+  const goalAt = methods.indexOf('thread/goal/set')
+  expect(goalAt).toBeGreaterThan(-1)
+  expect(methods.slice(0, goalAt)).toEqual(['thread/settings/update'])
+  expect(settingsUpdates(rpc)).toEqual([
+    { threadId: thread, approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } },
+  ])
+})
+
+test('owner mode: KROT_CODEX_SANDBOX unset keeps the v063 mode: workspace-write thread, workspaceWrite policy, configured approvals', async () => {
+  const rpc = new HeldRpc()
+  const approve = async () => 'accept' as const
+  const { session, complete, cwd } = fixture(rpc, { sandbox: 'unset', approve })
+  const owner = session.run('owner input')
+  await until(() => turnStarts(rpc).length === 1)
+  // v063 opened the main thread in workspace-write when the variable was unset (session.ts permissions()).
+  expect(rpc.calls.find(call => call.method === 'thread/start')!.params).toMatchObject({
+    approvalPolicy: 'on-request', sandbox: 'workspace-write',
+  })
+  const thread = String(turnStarts(rpc)[0]!.threadId)
+  expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'on-request' })
+  expectFullWorkspaceWrite(turnStarts(rpc)[0]!.sandboxPolicy, cwd)
+  complete(thread, 'turn-1')
+  await owner
+  const forward = session.run('forwarded post', [], undefined, { untrusted: true })
+  await until(() => turnStarts(rpc).length === 2)
+  expect(turnStarts(rpc)[1]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+  complete(thread, 'turn-2')
+  await forward
+  rpc.calls.splice(0)
+  await session.setGoal(thread, 'active', 'Ship the release')
+  const updates = settingsUpdates(rpc)
+  expect(updates).toHaveLength(1)
+  expect(updates[0]).toMatchObject({ threadId: thread, approvalPolicy: 'on-request' })
+  expectFullWorkspaceWrite(updates[0]!.sandboxPolicy, cwd)
 })

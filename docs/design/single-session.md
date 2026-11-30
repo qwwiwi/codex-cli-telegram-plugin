@@ -152,6 +152,13 @@ Mitigations, in order of value:
   the goal instead of running it read-only. The restore is never sent while an untrusted turn runs:
   Codex applies settings per step, so that turn would gain the owner's mode. The root relay admits
   the restore only in the owner workspace shape on an owner thread.
+  The owner's mode is the configured one, the same mapping v063 used (`session.ts` `ownerMode` and
+  `permissions`): `KROT_CODEX_SANDBOX=danger-full-access` (kept by `full-access.ts` only behind the live
+  guards) sends `dangerFullAccess`; `workspace-write` or unset sends `workspaceWrite` with the workspace
+  as the write root and the network on; the approval policy is `on-request` with approval cards, else
+  `never` (`KROT_CODEX_APPROVAL_MODE=never` turns cards off). The proxy (root relay) refuses full access
+  at startup, so the relay only ever sees the workspace shape. Pinned by the `owner mode:` tests in
+  `session-untrusted.test.ts`.
 - MCP servers and other non-shell tools run outside the Codex sandbox. While an untrusted turn runs
   on the main thread, the role endpoint answers `agent` for it (`session.ts` `threadRole`), and the
   `PreToolUse` policy hook (`scripts/codex-permission-hook.ts`) then allows only file reads and
@@ -604,6 +611,13 @@ no second thread any more.
 ### 8.4 Deploy and check
 
 1. Deploy the branch head the usual way (`update.sh`). The service restarts.
+   - `update.sh` follows the branch's git upstream and ignores `KROT_UPDATE_BRANCH`. `/update` and the
+     automatic update (`self-update.ts`) fetch `KROT_UPDATE_BRANCH` when it is set. Both only fast-forward:
+     when the deployed HEAD is not an ancestor of the fetched branch they refuse (`/update`: «разошлась с
+     веткой обновлений») and change nothing, so a stale value such as an old release branch can never move
+     the copy back (`self-update.test.ts` «KROT_UPDATE_BRANCH naming an older branch…»). A stale value does
+     block every update, and `/doctor` compares with it too. Set it to the branch that is deployed, or remove
+     it to follow the upstream.
 2. `/doctor` must show none of these warnings: `multi_agent_v2`, `multi_agent_mode_hint_text`, «задан дважды»,
    AGENTS.md.
 3. The journal at startup must not show «Forward discussions are off». That log line is gone with the
