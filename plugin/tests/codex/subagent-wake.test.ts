@@ -41,9 +41,11 @@ function fakeSession(onSubagentFinished: (event: Finished) => boolean | void) {
   internals.rpc.close()
   internals.rpc = {
     close: () => {},
-    request: async (method: string) => {
+    request: async (method: string, params: { threadId?: string }) => {
       requests.push(method)
       if (method === 'thread/resume') return { thread: { id: 'main' }, model: 'gpt-test' }
+      // The turn gate reads the main thread before every start (turn-roles.md T07).
+      if (method === 'thread/read' && params.threadId === 'main') return { thread: { id: 'main', status: { type: 'idle' } } }
       if (method === 'turn/start') return { turn: { id: 'main-turn-' + requests.filter(item => item === 'turn/start').length } }
       return {}
     },
@@ -175,6 +177,7 @@ test('R3-A5: completions survive a bridge restart: a pending one and a child tha
       close: () => {},
       request: async (method: string, params: { threadId?: string }) => {
         if (method === 'thread/resume') return { thread: { id: 'main' }, model: 'gpt-test' }
+        if (method === 'thread/read' && params.threadId === 'main') return { thread: { id: 'main', status: { type: 'idle' } } }
         if (method === 'turn/start') return { turn: { id: 'main-turn-1' } }
         if (method === 'thread/turns/list') return { data: [...(turns[params.threadId ?? ''] ?? [])].reverse() }
         return {}

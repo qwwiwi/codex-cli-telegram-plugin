@@ -671,12 +671,16 @@ test('root relay admits the turn/start the bridge sends for an agent turn and th
   }, () => {})
   try {
     await session.initialize()
+    // The turn gate admits the next start only once the restore after an untrusted turn has answered.
+    const idle = async () => { for (let i = 0; i < 200 && session.isRunning; i++) await Bun.sleep(2) }
     expect((await session.run('agent', [], undefined, { untrusted: true })).status).toBe('completed')
+    await idle()
     expect((await session.run('owner')).status).toBe('completed')
     const thread = session.currentThread
     if (!thread) throw new Error('No main thread')
     // R4-1: forward, then /goal: the owner-mode restore the bridge sends must pass the relay too.
     await session.run('forward', [], undefined, { untrusted: true })
+    await idle()
     await session.setGoal(thread, 'active', 'Ship the release')
     const requests = (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [])
       .map(line => JSON.parse(line) as { method: string; params: Record<string, unknown> })

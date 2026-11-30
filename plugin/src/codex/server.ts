@@ -137,7 +137,7 @@ import { PublicLane, publicMaxParallel, PublicRouter } from './public-lane.js'
 import {
   doctorPublicRoles, proofCacheLine, provePublicHooks, startPublicBackends, type ProofCacheProblem, type StartedPublicRole,
 } from './public-backends.js'
-import { CodexSession, MainTurnBusyError, readSavedMainThread } from './session.js'
+import { CodexSession, TurnRefusedError, readSavedMainThread } from './session.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
 import { object } from './rpc.js'
@@ -3036,9 +3036,9 @@ async function main(): Promise<void> {
             : first.document ? 'document' : hasMedia(first) ? 'media' : 'text'
           log.info('Codex reply delivered', { input_type: inputType })
         } catch (error) {
-          // The session refused untrusted input before turn/start (the owner's goal turn runs): no turn ran, so the
-          // message goes back to the head of the queue and waits for the goal to end. No failure notice.
-          if (error instanceof MainTurnBusyError && !stopping && inbox.requeueUnstarted(first.message_id)) {
+          // The turn gate refused the start before turn/start (busy, goal, transition): no turn ran, so the message
+          // goes back to the head of the queue and waits for the gate's admissible signal. No failure notice.
+          if (error instanceof TurnRefusedError && !stopping && inbox.requeueUnstarted(first.message_id)) {
             heldUntrusted = true
             log.info('Untrusted turn held until the main-thread turn ends', { messageId: first.message_id })
             progressResult = 'Работа отложена'

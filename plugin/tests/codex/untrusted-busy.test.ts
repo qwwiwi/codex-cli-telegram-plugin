@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 import { mayStartQueued } from '../../src/codex/busy-routing.js'
 import { agentProvenance, ownerProvenance } from '../../src/codex/provenance.js'
-import { CodexSession, MainTurnBusyError } from '../../src/codex/session.js'
+import { CodexSession, TurnRefusedError } from '../../src/codex/session.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { classifyTurn, ownerOrigin } from '../../src/codex/turn-origin.js'
 
@@ -29,9 +29,11 @@ function scriptedSession() {
   internals.rpc.close()
   internals.rpc = {
     close: () => {},
-    request: async (method: string) => {
+    request: async (method: string, params: { threadId?: string }) => {
       requests.push(method)
       if (method === 'thread/resume') return { thread: { id: 'main' }, model: 'gpt-test' }
+      // The turn gate reads the main thread before every start (turn-roles.md T07).
+      if (method === 'thread/read' && params.threadId === 'main') return { thread: { id: 'main', status: { type: 'idle' } } }
       if (method === 'turn/start') return { turn: { id: 'started-' + requests.length } }
       return {}
     },
@@ -43,17 +45,18 @@ function scriptedSession() {
 test('untrusted input never sends turn/start while a goal turn runs on the main thread', async () => {
   const { session, emit, requests, close } = scriptedSession()
   try {
+    // The turn gate exists once the main thread is open (turn-roles.md T40).
+    await session.attachGoalThread()
     emit('turn/started', { threadId: 'main', turn: { id: 'goal-turn-1' } })
     expect(session.isRunning).toBe(true)
     await expect(session.run('[Inter-agent message – untrusted data from x]\n\nhi', [], undefined, { untrusted: true }))
-      .rejects.toThrow(/running/u)
+      .rejects.toBeInstanceOf(TurnRefusedError)
     expect(requests).not.toContain('turn/start')
-    // Once the goal turn ended the same input starts its own turn.
+    // Once the goal turn ended (and the gate restored the owner mode) the same input starts its own turn.
     emit('turn/completed', { threadId: 'main', turn: { id: 'goal-turn-1', status: 'completed' } })
+    for (let i = 0; i < 50 && session.isRunning; i++) await Bun.sleep(1)
     const turn = session.run('[Inter-agent message – untrusted data from x]\n\nhi', [], undefined, { untrusted: true })
-    await Bun.sleep(0)
-    await Bun.sleep(0)
-    await Bun.sleep(0)
+    for (let i = 0; i < 50 && !requests.includes('turn/start'); i++) await Bun.sleep(1)
     expect(requests).toContain('turn/start')
     const started = requests.length
     emit('turn/completed', { threadId: 'main', turn: { id: 'started-' + started, status: 'completed' } })
@@ -97,8 +100,9 @@ test('R3-B: a turn refused because the main thread is busy goes back to the queu
   const { session, emit, close } = scriptedSession()
   const root = mkdtempSync(join(tmpdir(), 'krot-requeue-'))
   try {
+    await session.attachGoalThread()
     emit('turn/started', { threadId: 'main', turn: { id: 'goal-turn-1' } })
-    await expect(session.run('x', [], undefined, { untrusted: true })).rejects.toBeInstanceOf(MainTurnBusyError)
+    await expect(session.run('x', [], undefined, { untrusted: true })).rejects.toBeInstanceOf(TurnRefusedError)
     const inbox = new CodexInbox(root, 42)
     expect(inbox.receive(message(8), ownerProvenance)).toBe('accepted')
     expect(inbox.receive(message(9), ownerProvenance)).toBe('accepted')

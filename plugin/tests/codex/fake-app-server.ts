@@ -1,7 +1,16 @@
 import { appendFileSync, existsSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
-const emit = (message: object) => process.stdout.write(JSON.stringify(message) + '\n')
+// Threads opened by thread/start or thread/resume and those of them running a turn, for thread/read (the turn
+// gate reads the main thread before every start).
+const openedThreads = new Set<string>()
+const activeThreads = new Set<string>()
+const emit = (message: object) => {
+  const { method, params } = message as { method?: unknown; params?: { threadId?: unknown } }
+  if (typeof params?.threadId === 'string' && method === 'turn/started') activeThreads.add(params.threadId)
+  if (typeof params?.threadId === 'string' && method === 'turn/completed') activeThreads.delete(params.threadId)
+  process.stdout.write(JSON.stringify(message) + '\n')
+}
 function afterFile(path: string, callback: () => void): void {
   const timer = setInterval(() => {
     if (!existsSync(path)) return
@@ -119,7 +128,13 @@ for await (const line of createInterface({ input: process.stdin })) {
         break
       }
       threadId = params.threadId ?? crypto.randomUUID()
-      respond({ thread: { id: threadId }, model: 'gpt-test' })
+      openedThreads.add(threadId)
+      // The mode Codex reports for the thread (F6): the one the request asked for.
+      respond({ thread: { id: threadId }, model: 'gpt-test', approvalPolicy: params.approvalPolicy,
+        sandbox: params.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : {
+          type: 'workspaceWrite', writableRoots: [params.cwd], networkAccess: true,
+          excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+        } })
       break
     case 'thread/fork': {
       // KROT_FAKE_NO_FORK: an App Server (or relay) that refuses forks.
@@ -158,7 +173,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       respond({ thread: {
         id: params.threadId === 'wrong-thread' ? 'other-thread' : params.threadId,
-        status: { type: ({ 'idle-child': 'idle', 'unloaded-child': 'notLoaded', 'wrong-thread': 'idle' } as Record<string, string>)[params.threadId] ?? 'active' },
+        status: { type: openedThreads.has(params.threadId) ? (activeThreads.has(params.threadId) ? 'active' : 'idle')
+          : ({ 'idle-child': 'idle', 'unloaded-child': 'notLoaded', 'wrong-thread': 'idle' } as Record<string, string>)[params.threadId] ?? 'active' },
         cwd: process.cwd(), sessionId: threadId, parentThreadId: threadId,
         source: { subAgent: { thread_spawn: { parent_thread_id: threadId, depth: 1 } } },
       } })

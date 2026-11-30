@@ -40,11 +40,11 @@ class HeldRpc {
         this.held.set(method, queue)
       })
     }
-    return Promise.resolve(this.answer(method))
+    return Promise.resolve(this.answer(method, params))
   }
 
   release(method: string): void {
-    for (const resolve of this.held.get(method)?.splice(0) ?? []) resolve(this.answer(method))
+    for (const resolve of this.held.get(method)?.splice(0) ?? []) resolve(this.answer(method, {}))
   }
 
   methods(): string[] {
@@ -53,10 +53,18 @@ class HeldRpc {
 
   close(): void {}
 
-  private answer(method: string): Json {
+  private answer(method: string, params: Json): Json {
+    // The turn gate (turn-roles.md): every start reads the thread first; open replies report the mode Codex holds.
+    const mode = {
+      approvalPolicy: params.approvalPolicy,
+      sandbox: params.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : {
+        type: 'workspaceWrite', writableRoots: [params.cwd], networkAccess: true, excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+      },
+    }
     if (method === 'account/read') return { account: { type: 'chatgpt' } }
-    if (method === 'thread/resume') return { thread: { id: 'forward-thread' }, model: 'gpt-test' }
-    if (method === 'thread/start') return { thread: { id: 'thread-' + this.calls.length }, model: 'gpt-test' }
+    if (method === 'thread/read') return { thread: { id: params.threadId, status: { type: 'idle' } } }
+    if (method === 'thread/resume') return { thread: { id: 'forward-thread' }, model: 'gpt-test', ...mode }
+    if (method === 'thread/start') return { thread: { id: 'thread-' + this.calls.length }, model: 'gpt-test', ...mode }
     if (method === 'turn/start') return { turn: { id: 'turn-' + ++this.turns } }
     return {}
   }
