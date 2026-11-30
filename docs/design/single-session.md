@@ -135,9 +135,17 @@ Mitigations, in order of value:
 - Brain keeps its own boundary: an `owner-forward` exchange gets no owner permit, a write becomes
   a proposal in `pending/` (`docs/design/codex-brain-spec.md:241`), and every saved fact is shown
   to the owner with [Forget] (spec S6).
-- A forward with no owner words runs as a restricted turn (`TurnOptions.untrusted`,
-  `session.ts:537-542`: approvals `never`, workspace-write, approvals declined). It limits only
-  escalations, not sandboxed commands; cheap, optional (slice S1b).
+- Every untrusted turn (a forward, a webhook, another agent, the subagent wake) runs restricted
+  (`TurnOptions.untrusted`, `session.ts` `turnPermissions`): `turn/start` carries the per-turn
+  overrides `approvalPolicy: 'never'` and `sandboxPolicy: { type: 'readOnly', networkAccess: false }`
+  (v2 `TurnStartParams` accepts them per turn; `turn/steer` does not, research doc
+  `docs/research/codex-steer-subagents.md` 2.1; the public lane already sends the same policy,
+  `public-profile.ts` `publicTurnParams`; the root relay admits it, `root-relay.test.ts`
+  "forward discussion"). The shell can read the workspace but cannot write or reach the network,
+  every approval is declined, and an approval request that cannot be tied to a trusted running
+  turn never reaches the owner (`session.ts` `trustedFallback`). The next owner turn restores the
+  owner's configured mode. Still open: MCP tool calls are not sandboxed by Codex; they stay gated by
+  the `PreToolUse` policy hook only.
 - Rejected: summarising each post in a tool-less one-shot thread first and passing only the
   summary. It restores a boundary but adds a second model call and a hidden thread per forward,
   and the owner loses "she sees the post itself".

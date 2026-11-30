@@ -520,7 +520,11 @@ export class CodexSession {
     { approvalPolicy?: 'on-request' | 'never'; sandboxPolicy?: CodexSandboxPolicy } {
     if (untrusted) {
       this.restrictedThreads.add(threadId)
-      return { approvalPolicy: 'never', sandboxPolicy: this.workspaceWritePolicy() }
+      // A forward's, webhook's or other agent's turn reads the workspace only: no writes, no network, no
+      // approvals. turn/start takes per-turn sandboxPolicy/approvalPolicy overrides (v2 TurnStartParams; the
+      // public lane sends the same readOnly policy, public-profile.ts publicTurnParams). Owner turns keep
+      // their configured mode, restored below on the next trusted turn.
+      return { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
     }
     if (!this.restrictedThreads.delete(threadId)) return {}
     const { approvalPolicy, sandbox } = this.permissions()

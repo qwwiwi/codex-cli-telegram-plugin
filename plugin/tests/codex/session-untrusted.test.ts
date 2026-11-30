@@ -108,14 +108,15 @@ function turnStarts(rpc: HeldRpc): Json[] {
   return rpc.calls.filter(call => call.method === 'turn/start').map(call => call.params)
 }
 
-test('F1: an agent turn runs in workspace-write without approvals and the next owner turn restores the mode', async () => {
+test('F1: an agent turn runs read-only without network or approvals and the next owner turn restores the mode', async () => {
   const rpc = new HeldRpc()
   const { session, complete, cwd } = fixture(rpc)
   const agent = session.run('agent input', [], undefined, { untrusted: true })
   await until(() => turnStarts(rpc).length === 1)
   const thread = String(turnStarts(rpc)[0]!.threadId)
   expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'never' })
-  expectFullWorkspaceWrite(turnStarts(rpc)[0]!.sandboxPolicy, cwd)
+  // Residual exposure (R3): an untrusted turn reads the workspace only, with no network and no writes.
+  expect(turnStarts(rpc)[0]!.sandboxPolicy).toEqual({ type: 'readOnly', networkAccess: false })
   complete(thread, 'turn-1')
   await agent
   const owner = session.run('owner input')
@@ -144,7 +145,7 @@ test('S4: an untrusted main-thread turn never reaches owner approvals, questions
   await until(() => turnStarts(rpc).length === 1)
   const start = turnStarts(rpc)[0]!
   expect(start).toMatchObject({ approvalPolicy: 'never' })
-  expectFullWorkspaceWrite(start.sandboxPolicy, cwd)
+  expect(start.sandboxPolicy).toEqual({ type: 'readOnly', networkAccess: false })
   const threadId = String(start.threadId)
   expect(threadId).toBe(String(session.currentThread))
   await until(() => session.isUntrustedTurn(threadId, 'turn-1'))
