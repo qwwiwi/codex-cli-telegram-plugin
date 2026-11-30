@@ -124,6 +124,9 @@ import {
 import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from './side-status.js'
 import { QueueNotices } from './queue-notice.js'
 import { steerWhileBusy } from './busy-routing.js'
+import {
+  isSubagentWake, silentWakeReply, SUBAGENT_WAKE_AGENT, subagentWakeMessage, type SubagentFinished,
+} from './subagent-wake.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
@@ -797,6 +800,7 @@ async function main(): Promise<void> {
       reasoningSummary: !proxy && config.status.thoughts?.enabled === true,
       onWarning: message => log.warn(message),
       onTokenUsage: (threadId, tokenUsage) => cacheStats.record(threadId, tokenUsage),
+      onSubagentFinished: event => wakeOnSubagent(event),
       // The one registration point of the owner's main thread (A1, N2): resume, start, fork and archive.
       onMain: id => brain.registerOwnerMain(id),
       aroundMainOpen: open => brain.mainOpen(open),
@@ -2897,16 +2901,36 @@ async function main(): Promise<void> {
       const id = first.message_id
       // A sender name only the message text claims stays marked wherever it is shown.
       const agent = agentLabel(sender)
-      const origin = classifyTurn([first], ownerId, agentProvenance(sender.agent), { brain: brain.enabled, key: brainKey(first) })
+      // Single session S3b: the bridge's own «subagent finished» input. It must run on the main thread, whose
+      // mailbox holds the result, as a restricted turn that is not the owner's; Codex's answer is the message.
+      const wake = isSubagentWake(first, agentProvenance(sender.agent, sender.verified === true))
+      const origin = classifyTurn([first], ownerId, agentProvenance(sender.agent),
+        { brain: brain.enabled && !wake, key: brainKey(first) })
       inbox.start(id, origin)
-      const prompt = [agentTurnInstructions(sender), text].join('\n\n')
+      const prompt = wake ? text : [agentTurnInstructions(sender), text].join('\n\n')
       const brainTurn = brain.execution(origin.role, brainInput(first, origin, text))
       const save = (turnId: string) => {
         try { inbox.assignTurn(id, turnId) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
       }
-      const result = await brainTurn.run(() => brain.enabled ? codex.runSide(prompt, [], undefined, undefined, { untrusted: true })
+      const result = await brainTurn.run(() => brain.enabled && !wake
+        ? codex.runSide(prompt, [], undefined, undefined, { untrusted: true })
         : codex.run(prompt, [], save, { untrusted: true }))
       if (stopping) return
+      if (wake) {
+        if (result.status !== 'completed' || silentWakeReply(result.text)) {
+          // Nothing new for the owner, or the turn did not finish: no bridge-made line in the chat.
+          await recordBrainDelivery(brainTurn.ticket, result.status === 'interrupted' ? { status: 'cancelled' } :
+            result.status === 'completed' ? { status: 'delivered' } : { status: 'failed', error: 'Subagent wake turn failed' })
+          if (result.status === 'failed') log.warn('Codex subagent wake turn failed', { area: 'subagent-wake' })
+          inbox.finish(id)
+          return
+        }
+        inbox.complete(id, { text: redactSecrets(hideQuestionMarker(hideContinuationMarker(hideLeaseCompletions(result.text))),
+          secrets), files: [] })
+        await finishOrdinaryReply(epoch, false, brainTurn)
+        log.info('Codex reported a finished subagent')
+        return
+      }
       if (result.status !== 'completed' || !result.text.trim()) {
         await recordBrainDelivery(brainTurn.ticket, result.status === 'interrupted' ? { status: 'cancelled' } :
           { status: 'failed', error: 'Codex did not produce an agent reply' })
@@ -3386,6 +3410,19 @@ async function main(): Promise<void> {
         } } : {}),
       })
     }
+    // Single session S3b: a subagent of the main thread finished while the main thread was idle (session.ts).
+    // One marked service input wakes the main thread; Codex reads the result from its mailbox and reports it.
+    function wakeOnSubagent(event: SubagentFinished): void {
+      if (stopping) return
+      // A turn that runs, or a message about to run, reads the subagent's result from the mailbox itself.
+      if (task || goalActive || codex.isRunning || inbox.active || inbox.size > 0) return
+      try {
+        const outcome = inbox.receive(subagentWakeMessage(event, ownerId), agentProvenance(SUBAGENT_WAKE_AGENT, true))
+        if (outcome === 'accepted') startNext()
+        else if (outcome === 'full') log.warn('Could not queue a subagent wake: the inbox is full', { area: 'subagent-wake' })
+      } catch (error) { warnError(error, 'Could not queue a subagent wake', { area: 'subagent-wake' }) }
+    }
+
     // Inbound inter-agent webhook (KROT_AGENT_WEBHOOK_LISTEN); off keeps no listener.
     function deliverAgentMessage(delivery: AgentDelivery): DeliverOutcome {
       if (stopping) return 'stopping'

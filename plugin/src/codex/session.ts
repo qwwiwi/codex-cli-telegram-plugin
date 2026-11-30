@@ -10,6 +10,7 @@ import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
 import { GUEST_THREAD_CONFIG, publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
 import { publicSkillsProblem, type PublicAllow } from './multiuser-readiness.js'
+import type { SubagentFinished } from './subagent-wake.js'
 
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel'
 
@@ -152,6 +153,9 @@ type Settings = {
   // Root relay only (958 item 2): every persisted guest thread, pinned on the relay when it connects, so a
   // fresh relay still refuses an owner-shaped reopen of a former forward thread.
   relayGuestPins?: () => readonly string[]
+  // Single session S3b: a subagent of the main thread finished (completed or failed) while the main thread was
+  // idle. Codex put its result into the main thread's mailbox and starts no turn for it (subagent-wake.ts).
+  onSubagentFinished?: (event: SubagentFinished) => void
 }
 
 /** A public thread whose folder or skills are outside its role's allowlist; it never gets a turn. */
@@ -277,6 +281,9 @@ export class CodexSession {
   private forkSides = true
   // Last main-thread turn that finished; a fork during a running turn stops there.
   private lastMainTurn: { threadId: string; id: string } | undefined
+  // Single session S3b: subagent threads of the main thread, kept past the turn that started them, with the task
+  // path Codex gave them. Cleared by /stop and by any change of the main thread.
+  private readonly subagents = new Map<string, { path?: string }>()
   // Side turns whose thread is still opening; stopSide() reaches them too.
   private readonly startingSides = new Set<{ stop: boolean }>()
   // Threads whose last turn ran restricted; Codex keeps turn overrides for later turns.
@@ -969,6 +976,8 @@ export class CodexSession {
       return true
     }
     turn.stop = true
+    // The owner stopped the work: a subagent that ends later starts no turn of its own.
+    this.subagents.clear()
     if (turn.id) {
       await this.rpc.request('turn/interrupt', { threadId: turn.threadId, turnId: turn.id })
     }
@@ -1064,6 +1073,7 @@ export class CodexSession {
     const tempPath = path + '.' + randomUUID() + '.tmp'
     writeFileSync(tempPath, JSON.stringify(id) + '\n', { mode: 0o600, flag: 'wx' })
     renameSync(tempPath, path)
+    if (id !== this.threadId) this.subagents.clear()
     this.threadId = id
     this.needsResume = false
     if (id) this.settings.onThread?.(id)
@@ -1136,6 +1146,7 @@ export class CodexSession {
         }
       }
     }
+    this.trackSubagent(method, params)
     const active = this.goalTurn?.id === observedId ? this.goalTurn : this.active
     if (typeof params.threadId === 'string' && params.threadId !== this.threadId && typeof observedId === 'string') {
       for (const owner of this.runningTurns()) {
@@ -1150,6 +1161,52 @@ export class CodexSession {
     }
     if (!active || params.threadId !== active.threadId) return
     this.receiveTurnEvent(active, method, params, true)
+  }
+
+  /**
+   * Single session S3b. A subagent of the main thread is known from Codex's `subAgentActivity` item on the main
+   * thread (kind `started`/`interacted`, `agentThreadId`, `agentPath`), or from a turn of another thread that
+   * starts while a main-thread turn runs (the bridge's existing child rule). When such a subagent's turn completes
+   * or fails while no main-thread turn runs, Codex holds its result in the main thread's mailbox and starts no
+   * turn; the bridge is told once. A running main turn reads the mailbox itself; an interrupted child sends none.
+   */
+  private trackSubagent(method: string, params: Record<string, unknown>): void {
+    const threadId = params.threadId
+    if (typeof threadId !== 'string' || !this.threadId) return
+    const mainRunning = [this.active, this.goalTurn].some(turn => turn?.threadId === this.threadId)
+    if (threadId === this.threadId) {
+      if (method !== 'item/started' && method !== 'item/completed') return
+      const item = object(params.item)
+      if (item.type !== 'subAgentActivity' || typeof item.agentThreadId !== 'string' || item.agentThreadId === this.threadId ||
+          (item.kind !== 'started' && item.kind !== 'interacted')) return
+      const path = typeof item.agentPath === 'string' ? item.agentPath : this.subagents.get(item.agentThreadId)?.path
+      this.rememberSubagent(item.agentThreadId, path)
+      return
+    }
+    if (method === 'thread/closed') {
+      this.subagents.delete(threadId)
+      return
+    }
+    if (method === 'turn/started' && mainRunning && !this.subagents.has(threadId)) {
+      this.rememberSubagent(threadId, undefined)
+      return
+    }
+    if (method !== 'turn/completed' || !this.subagents.has(threadId) || mainRunning) return
+    const status = object(params.turn).status
+    if (status !== 'completed' && status !== 'failed') return
+    const path = this.subagents.get(threadId)?.path
+    // One wake per finished subagent turn; a later followup_task turn registers it again.
+    this.subagents.delete(threadId)
+    try {
+      this.settings.onSubagentFinished?.({ threadId, ...(path ? { path } : {}), status })
+    } catch {
+      // The bridge's handler logs its own failures; an event never breaks the session.
+    }
+  }
+
+  private rememberSubagent(threadId: string, path: string | undefined): void {
+    if (!this.subagents.has(threadId) && this.subagents.size >= 128) return
+    this.subagents.set(threadId, path ? { path } : {})
   }
 
   private receiveTurnEvent(active: Turn, method: string, params: Record<string, unknown>, progress: boolean): void {

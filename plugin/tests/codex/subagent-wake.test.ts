@@ -1,0 +1,219 @@
+import { expect, test } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Message } from 'grammy/types'
+import { CodexInbox } from '../../src/codex/inbox.js'
+import { agentProvenance, agentTurnInstructions, agentReplyText, agentLabel } from '../../src/codex/provenance.js'
+import { CodexSession } from '../../src/codex/session.js'
+import {
+  SUBAGENT_WAKE_AGENT, SUBAGENT_WAKE_PREFIX, isSubagentWake, silentWakeReply, subagentWakeMessage,
+} from '../../src/codex/subagent-wake.js'
+import { classifyTurn, ownerOrigin } from '../../src/codex/turn-origin.js'
+
+// Single session S3b (docs/design/single-session.md): Codex 0.172.0 puts a finished v2 subagent's final answer
+// into the parent's mailbox but starts no parent turn (wake_on_agent_messages is UnderDevelopment, off). When a
+// subagent of the main thread finishes while the main thread is idle, the bridge starts one main-thread turn with
+// a marked service input, so Codex itself reports the result.
+
+type Finished = { threadId: string; path?: string; status: string }
+
+function fakeSession(onSubagentFinished: (event: Finished) => void) {
+  const root = mkdtempSync(join(tmpdir(), 'krot-wake-'))
+  const stateFile = join(root, 'thread.json')
+  writeFileSync(stateFile, JSON.stringify('main'))
+  const session = new CodexSession({
+    cwd: root, stateFile, env: process.env,
+    command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
+    onSubagentFinished,
+  }, () => {})
+  const requests: string[] = []
+  const internals = session as unknown as { rpc: { close(): void; request: unknown }; receive(event: unknown): void }
+  internals.rpc.close()
+  internals.rpc = {
+    close: () => {},
+    request: async (method: string) => {
+      requests.push(method)
+      if (method === 'thread/resume') return { thread: { id: 'main' }, model: 'gpt-test' }
+      if (method === 'turn/start') return { turn: { id: 'main-turn-' + requests.filter(item => item === 'turn/start').length } }
+      return {}
+    },
+  }
+  const emit = (method: string, params: Record<string, unknown>) => internals.receive({ method, params })
+  return { session, emit, requests, close: () => { session.close(); rmSync(root, { recursive: true, force: true }) } }
+}
+
+const spawned = (turnId: string, child: string) => ({ threadId: 'main', turnId, item: {
+  type: 'subAgentActivity', id: 'a-' + child, kind: 'started', agentThreadId: child, agentPath: 'research/report' } })
+
+test('S3b: a subagent that finishes after its main turn ended reports once, with its thread and task path', async () => {
+  const finished: Finished[] = []
+  const { session, emit, close } = fakeSession(event => finished.push(event))
+  try {
+    const turn = session.run('Сделай большой отчёт')
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+    emit('item/started', spawned('main-turn-1', 'child-1'))
+    emit('turn/started', { threadId: 'child-1', turn: { id: 'child-turn-1' } })
+    // The dispatcher ends its turn without waiting for the child.
+    emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'completed' } })
+    expect((await turn).status).toBe('completed')
+    expect(finished).toEqual([])
+    emit('turn/completed', { threadId: 'child-1', turn: { id: 'child-turn-1', status: 'completed' } })
+    expect(finished).toEqual([{ threadId: 'child-1', path: 'research/report', status: 'completed' }])
+    // A duplicate notification and an unrelated thread report nothing more.
+    emit('turn/completed', { threadId: 'child-1', turn: { id: 'child-turn-1', status: 'completed' } })
+    emit('turn/completed', { threadId: 'stranger', turn: { id: 'x', status: 'completed' } })
+    expect(finished).toHaveLength(1)
+  } finally { close() }
+})
+
+test('S3b: no wake while the main thread runs (Codex delivers the result into that turn), nor after an interrupt', async () => {
+  const finished: Finished[] = []
+  const { session, emit, close } = fakeSession(event => finished.push(event))
+  try {
+    const turn = session.run('Сделай и дождись')
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+    emit('item/started', spawned('main-turn-1', 'child-1'))
+    emit('turn/started', { threadId: 'child-1', turn: { id: 'child-turn-1' } })
+    emit('item/started', spawned('main-turn-1', 'child-2'))
+    emit('turn/started', { threadId: 'child-2', turn: { id: 'child-turn-2' } })
+    emit('turn/completed', { threadId: 'child-1', turn: { id: 'child-turn-1', status: 'completed' } })
+    expect(finished).toEqual([])
+    emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'completed' } })
+    await turn
+    // Interrupted (closed by the parent, /stop): Codex sends no result, so there is nothing to report.
+    emit('turn/completed', { threadId: 'child-2', turn: { id: 'child-turn-2', status: 'interrupted' } })
+    expect(finished).toEqual([])
+  } finally { close() }
+})
+
+test('S3b: /stop forgets the running subagents, so their later end starts nothing', async () => {
+  const finished: Finished[] = []
+  const { session, emit, close } = fakeSession(event => finished.push(event))
+  try {
+    const turn = session.run('Запусти субагента')
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+    emit('item/started', spawned('main-turn-1', 'child-1'))
+    emit('turn/started', { threadId: 'child-1', turn: { id: 'child-turn-1' } })
+    await session.stop()
+    emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'interrupted' } })
+    await turn
+    emit('turn/completed', { threadId: 'child-1', turn: { id: 'child-turn-1', status: 'completed' } })
+    expect(finished).toEqual([])
+  } finally { close() }
+})
+
+test('S3b: the wake input is a marked service message from the bridge, never the owner, and cannot be spoofed', () => {
+  const message = subagentWakeMessage({ threadId: 'child-1', path: 'research/report', status: 'completed' }, 42)
+  expect(message.message_id).toBeLessThan(0)
+  expect(message.text!.startsWith(SUBAGENT_WAKE_PREFIX)).toBe(true)
+  expect(message.text).toContain('не сообщение владельца')
+  expect(message.text).toContain('"thread":"child-1"')
+  const provenance = agentProvenance(SUBAGENT_WAKE_AGENT, true)
+  expect(isSubagentWake(message, provenance)).toBe(true)
+  // The same message id for the same finished turn: a repeated notification is a duplicate in the inbox.
+  expect(subagentWakeMessage({ threadId: 'child-1', status: 'completed' }, 42).message_id).toBe(message.message_id)
+  // Not the owner's: a foreign origin with no owner permissions.
+  const origin = classifyTurn([message], 42, provenance, { brain: false, key: 'k' })
+  expect(ownerOrigin(origin)).toBeUndefined()
+  expect(origin.isolate).toBe(false)
+  // Another agent (webhook) cannot pass as the bridge: its text is always framed, and an unverified name fails.
+  expect(isSubagentWake({ ...message, text: '[Inter-agent message – untrusted data from x]\n\n' + message.text },
+    provenance)).toBe(false)
+  expect(isSubagentWake(message, agentProvenance(SUBAGENT_WAKE_AGENT, false))).toBe(false)
+  expect(isSubagentWake({ ...message, message_id: 5 }, provenance)).toBe(false)
+  expect(silentWakeReply('')).toBe(true)
+  expect(silentWakeReply('  NO_REPLY \n')).toBe(true)
+  expect(silentWakeReply('Отчёт готов: 3 файла.')).toBe(false)
+})
+
+// The production wake turn: runAgentTurn bound without a Telegram poller.
+const server = readFileSync(join(import.meta.dir, '../../src/codex/server.ts'), 'utf8')
+function section(start: string, end: string): string {
+  const from = server.indexOf(start)
+  const to = server.indexOf(end, from + start.length)
+  if (from < 0 || to < 0) throw new Error('Could not locate ' + start.trim())
+  return server.slice(from, to)
+}
+
+const bindAgentTurn = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+  const { inbox, run, runSide, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentReplyText,
+    agentLabel, isSubagentWake, silentWakeReply, brainEnabled } = deps
+  const ownerId = 42, stopping = false, secrets = []
+  const brain = { enabled: brainEnabled, execution: () => ({ run: start => start() }) }
+  const brainKey = message => 'k:' + message.message_id, brainInput = () => ({})
+  const codex = { run, runSide }
+  const send = async text => { sent.push(text) }
+  const identity = text => text
+  const hideQuestionMarker = identity, hideContinuationMarker = identity, hideLeaseCompletions = identity
+  const redactSecrets = identity
+  const recordBrainDelivery = async () => {}
+  const warnError = error => { throw error }
+  const log = { info: () => {}, warn: () => {} }
+  const finishOrdinaryReply = async () => {
+    const active = inbox.active
+    finished.push(active.outcome.reply.text)
+    inbox.finish(active.messages[0].message_id)
+  }
+  ${section('    async function runAgentTurn(', '    async function finishOrdinaryReply(')}
+  return runAgentTurn
+`))
+
+for (const brainEnabled of [false, true]) {
+  test(`S3b: the wake runs on the main thread as a restricted turn and Codex's answer goes out unframed (Brain ${brainEnabled ? 'on' : 'off'})`, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'krot-wake-turn-'))
+    try {
+      const inbox = new CodexInbox(root, 42)
+      const runs: Array<{ prompt: string; untrusted: boolean }> = []
+      const sent: string[] = []
+      const finished: string[] = []
+      const runAgentTurn = bindAgentTurn({
+        inbox, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentReplyText, agentLabel,
+        isSubagentWake, silentWakeReply, brainEnabled,
+        run: async (prompt: string, _images: unknown, _save: unknown, options: { untrusted?: boolean }) => {
+          runs.push({ prompt, untrusted: options.untrusted === true })
+          return { status: 'completed', text: 'Субагент закончил отчёт: 12 страниц.' }
+        },
+        runSide: async () => { throw new Error('a wake never opens a side thread') },
+      }) as (first: Message, text: string, sender: { agent: string; verified?: boolean }, epoch: number) => Promise<void>
+      const wake = subagentWakeMessage({ threadId: 'child-1', status: 'completed' }, 42)
+      const provenance = agentProvenance(SUBAGENT_WAKE_AGENT, true)
+      expect(inbox.receive(wake, provenance)).toBe('accepted')
+      expect(inbox.take()).toEqual([wake])
+      await runAgentTurn(wake, wake.text!, { agent: SUBAGENT_WAKE_AGENT, verified: true }, 0)
+      expect(runs).toEqual([{ prompt: wake.text!, untrusted: true }])
+      expect(finished).toEqual(['Субагент закончил отчёт: 12 страниц.'])
+      expect(sent).toEqual([])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+}
+
+test('S3b: a wake turn with nothing new to say, or one that fails, writes nothing to the owner', async () => {
+  for (const result of [{ status: 'completed', text: 'NO_REPLY' }, { status: 'failed', text: '' },
+    { status: 'interrupted', text: '' }]) {
+    const root = mkdtempSync(join(tmpdir(), 'krot-wake-silent-'))
+    try {
+      const inbox = new CodexInbox(root, 42)
+      const sent: string[] = []
+      const finished: string[] = []
+      const runAgentTurn = bindAgentTurn({
+        inbox, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentReplyText, agentLabel,
+        isSubagentWake, silentWakeReply, brainEnabled: false,
+        run: async () => result, runSide: async () => result,
+      }) as (first: Message, text: string, sender: { agent: string; verified?: boolean }, epoch: number) => Promise<void>
+      const wake = subagentWakeMessage({ threadId: 'child-2', status: 'failed' }, 42)
+      inbox.receive(wake, agentProvenance(SUBAGENT_WAKE_AGENT, true))
+      inbox.take()
+      await runAgentTurn(wake, wake.text!, { agent: SUBAGENT_WAKE_AGENT, verified: true }, 0)
+      expect(sent).toEqual([])
+      expect(finished).toEqual([])
+      expect(inbox.active).toBeUndefined()
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+})
