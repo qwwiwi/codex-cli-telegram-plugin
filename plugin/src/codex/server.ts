@@ -48,7 +48,7 @@ import { CardCleanup } from './card-cleanup.js'
 import { sendAttachment } from './attachments.js'
 import { formatReminderEnabled, ownerTurn, questionFollowUpTurn, sideOwnerTurn } from './format-reminder.js'
 import { CacheStats, cacheStatusLine } from './cache-stats.js'
-import { codexAgentName, codexCommandSet, isBuiltInCommand, isStatusQuestion, parseCodexCommand } from './commands.js'
+import { codexAgentName, codexCommandSet, isBuiltInCommand, parseCodexCommand } from './commands.js'
 import { brainHookStatus, chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
 import { collectUsage, usageCommand } from './usage-command.js'
 import { startupSandbox } from './full-access.js'
@@ -84,7 +84,6 @@ import { AgentChatActions, agentChatInstructions as baseChatInstructions, chatCo
   downloadQuotedAttachment, safeActionTarget, type ChatAction } from './chat-actions.js'
 import { AgentComponents, finalAfterComponents, isComponentTool } from './components.js'
 import { ackInbound, ackReactionMode, parseReactionPalette, reactionInstructions } from './reactions.js'
-import { InboundWatcher } from '../telegram/watcher.js'
 import { CodexLeases, goalLeasePrefix, hideLeaseCompletions, type LeaseTicket } from './lease.js'
 import { LearningMemory } from './learning.js'
 import { createBrainBridge } from './brain-bridge.js'
@@ -99,8 +98,6 @@ import { bridgeScope, resolveBrainHome } from '../../../codex-brain/src/store/pa
 import type { MemoryReply, TurnOutcome, TurnTicket } from '../../../codex-brain/src/contract.js'
 import { requestStructured, reviewLearning } from './learning-review.js'
 import { legacyCommand } from './legacy-command.js'
-import { sideQuestion, sideReply, sideReplySchema } from './side-reply.js'
-import { cleanTelegramInput, telegramMetadata } from './telegram-metadata.js'
 import { SideDeliveries, sideEndNotice } from './side-delivery.js'
 import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
 import { RenderEyes, shownSent, type RenderView } from './render-eyes.js'
@@ -122,10 +119,11 @@ import { KeySpike, keyspikeUrl } from './keyspike.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
 import { armShutdownWatchdog, armStartupWatchdog } from './watchdogs.js'
 import {
-  busyNotice, parallelSettings, queuedNotice, routeWhileBusy, SideRegistry, sideInstructions, taskTitle,
+  parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle,
 } from './parallel.js'
 import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from './side-status.js'
 import { QueueNotices } from './queue-notice.js'
+import { steerWhileBusy } from './busy-routing.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
@@ -689,17 +687,6 @@ async function main(): Promise<void> {
 
   try {
     const ownerChat = String(ownerId)
-    const watcher = new InboundWatcher({
-      config: { ...config, watcher: { ...config.watcher,
-        busy_text: config.watcher.busy_text || agentName + ' сейчас занят. Жди или /stop.' } },
-      log,
-      telegramApi: telegram,
-      progressReporter: {
-        isBusy: (chat, threshold) => chat === ownerChat && work.busy &&
-          (status.isActive(chat) || work.recentlyBusy(threshold)),
-        getActiveToolName: () => undefined,
-      },
-    })
     let recoveringInbox = !!inbox.active || !!inbox.uncertainFollowUp || inbox.sideJobs.length > 0 || inbox.size > 0 ||
       Object.keys(inbox.recoveredAlbums).length > 0
     let deliveryRetryAt = 0
@@ -2376,19 +2363,18 @@ async function main(): Promise<void> {
       }
     }
 
-    function resumeInbox(message?: Message): void {
+    // Single session: a message that cannot join the running turn waits silently and runs as the next turn.
+    // The bridge writes no «в очереди» / «занята» line of its own; only Codex answers the owner.
+    function resumeInbox(): void {
       if (stopping) return
-      const waiting = !!task || goalActive || externalQuestion
       startNext()
-      if (!waiting) return
-      // Built when it is sent: if this message was taken meanwhile, it waits for nothing and gets no notice.
-      const notice = () => stopping || (message && inbox.active?.messages[0]?.message_id === message.message_id)
-        ? undefined : (message && message.message_id > 0
-        ? queueNotices.notify(message.message_id, queuedNotice(mainSummary().title))
-        : send(queuedNotice(mainSummary().title))).catch(() => undefined)
-      if (!message || message.message_id <= 0) { void notice(); return }
-      void watcher.maybeAutoReply({ chatId: ownerChat, messageId: message.message_id }).then(result => {
-        if (!result.replied && result.reason !== 'debounced') void notice()
+    }
+
+    // Whether the owner's message joins the running turn now (busy-routing.ts).
+    function steersNow(turnId: string | undefined, message: Message, action: boolean, hasInput: boolean): boolean {
+      return steerWhileBusy({
+        steerableTurn: turnId, forwarded: isTelegramForward(message), album: !!message.media_group_id,
+        chatAction: action, hasInput, active: inbox.active ? { origin: inbox.activeOrigin } : undefined,
       })
     }
 
@@ -2396,51 +2382,17 @@ async function main(): Promise<void> {
       albums.push(id, message, () => {
         try {
           const turnId = codex.steerableTurn
-          const batch = !brain.enabled && !stopping && !recoveringInbox && turnId ? inbox.claimAlbumFollowUp(id) : undefined
+          const steer = !stopping && !recoveringInbox &&
+            steerWhileBusy({ steerableTurn: turnId, forwarded: false, album: false, chatAction: false, hasInput: true,
+              active: inbox.active ? { origin: inbox.activeOrigin } : undefined })
+          const batch = steer ? inbox.claimAlbumFollowUp(id) : undefined
           if (batch && turnId) {
             void steerClaimed(batch, turnId).catch((error: unknown) => warnError(error, 'Could not route Telegram album'))
             return
           }
-          if (inbox.sealAlbum(id)) resumeInbox(message)
+          if (inbox.sealAlbum(id)) resumeInbox()
         } catch (error) { warnError(error, 'Could not persist the assembled Telegram album') }
       })
-    }
-
-    function launchSideReply(message: Message, epoch: number): boolean {
-      if (brain.enabled || process.env.KROT_CODEX_SIDE_REPLY !== '1' || isTelegramForward(message) ||
-          message.reply_to_message || !message.text) return false
-      const question = sideQuestion(message.text)
-      if (!question) return false
-      const id = message.message_id
-      const current = () => !stopping && epoch === stopEpoch && inbox.uncertainFollowUp?.message_id === id
-      void (async () => {
-        let consumed = false
-        try {
-          const room = join(paths.root, 'side-reply')
-          mkdirSync(room, { recursive: true, mode: 0o700 })
-          const progress = plans.slice(-5).map(step => step.status + ': ' + step.content)
-          const metadata = telegramMetadata(message, { id: bot.botInfo.id, username: bot.botInfo.username ?? '' }, secrets)
-          const reply = await sideReply(cleanTelegramInput(question, secrets), progress, prompt =>
-            requestStructured(room, codexEnv, metadata + '\n\n' + prompt, sideReplySchema,
-              AbortSignal.any([learningAbort.signal, AbortSignal.timeout(25_000)])))
-          if (reply && current()) {
-            try {
-              // A separate quick answer, not the owner's main turn: a question in it is not his.
-              await sendFinalText(reply, bridgeOrigin(codex.currentThread), false, id)
-              consumed = true
-            } catch (error) {
-              consumed = classifySendError(error, 30_000).kind === 'ambiguous'
-            }
-          }
-        } catch { log.info('Could not answer a Telegram side question independently') }
-        if (!stopping && inbox.uncertainFollowUp?.message_id === id) {
-          const enqueue = !consumed
-          inbox.finishFollowUp(id, enqueue)
-          if (enqueue) resumeInbox(message)
-          else startNext()
-        }
-      })().catch((error: unknown) => warnError(error, 'Could not finish a Telegram side question'))
-      return true
     }
 
     function mainSummary() {
@@ -2610,7 +2562,7 @@ async function main(): Promise<void> {
           if (!started && inbox.isStartingSide(id)) {
             // Codex never took it: put it back in the main queue.
             inbox.finishSide(id, true)
-            resumeInbox(message)
+            resumeInbox()
           } else if (epoch === stopEpoch) {
             await send('Не удалось завершить параллельную задачу.').catch(() => undefined)
           }
@@ -2627,62 +2579,33 @@ async function main(): Promise<void> {
       return true
     }
 
-    // Owner Telegram input only.
-    async function queueWhileBusy(message: Message): Promise<void> {
-      try {
-        const outcome = inbox.receive(message, ownerProvenance, false, { waitForSide: true })
-        if (outcome === 'full') {
-          await send('Очередь заполнена. Отправь это сообщение позже.')
-          return
-        }
-        if (outcome !== 'accepted') return
-        if (hudReady) hudAnchor.ownerMessage()
-        startNext()
-        if (inbox.active?.messages[0]?.message_id !== message.message_id) {
-          // Not awaited: the notice waits for the HUD card and the send queue, and Telegram updates are handled one
-          // after another, so awaiting it here would hold the routing (and card) of the owner's next message.
-          void queueNotices.notify(message.message_id, busyNotice(mainSummary(), sides.titles, parallel.maxParallel))
-            .catch((error: unknown) => warnError(error, 'Could not send a queue notice', { messageId: message.message_id }))
-        }
-      } catch (error) {
-        warnError(error, 'Could not queue an owner message', { messageId: message.message_id })
-        await send('Не удалось сохранить сообщение. Отправь его ещё раз.')
-      }
-    }
-
     async function steerClaimed(messages: Message[], turnId: string): Promise<void> {
       const id = messages[0]!.message_id
-      if (brain.enabled) {
-        inbox.finishFollowUp(id, true)
-        resumeInbox(messages[0])
-        return
-      }
       const epoch = stopEpoch
       let accepted = false
-      let completedRequest = false
       try {
         const input = await prepareMessages(messages)
         if (stopping || inbox.uncertainFollowUp?.message_id !== id) return
-        if (input.kind === 'input' && epoch === stopEpoch) {
-          if (selfRestartEnabled && ownerRequestedBridgeRestart(restartOwnerText(messages[0]!, input.ownerTranscript), !proxy)) {
-            inbox.finishFollowUp(id, true)
-            resumeInbox(messages[0])
-            return
+        if (input.kind === 'input' && epoch === stopEpoch &&
+            !(selfRestartEnabled && ownerRequestedBridgeRestart(restartOwnerText(messages[0]!, input.ownerTranscript), !proxy))) {
+          // Only the owner's own words join his running turn (with Brain on: his confirmed voice, no pasted
+          // foreign text); anything else runs as a turn of its own with its own origin.
+          const origin = classifyTurn(messages, ownerId, ownerProvenance, {
+            brain: brain.enabled, key: brainKey(messages[0]!), replyBotId: bot.botInfo.id,
+            confirmedVoice: brain.enabled ? input.ownerTranscript : undefined,
+          })
+          if (ownerOrigin(origin)) {
+            accepted = await codex.steer([followUpInstructions, agentChatInstructions, chatContext(messages), input.text]
+              .filter(Boolean).join('\n\n'), id, input.images, turnId)
           }
-          accepted = await codex.steer([followUpInstructions, agentChatInstructions, chatContext(messages), input.text]
-            .filter(Boolean).join('\n\n'), id, input.images, turnId)
-          completedRequest = true
         }
       } catch { log.info('Could not steer the current turn; preserving Telegram follow-up') }
       if (stopping) return
-      if (!accepted && completedRequest && epoch === stopEpoch && messages.length === 1 &&
-          launchSideReply(messages[0]!, epoch)) return
+      // Refused (no active turn, a compact or review turn, another turn id) or not the owner's words: it waits
+      // silently in arrival order and runs as the next turn.
       inbox.finishFollowUp(id, !accepted)
-      if (accepted) {
-        if (id > 0) void watcher.maybeAutoReply({ chatId: ownerChat, messageId: id })
-        log.info('Codex active turn received a Telegram follow-up', { album: messages.length > 1 })
-        startNext()
-      } else resumeInbox(messages[0])
+      if (accepted) log.info('Codex active turn received a Telegram follow-up', { album: messages.length > 1 })
+      startNext()
     }
 
     // Owner input only: Telegram updates, owner commands and owner answers to question cards.
@@ -2695,7 +2618,7 @@ async function main(): Promise<void> {
           // Keep the HUD card under the owner's latest message (bursts coalesce in HudAnchor).
           if (hudReady) hudAnchor.ownerMessage()
           if (message.media_group_id) bufferAlbum(message.media_group_id, message)
-          else resumeInbox(message)
+          else resumeInbox()
         }
       } catch (error) {
         warnError(error, 'Could not save an owner message', { messageId: message.message_id })
@@ -2851,12 +2774,6 @@ async function main(): Promise<void> {
         await handleCommand('update', 'codex', ctx.message.message_id)
         return
       }
-      if (text && !forwarded && !ctx.message.reply_to_message &&
-          (task || codex.isRunning || goalActive || recoveringGoal || deliveringGoal) &&
-          commands.accepts('status') && isStatusQuestion(text, agentName)) {
-        await handleCommand('status', '')
-        return
-      }
       const action = text && ctx.message.reply_to_message && !forwarded
         ? requestedChatAction(text, agentName) : undefined
       if (action && action !== 'edit') {
@@ -2868,38 +2785,11 @@ async function main(): Promise<void> {
         return
       }
       const hasInput = text || hasMedia(ctx.message) || hasRichBody(ctx.message) || unhandledContentKeys(ctx.message).length > 0
+      // Single session: one Codex thread per chat. While a turn runs, the owner's message is steered into it;
+      // otherwise (idle, a refused steer, a forward, a foreign turn) it is the next turn. KROT_CODEX_PARALLEL no
+      // longer opens an owner side thread.
       const turnId = codex.steerableTurn
-      if (parallel.enabled && !action && !ctx.message.media_group_id && (task || goalActive || codex.isRunning) &&
-          hasInput) {
-        const route = () => routeWhileBusy({ text: text ?? ctx.message.caption,
-          replyTo: ctx.message.reply_to_message?.message_id }, { ...parallel, sides })
-        let decision = route()
-        // Messages already waiting for a side slot go first: a newer message never overtakes them.
-        if (decision.route === 'side' && inbox.queuedSideMessages.length > 0) {
-          decision = startQueuedSides() ? route() : { route: 'queue' }
-        }
-        if (decision.route === 'side') {
-          try {
-            if (launchSide(ctx.message, decision.thread, ownerProvenance)) return
-          } catch (error) { warnError(error, 'Could not persist the Telegram message for a parallel turn') }
-        }
-        if (decision.route !== 'main') {
-          await queueWhileBusy(ctx.message)
-          return
-        }
-      }
-      if (!brain.enabled && !action && text && !forwarded && !ctx.message.reply_to_message &&
-          (task || goalActive || codex.isRunning) && process.env.KROT_CODEX_SIDE_REPLY === '1' &&
-          (!turnId || /^(?:отдельный|быстрый) вопрос:/iu.test(text)) && sideQuestion(text)) {
-        try {
-          const outcome = inbox.beginFollowUp(ctx.message, ownerProvenance)
-          if (outcome === 'duplicate') return
-          if (outcome === 'accepted' && hudReady) hudAnchor.ownerMessage()
-          if (outcome === 'accepted' && launchSideReply(ctx.message, stopEpoch)) return
-        } catch (error) { warnError(error, 'Could not persist the Telegram side question') }
-      }
-      if (!brain.enabled && !action && !ctx.message.media_group_id && turnId &&
-          hasInput) {
+      if (steersNow(turnId, ctx.message, !!action, !!hasInput) && turnId) {
         try {
           const outcome = inbox.beginFollowUp(ctx.message, ownerProvenance)
           if (outcome === 'duplicate') return
@@ -3522,12 +3412,7 @@ async function main(): Promise<void> {
       if (outcome !== 'accepted') return outcome
       notify()
       if (hudReady) hudAnchor.ownerMessage()
-      if (busy && parallel.enabled) {
-        startNext()
-        if (inbox.active?.messages[0]?.message_id !== id) {
-          void send(busyNotice(mainSummary(), sides.titles, parallel.maxParallel)).catch(() => undefined)
-        }
-      } else resumeInbox(message)
+      resumeInbox()
       return 'accepted'
     }
     const agentWebhookConfig = agentWebhookSettings(process.env)

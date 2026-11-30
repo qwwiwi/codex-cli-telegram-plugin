@@ -12,7 +12,6 @@ import { foreignProvenance, hasForeignReply, hasMemoryCue } from '../../src/code
 import { formatReminder, sideOwnerTurn } from '../../src/codex/format-reminder.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { prepareInbound } from '../../src/codex/media.js'
-import { recoverInterruptedWork } from '../../src/codex/side-recovery.js'
 import { hideLeaseCompletions } from '../../src/codex/lease.js'
 import { SideRegistry, busyNotice, parallelSettings, routeWhileBusy, sideInstructions, taskTitle } from '../../src/codex/parallel.js'
 import { agentBody, ownerProvenance } from '../../src/codex/provenance.js'
@@ -57,14 +56,10 @@ const bindSide = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).trans
   const startNext = () => { if (sides.size === 0) onSideDone() }, resumeInbox = () => {}
   const admission = { blocker: () => undefined }
   ${section('    const brainKey =', '    function brainRecovery(')}
-  ${section('    function mainSummary()', '    // Owner Telegram input only.')}
-  ${section('    async function queueWhileBusy(', '    async function steerClaimed(')}
-  async function admit(message) {
-    const ctx = { message }, action = undefined, text = message.text?.trim(), hasInput = !!text
-    ${section('      if (parallel.enabled && !action', '      if (!brain.enabled && !action')}
-    if (inbox.receive(message, ownerProvenance) !== 'accepted') throw new Error('Message was not admitted')
-  }
-  return { launchSide, admit }
+  ${section('    function mainSummary()', '    async function steerClaimed(')}
+  // Single session: an owner message never reaches launchSide from the Telegram handler any more (S2); the
+  // side path stays for another agent's message, and these tests keep its origin rules pinned.
+  return { launchSide }
 `))
 
 const ownerId = 42
@@ -106,7 +101,6 @@ async function withBusyMain(check: (fixture: {
   brain: ReturnType<typeof createBrainBridge>
   sentReplies: readonly number[]
   renderEyes: RenderEyes
-  admit: (message: Message) => Promise<void>
   inbox: CodexInbox
   openSideFork: () => void
   sideRunning: () => number
@@ -169,7 +163,6 @@ async function withBusyMain(check: (fixture: {
         })
         return bound as {
           launchSide: (message: Message, reuse: string | undefined, provenance: typeof ownerProvenance) => boolean
-          admit: (message: Message) => Promise<void>
         }
       }
       const side = async (message: Message, reuse?: string) => {
@@ -182,9 +175,8 @@ async function withBusyMain(check: (fixture: {
       const requests = (method: string) => readFileSync(rpcLog, 'utf8').trim().split('\n')
         .map(line => object(JSON.parse(line))).filter(entry => entry.method === method).map(entry => object(entry.params))
       const errors: string[] = []
-      const { admit } = handlers(() => {}, errors)
       await check({ side, requests, mainThread: codex.currentThread, brain, sentReplies, renderEyes,
-        admit, inbox, openSideFork, sideRunning: () => codex.sideRunning,
+        inbox, openSideFork, sideRunning: () => codex.sideRunning,
         completeFirstSide: () => writeFileSync(completeGate, ''), mainRunning: () => codex.isRunning, root, errors })
       expect(errors).toEqual([])
     } finally {
@@ -202,132 +194,6 @@ async function withBusyMain(check: (fixture: {
 function prompt(params: Record<string, unknown> | undefined): unknown {
   return Array.isArray(params?.input) ? object(params.input[0]).text : undefined
 }
-
-async function waitForCount(count: () => number, expected: number): Promise<void> {
-  for (let i = 0; i < 200 && count() < expected; i++) await Bun.sleep(10)
-  expect(count()).toBe(expected)
-}
-
-test.each([7, 8])('[R03] cap %i admits a burst while the first side fork is still opening', async cap => {
-  await withBusyMain(async ({ admit, inbox, requests, mainThread, openSideFork, sideRunning, completeFirstSide, mainRunning }) => {
-    const burst = Array.from({ length: cap }, (_, index) =>
-      ownerMessage(index + 2, 'Independent question ' + index + (index === 0 ? ' side-release' : ' side-wait')))
-    const first = burst[0]!
-    const overflow = burst.at(-1)!
-    const sideStarts = () => requests('turn/start').filter(request => request.threadId !== mainThread)
-    await admit(first)
-    await waitForCount(() => requests('thread/fork').length, 1)
-    expect(sideStarts()).toHaveLength(0)
-    for (const message of burst.slice(1)) await admit(message)
-    await admit(first)
-    expect(burst.filter(message => inbox.isQueued(message.message_id)).map(message => message.message_id))
-      .toEqual([overflow.message_id])
-
-    openSideFork()
-    await waitForCount(() => inbox.sideJobs.filter(job => job.thread).length, cap - 1)
-    expect(sideRunning()).toBe(cap - 1)
-    expect(new Set(sideStarts().map(request => request.threadId)).size).toBe(cap - 1)
-    for (const message of burst.slice(0, -1)) {
-      expect(sideStarts().filter(request => String(prompt(request)).includes(message.text))).toHaveLength(1)
-    }
-    expect(inbox.isQueued(overflow.message_id)).toBe(true)
-    expect(mainRunning()).toBe(true)
-
-    completeFirstSide()
-    await waitForCount(() => sideStarts().filter(request => String(prompt(request)).includes(overflow.text)).length, 1)
-    await waitForCount(() => inbox.sideJobs.filter(job => job.id === overflow.message_id && job.thread).length, 1)
-    expect(inbox.isQueued(overflow.message_id)).toBe(false)
-    expect(sideRunning()).toBe(cap - 1)
-    expect(mainRunning()).toBe(true)
-  }, undefined, true, cap)
-})
-
-test('[R03] a new message never overtakes a queued message that can run as a side', async () => {
-  await withBusyMain(async ({ admit, inbox, requests, mainThread, openSideFork }) => {
-    // Waiting for a side slot from before a restart: no side runs, so the slot is free.
-    const waiting = ownerMessage(2, 'Queued before the restart side-wait')
-    const newer = ownerMessage(3, 'Arrived after the restart side-wait')
-    expect(inbox.receive(waiting, ownerProvenance, false, { waitForSide: true })).toBe('accepted')
-    await admit(newer)
-    openSideFork()
-    await waitForCount(() => inbox.sideJobs.filter(job => job.id === waiting.message_id && job.thread).length, 1)
-    const sideStarts = requests('turn/start').filter(request => request.threadId !== mainThread)
-    expect(sideStarts.map(request => String(prompt(request)).includes(waiting.text))).toEqual([true])
-    expect(inbox.isQueued(waiting.message_id)).toBe(false)
-    expect(inbox.isQueued(newer.message_id)).toBe(true)
-  }, undefined, true, 2)
-})
-
-// The bridge restarts here: a new process reads the inbox file and settles what was in flight.
-async function restartRecovery(root: string): Promise<{ inbox: CodexInbox; notices: string[] }> {
-  const inbox = new CodexInbox(root, ownerId)
-  const notices: string[] = []
-  await recoverInterruptedWork(inbox, {
-    send: async notice => { notices.push(notice.text) }, deadLetter: () => {},
-    log: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
-  })
-  return { inbox, notices }
-}
-
-test('[R03] a restart while a promoted side is still opening its thread puts the message back in the queue', async () => {
-  await withBusyMain(async ({ admit, inbox, requests, mainThread, root }) => {
-    const waiting = ownerMessage(2, 'Queued before the fork side-wait')
-    expect(inbox.receive(waiting, ownerProvenance, false, { waitForSide: true })).toBe('accepted')
-    await admit(ownerMessage(3, 'Arrived later side-wait'))
-    // thread/fork is held: nothing has been sent to Codex for this message yet.
-    await waitForCount(() => requests('thread/fork').length, 1)
-    expect(inbox.isQueued(waiting.message_id)).toBe(false)
-    expect(requests('turn/start').filter(request => request.threadId !== mainThread)).toHaveLength(0)
-    const after = await restartRecovery(root)
-    expect(after.inbox.isQueued(waiting.message_id)).toBe(true)
-    expect(after.inbox.sideJobs).toEqual([])
-    expect(after.notices.join('\n')).toContain('снова в очереди')
-  }, undefined, true, 2)
-})
-
-test('[R03] a restart after a side turn/start was sent never re-queues the message', async () => {
-  await withBusyMain(async ({ admit, inbox, requests, mainThread, openSideFork, completeFirstSide, root }) => {
-    const waiting = ownerMessage(2, 'Queued before the fork side-hold')
-    expect(inbox.receive(waiting, ownerProvenance, false, { waitForSide: true })).toBe('accepted')
-    await admit(ownerMessage(3, 'Arrived later side-wait'))
-    await waitForCount(() => requests('thread/fork').length, 1)
-    openSideFork()
-    // turn/start went out; Codex has not answered it yet.
-    await waitForCount(() => requests('turn/start').filter(request => request.threadId !== mainThread &&
-      String(prompt(request)).includes(waiting.text)).length, 1)
-    expect(inbox.isStartingSide(waiting.message_id)).toBe(true)
-    const after = await restartRecovery(root)
-    expect(after.inbox.isQueued(waiting.message_id)).toBe(false)
-    expect(after.inbox.sideJobs).toEqual([])
-    expect(after.notices.join('\n')).not.toContain('снова в очереди')
-    expect(after.notices.join('\n')).toContain('не удалось подтвердить')
-    completeFirstSide()
-    await waitForCount(() => Number(inbox.sideJobs.every(job => job.id !== waiting.message_id)), 1)
-  }, undefined, true, 2)
-})
-
-test('[R03] a side Codex refuses goes back to the main queue once, in arrival order, and frees its slot', async () => {
-  await withBusyMain(async ({ admit, inbox, requests, mainThread, openSideFork, sideRunning, root, errors }) => {
-    const refused = ownerMessage(3, 'Independent question side-fail')
-    const later = ownerMessage(4, 'уточнение: add the totals')
-    await admit(refused)
-    await waitForCount(() => requests('thread/fork').length, 1)
-    // A correction that arrived while the side was opening waits for the main thread.
-    await admit(later)
-    openSideFork()
-    await waitForCount(() => Number(inbox.isQueued(refused.message_id)), 1)
-    await waitForCount(() => Number(inbox.sideJobs.length === 0 && sideRunning() === 0), 1)
-    const sideStarts = requests('turn/start').filter(request => request.threadId !== mainThread)
-    expect(sideStarts.filter(request => String(prompt(request)).includes(refused.text))).toHaveLength(1)
-    const saved = object(JSON.parse(readFileSync(join(root, 'codex-inbox.json'), 'utf8')))
-    const ready = Array.isArray(saved.ready) ? saved.ready.map(group => Array.isArray(group) ? object(group[0]).message_id : 0) : []
-    expect(ready).toEqual([refused.message_id, later.message_id])
-    // Not offered to a side again: only the main thread takes it now.
-    expect(inbox.queuedSideMessages).toEqual([])
-    expect(errors.filter(error => error.startsWith('Could not finish a parallel Codex turn'))).toHaveLength(1)
-    errors.length = 0
-  }, undefined, true, 2)
-})
 
 test('[R02] default Brain gives an owner side turn the live main task title, step and elapsed time', async () => {
   await withBusyMain(async ({ side, requests }) => {
