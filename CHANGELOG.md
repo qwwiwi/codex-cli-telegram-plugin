@@ -23,6 +23,10 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
   starting or stopping. Guest threads are recorded in a separate store.
 - If the discussion of a forward can no longer be opened, the bridge asks you to
   forward the post again.
+- With parallel threads enabled, a message that arrives while a side thread is
+  still starting waits in the queue and takes the next free slot in arrival
+  order, also after maintenance or a restart. At the largest cap the bridge runs
+  seven side threads next to the main one.
 
 ## v0.6.2 – 2026-11-28
 
