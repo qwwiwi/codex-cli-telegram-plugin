@@ -117,7 +117,7 @@ import { KeySpike, keyspikeUrl } from './keyspike.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
 import { armShutdownWatchdog, armStartupWatchdog } from './watchdogs.js'
 import { QueueNotices } from './queue-notice.js'
-import { mayStartQueued, steerWhileBusy } from './busy-routing.js'
+import { mayStartQueued, steerWhileBusy, withoutForeignReply } from './busy-routing.js'
 import {
   isSubagentWake, recoveredWakeReply, silentWakeReply, SUBAGENT_WAKE_AGENT, subagentWakeMessage, type SubagentFinished,
 } from './subagent-wake.js'
@@ -2380,7 +2380,9 @@ async function main(): Promise<void> {
       const epoch = stopEpoch
       let accepted = false
       try {
-        const input = await prepareMessages(messages)
+        // The steer carries the owner's words under his role: a foreign reply target (a forwarded post, another
+        // chat) is dropped, never embedded (busy-routing.ts withoutForeignReply).
+        const input = await prepareMessages(withoutForeignReply(messages, ownerId, bot.botInfo.id))
         if (stopping || inbox.uncertainFollowUp?.message_id !== id) return
         if (input.kind === 'input' && epoch === stopEpoch &&
             !(selfRestartEnabled && ownerRequestedBridgeRestart(restartOwnerText(messages[0]!, input.ownerTranscript), !proxy))) {

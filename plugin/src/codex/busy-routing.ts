@@ -5,6 +5,7 @@
 import type { Message } from 'grammy/types'
 
 import { isTelegramForward } from '../telegram/forward.js'
+import { hasForeignReply } from './brain-origin.js'
 import type { Provenance } from './provenance.js'
 import { ownerOrigin, type TurnOrigin } from './turn-origin.js'
 
@@ -27,6 +28,20 @@ export function steerWhileBusy(input: BusyInput): boolean {
   if (!input.steerableTurn || !input.hasInput || input.chatAction || input.album || input.forwarded) return false
   // A forward's or another agent's turn runs without the owner's permissions: his words wait for their own turn.
   return !input.active || ownerOrigin(input.active.origin) !== undefined
+}
+
+/**
+ * The messages of an owner steer without foreign reply data: a reply to a forwarded post, to another sender or
+ * to another chat (external_reply, a quote without a target) keeps the owner's words and drops the embedded
+ * target, its quote and preview, so foreign text never joins the owner's running turn under his role. A reply
+ * to the owner's own message or the bot's own answer keeps its target.
+ */
+export function withoutForeignReply(messages: readonly Message[], ownerId: number, botId: number): Message[] {
+  return messages.map(message => {
+    if (!hasForeignReply(message, ownerId, false, botId)) return message
+    const { reply_to_message: _target, quote: _quote, external_reply: _external, ...rest } = message
+    return rest
+  })
 }
 
 /**
