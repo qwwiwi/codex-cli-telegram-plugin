@@ -65,7 +65,7 @@ import { claudeArchiveContext, claudeArchiveDates, claudeArchiveSessions, format
   readClaudeArchive, sendConversation } from './conversation-export.js'
 import { CodexInbox, recoveredTurn, type InboxReply } from './inbox.js'
 import { startExternalTasks } from './external.js'
-import { agentWebhookSettings, routeAgentMessage, startAgentWebhook, type AgentDelivery,
+import { agentWebhookSettings, startAgentWebhook, type AgentDelivery,
   type DeliverOutcome } from './agent-webhook.js'
 import { codexEnvironment, exactSecrets } from './environment.js'
 import { agentBody, agentLabel, agentProvenance, agentReplyText, agentTurnInstructions, ownerProvenance, turnIntent,
@@ -2920,9 +2920,8 @@ async function main(): Promise<void> {
       const save = (turnId: string) => {
         try { inbox.assignTurn(id, turnId) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
       }
-      const result = await brainTurn.run(() => brain.enabled && !wake
-        ? codex.runSide(prompt, [], undefined, undefined, { untrusted: true })
-        : codex.run(prompt, [], save, { untrusted: true }))
+      // Single session S4: one thread per chat, with Brain on or off. The restricted turn runs on the main thread.
+      const result = await brainTurn.run(() => codex.run(prompt, [], save, { untrusted: true }))
       if (stopping) return
       if (wake) {
         if (result.status !== 'completed' || silentWakeReply(result.text)) {
@@ -3458,17 +3457,8 @@ async function main(): Promise<void> {
       }
       const provenance = agentProvenance(delivery.agentId, delivery.senderVerified)
       const notify = () => { void send(redactSecrets(delivery.notice, secrets)).catch((error: unknown) => warnError(error, 'Could not notify the owner about an agent message')) }
-      const busy = !!task || goalActive || codex.isRunning
-      const route = routeAgentMessage(delivery.input, { busy, parallel, sides })
-      // Same paths as an owner message (side thread or queue), but never a steer into the main turn.
-      if (route.route === 'side') {
-        try {
-          if (launchSide(message, route.thread, provenance)) {
-            notify()
-            return 'accepted'
-          }
-        } catch (error) { warnError(error, 'Could not persist the agent message for a parallel turn') }
-      }
+      // Single session S4: always the main thread's queue. Idle, startNext runs it as a restricted turn; busy, it
+      // waits for its own turn (never a steer into the owner's turn, never a side thread).
       const outcome = inbox.receive(message, provenance)
       if (outcome !== 'accepted') return outcome
       notify()

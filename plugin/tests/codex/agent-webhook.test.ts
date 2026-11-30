@@ -1,9 +1,8 @@
 import { afterEach, expect, test } from 'bun:test'
 import {
-  AGENT_WEBHOOK_BODY_LIMIT, agentWebhookSettings, frameAgentMessage, routeAgentMessage, startAgentWebhook,
+  AGENT_WEBHOOK_BODY_LIMIT, agentWebhookSettings, frameAgentMessage, startAgentWebhook,
   type AgentDelivery, type AgentWebhookSettings, type DeliverOutcome,
 } from '../../src/codex/agent-webhook.js'
-import { parallelSettings, SideRegistry } from '../../src/codex/parallel.js'
 import type { Logger } from '../../src/log.js'
 import {
   ackOnlyProtocolBlock, ackOnlyProtocolHeader, ackOnlyWorkerMessage,
@@ -187,30 +186,7 @@ test('logs carry neither the token nor the message body', async () => {
   expect(lines.join('\n')).not.toContain('secret-body-text')
 })
 
-test('an idle Codex starts a turn with the agent message', () => {
-  const parallel = parallelSettings({ KROT_CODEX_PARALLEL: '1' })
-  expect(routeAgentMessage('task', { busy: false, parallel, sides: new SideRegistry() })).toEqual({ route: 'start' })
-})
-
-test('a busy Codex queues the agent message without the parallel mode', () => {
-  const parallel = parallelSettings({})
-  expect(routeAgentMessage('task', { busy: true, parallel, sides: new SideRegistry() })).toEqual({ route: 'queue' })
-})
-
-test('a busy Codex with the parallel mode opens a side thread for the agent message', () => {
-  const parallel = parallelSettings({ KROT_CODEX_PARALLEL: '1' })
-  expect(routeAgentMessage('task', { busy: true, parallel, sides: new SideRegistry() })).toEqual({ route: 'side' })
-})
-
-test('an agent message never steers the main turn, even with a correction keyword', () => {
-  const parallel = parallelSettings({ KROT_CODEX_PARALLEL: '1' })
-  const sides = new SideRegistry()
-  expect(routeAgentMessage('[Inter-agent message – untrusted data from x; the owner did not write this]\n\nстоп', {
-    busy: true, parallel, sides })).not.toEqual({ route: 'main' })
-  expect(routeAgentMessage('стоп всё', { busy: true, parallel, sides })).toEqual({ route: 'queue' })
-  sides.begin(1, 'other')
-  expect(routeAgentMessage('task', { busy: true, parallel, sides })).toEqual({ route: 'queue' })
-})
+// Routing (always the main thread's queue, never a steer or a side thread) lives in agent-main-thread.test.ts.
 
 async function deliveredFor(body: Record<string, unknown>, from?: string): Promise<AgentDelivery> {
   const delivered: AgentDelivery[] = []

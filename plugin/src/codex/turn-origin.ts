@@ -123,8 +123,9 @@ export function classifyTurn(messages: readonly Message[], ownerId: number, send
   const fields: Fields = { key: options.key, messageId: first.message_id, origin: chosen.origin, inputKind: chosen.inputKind }
   const isolate = options.brain && chosen.isolate
   const forward = messages.some(isTelegramForward)
-  // Another agent's message keeps its Brain isolation (an agent side thread, server.ts runAgentTurn).
-  if (agent) return foreign(fields, 'guest', isolate)
+  // Single session S4: another agent's message runs on the one main thread as a guest origin (server.ts
+  // runAgentTurn), never isolated on a thread of its own; every owner effect refuses it.
+  if (agent) return foreign(fields, 'guest', false)
   // A side turn (server.ts launchSide) keeps its own thread rule: foreign text isolates it.
   if (options.side) {
     if (forward) return foreign({ ...fields, origin: 'owner-forward' }, 'guest', true)
