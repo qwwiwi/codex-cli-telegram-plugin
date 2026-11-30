@@ -3,11 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
-import { mayStartQueued } from '../../src/codex/busy-routing.js'
-import { agentProvenance, ownerProvenance } from '../../src/codex/provenance.js'
+import { ownerProvenance } from '../../src/codex/provenance.js'
 import { CodexSession, TurnRefusedError } from '../../src/codex/session.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
-import { classifyTurn, ownerOrigin } from '../../src/codex/turn-origin.js'
+import { classifyTurn } from '../../src/codex/turn-origin.js'
 
 // Codex 0.172.0 answers turn/start on a thread whose turn is still running by steering the input into that turn
 // and returning the running turn's id (app-server turn_processor.rs:722-763, core session/turn_input.rs:457-527).
@@ -69,32 +68,7 @@ const message = (id: number, extra: Partial<Message> = {}): Message => ({
   from: { id: 42, is_bot: false, first_name: 'O' }, ...extra,
 } as Message)
 
-test('the queue holds untrusted input while the owner goal or any main turn may run; owner words go on', () => {
-  const forward = message(2, { forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'Someone' } })
-  const agent = message(-5)
-  for (const busy of [{ goalActive: true, running: false }, { goalActive: false, running: true }]) {
-    expect(mayStartQueued([agent], agentProvenance('worker', true), busy)).toBe(false)
-    expect(mayStartQueued([forward], ownerProvenance, busy)).toBe(false)
-    expect(mayStartQueued([message(3), forward], ownerProvenance, busy)).toBe(false)
-    expect(mayStartQueued([message(3)], ownerProvenance, busy)).toBe(true)
-  }
-  const idle = { goalActive: false, running: false }
-  expect(mayStartQueued([agent], agentProvenance('worker', true), idle)).toBe(true)
-  expect(mayStartQueued([forward], ownerProvenance, idle)).toBe(true)
-})
-
-test('R3-B: with Brain on, an owner message carrying foreign text waits while the goal or a main turn runs', () => {
-  const quoted = message(4, { text: 'Глянь это', entities: [{ type: 'blockquote', offset: 0, length: 4 }] })
-  const forwardedCaption = message(5, { text: 'Глянь это', entities: [{ type: 'expandable_blockquote', offset: 0, length: 4 }] })
-  for (const item of [quoted, forwardedCaption]) {
-    const origin = classifyTurn([item], 42, ownerProvenance, { brain: true, key: 'k', replyBotId: 7 })
-    expect(ownerOrigin(origin)).toBeUndefined()
-    const foreignOrigin = !ownerOrigin(origin)
-    expect(mayStartQueued([item], ownerProvenance, { goalActive: true, running: false, foreignOrigin })).toBe(false)
-    expect(mayStartQueued([item], ownerProvenance, { goalActive: false, running: true, foreignOrigin })).toBe(false)
-    expect(mayStartQueued([item], ownerProvenance, { goalActive: false, running: false, foreignOrigin })).toBe(true)
-  }
-})
+// The two mayStartQueued tests moved to queued-turn.test.ts (R-opus-1): admission is now the turn gate's.
 
 test('R3-B: a turn refused because the main thread is busy goes back to the queue head, not left running', async () => {
   const { session, emit, close } = scriptedSession()

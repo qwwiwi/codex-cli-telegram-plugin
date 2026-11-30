@@ -4,9 +4,7 @@
 
 import type { Message } from 'grammy/types'
 
-import { isTelegramForward } from '../telegram/forward.js'
 import { hasForeignReply } from './brain-origin.js'
-import type { Provenance } from './provenance.js'
 import { ownerOrigin, type TurnOrigin } from './turn-origin.js'
 
 export interface BusyInput {
@@ -42,18 +40,4 @@ export function withoutForeignReply(messages: readonly Message[], ownerId: numbe
     const { reply_to_message: _target, quote: _quote, external_reply: _external, ...rest } = message
     return rest
   })
-}
-
-/**
- * Whether the next queued group may start its own main-thread turn now. Codex answers turn/start on a thread whose
- * turn still runs by steering the input into that turn (0.172.0 turn_processor.rs:722-763), so untrusted input
- * (another agent, the subagent wake, a forwarded post) waits while the owner's goal or any main turn may run;
- * startNext is called again when the goal or the turn ends.
- */
-export function mayStartQueued(messages: readonly Message[], sender: Provenance,
-  state: { goalActive: boolean; running: boolean; foreignOrigin?: boolean }): boolean {
-  if (!state.goalActive && !state.running) return true
-  // An owner message whose turn classifies as foreign (Brain on: a pasted quote, external_reply) runs untrusted:
-  // session.run would refuse it during the goal, so it waits like a forward.
-  return sender.origin === 'owner' && !state.foreignOrigin && !messages.some(isTelegramForward)
 }

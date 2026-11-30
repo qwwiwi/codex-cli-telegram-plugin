@@ -117,7 +117,7 @@ import { KeySpike, keyspikeUrl } from './keyspike.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
 import { armShutdownWatchdog, armStartupWatchdog } from './watchdogs.js'
 import { QueueNotices } from './queue-notice.js'
-import { mayStartQueued, steerWhileBusy, withoutForeignReply } from './busy-routing.js'
+import { steerWhileBusy, withoutForeignReply } from './busy-routing.js'
 import {
   isSubagentWake, recoveredWakeReply, silentWakeReply, SUBAGENT_WAKE_AGENT, subagentWakeMessage, type SubagentFinished,
 } from './subagent-wake.js'
@@ -137,7 +137,8 @@ import { PublicLane, publicMaxParallel, PublicRouter } from './public-lane.js'
 import {
   doctorPublicRoles, proofCacheLine, provePublicHooks, startPublicBackends, type ProofCacheProblem, type StartedPublicRole,
 } from './public-backends.js'
-import { CodexSession, TurnRefusedError, readSavedMainThread } from './session.js'
+import { CodexSession, readSavedMainThread } from './session.js'
+import { mainThreadBusy, requeueRefused } from './queued-turn.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
 import { object } from './rpc.js'
@@ -747,8 +748,9 @@ async function main(): Promise<void> {
     let maintenanceActive: () => boolean = () => false
     // One admission rule for inbox turns (startNext) and /goal starts: busy or under maintenance, nothing starts.
     const admission = new TurnAdmission({
+      // mainThreadBusy: the main thread's turn gate is not idle or holds a goal (turn-roles.md 4.1).
       running: () => Boolean(task || stopping || resetting || recoveringInbox || recoveringGoal || deliveringGoal ||
-        goalActive || externalQuestion || codex.isRunning),
+        goalActive || externalQuestion || mainThreadBusy(codex)),
       maintenance: () => maintenanceActive(),
     })
     const bridgeIdle = () => !stopping && !task && !work.busy && !codex.isRunning && !goalActive && !externalQuestion &&
@@ -779,14 +781,8 @@ async function main(): Promise<void> {
       },
     })
     const announced = new Set<string>()
-    // startNext held untrusted input while the owner's goal ran (busy-routing.ts mayStartQueued).
-    let heldUntrusted = false
     function setGoalActive(active: boolean): void {
       goalActive = active
-      if (!active && heldUntrusted && !stopping) {
-        heldUntrusted = false
-        setTimeout(startNext, 0)
-      }
       // Reserve chat bandwidth for milestones, confirmations and the result.
       statusConfig.status.interval_ms = active ? Math.max(5000, config.status.interval_ms) : config.status.interval_ms
     }
@@ -2826,18 +2822,9 @@ async function main(): Promise<void> {
       if (admission.blocker()) return
       try { restartHandoff?.recover(inbox) } catch (error) { warnError(error, 'Could not restore a saved restart verification') }
       let messages: Message[] | undefined
-      // Untrusted input never goes out as turn/start while a main turn may run: Codex would steer it into that turn.
-      const admit = (group: readonly Message[]) => {
-        const sender = inbox.provenance(group[0]!.message_id)
-        // The same classification the turn gets below (a voice transcript never changes the role).
-        const foreignOrigin = (goalActive || codex.isRunning) && sender.origin === 'owner' &&
-          !ownerOrigin(classifyTurn(group, ownerId, sender, { brain: brain.enabled, key: brainKey(group[0]!),
-            continuation: isRestartVerificationMessage(group[0]!.message_id), replyBotId: bot.botInfo.id }))
-        const admitted = mayStartQueued(group, sender, { goalActive, running: codex.isRunning, foreignOrigin })
-        if (!admitted) heldUntrusted = true
-        return admitted
-      }
-      try { messages = inbox.take(admit) } catch (error) {
+      // Nothing starts while the main thread's gate is busy or holds a goal (admission above); a start the gate
+      // still refuses goes back to the queue head (requeueRefused below) and the gate's admissible drains it.
+      try { messages = inbox.take() } catch (error) {
         warnError(error, 'Could not claim the next Telegram message')
         return
       }
@@ -3063,9 +3050,8 @@ async function main(): Promise<void> {
         } catch (error) {
           // The turn gate refused the start before turn/start (busy, goal, transition): no turn ran, so the message
           // goes back to the head of the queue and waits for the gate's admissible signal. No failure notice.
-          if (error instanceof TurnRefusedError && !stopping && inbox.requeueUnstarted(first.message_id)) {
-            heldUntrusted = true
-            log.info('Untrusted turn held until the main-thread turn ends', { messageId: first.message_id })
+          if (!stopping && requeueRefused(inbox, first.message_id, error)) {
+            log.info('Turn held until the main-thread gate admits it', { messageId: first.message_id })
             progressResult = 'Работа отложена'
             return
           }
