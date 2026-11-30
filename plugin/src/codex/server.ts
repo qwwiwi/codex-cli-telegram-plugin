@@ -3230,15 +3230,20 @@ async function main(): Promise<void> {
     }
     // Single session S3b: a subagent of the main thread finished while the main thread was idle (session.ts).
     // One marked service input wakes the main thread; Codex reads the result from its mailbox and reports it.
-    function wakeOnSubagent(event: SubagentFinished): void {
-      if (stopping) return
+    // False: not taken (stopping, inbox full, a save failed); the session keeps it pending for the next reconcile.
+    function wakeOnSubagent(event: SubagentFinished): boolean {
+      if (stopping) return false
       // Queued even while the bridge still finishes a turn or holds other messages: it runs after them, in order.
       // If one of them already reported the result, Codex answers NO_REPLY and nothing is sent.
       try {
         const outcome = inbox.receive(subagentWakeMessage(event, ownerId), agentProvenance(SUBAGENT_WAKE_AGENT, true))
         if (outcome === 'accepted') startNext()
         else if (outcome === 'full') log.warn('Could not queue a subagent wake: the inbox is full', { area: 'subagent-wake' })
-      } catch (error) { warnError(error, 'Could not queue a subagent wake', { area: 'subagent-wake' }) }
+        return outcome !== 'full'
+      } catch (error) {
+        warnError(error, 'Could not queue a subagent wake', { area: 'subagent-wake' })
+        return false
+      }
     }
 
     // Inbound inter-agent webhook (KROT_AGENT_WEBHOOK_LISTEN); off keeps no listener.

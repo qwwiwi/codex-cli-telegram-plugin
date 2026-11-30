@@ -27,7 +27,7 @@ function section(start: string, end: string): string {
 
 type Finished = { threadId: string; turnId?: string; path?: string; status: string }
 
-function fakeSession(onSubagentFinished: (event: Finished) => void) {
+function fakeSession(onSubagentFinished: (event: Finished) => boolean | void) {
   const root = mkdtempSync(join(tmpdir(), 'krot-wake-'))
   const stateFile = join(root, 'thread.json')
   writeFileSync(stateFile, JSON.stringify('main'))
@@ -57,7 +57,7 @@ const spawned = (turnId: string, child: string) => ({ threadId: 'main', turnId, 
 
 test('S3b: a subagent that finishes after its main turn ended reports once, with its thread and task path', async () => {
   const finished: Finished[] = []
-  const { session, emit, close } = fakeSession(event => finished.push(event))
+  const { session, emit, close } = fakeSession(event => { finished.push(event) })
   try {
     const turn = session.run('Сделай большой отчёт')
     await Bun.sleep(0)
@@ -80,7 +80,7 @@ test('S3b: a subagent that finishes after its main turn ended reports once, with
 
 test('R3-A5: a child that finishes during the parent turn (maybe its final request) wakes once when the parent ends', async () => {
   const finished: Finished[] = []
-  const { session, emit, close } = fakeSession(event => finished.push(event))
+  const { session, emit, close } = fakeSession(event => { finished.push(event) })
   try {
     const turn = session.run('Сделай и дождись')
     await Bun.sleep(0)
@@ -106,7 +106,7 @@ test('R3-A5: a child that finishes during the parent turn (maybe its final reque
 
 test('R3-A5: a thread that merely starts a turn while the main turn runs is no subagent and wakes nothing', async () => {
   const finished: Finished[] = []
-  const { session, emit, close } = fakeSession(event => finished.push(event))
+  const { session, emit, close } = fakeSession(event => { finished.push(event) })
   try {
     const turn = session.run('Работаю')
     await Bun.sleep(0)
@@ -120,6 +120,43 @@ test('R3-A5: a thread that merely starts a turn while the main turn runs is no s
     emit('turn/completed', { threadId: 'stranger', turn: { id: 's-1', status: 'completed' } })
     expect(finished).toEqual([])
   } finally { close() }
+})
+
+test('R3-A5 review: a pending wake the bridge refuses (stopping, inbox full) stays pending for the next reconcile', async () => {
+  const accepted: Finished[] = []
+  let refuse = true
+  const { session, emit, close } = fakeSession(event => {
+    if (refuse) return false
+    accepted.push(event)
+    return true
+  })
+  try {
+    const turn = session.run('Работаю')
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+    emit('item/started', spawned('main-turn-1', 'child-1'))
+    emit('turn/completed', { threadId: 'child-1', turn: { id: 'child-turn-1', status: 'completed' } })
+    // The bridge is stopping when the parent ends: the wake is refused and must not be dropped.
+    emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'completed' } })
+    await turn
+    expect(accepted).toEqual([])
+    refuse = false
+    await session.reconcileSubagents()
+    expect(accepted.map(item => item.turnId)).toEqual(['child-turn-1'])
+  } finally { close() }
+})
+
+test('R3-A5 review: the ledger evicts reported children, so the 129th subagent still wakes the parent', async () => {
+  const { SubagentLedger } = await import('../../src/codex/subagent-ledger.js')
+  const ledger = new SubagentLedger(undefined)
+  for (let index = 0; index < 128; index++) {
+    ledger.remember('main', 'child-' + index, undefined)
+    ledger.markReported('main', 'child-' + index, 'turn-' + index)
+  }
+  ledger.remember('main', 'child-new', undefined)
+  expect(ledger.has('main', 'child-new')).toBe(true)
+  expect(ledger.has('main', 'child-0')).toBe(false)
 })
 
 test('R3-A5: completions survive a bridge restart: a pending one and a child that finished while the bridge was down', async () => {
@@ -174,7 +211,7 @@ test('R3-A5: completions survive a bridge restart: a pending one and a child tha
 
 test('S3b: /stop forgets the running subagents, so their later end starts nothing', async () => {
   const finished: Finished[] = []
-  const { session, emit, close } = fakeSession(event => finished.push(event))
+  const { session, emit, close } = fakeSession(event => { finished.push(event) })
   try {
     const turn = session.run('Запусти субагента')
     await Bun.sleep(0)
@@ -192,7 +229,7 @@ test('S3b: /stop forgets the running subagents, so their later end starts nothin
 
 test('S3b review: /stop while the main thread is idle still forgets the subagents', async () => {
   const finished: Finished[] = []
-  const { session, emit, close } = fakeSession(event => finished.push(event))
+  const { session, emit, close } = fakeSession(event => { finished.push(event) })
   try {
     const turn = session.run('Запусти субагента и закончи ход')
     await Bun.sleep(0)
@@ -212,7 +249,7 @@ test('S3b review: /stop while the main thread is idle still forgets the subagent
 
 test('S3b review: a subagent given more work by a later turn wakes the main thread again, with a new id', async () => {
   const finished: Finished[] = []
-  const { session, emit, close } = fakeSession(event => finished.push(event))
+  const { session, emit, close } = fakeSession(event => { finished.push(event) })
   try {
     for (const [index, childTurn] of [[1, 'child-turn-1'], [2, 'child-turn-2']] as const) {
       const turn = session.run('Шаг ' + index)

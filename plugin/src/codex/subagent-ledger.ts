@@ -71,9 +71,15 @@ export class SubagentLedger {
   remember(thread: string, child: string, path: string | undefined): void {
     const current = this.forThread(thread)
     const known = Object.hasOwn(current.children, child) ? current.children[child] : undefined
-    if (!known && Object.keys(current.children).length >= LIMIT) return
+    const children = { ...current.children }
+    if (!known && Object.keys(children).length >= LIMIT) {
+      // Full: the oldest child whose last turn was already reported makes room; one still running never does.
+      const evict = Object.keys(children).find(id => children[id]!.reported !== undefined)
+      if (evict === undefined) return
+      delete children[evict]
+    }
     const entry: LedgerChild = { ...known, ...(path ? { path } : {}) }
-    this.save({ ...current, children: { ...current.children, [child]: entry } })
+    this.save({ ...current, children: { ...children, [child]: entry } })
   }
 
   /** The child turn is reported (a wake queued or kept pending); false when it already was. */

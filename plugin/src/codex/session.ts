@@ -45,9 +45,6 @@ export type CodexSandboxPolicy =
     excludeSlashTmp: boolean
   }
 
-// Per-turn options. An untrusted turn answers input the owner did not write
-// (another agent): it runs in workspace-write without approvals and never
-// reaches owner approval cards, owner questions or Telegram chat actions.
 /** run() refused untrusted input before any turn/start: the owner's goal turn runs on the main thread. */
 export class MainTurnBusyError extends Error {
   constructor() {
@@ -56,6 +53,9 @@ export class MainTurnBusyError extends Error {
   }
 }
 
+// Per-turn options. An untrusted turn answers input the owner did not write
+// (a forward, another agent, the subagent wake): it runs read-only without network
+// or approvals and never reaches owner approval cards, owner questions or Telegram chat actions.
 export interface TurnOptions {
   untrusted?: boolean
 }
@@ -155,7 +155,8 @@ type Settings = {
   relayGuestPins?: () => readonly string[]
   // Single session S3b: a subagent of the main thread finished (completed or failed) while the main thread was
   // idle. Codex put its result into the main thread's mailbox and starts no turn for it (subagent-wake.ts).
-  onSubagentFinished?: (event: SubagentFinished) => void
+  /** Returns false when the wake was not taken (it stays pending in the ledger); anything else means taken. */
+  onSubagentFinished?: (event: SubagentFinished) => boolean | void
 }
 
 /** A public thread whose folder or skills are outside its role's allowlist; it never gets a turn. */
@@ -802,7 +803,7 @@ export class CodexSession {
       this.busy = false
       // A child that finished between the parent's turn/completed and here was kept pending: wake it now.
       const main = this.threadId
-      if (main && !this.mainRunning()) for (const event of this.subagents.takePending(main)) this.emitSubagent(event)
+      if (main && !this.mainRunning()) this.flushSubagents(main)
     }
   }
 
@@ -991,7 +992,7 @@ export class CodexSession {
       // The parent turn ended: every child that finished while it ran is woken now (R3: one that ended during the
       // parent's final model request was never read). The wake waits in the inbox behind the turn's own record.
       if (method === 'turn/completed') {
-        for (const event of this.subagents.takePending(main)) this.emitSubagent(event)
+        this.flushSubagents(main)
         return
       }
       if (method !== 'item/started' && method !== 'item/completed') return
@@ -1029,14 +1030,23 @@ export class CodexSession {
     // Without a turn id a duplicate notification cannot be told apart: the child is dropped after one wake.
     if (!turnId) this.subagents.forget(main, threadId)
     if (this.mainRunning()) this.subagents.addPending(main, event)
-    else this.emitSubagent(event)
+    else if (!this.emitSubagent(event)) this.subagents.addPending(main, event)
   }
 
-  private emitSubagent(event: SubagentFinished): void {
+  /** False when the bridge did not take the wake (stopping, inbox full): the caller keeps it pending. */
+  private emitSubagent(event: SubagentFinished): boolean {
     try {
-      this.settings.onSubagentFinished?.(event)
+      return this.settings.onSubagentFinished?.(event) !== false
     } catch {
       // The bridge's handler logs its own failures; an event never breaks the session.
+      return false
+    }
+  }
+
+  /** Wakes every pending completion of the main thread; one the bridge refuses stays pending. */
+  private flushSubagents(main: string): void {
+    for (const event of this.subagents.takePending(main)) {
+      if (!this.emitSubagent(event)) this.subagents.addPending(main, event)
     }
   }
 
@@ -1058,7 +1068,7 @@ export class CodexSession {
   async reconcileSubagents(): Promise<void> {
     const main = this.threadId
     if (!main) return
-    if (!this.mainRunning()) for (const event of this.subagents.takePending(main)) this.emitSubagent(event)
+    if (!this.mainRunning()) this.flushSubagents(main)
     for (const [child] of this.subagents.children(main)) {
       const turns = await this.sideTurns(child).catch(() => undefined)
       const last = object(turns?.at(-1))
