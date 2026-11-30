@@ -11,10 +11,11 @@ export function mainThreadBusy(codex: { readonly isRunning: boolean; readonly go
 
 /**
  * Puts a refused start back at the head of the queue. A refused turn was never sent as turn/start, so its inbox
- * record has no turn id; anything else (another error, a turn Codex accepted) is not requeued.
+ * record has no turn id; anything else (another error, a turn Codex accepted) is not requeued. Nor is a gate
+ * record that could not be written: that is a failure, not "not now", and a requeue would retry it at once.
  */
 export function requeueRefused(inbox: CodexInbox, id: number, error: unknown): TurnRefusedError | undefined {
-  return error instanceof TurnRefusedError && inbox.requeueUnstarted(id) ? error : undefined
+  return error instanceof TurnRefusedError && error.reason !== 'persist' && inbox.requeueUnstarted(id) ? error : undefined
 }
 
 /** Runs one claimed inbox turn; a refused start goes back to the queue head without a notice. */

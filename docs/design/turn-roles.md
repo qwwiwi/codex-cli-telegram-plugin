@@ -716,3 +716,13 @@ text above did not cover.
     of the protected tests changed. The relay test that runs a session waits for the restore between turns.
     `R-sol-3b` emulates the relay rule in its fake (the relay loop itself is `R-sol-3`); `R-sol-nb` binds the
     production `steerClaimed` from the source, like `server-voice-stop.test.ts`.
+17. **Review fixes (after the 11 commits).** (a) A goal that T41 caught stays *tainted* until it turns off
+    or the owner sets a goal himself: T25 never binds its turns as the owner's, they are bound untrusted and
+    interrupted, also when the pause T41 sent was refused or is still in flight. (b) T41 judges the turn that
+    is bound now when there is one, `lastTurnRole` only when none is (an owner turn right after a forward
+    may create the owner's goal). (c) A pause cancels a `/goal` still waiting for its restore. (d) A
+    compaction that saw more than one new turn before its `{}` response verifies the thread instead of
+    guessing. (e) `TurnRefusedError('persist')` is not requeued (it would retry at once in a loop).
+    Open: a compaction that sees no turn at all stays in `starting` (Codex always starts one, F9); a turn that
+    Codex starts between the preflight read and `turn/start` and into which the start is steered binds as
+    the start's own turn (untrusted role, fail closed; the owner's late-steer answer is then lost).

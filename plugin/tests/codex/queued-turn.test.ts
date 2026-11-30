@@ -121,8 +121,11 @@ test('R-opus-2 a start refused by the gate goes back to the queue head without a
   expect(inbox.active).toBeUndefined()
   expect(inbox.isQueued(8)).toBe(true)
   expect(inbox.take()!.map(item => item.message_id)).toEqual([8])
-  // Any other failure is the caller's: no requeue, the error goes on.
+  // A gate record that cannot be written is no "not now": requeueing it would loop at once (review finding).
   inbox.start(8, classifyTurn(group, 42, ownerProvenance, { brain: false, key: 'k' }))
+  await expect(runQueuedTurn(inbox, 8, () => Promise.reject(new TurnRefusedError('persist')))).rejects.toBeInstanceOf(TurnRefusedError)
+  expect(inbox.isQueued(8)).toBe(false)
+  // Any other failure is the caller's: no requeue, the error goes on.
   await expect(runQueuedTurn(inbox, 8, () => Promise.reject(new Error('Codex turn failed')))).rejects.toThrow('Codex turn failed')
   expect(inbox.isQueued(8)).toBe(false)
   // A turn Codex accepted (it has a turn id) is never requeued: it would run twice.

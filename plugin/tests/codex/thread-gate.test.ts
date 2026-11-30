@@ -466,6 +466,46 @@ test('T41 a goal that turns active during or right after an untrusted turn is pa
   expect(types(own.effects)).not.toContain('alertOwner')
 })
 
+test('review: a goal tainted by an untrusted turn never gets an owner goal turn, even after a restore', () => {
+  // The pause T41 sent was refused or is still in flight; the forward ends and the mode is restored.
+  const tainted = step(running(), { type: 'goalUpdated', status: 'active' },
+    { type: 'turnCompleted', id: 'u1', status: 'completed' }, { type: 'restoreOk' }).state
+  expect(tainted.mode).toBe('owner')
+  const { state, effects } = step(tainted, { type: 'turnStarted', id: 'g1' })
+  expect(state.turn).toMatchObject({ role: 'untrusted', id: 'g1' })
+  expect(effects).toContainEqual({ type: 'sendInterrupt', turnId: 'g1' })
+  expect(hookRole(state)).toBe('agent')
+  // The owner's own goal later is trusted again.
+  const own = step(step(state, { type: 'turnCompleted', id: 'g1', status: 'interrupted' }, { type: 'restoreOk' },
+    { type: 'goalUpdated', status: 'off' }).state, { type: 'requestGoal', status: 'active', token: 5 }, { type: 'restoreOk' },
+    { type: 'goalSetOk', token: 5 }, { type: 'turnStarted', id: 'g2' })
+  expect(own.state.turn).toMatchObject({ role: 'owner', source: 'goal' })
+})
+
+test('review: a goal the model creates in the owner turn after a forward is the owner\'s (no T41)', () => {
+  const afterForward = step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' }, { type: 'restoreOk' }).state
+  const owner = step(afterForward, { type: 'requestStart', role: 'owner', source: 'owner', token: 2 }, readIdle,
+    { type: 'startOk', token: 2, turnId: 'o1' }).state
+  const { effects } = step(owner, { type: 'goalUpdated', status: 'active' })
+  expect(types(effects)).not.toContain('alertOwner')
+  expect(types(effects)).not.toContain('sendGoalSet')
+})
+
+test('review: a pause while /goal waits for its restore cancels that goal', () => {
+  const waiting = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }).state
+  const { state, effects } = step(waiting, { type: 'requestGoal', status: 'paused', token: 4 }, { type: 'restoreOk' })
+  expect(effects).toContainEqual({ type: 'goalResult', token: 3, ok: false, reason: 'stopped' })
+  expect(effects.filter(effect => effect.type === 'sendGoalSet')).toEqual([{ type: 'sendGoalSet', status: 'paused', token: 4 }])
+  expect(state.phase).toBe('idle')
+})
+
+test('review: a compaction that sees two new turns before its response verifies the thread instead of guessing', () => {
+  const { state, effects } = step(idle(), { type: 'requestCompact', token: 1 }, readIdle, { type: 'turnStarted', id: 'c1' },
+    { type: 'turnStarted', id: 'x1' }, { type: 'compactOk', token: 1 })
+  expect(state.phase).toBe('verifying')
+  expect(effects.at(-1)).toEqual({ type: 'sendRead', purpose: 'verify' })
+})
+
 test('T37 owner settings observed during an untrusted turn interrupt it and alert the owner', () => {
   const { state, effects } = step(running(), { type: 'settingsUpdated', mode: 'owner' })
   expect(effects).toContainEqual({ type: 'sendInterrupt', turnId: 'u1' })

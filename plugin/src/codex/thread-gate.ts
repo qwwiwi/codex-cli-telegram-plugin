@@ -60,6 +60,8 @@ export interface GateState {
   /** thread/goal/set (active) in flight. */
   goalInFlight?: number
   goalByBridge: boolean
+  /** The active goal turned active during or right after an untrusted turn (T41) and is not the owner's. */
+  goalTainted: boolean
   lastTurnRole?: Role
   lastOwnerTurnSteered: boolean
   verifyFailures: number
@@ -129,7 +131,7 @@ export function initialGate(thread: string, phase: 'idle' | 'unverified', mode: 
     thread, phase, mode, goal: 'off',
     ...(turn ? { turn: { role: turn.role, source: turn.source, ...(turn.id ? { id: turn.id } : {}), stop: false, steers: 0 } } : {}),
     seen: turn?.id ? [turn.id] : [], seenAtSend: [], early: {},
-    restoreRefused: false, restoreInFlight: false, goalByBridge: false, lastOwnerTurnSteered: false,
+    restoreRefused: false, restoreInFlight: false, goalByBridge: false, goalTainted: false, lastOwnerTurnSteered: false,
     verifyFailures: 0, alerted: [],
   }
 }
@@ -292,10 +294,12 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
   const bindObserved = (id: string) => {
     let role: Role = 'untrusted'
     let source: Source = 'unknown'
-    if (s.mode === 'owner' && s.phase !== 'restoring' && (s.goal === 'active' || s.phase === 'goal-setting')) {
+    // A goal an untrusted turn created (T41) has no owner turns: its turn is stopped, whatever mode it got.
+    const tainted = s.goalTainted && s.goal === 'active' && s.phase !== 'goal-setting'
+    if (!tainted && s.mode === 'owner' && s.phase !== 'restoring' && (s.goal === 'active' || s.phase === 'goal-setting')) {
       role = 'owner'
       source = 'goal'
-    } else if (s.phase === 'idle' && s.goal === 'off' && s.mode === 'owner' && s.lastOwnerTurnSteered) {
+    } else if (!tainted && s.phase === 'idle' && s.goal === 'off' && s.mode === 'owner' && s.lastOwnerTurnSteered) {
       role = 'owner'
       source = 'pending-input'
       s.lastOwnerTurnSteered = false
@@ -306,6 +310,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
     remember(id)
     s.phase = 'running'
     persist()
+    if (tainted) fx.push({ type: 'sendInterrupt', turnId: id })
   }
 
   if (s.phase === 'closed') {
@@ -454,6 +459,11 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
       // The compaction turn's own turn/started may precede the `{}` response: one new id seen meanwhile is it.
       const candidates = Object.keys(s.early).filter(id => !s.seenAtSend.includes(id))
       if (candidates.length === 1) bindStarted(candidates[0]!)
+      else if (candidates.length > 1) {
+        // More than one new turn: no guessing; Codex's own read decides (T13's path, the role stays owner/compact).
+        s.phase = 'verifying'
+        fx.push({ type: 'sendRead', purpose: 'verify' })
+      }
       return done()
     }
     case 'startMalformed': {
@@ -520,7 +530,12 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
     }
     case 'requestGoal': {
       if (event.status === 'paused') {
-        // T24: pausing never widens anything and is never held.
+        // T24: pausing never widens anything and is never held. A /goal still waiting for its restore is the
+        // owner's earlier word: the pause cancels it.
+        if (s.pendingGoal !== undefined) {
+          fx.push({ type: 'goalResult', token: s.pendingGoal, ok: false, reason: 'stopped' })
+          delete s.pendingGoal
+        }
         fx.push({ type: 'sendGoalSet', status: 'paused', token: event.token })
         return done()
       }
@@ -545,6 +560,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
         if (ok && s.goal === 'active') {
           s.goal = 'off'
           s.goalByBridge = false
+          s.goalTainted = false
           fx.push({ type: 'goalChanged', active: false })
           if (s.phase === 'idle') fx.push({ type: 'admissible' })
         }
@@ -557,6 +573,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
         if (s.goal !== 'active') fx.push({ type: 'goalChanged', active: true })
         s.goal = 'active'
         s.goalByBridge = true
+        s.goalTainted = false
         if (s.phase === 'goal-setting') s.phase = 'idle'
         return done()
       }
@@ -664,11 +681,15 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
       return done()
     }
     case 'goalUpdated': {
-      if (event.status === 'active' && s.goalInFlight === undefined && !s.goalByBridge &&
-          (s.turn?.role === 'untrusted' || s.turn?.collision || s.lastTurnRole === 'untrusted')) {
+      // The turn that may have created it: the current one when there is one, else the last one that ran.
+      const untrustedSource = s.turn ? s.turn.role === 'untrusted' || !!s.turn.collision : s.lastTurnRole === 'untrusted'
+      if (event.status === 'active' && s.goalInFlight === undefined && !s.goalByBridge && untrustedSource) {
         // T41: a goal the model created during or right after an untrusted turn would continue with the owner mode.
+        // It stays tainted (its turns are stopped, T25 never binds them as the owner's) until it is off or the
+        // owner sets a goal himself, also when this pause is refused.
         if (s.goal !== 'active') fx.push({ type: 'goalChanged', active: true })
         s.goal = 'active'
+        s.goalTainted = true
         fx.push({ type: 'sendGoalSet', status: 'paused' })
         alertOnce('goal-from-untrusted-turn')
         return done()
@@ -676,7 +697,10 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
       // T36
       const before = s.goal
       s.goal = event.status
-      if (event.status === 'off') s.goalByBridge = false
+      if (event.status === 'off') {
+        s.goalByBridge = false
+        s.goalTainted = false
+      }
       if (before !== s.goal) fx.push({ type: 'goalChanged', active: s.goal === 'active' })
       if (before === 'active' && s.goal === 'off' && s.phase === 'idle') fx.push({ type: 'admissible' })
       return done()
