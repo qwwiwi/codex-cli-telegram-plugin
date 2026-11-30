@@ -6,8 +6,8 @@ import type { Message } from 'grammy/types'
 import { classifyTurn, ownerOrigin, ownerWords } from '../../src/codex/turn-origin.js'
 import { ownerProvenance, turnIntent } from '../../src/codex/provenance.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
-import { CodexSession } from '../../src/codex/session.js'
 import type { MediaInput } from '../../src/codex/media.js'
+import { isTelegramForward } from '../../src/telegram/forward.js'
 
 // Bind the production server callbacks without starting a Telegram poller.
 const server = readFileSync(join(import.meta.dir, '../../src/codex/server.ts'), 'utf8')
@@ -18,11 +18,13 @@ function section(start: string, end: string): string {
   return server.slice(from, to)
 }
 
-const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+const rawBind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
   const { message, prepareMessages, stopSide, startTurn, finishInbox, warnError,
     classifyOrigin, ownerOrigin = origin => origin, turnIntent = () => ({}), ownerWords = () => undefined,
     forwardRoute = () => undefined, recordMemory = async () => {}, complete = () => {},
-    journalInput = () => {}, startSideTurn = startTurn, sent = async () => {}, realInbox } = deps
+    journalInput = () => {}, startSideTurn = startTurn, sent = async () => {}, realInbox, isTelegramForward,
+    finishOrdinaryReply = async () => {},
+    ownerTurn = (_, parts) => parts.filter(Boolean).join(String.fromCharCode(10)) } = deps
   const noop = () => {}
   let task, cancelMedia, mainStartedAt, recoveringInbox, recoveryTimer, stopEpoch = 0
   const setTimeout = () => {}
@@ -51,14 +53,13 @@ const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transform
   const questionFallback = () => ({ take: noop })
   const brainKey = () => 'test:1', brainInput = (...args) => journalInput(...args)
   const brain = { enabled: !classifyOrigin, execution: () => ({ run: run => run() }) }
-  const ownerTurn = noop, sideOwnerTurn = (_, parts) => parts.join(String.fromCharCode(10)), formatReminderOn = false
+  const formatReminderOn = false
   const leases = { instructions: noop, finalReply: text => text, completion: () => ({ complete: async text => text }) }
   const chatContext = noop, hasMedia = () => false
   const learning = undefined, memory = undefined
   const config = { ask_user_question: { enabled: false } }
   const autonomyInstructions = '', renderEyes = { takeNote: noop }, agentChatInstructions = ''
   const agentChat = { flush: async () => {}, componentDelivery: noop, componentTexts: noop }
-  const finishOrdinaryReply = async () => {}
   const continuationReply = async () => {}
   const finalAfterComponents = () => 'keep'
   const bridgeRestartReply = text => ({ text, requested: false })
@@ -75,6 +76,7 @@ const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transform
     return task
   }
 `))
+const bind = (deps: Record<string, unknown>): unknown => rawBind({ isTelegramForward, ...deps })
 
 test('/stop prevents a transcribed owner voice from starting a turn while the side stop is pending', async () => {
   const message: Message.VoiceMessage = {
@@ -125,47 +127,38 @@ test('/stop prevents a transcribed owner voice from starting a turn while the si
   }
 })
 
-test('a forwarded command and its follow-up never reach either owner memory writer', async () => {
-  const first: Message = {
+test('S1: a forwarded command runs on the main thread, never a side thread, and reaches no owner memory writer', async () => {
+  const message: Message = {
     message_id: 1, date: 1,
     chat: { id: 42, type: 'private', first_name: 'Owner' },
     from: { id: 42, is_bot: false, first_name: 'Owner' },
     text: '/memory approve 1',
     forward_origin: { type: 'hidden_user', date: 1, sender_user_name: 'Hidden author' },
   }
-  for (const [message, route] of [
-    [first, { kind: 'forward' }],
-    [{ ...first, message_id: 2, text: 'Запомни автора', forward_origin: undefined }, { kind: 'follow-up' }],
-  ] as const) {
-    const attempts: string[] = []
-    const replies: string[] = []
-    const warnings: unknown[] = []
-    const sidePrompts: string[] = []
-    const observed: unknown[] = []
-    const run = bind({
-      message, classifyOrigin: classifyTurn, ownerOrigin, ownerWords, turnIntent,
-      forwardRoute: () => route,
-      prepareMessages: async () => ({ kind: 'input', text: message.text, images: [] }),
-      startTurn: async () => { attempts.push('main'); return { status: 'completed', text: 'Ответ' } },
-      startSideTurn: async (prompt: string) => {
-        sidePrompts.push(prompt)
-        return { status: 'completed', text: 'Ответ', threadId: 'forward-thread' }
-      },
-      journalInput: (_message: unknown, _origin: unknown, input: unknown) => { observed.push(input) },
-      recordMemory: async () => { attempts.push('legacy memory') },
-      complete: (_id: number, reply: { text: string }) => { replies.push(reply.text) },
-      warnError: (error: unknown) => { warnings.push(error) },
-    })
-    await run('message')
-    expect(warnings).toEqual([])
-    expect(replies).toEqual(['Ответ'])
-    expect(attempts).toEqual([])
-    expect(sidePrompts[0]).toContain('уточни, какой пост имеется в виду')
-    expect(observed).toEqual([undefined])
-  }
+  const attempts: string[] = []
+  const prompts: string[] = []
+  const replies: string[] = []
+  const warnings: unknown[] = []
+  const observed: unknown[] = []
+  const run = bind({
+    message, classifyOrigin: classifyTurn, ownerOrigin, ownerWords, turnIntent,
+    prepareMessages: async () => ({ kind: 'input', text: 'Пересланное сообщение: данные третьей стороны', images: [] }),
+    startTurn: async (prompt: string) => { attempts.push('main'); prompts.push(prompt); return { status: 'completed', text: 'Ответ' } },
+    startSideTurn: async () => { attempts.push('side'); return { status: 'completed', text: 'Ответ', threadId: 'side' } },
+    journalInput: (_message: unknown, _origin: unknown, input: unknown) => { observed.push(input) },
+    recordMemory: async () => { attempts.push('legacy memory') },
+    complete: (_id: number, reply: { text: string }) => { replies.push(reply.text) },
+    warnError: (error: unknown) => { warnings.push(error) },
+  }) as (action: string) => Promise<void>
+  await run('message')
+  expect(warnings).toEqual([])
+  expect(attempts).toEqual(['main'])
+  expect(prompts[0]).toContain('Пересланное сообщение: данные третьей стороны')
+  expect(replies).toEqual(['Ответ'])
+  expect(observed).toEqual([undefined])
 })
 
-test('N5: the inbox dispatch asks for a resend after forward startup fails without starting any turn', async () => {
+test('S1: a forward and the question after it both run as main-thread turns of the real inbox', async () => {
   const post: Message = {
     message_id: 1, date: 1,
     chat: { id: 42, type: 'private', first_name: 'Owner' },
@@ -179,57 +172,31 @@ test('N5: the inbox dispatch asks for a resend after forward startup fails witho
   const attempts: string[] = []
   const sent: string[] = []
   const warnings: unknown[] = []
-  const opening = Promise.withResolvers<void>()
-  const startup = Promise.withResolvers<never>()
-  const startupError = new Error('thread/start failed')
   const inbox = new CodexInbox(root, 42)
-  const session = new CodexSession({
-    cwd: root, stateFile: join(root, 'thread.json'), env: process.env,
-    command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
-  }, () => {})
-  const fakeRpc = {
-    close: () => {},
-    request: (method: string) => {
-      attempts.push(method)
-      if (method !== 'thread/start') throw new Error('Unexpected RPC: ' + method)
-      opening.resolve()
-      return startup.promise
-    },
-  }
-  const internals = session as unknown as { rpc: { close(): void } }
-  internals.rpc.close()
-  internals.rpc = fakeRpc
   const run = bind({
     realInbox: inbox, classifyOrigin: classifyTurn, ownerOrigin, ownerWords, turnIntent,
-    prepareMessages: async ([message]: Message[]) => {
-      attempts.push('prepare:' + message!.message_id)
-      return { kind: 'input', text: message!.text, images: [] }
+    prepareMessages: async ([message]: Message[]) => ({ kind: 'input', text: message!.text, images: [] }),
+    startTurn: async (prompt: string) => { attempts.push('main:' + prompt); return { status: 'completed', text: 'Ответ' } },
+    startSideTurn: async () => { attempts.push('side'); return { status: 'completed', text: 'Ответ', threadId: 'side' } },
+    finishOrdinaryReply: async () => {
+      const id = inbox.active?.messages[0]?.message_id
+      if (id !== undefined) inbox.finish(id)
     },
-    startTurn: session.run.bind(session),
-    startSideTurn: session.runSide.bind(session),
-    recordMemory: async () => { attempts.push('legacy memory') },
     sent: async (text: string) => { sent.push(text) },
     warnError: (error: unknown) => { warnings.push(error) },
-  })
+  }) as (action: string) => Promise<void>
   try {
     expect(inbox.receive(post, ownerProvenance)).toBe('accepted')
-    const forward = run('message')
-    await Promise.race([opening.promise, forward])
-    expect(attempts).toEqual(['prepare:1', 'thread/start'])
     expect(inbox.receive(question, ownerProvenance)).toBe('accepted')
-    startup.reject(startupError)
-    await forward
+    await run('message')
+    for (let wait = 0; wait < 20 && attempts.length < 2; wait++) await run('pending')
     await run('pending')
-    expect(sent).toEqual([
-      'Не удалось завершить задачу Codex.',
-      'Не удалось открыть обсуждение пересланного сообщения. Перешли нужный пост ещё раз.',
-    ])
-    expect(warnings).toEqual([startupError])
-    expect(attempts).toEqual(['prepare:1', 'thread/start'])
+    expect(warnings).toEqual([])
+    expect(sent).toEqual([])
+    expect(attempts).toEqual(['main:A forwarded post', 'main:О чём он?'])
     expect(inbox.active).toBeUndefined()
-    expect(inbox.take()).toBeUndefined()
+    expect(inbox.guestThreads()).toEqual([])
   } finally {
-    session.close()
     rmSync(root, { recursive: true, force: true })
   }
 })

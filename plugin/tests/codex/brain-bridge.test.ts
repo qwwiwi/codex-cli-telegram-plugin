@@ -75,11 +75,11 @@ const runMainInput = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).t
   const ownerId = 42, brainScope = 'test', verification = false, stopping = false, epoch = 0, stopEpoch = 0
   const bot = { botInfo: { id: 7 } }
   const messages = [first], sender = ownerProvenance
-  const forward = first.forward_origin ? { kind: 'forward' } : undefined
+  const forwarded = !!first.forward_origin
   ${section('    const brainKey =', '    function brainRecovery(')}
   return (async () => {
     let brainTurn
-    ${section('          const confirmedVoice =', '          const isolate = turnOrigin.isolate')}
+    ${section('          const confirmedVoice =', '          const ownerTurnOrigin = ownerOrigin(turnOrigin)')}
     ${section('          const voiceError = first.voice', '          const prompt =')}
     return onTurn(turnOrigin, brainTurn)
   })()
@@ -227,9 +227,10 @@ test.each(['forwarded', 'foreign reply', 'failed transcription'])('%s voice keep
     const forwarded = scenario === 'forwarded'
     expect(origin).toMatchObject({
       origin: 'owner-forward', inputKind: forwarded ? 'forward' : 'voice',
-      role: forwarded ? 'guest' : 'owner', isolate: forwarded,
+      role: forwarded ? 'guest' : 'owner', isolate: false,
     })
-    await bridge.sessionStarted('main', forwarded ? 'guest' : 'owner')
+    // Single session: a forward runs on the owner's registered main thread, still without a write permit.
+    await bridge.sessionStarted('main', 'owner')
     await turn.run(async () => {
       expect(await sendTurn(bridge, 'turn-1')).toBe('')
       expect(await bridge.permits.get('turn-1')).toBeNull()
