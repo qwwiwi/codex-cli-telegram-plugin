@@ -101,9 +101,9 @@ interface Internals {
   rpcClosed(): void
 }
 
-function fixture(rpc: ScriptRpc) {
-  const cwd = mkdtempSync(join(tmpdir(), 'krot-gate-session-'))
-  dirs.push(cwd)
+function fixture(rpc: ScriptRpc, at?: string) {
+  const cwd = at ?? mkdtempSync(join(tmpdir(), 'krot-gate-session-'))
+  if (!at) dirs.push(cwd)
   let closes = 0
   const warnings: string[] = []
   const admissible: number[] = []
@@ -367,6 +367,52 @@ test('T18/T19 session: /goal restores first and fails clearly when the restore i
   const methods = rpc.methods()
   expect(methods.slice(-2)).toEqual(['thread/settings/update', 'thread/goal/set'])
   expect(session.goalActive).toBe(true)
+})
+
+test('R-restart a restart during an untrusted turn keeps the restriction: direct mode restores after a verified idle thread, relay mode waits for the turn', async () => {
+  for (const relay of [false, true]) {
+    const first = new ScriptRpc()
+    const before = fixture(first)
+    const forward = before.session.run('forwarded post', [], undefined, { untrusted: true })
+    await until(() => before.session.isUntrustedTurn('main', 'turn-1'))
+    void forward.catch(() => undefined)
+    // The process dies mid-turn; the record still says restricted with this turn.
+    first.close()
+    expect(before.record()).toEqual({ v: 1, thread: 'main', mode: 'restricted',
+      turn: { role: 'untrusted', source: 'forward', id: 'turn-1' } })
+    // The next process resumes the same thread. Direct: Codex died with the bridge, the thread is not loaded and
+    // the cold resume reports the restricted mode. Relay: the daemon still runs the turn.
+    const second = new ScriptRpc({ type: 'readOnly', networkAccess: false })
+    if (relay) {
+      second.reads.push('active')
+      second.heads.push({ id: 'turn-1', status: 'inProgress' })
+    } else {
+      second.reads.push('notLoaded')
+    }
+    const after = fixture(second, before.cwd)
+    expect(after.session.threadRole('main')).toBe('agent')
+    await after.session.connectMain()
+    const methods = second.methods()
+    expect(methods.slice(0, 2)).toEqual(['thread/resume', 'thread/read'])
+    expect(methods).not.toContain('turn/start')
+    if (!relay) {
+      // One restore before anything is admitted; then the owner's thread is the owner's again.
+      expect(count(second, 'thread/settings/update')).toBe(1)
+      await until(() => !after.session.isRunning)
+      expect(after.session.threadRole('main')).toBe('owner')
+      expect(after.record()).toEqual({ v: 1, thread: 'main', mode: 'owner' })
+    } else {
+      expect(count(second, 'thread/settings/update')).toBe(0)
+      expect(after.session.isUntrustedTurn('main', 'turn-1')).toBe(true)
+      expect(after.session.threadRole('main')).toBe('agent')
+      await expect(after.session.run('owner words')).rejects.toBeInstanceOf(TurnRefusedError)
+      after.complete('turn-1')
+      await until(() => count(second, 'thread/settings/update') === 1)
+      await until(() => !after.session.isRunning)
+      expect(after.session.threadRole('main')).toBe('owner')
+    }
+    expect(await after.session.previousTurnIdle()).toBe(true)
+  }
 })
 
 test('session: the close of the connection never ends a main-thread turn (D4)', async () => {

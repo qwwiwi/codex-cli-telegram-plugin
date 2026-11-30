@@ -328,6 +328,8 @@ export class CodexSession {
   private readonly startWaiters: Array<() => void> = []
   // The restore the opening of the thread started (T20/T03): a turn asked for right after the open waits for it.
   private connectRestore = false
+  // reconcileSubagents was asked for while the main thread was not idle: it runs at the next admissible.
+  private reconcileWhenIdle = false
   // Item events of a turn id the gate has not bound yet (preflight/starting/verifying), replayed on binding.
   private readonly earlyEvents = new Map<string, Array<{ method: string; params: Json }>>()
   private verifyTimer: ReturnType<typeof setTimeout> | undefined
@@ -405,11 +407,30 @@ export class CodexSession {
     return (await this.rpc.request('krot/background/stop', {})).scheduled === true
   }
 
+  /** True when the main thread's gate is verified idle: no turn runs there, none is starting or settling. */
   async previousTurnIdle(): Promise<boolean> {
+    if (!this.threadId) return true
+    await this.connectMain()
+    return this.gate?.phase === 'idle' && !this.gate.turn
+  }
+
+  /**
+   * Startup (turn-roles.md 7): resumes the saved main thread and checks it with Codex before anything is admitted.
+   * The resume reply's mode and the persisted record decide; a turn Codex still runs is bound with its recorded role.
+   */
+  async connectMain(): Promise<void> {
     const id = this.threadId
-    if (!id) return true
-    if (this.needsResume) await this.resume(id)
-    return this.threadIsIdle(id)
+    if (!id) return
+    if (this.gate?.thread !== id || this.needsResume) {
+      if (this.opening) throw new TurnRefusedError('busy')
+      this.opening = true
+      try {
+        await this.openThread(id)
+      } finally {
+        this.opening = false
+      }
+    }
+    await this.settledGate()
   }
 
   async threadIsIdle(threadId: string): Promise<boolean> {
@@ -433,7 +454,7 @@ export class CodexSession {
     const id = object(response.thread).id
     if (typeof id !== 'string' || !id || id === source) throw new Error('Codex did not return a forked thread')
     this.saveThread(id)
-    this.connectGate(id, response)
+    this.connectGate(id, response, false)
     await this.registerMain(id)
     return id
   }
@@ -655,13 +676,29 @@ export class CodexSession {
   }
 
   // The gate of a thread that was just opened: a fresh (started or forked) thread is idle with the mode Codex
-  // reported; a resumed one is checked first.
-  private connectGate(threadId: string, reply: Json): void {
+  // reported (T40); a resumed one starts unverified with the persisted record and is checked first (T01).
+  private connectGate(threadId: string, reply: Json, resumed: boolean): void {
     if (this.verifyTimer) clearTimeout(this.verifyTimer)
     this.verifyTimer = undefined
+    this.verifyDelayMs = 2000
     this.gateEpoch += 1
     this.earlyEvents.clear()
     this.mainTurn = undefined
+    const reported = reply.approvalPolicy !== undefined && reply.sandbox !== undefined
+    if (resumed) {
+      const record = this.gateStore.read(threadId)
+      // The resume reply is Codex's own statement and wins; the record's mode only fills a reply without one.
+      const mode = reported ? this.classifyMode(reply.approvalPolicy, reply.sandbox) : record.mode
+      this.gate = initialGate(threadId, 'unverified', 'unknown', record.turn)
+      this.connectRestore = true
+      this.dispatch({ type: 'connect', mode })
+      return
+    }
+    try {
+      this.gateStore.delete()
+    } catch {
+      // A stale record of another thread reads as unknown anyway.
+    }
     const mode = this.classifyMode(reply.approvalPolicy, reply.sandbox)
     this.gate = initialGate(threadId, 'idle', mode)
     // An idle thread that does not hold the owner mode restores at once (T20).
@@ -715,7 +752,7 @@ export class CodexSession {
       this.gateQueue.length = 0
     }
     const phase = this.gate?.phase
-    if (phase !== 'restoring') this.connectRestore = false
+    if (phase !== 'restoring' && phase !== 'verifying') this.connectRestore = false
     if (phase !== 'verifying' && !(phase === 'restoring' && this.connectRestore)) {
       for (const wake of this.gateWaiters.splice(0)) wake()
     }
@@ -908,6 +945,10 @@ export class CodexSession {
       case 'admissible': {
         // A child that finished while the main thread was busy was kept pending: wake it now.
         if (!this.mainRunning()) this.flushSubagents(threadId)
+        if (this.reconcileWhenIdle) {
+          this.reconcileWhenIdle = false
+          void this.reconcileSubagents().catch(() => this.settings.onWarning?.('Could not reconcile subagents'))
+        }
         this.settings.onAdmissible?.()
         return
       }
@@ -1318,7 +1359,7 @@ export class CodexSession {
     this.model = typeof reply.model === 'string' ? reply.model : undefined
     if (id !== this.threadId) this.usage = undefined
     this.saveThread(id)
-    this.connectGate(id, reply)
+    this.connectGate(id, reply, expected !== null)
     if (this.mainRegistered !== id) await this.registerMain(id)
     return id
   }
@@ -1520,6 +1561,11 @@ export class CodexSession {
   async reconcileSubagents(): Promise<void> {
     const main = this.threadId
     if (!main) return
+    // Only on an idle main thread (turn-roles.md 7, step 4): a wake it queues is then admitted the normal way.
+    if (this.gate?.thread === main && this.gate.phase !== 'idle') {
+      this.reconcileWhenIdle = true
+      return
+    }
     if (!this.mainRunning()) this.flushSubagents(main)
     for (const [child] of this.subagents.children(main)) {
       const turns = await this.sideTurns(child).catch(() => undefined)

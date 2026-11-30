@@ -792,6 +792,8 @@ async function main(): Promise<void> {
       onWarning: message => log.warn(message),
       onTokenUsage: (threadId, tokenUsage) => cacheStats.record(threadId, tokenUsage),
       onSubagentFinished: event => wakeOnSubagent(event),
+      // The main thread's turn gate is idle again (a turn ended, a restore answered, a goal ended): drain the queue.
+      onAdmissible: () => { if (!stopping) setTimeout(startNext, 0) },
       // The one registration point of the owner's main thread (A1, N2): resume, start, fork and archive.
       onMain: id => brain.registerOwnerMain(id),
       aroundMainOpen: open => brain.mainOpen(open),
@@ -3070,6 +3072,9 @@ async function main(): Promise<void> {
     for (const [id, messages] of Object.entries(inbox.recoveredAlbums)) {
       if (messages[0]) bufferAlbum(id, messages[0])
     }
+    // Turn roles (turn-roles.md 7): the saved main thread is resumed and checked with Codex before anything is
+    // admitted; a turn Codex still runs keeps its recorded role and the restriction until it ends.
+    await codex.connectMain().catch((error: unknown) => warnError(error, 'Could not verify the Codex main thread at startup'))
     if (controls.goalThread && controls.goalThread === codex.currentThread) {
       try {
         const thread = controls.goalThread
