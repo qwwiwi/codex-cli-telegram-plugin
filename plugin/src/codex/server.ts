@@ -2402,8 +2402,10 @@ async function main(): Promise<void> {
       let accepted = false
       try {
         // The steer carries the owner's words under his role: a foreign reply target (a forwarded post, another
-        // chat) is dropped, never embedded (busy-routing.ts withoutForeignReply).
-        const input = await prepareMessages(withoutForeignReply(messages, ownerId, bot.botInfo.id))
+        // chat) is dropped, never embedded (busy-routing.ts withoutForeignReply), also from the chat context: a quote
+        // id it advertised would let the turn fetch the foreign attachment.
+        const sanitized = withoutForeignReply(messages, ownerId, bot.botInfo.id)
+        const input = await prepareMessages(sanitized)
         if (stopping || inbox.uncertainFollowUp?.message_id !== id) return
         if (input.kind === 'input' && epoch === stopEpoch &&
             !(selfRestartEnabled && ownerRequestedBridgeRestart(restartOwnerText(messages[0]!, input.ownerTranscript), !proxy))) {
@@ -2416,7 +2418,7 @@ async function main(): Promise<void> {
           if (ownerOrigin(origin)) {
             // From here a restart cannot tell whether Codex got it (side-recovery.ts); before, it is re-queued.
             inbox.sendingFollowUp(id)
-            accepted = await codex.steer([followUpInstructions, agentChatInstructions, chatContext(messages), input.text]
+            accepted = await codex.steer([followUpInstructions, agentChatInstructions, chatContext(sanitized), input.text]
               .filter(Boolean).join('\n\n'), id, input.images, turnId)
           }
         }
