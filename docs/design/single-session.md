@@ -146,12 +146,16 @@ Mitigations, in order of value:
   turn never reaches the owner (`session.ts` `trustedFallback`).
 - Codex 0.172.0 stores `turn/start` overrides in the thread settings for every later turn, and the
   goal turns it starts by itself use those settings; `thread/goal/set` takes no sandbox fields. So
-  every owner `turn/start` carries the owner's mode, and `session.ts` `restoreOwnerMode` sends
-  `thread/settings/update` (experimental; the bridge opts into `experimentalApi`) once an untrusted
-  turn has ended and before every `thread/goal/set` with status `active`. A refused restore refuses
-  the goal instead of running it read-only. The restore is never sent while an untrusted turn runs:
-  Codex applies settings per step, so that turn would gain the owner's mode. The root relay admits
-  the restore only in the owner workspace shape on an owner thread.
+  every owner `turn/start` carries the owner's mode, and the main thread's turn gate
+  (`thread-gate.ts`, design in `docs/design/turn-roles.md`, which replaces the restore rules of this
+  section) sends `thread/settings/update` (experimental; the bridge opts into `experimentalApi`) only
+  after the untrusted turn's own `turn/completed` or a thread Codex reports idle, and before every
+  `thread/goal/set` with status `active`. A refused restore refuses the goal instead of running it
+  read-only; an unanswered one closes the connection. The restore is never sent while an untrusted
+  turn runs. The reason is not that Codex applies settings to the running turn (it does not: a
+  settings update reaches only later turns, turn-roles.md F5) but that a turn Codex starts by itself
+  right after it (a goal continuation, pending input, F10) would be built from the owner's mode. The
+  root relay admits the restore only in the owner workspace shape on an owner thread.
   The owner's mode is the configured one, the same mapping v063 used (`session.ts` `ownerMode` and
   `permissions`): `KROT_CODEX_SANDBOX=danger-full-access` (kept by `full-access.ts` only behind the live
   guards) sends `dangerFullAccess`; `workspace-write` or unset sends `workspaceWrite` with the workspace

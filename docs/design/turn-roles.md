@@ -1,6 +1,7 @@
 # Turn roles: one state machine per thread
 
-Status: design, no product code. Base: `feature/single-session` at `1ff5573`.
+Status: implemented (commits after `0e7c229`); where the code differs from this text, section 13 says so.
+Base of the design: `feature/single-session` at `1ff5573`.
 Codex facts: `openai/codex` tag `rust-v0.172.0` (`3d86e43`), paths under `codex-rs/`.
 Marks: **[V]** read in source by the author of this document, **[S]** found by a read-only subagent in
 the same checkout and spot-checked where section 2 says so, **[I]** inferred, **[?]** not verified.
@@ -665,3 +666,53 @@ must be updated with the bridge.
   (`server.ts:818`, `server.ts:910`), whatever turn created it.
 - What the hook cannot see (`write_stdin` into an owner shell, Codex web search, `shell` field): listed
   in job `261130-213829-b4a8`, not changed by this design.
+
+## 13. Implementation notes: where the code differs from this text
+
+Code: `plugin/src/codex/thread-gate.ts` (reducer), `thread-gate-store.ts` (record), `session.ts` (driver),
+`queued-turn.ts` (queue side), `codex-root-relay.py` (8.2). Each point below was a code fact or a gap the
+text above did not cover.
+
+1. **T21.** `/goal` (active) always goes through `restoring` first, also on a thread already in owner mode
+   (one extra `thread/settings/update` per `/goal`). The `owner mode:` tests, which must stay unchanged,
+   expect a restore right before `thread/goal/set`; a restore also covers a mode change the bridge did not see.
+2. **Commit split.** `withTurn`, `active` and `goalTurn` go in one step, so `steer`, `compact` and `setGoal`
+   moved to the gate in C3. C4 is the fatal restore alone; C6 wires the notifications
+   (`thread/goal/updated`, `thread/settings/updated`, T41) and the delivery of the late-steer answer.
+3. **T37.** Settings other than restricted observed while an untrusted turn is bound record `mode: unknown`,
+   never `owner` (keeps I5); the turn is interrupted and T16 restores after it.
+4. **T24 / goal reads.** A pause Codex accepted turns the hold off at once; the notification confirms it
+   later. `thread/goal/get` (the session's `goal()`, also at startup) feeds `goalUpdated` too.
+5. **T29.** A compaction turn's `turn/started` that arrives before the `{}` response is bound when the
+   response comes, if it is the only new id seen meanwhile.
+6. **Server requests during `preflight`/`starting`.** Approvals, tool calls and hook policy requests wait
+   until the start settles (they never bind a turn); a child thread that starts in `starting` is attached
+   to the starting turn (the preflight read showed the thread idle just before).
+7. **T32.** A stop before anything was sent ends the caller with `interrupted`, not `TurnRefusedError`
+   (nothing to requeue: the owner stopped it).
+8. **Direct callers.** `run()` right after the session itself opened or resumed the thread waits for that
+   open's check and restore; any other non-idle phase refuses. Startup uses `connectMain()`.
+9. **Write-ahead failure.** A record that cannot be written before `turn/start` turns into `startRefused`
+   without sending; the caller gets `TurnRefusedError('persist')` (requeued).
+10. **Section 7, inbox recovery.** A recovered `running` record whose turn the gate bound is not delivered
+    through `settle`: recovery waits (`previousTurnIdle()` reads the gate) and then delivers the saved answer
+    from the thread history as before. Nothing is lost; the source is the history, not the live event.
+11. **Server.** The admission rule reads the gate through `mainThreadBusy(codex)` (busy or holding a goal).
+    The server's own `goalActive` (goal thread UI, delivery, status interval) is not driven by
+    `onGoalChange`. `steerWhileBusy` keeps its `active` check: redundant now that only an owner turn is
+    steerable, kept so `busy-routing.test.ts` stays unchanged.
+12. **Orchestrator decision (section 12).** The answer of a turn Codex starts from a late owner steer
+    (T26, `pending-input`) is delivered to the owner (`onObservedResult`), rendered with the bridge's
+    (non-owner) origin, so it gets no owner-only capabilities. An unexplained turn's answer is not delivered.
+13. **T41.** The gate's own pause is sent with `origin: user`: the root relay admits `automatic` only for an
+    active goal with an objective.
+14. **Alerts.** `alertOwner` codes reach the owner once per connection each, as short Russian notices
+    (`server.ts` `gateAlertText`).
+15. **`rpc.ts`.** `request()` gets an optional `fatalTimeoutMs` (default 30 s, used by tests); a fatal
+    timeout fails its own request with kind `timeout` and every other pending one with `closed`.
+16. **Tests.** Every start now reads the thread, so the in-memory fakes of `session-untrusted`,
+    `subagent-wake`, `untrusted-busy`, `session-public` and `fake-app-server.ts` answer `thread/read` (and
+    report the mode on open); the restart test of `subagent-wake` answers the child read of 8.3. No assertion
+    of the protected tests changed. The relay test that runs a session waits for the restore between turns.
+    `R-sol-3b` emulates the relay rule in its fake (the relay loop itself is `R-sol-3`); `R-sol-nb` binds the
+    production `steerClaimed` from the source, like `server-voice-stop.test.ts`.
