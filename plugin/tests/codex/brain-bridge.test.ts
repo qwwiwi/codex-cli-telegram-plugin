@@ -767,6 +767,28 @@ test('the latest completed compaction exports a fresh handoff for the next owner
   expect((await bridge.memoryCommand(cmd('handoff'))).text).toContain('Replacement question')
 })
 
+test('R3-A3: a foreign turn\'s plan never replaces the owner\'s plan or supplies the next handoff step', async () => {
+  const { bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  await bridge.firstTurnContext('main')
+  await bridge.planUpdated({ sessionId: 'main', turnId: 'owner-1', steps: [{ step: 'Owner step', status: 'pending' }] })
+  const forward = bridge.execution('guest', { ...direct(2), origin: 'owner-forward' })
+  await forward.run(async () => {
+    // A plan event that arrives before the foreign turn id is known is dropped too.
+    await bridge.planUpdated({ sessionId: 'main', turnId: 'foreign-1', steps: [{ step: 'Early injected', status: 'pending' }] })
+    await bridge.request(async () => ({ turn: { id: 'foreign-1' } }), 'turn/start',
+      { threadId: 'main', input: [{ type: 'text', text: 'post' }] })
+    await bridge.planUpdated({ sessionId: 'main', turnId: 'foreign-1', steps: [{ step: 'Injected step', status: 'pending' }] })
+  })
+  await bridge.planUpdated({ sessionId: 'main', turnId: 'foreign-1', steps: [{ step: 'Late injected', status: 'pending' }] })
+  await bridge.compactionSeen({ sessionId: 'main', phase: 'started' })
+  await bridge.compactionSeen({ sessionId: 'main', phase: 'completed' })
+  const text = await bridge.firstTurnContext('main')
+  expect(text).toContain('Owner step')
+  expect(text).not.toContain('injected')
+  expect(text).not.toContain('Injected')
+})
+
 test('a rejected first turn/start keeps the degraded handoff and the retry delivers the same payload', async () => {
   const { bridge } = await fixture()
   await bridge.sessionStarted('main', 'owner')
