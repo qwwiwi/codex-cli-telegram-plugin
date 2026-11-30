@@ -61,17 +61,19 @@ test('[R10] release notes, the changelog and a Releases link for v0.1.0 are publ
   expect(line!).toContain('CHANGELOG.md')
 })
 
-test('[R15][R18] the operator guide shows how to enable Codex subagents with a thread cap of 6', () => {
+test('[R15][R18] the operator guide shows how to enable Codex subagents with the v2 table and its hint text', () => {
   const doc = read('plugin/docs/install.md')
   const section = doc.slice(doc.indexOf('## Codex subagents'))
   expect(section.startsWith('## Codex subagents')).toBe(true)
   const toml = /```toml\n([\s\S]*?)```/.exec(section)?.[1] ?? ''
-  expect(toml).toMatch(/^\[features\]\nmulti_agent_v2 = true$/m)
-  // Codex CLI 0.172 key: agents.max_concurrent_threads_per_session (max_threads is rejected).
-  expect(toml).toMatch(/^\[agents\]\nmax_concurrent_threads_per_session = 6$/m)
+  // Codex CLI 0.172 (docs/research/codex-steer-subagents.md 5.1): the table replaces the bare line, never both.
+  expect(toml).toMatch(/^\[features\.multi_agent_v2\]\nenabled = true$/m)
+  expect(toml).toMatch(/^max_concurrent_threads_per_session = 4$/m)
+  expect(toml).toContain('multi_agent_mode_hint_text = """')
+  expect(toml).not.toMatch(/^multi_agent_v2 = true$/m)
   expect(doc).not.toContain('max_threads')
   const profile = read('examples/AGENTS.example.md')
-  expect(profile).toContain('[agents] max_concurrent_threads_per_session')
+  expect(profile).toContain('features.multi_agent_v2.max_concurrent_threads_per_session')
   expect(profile).not.toContain('max_threads')
   for (const word of ['KROT_CODEX_PARALLEL', 'KROT_CODEX_MAX_PARALLEL', 'side thread', 'approval']) {
     expect(section).toContain(word)

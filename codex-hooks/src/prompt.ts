@@ -1,4 +1,6 @@
 // UserPromptSubmit hooks: 2 recall, 3 correction, 12 subagent nudge (11 lives in briefs.ts).
+// Codex runs UserPromptSubmit for every message steered into a running turn as well, with that turn's id: every
+// hook here judges the one prompt it is given and keeps no "first prompt of the turn" state.
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { hasMemoryCue } from '../../codex-brain/src/cue.js'
@@ -54,5 +56,7 @@ export function subagentNudgeHook(ctx: HookContext): HookResult {
   const items = message.split('\n').filter(line => /^\s*(?:[-*•]|\d+[.)])\s+/.test(line)).length
   const questions = (message.match(/\?/g) ?? []).length
   if (!RESEARCH.test(message) && items < 3 && questions < 3) return {}
-  return { context: 'Это задача из нескольких частей: раздай независимые части субагентам (multi_agent: spawn_agent, затем wait и close_agent), каждому дай узкую задачу и критерий готовности. В основном контексте держи только план и итоги, результаты субагентов проверь сама.' }
+  // multi_agent_v2 tool names (Codex 0.172.0). The hook also fires for a message steered into a running turn: the
+  // dispatcher rule holds there too, so the root turn never blocks on wait_agent; the bridge wakes it on a result.
+  return { context: 'Это задача из нескольких частей: раздай независимые части субагентам (spawn_agent), каждому дай узкую задачу и критерий готовности. Коротко скажи владельцу, что запустила, и не жди субагентов в основном диалоге (без wait_agent): мост сообщит, когда субагент закончит. Уточнение работающему субагенту – send_message, новая работа ему же – followup_task. Результаты субагентов проверь сама.' }
 }

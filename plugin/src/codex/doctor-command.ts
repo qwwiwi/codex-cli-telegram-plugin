@@ -321,32 +321,89 @@ function readOptional(path: string): string | undefined {
   try { return readFileSync(path, 'utf8') } catch { return undefined }
 }
 
-// `[features] multi_agent_v2 = true`, or `features.multi_agent_v2 = true` at the top level. A line reader, not a
-// TOML parser: anything it cannot read counts as off, which only adds a warning.
-function multiAgentV2On(config: string | undefined): boolean {
+/** What config.toml says about v2 subagents (docs/research/codex-steer-subagents.md 5.1). */
+interface MultiAgentV2Config {
+  /** `[features] multi_agent_v2 = true|false` or the dotted top-level form; undefined when absent. */
+  bare: boolean | undefined
+  /** A `[features.multi_agent_v2]` table or any `features.multi_agent_v2.*` key. */
+  table: boolean
+  /** The table's `enabled` value; undefined when absent. */
+  enabled: boolean | undefined
+  /** A non-empty `multi_agent_mode_hint_text` in the table. */
+  hint: boolean
+}
+
+const V2_KEY = 'features.multi_agent_v2'
+
+// A line reader, not a TOML parser: comments, `[table]` headers, `key = true|false` and string values (one-line,
+// or multi-line in """ or '''). Anything it cannot read counts as absent, which only adds a warning.
+function readMultiAgentV2(config: string | undefined): MultiAgentV2Config {
+  const found: MultiAgentV2Config = { bare: undefined, table: false, enabled: undefined, hint: false }
   let table = ''
-  for (const raw of (config ?? '').split(/\r?\n/u)) {
+  const lines = (config ?? '').split(/\r?\n/u)
+  for (let index = 0; index < lines.length; index++) {
+    const raw = lines[index]!
+    const multi = /^\s*([A-Za-z0-9_.]+)\s*=\s*("""|''')(.*)$/u.exec(raw)
+    if (multi) {
+      const [, name, quote, rest] = multi
+      let body = rest!
+      while (!body.includes(quote!) && index + 1 < lines.length) body += '\n' + lines[++index]!
+      const value = body.slice(0, body.includes(quote!) ? body.indexOf(quote!) : body.length)
+      const key = table ? table + '.' + name : name!
+      if (key.startsWith(V2_KEY + '.')) found.table = true
+      if (key === V2_KEY + '.multi_agent_mode_hint_text') found.hint = value.trim() !== ''
+      continue
+    }
     const line = raw.replace(/#.*$/u, '').trim()
     const header = /^\[\s*([^\]]+?)\s*\]$/u.exec(line)
-    if (header) { table = header[1]!; continue }
-    const entry = /^([A-Za-z0-9_.]+)\s*=\s*(true|false)$/u.exec(line)
+    if (header) {
+      table = header[1]!
+      if (table === V2_KEY) found.table = true
+      continue
+    }
+    const entry = /^([A-Za-z0-9_.]+)\s*=\s*(.+)$/u.exec(raw.trim())
     if (!entry) continue
-    const key = table ? table + '.' + entry[1] : entry[1]
-    if (key === 'features.multi_agent_v2') return entry[2] === 'true'
+    const key = table ? table + '.' + entry[1] : entry[1]!
+    const value = entry[2]!.replace(/\s+#.*$/u, '').trim()
+    const flag = value === 'true' ? true : value === 'false' ? false : undefined
+    if (key === V2_KEY) found.bare = flag
+    else if (key.startsWith(V2_KEY + '.')) {
+      found.table = true
+      if (key === V2_KEY + '.enabled') found.enabled = flag
+      if (key === V2_KEY + '.multi_agent_mode_hint_text') {
+        const quoted = /^(["'])(.*)\1$/u.exec(value)
+        found.hint = !!quoted && quoted[2]!.trim() !== ''
+      }
+    }
   }
-  return false
+  return found
 }
+
+const V2_FIX = 'образец таблицы [features.multi_agent_v2] с enabled = true и multi_agent_mode_hint_text – ' +
+  'examples/codex-config.example.toml и docs/design/single-session.md, раздел Rollout; затем /restart.'
 
 /**
  * Single session (docs/design/single-session.md, S3): the main thread stays free only when Codex has v2
- * subagents and the agent's AGENTS.md tells it to delegate. Both are warnings: the bridge works without them.
+ * subagents, the multi-agent hint makes delegation the default and the agent's AGENTS.md tells it to delegate.
+ * All are warnings: the bridge works without them.
  */
 export function singleSessionProblems(paths: { codexHome: string; workspace: string }): DoctorProblem[] {
   const problems: DoctorProblem[] = []
-  if (!multiAgentV2On(readOptional(join(paths.codexHome, 'config.toml')))) {
+  const v2 = readMultiAgentV2(readOptional(join(paths.codexHome, 'config.toml')))
+  if (v2.bare !== undefined && v2.table) {
+    problems.push({
+      text: 'В CODEX_HOME/config.toml ключ multi_agent_v2 задан дважды (строкой и таблицей): Codex не прочитает такой файл.',
+      fix: 'Удалите строку multi_agent_v2 = true из раздела [features]: таблица [features.multi_agent_v2] её заменяет.',
+    })
+  } else if (!(v2.table ? v2.enabled === true : v2.bare === true)) {
     problems.push({
       text: 'Субагенты multi_agent_v2 выключены: длинную задачу некому поручить, и основной диалог будет занят до её конца.',
-      fix: 'В CODEX_HOME/config.toml добавьте в раздел [features] строку multi_agent_v2 = true и отправьте /restart.',
+      fix: 'В CODEX_HOME/config.toml добавьте ' + V2_FIX,
+    })
+  } else if (!v2.hint) {
+    problems.push({
+      text: 'В CODEX_HOME/config.toml нет multi_agent_mode_hint_text: Codex по умолчанию запускает субагентов только по прямой просьбе.',
+      fix: (v2.table ? 'Добавьте в таблицу ' : 'Замените строку multi_agent_v2 = true в [features] на ') + V2_FIX,
     })
   }
   const rule = [join(paths.workspace, 'AGENTS.md'), join(paths.codexHome, 'AGENTS.md')]

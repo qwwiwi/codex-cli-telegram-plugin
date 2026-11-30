@@ -357,11 +357,13 @@ export class CodexInbox {
     return ordered
   }
 
-  take(): Message[] | undefined {
+  /** Claims the next ready group; `admit` false leaves it at the head of the queue for a later call. */
+  take(admit?: (group: readonly Message[]) => boolean): Message[] | undefined {
     if (this.state.active || this.state.followUp) return undefined
     const [group, ...ready] = this.state.ready
     if (group && group[0]!.message_id > 0 && Object.values(this.state.albums).some(album =>
       isForwardGroup(album) && album.some(item => item.message_id < group[0]!.message_id))) return undefined
+    if (group && admit && !admit(group)) return undefined
     if (group) this.save({ ...this.state, ready, active: { messages: group, outcome: { stage: 'claimed' } } })
     return group
   }

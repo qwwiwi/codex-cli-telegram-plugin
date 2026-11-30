@@ -123,7 +123,7 @@ import {
 } from './parallel.js'
 import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from './side-status.js'
 import { QueueNotices } from './queue-notice.js'
-import { steerWhileBusy } from './busy-routing.js'
+import { mayStartQueued, steerWhileBusy } from './busy-routing.js'
 import {
   isSubagentWake, recoveredWakeReply, silentWakeReply, SUBAGENT_WAKE_AGENT, subagentWakeMessage, type SubagentFinished,
 } from './subagent-wake.js'
@@ -781,8 +781,14 @@ async function main(): Promise<void> {
       },
     })
     const announced = new Set<string>()
+    // startNext held untrusted input while the owner's goal ran (busy-routing.ts mayStartQueued).
+    let heldUntrusted = false
     function setGoalActive(active: boolean): void {
       goalActive = active
+      if (!active && heldUntrusted && !stopping) {
+        heldUntrusted = false
+        setTimeout(startNext, 0)
+      }
       // Reserve chat bandwidth for milestones, confirmations and the result.
       statusConfig.status.interval_ms = active ? Math.max(5000, config.status.interval_ms) : config.status.interval_ms
     }
@@ -3006,7 +3012,14 @@ async function main(): Promise<void> {
       if (admission.blocker()) return
       try { restartHandoff?.recover(inbox) } catch (error) { warnError(error, 'Could not restore a saved restart verification') }
       let messages: Message[] | undefined
-      try { messages = inbox.take() } catch (error) {
+      // Untrusted input never goes out as turn/start while a main turn may run: Codex would steer it into that turn.
+      const admit = (group: readonly Message[]) => {
+        const admitted = mayStartQueued(group, inbox.provenance(group[0]!.message_id),
+          { goalActive, running: codex.isRunning })
+        if (!admitted) heldUntrusted = true
+        return admitted
+      }
+      try { messages = inbox.take(admit) } catch (error) {
         warnError(error, 'Could not claim the next Telegram message')
         return
       }

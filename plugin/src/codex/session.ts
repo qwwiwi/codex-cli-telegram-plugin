@@ -505,8 +505,12 @@ export class CodexSession {
 
   async run(text: string, imagePaths: readonly string[] = [], onStarted?: (turnId: string) => void,
     options: TurnOptions = {}): Promise<Result> {
+    // Codex 0.172.0 answers turn/start on a thread whose turn still runs by steering the input into that turn
+    // (turn_processor.rs:722-763): untrusted input would join the owner's goal turn with his permissions.
+    if (options.untrusted && this.goalTurn) throw new Error('A Codex turn is running on the main thread')
     return this.withTurn(async (threadId, turn) => {
       if (options.untrusted) turn.untrusted = true
+      if (options.untrusted && this.goalTurn) throw new Error('A Codex turn is running on the main thread')
       const model = this.settings.selectedModel?.() ?? this.settings.model
       const effort = this.settings.selectedEffort?.()
       const response = await this.rpc.request('turn/start', {

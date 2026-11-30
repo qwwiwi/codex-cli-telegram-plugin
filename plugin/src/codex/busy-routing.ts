@@ -2,6 +2,10 @@
 // owner's own message is steered into it (turn/steer with expectedTurnId) so the agent reads it at its next
 // step; anything else waits silently in the inbox and runs as the next turn. No side thread, no bridge notice.
 
+import type { Message } from 'grammy/types'
+
+import { isTelegramForward } from '../telegram/forward.js'
+import type { Provenance } from './provenance.js'
 import { ownerOrigin, type TurnOrigin } from './turn-origin.js'
 
 export interface BusyInput {
@@ -23,4 +27,16 @@ export function steerWhileBusy(input: BusyInput): boolean {
   if (!input.steerableTurn || !input.hasInput || input.chatAction || input.album || input.forwarded) return false
   // A forward's or another agent's turn runs without the owner's permissions: his words wait for their own turn.
   return !input.active || ownerOrigin(input.active.origin) !== undefined
+}
+
+/**
+ * Whether the next queued group may start its own main-thread turn now. Codex answers turn/start on a thread whose
+ * turn still runs by steering the input into that turn (0.172.0 turn_processor.rs:722-763), so untrusted input
+ * (another agent, the subagent wake, a forwarded post) waits while the owner's goal or any main turn may run;
+ * startNext is called again when the goal or the turn ends.
+ */
+export function mayStartQueued(messages: readonly Message[], sender: Provenance,
+  state: { goalActive: boolean; running: boolean }): boolean {
+  if (!state.goalActive && !state.running) return true
+  return sender.origin === 'owner' && !messages.some(isTelegramForward)
 }

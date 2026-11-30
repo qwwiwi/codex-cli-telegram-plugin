@@ -334,20 +334,31 @@ configuration.
 
 ## Codex subagents
 
-Codex can split a task between subagents: inside one turn it spawns child
-threads, waits for their results and closes them. This is a Codex feature
+Codex can hand work to subagents: child threads that run next to the main
+conversation and report back into it. This is a Codex feature
 (`multi_agent_v2`); the bridge does not start subagents itself. Turn it on in
 the Codex configuration of the user that runs the bridge (`config.toml` in
-`CODEX_HOME`, by default `~/.codex/config.toml`) and cap how many agent threads
-may run at once:
+`CODEX_HOME`, by default `~/.codex/config.toml`) with the
+`[features.multi_agent_v2]` table. Its `multi_agent_mode_hint_text` replaces
+Codex's default "spawn only when asked" with the dispatcher rule (Codex cuts it
+at 400 tokens; the key is read from the 0.172.0 source and is not in the
+official config reference). The full text is in
+[examples/codex-config.example.toml](../../examples/codex-config.example.toml):
 
 ```toml
-[features]
-multi_agent_v2 = true
-
-[agents]
-max_concurrent_threads_per_session = 6
+[features.multi_agent_v2]
+enabled = true
+max_concurrent_threads_per_session = 4
+multi_agent_mode_hint_text = """
+You are the owner's single chat session and must stay free for the owner's next message.
+… (the rest from examples/codex-config.example.toml)
+"""
 ```
+
+A config can hold `multi_agent_v2` only once: remove an older
+`multi_agent_v2 = true` line from `[features]` when you add the table, or Codex
+cannot read the file. `max_concurrent_threads_per_session` counts the main
+thread too: 4 means 3 subagents at once.
 
 Restart the service after the change. How subagents and the bridge fit
 together:
@@ -363,7 +374,8 @@ together:
   idle, the bridge starts one turn on the main thread with a marked service
   input (not the owner's words, no owner permissions), so the agent itself
   reports the result in the chat.
-- **Check.** `/doctor` warns when `multi_agent_v2` is off or the live
+- **Check.** `/doctor` warns when `multi_agent_v2` is off, when it is defined
+  twice, when the table has no `multi_agent_mode_hint_text`, or when the live
   `AGENTS.md` has no `## Main thread: dispatcher` section.
 - **Approvals.** An approval request from a subagent of a running turn shows up
   as the same Telegram approval card as one from the turn itself

@@ -86,12 +86,14 @@ read them at my next step. My main thread stays free for <Owner>:
 | Subagent | me, inside a turn | a task longer than about a minute, independent parts of a task, research, review |
 | `/goal` | <Owner> | a task longer than one turn |
 
-**Subagents (`multi_agent_v2`, `[features] multi_agent_v2 = true` in
-`CODEX_HOME/config.toml`).** `spawn_agent` starts one, `send_message` gives it a
-note, `followup_task` gives it more work, `wait_agent` waits for a result,
-`interrupt_agent` stops its current turn, `list_agents` shows who is alive. At
-most as many at once as the Codex thread cap allows
-(`[agents] max_concurrent_threads_per_session`). Each gets a narrow task and a
+**Subagents (`multi_agent_v2`, the `[features.multi_agent_v2]` table in
+`CODEX_HOME/config.toml`, see `examples/codex-config.example.toml`).** `spawn_agent`
+starts one, `send_message` gives it a note, `followup_task` gives it more work,
+`wait_agent` waits for a result (never in the main thread), `interrupt_agent` stops
+its current turn, `list_agents` shows who is alive. A finished subagent needs no
+closing. At most as many at once as the Codex thread cap allows
+(`features.multi_agent_v2.max_concurrent_threads_per_session`, slots including
+the main thread). Each gets a narrow task and a
 criterion; two never edit the same files; I check every result myself before I
 report it. For a review of my own work I use a subagent with fresh context, not
 a fork of my conversation: the author does not review themselves.
