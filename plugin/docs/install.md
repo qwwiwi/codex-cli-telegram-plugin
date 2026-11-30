@@ -174,7 +174,7 @@ fast-forward commit goes further. The bridge copies that commit to
 `<state>/update-stage`, installs its locked dependencies there, runs its tests,
 bundles the bridge entry point and then runs `bun run doctor` with the saved `plugin/.env`, as `./update.sh` does.
 The checkout is touched only after this staged check passes, and only while no
-turn, goal, side thread or queued message is running: the update waits for an
+turn, goal or queued message is running: the update waits for an
 idle bridge, then fast-forwards, type-checks and restarts.
 
 The boot guard protects against restart loops:
@@ -287,9 +287,9 @@ Codex receives the message as data, not as an owner instruction:
 ```
 
 The owner also gets a Telegram notice «Сообщение от агента <name>: <first 200
-characters>». An idle Codex starts a turn with the message. A busy Codex queues
-it like an owner message, or, with `KROT_CODEX_PARALLEL=1`, opens a side thread
-when a slot is free. An agent message never steers the running main turn.
+characters>». An idle Codex starts a restricted turn on the main thread with the message. A
+busy Codex queues it until its own turn. An agent message never steers the
+running main turn and never opens a second thread.
 Logs record the agent name and message length, never the token or the body.
 
 Every queued message keeps its origin (owner or agent) across restarts. A turn
@@ -298,7 +298,7 @@ owner's own turns keep the configured mode. Agent input never reaches the
 owner-task classifiers, the saved pending owner task, automatic continuation,
 leases, learning, memory, bridge restart, question cards, Telegram chat actions
 or attachments. The reply reaches the owner as «Ответ на сообщение агента
-<name>: …». If the bridge stops while an agent's side turn runs, the owner gets
+<name>: …». If the bridge stops while an agent's turn runs, the owner gets
 a plain notice after the restart and the message body is kept in the
 `webhook` dead-letter bucket.
 
@@ -367,9 +367,11 @@ together:
   A new owner message while a task runs is steered into the running turn; the
   agent (the main thread) answers short questions itself and hands work longer
   than about a minute to a *subagent*, so it stays free.
-  `max_concurrent_threads_per_session` caps the subagents. The bridge no longer
-  opens an owner *side thread*: `KROT_CODEX_PARALLEL` and
-  `KROT_CODEX_MAX_PARALLEL` only affect messages from other agents.
+  `max_concurrent_threads_per_session` caps the subagents. The bridge opens no
+  second thread (no *side thread*) for the owner's chat: `KROT_CODEX_PARALLEL`
+  is ignored, and `KROT_CODEX_MAX_PARALLEL` only sizes the public (multi-user)
+  lane. Anything that cannot be steered waits in the queue and runs as the next
+  turn on the same thread.
 - **Results after the turn.** When a subagent finishes while the main thread is
   idle, the bridge starts one turn on the main thread with a marked service
   input (not the owner's words, no owner permissions), so the agent itself

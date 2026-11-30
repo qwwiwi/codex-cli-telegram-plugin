@@ -8,7 +8,7 @@ import type { PreviewToolResult } from './render-preview.js'
 import { isRoutineServerCommand } from './server-approval-policy.js'
 import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
-import { GUEST_THREAD_CONFIG, publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
+import { publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
 import { publicSkillsProblem, type PublicAllow } from './multiuser-readiness.js'
 import type { SubagentFinished } from './subagent-wake.js'
 
@@ -49,13 +49,6 @@ export type CodexSandboxPolicy =
 // reaches owner approval cards, owner questions or Telegram chat actions.
 export interface TurnOptions {
   untrusted?: boolean
-  /** A saved forward discussion may resume on another connection. Its turns are read-only. */
-  forwardDiscussion?: boolean
-}
-
-export interface SideTurnOptions extends TurnOptions {
-  /** Runs synchronously right before turn/start is sent; a throw stops the turn before it reaches Codex. */
-  beforeTurnStart?: () => void
 }
 
 // A model from the App Server's model/list with the reasoning efforts it accepts.
@@ -145,11 +138,9 @@ type Settings = {
   // Public app-server only: the role's allowlist; every newly opened public thread must see exactly
   // these skills (from `home`) in its own folder before its first turn.
   publicAllow?: PublicAllow
-  // A thread the bridge persisted as a guest discussion (a forwarded post). It is classified as a guest
-  // before this session opens it again, so a late request from it never reaches owner approvals.
+  // A thread an older release persisted as a guest discussion (a forwarded post, codex-guests.log). It stays a
+  // guest, so a late request from it never reaches owner approvals.
   guestThread?: (threadId: string) => boolean
-  // Persist a forward thread as soon as Codex returns its ID, before any turn can start.
-  onForwardThread?: (threadId: string) => void
   // Root relay only (958 item 2): every persisted guest thread, pinned on the relay when it connects, so a
   // fresh relay still refuses an owner-shaped reopen of a former forward thread.
   relayGuestPins?: () => readonly string[]
@@ -268,24 +259,9 @@ export class CodexSession {
   private lastActivity = Date.now()
   private active: Turn | undefined
   private goalTurn: Turn | undefined
-  // Parallel side turns, keyed by their own thread. Side threads never become
-  // the main conversation and are never treated as children of a main turn.
-  private readonly sides = new Map<string, Turn>()
-  // Known side threads and the model each one runs on (undefined: not known).
-  private readonly sideThreads = new Map<string, string | undefined>()
-  // Side threads opened for untrusted input (an agent turn or a forward discussion). They stay guest after
-  // their turn ends: a late approval or a hook role lookup never treats them as the owner's.
-  private readonly agentSideThreads = new Set<string>()
-  private readonly forwardThreads = new Set<string>()
-  // Owner sides fork the main thread until the App Server refuses a fork once.
-  private forkSides = true
-  // Last main-thread turn that finished; a fork during a running turn stops there.
-  private lastMainTurn: { threadId: string; id: string } | undefined
   // Single session S3b: subagent threads of the main thread, kept past the turn that started them, with the task
   // path Codex gave them. Cleared by /stop and by any change of the main thread.
   private readonly subagents = new Map<string, { path?: string }>()
-  // Side turns whose thread is still opening; stopSide() reaches them too.
-  private readonly startingSides = new Set<{ stop: boolean }>()
   // Threads whose last turn ran restricted; Codex keeps turn overrides for later turns.
   private readonly restrictedThreads = new Set<string>()
   // Member and guest threads (public lane). They never fork, never become the
@@ -301,7 +277,6 @@ export class CodexSession {
 
     this.rpc = new CodexRpc(settings.cwd, settings.env, event => this.receive(event), () => {
       this.active?.finish({ status: 'failed', text: '' })
-      for (const side of this.sides.values()) side.finish({ status: 'failed', text: '' })
       for (const turn of this.publicTurns.values()) turn.finish({ status: 'failed', text: '' })
       onClose()
     }, settings.command, request => this.requestApproval(request))
@@ -534,10 +509,6 @@ export class CodexSession {
     })
   }
 
-  get sideRunning(): number {
-    return this.sides.size + this.startingSides.size
-  }
-
   /** True when the running turn with this id answers untrusted (agent) input. */
   isUntrustedTurn(threadId: string, turnId: string): boolean {
     return this.runningTurns().some(turn => turn.threadId === threadId && turn.id === turnId && turn.untrusted === true)
@@ -571,76 +542,6 @@ export class CodexSession {
     }
   }
 
-  // Runs one turn on a side thread next to the main conversation. `reuse`
-  // continues an earlier side thread; otherwise an owner side forks the main
-  // thread and an untrusted (agent) side starts a fresh one.
-  // `onStarted` fires once Codex accepted the turn.
-  async runSide(text: string, imagePaths: readonly string[] = [], reuse?: string,
-    onStarted?: (threadId: string, turnId: string) => void, options: SideTurnOptions = {}): Promise<Result & { threadId: string; turnId?: string }> {
-    const forward = options.forwardDiscussion === true
-    const untrusted = options.untrusted || forward
-    if (reuse !== undefined) {
-      const known = this.sideThreads.has(reuse)
-      const guest = this.isForwardThread(reuse)
-      const permitted = forward ? !known || guest : known && !guest && this.agentSideThreads.has(reuse) === !!untrusted
-      if (!permitted || reuse === this.threadId || this.sides.has(reuse)) throw new Error('This side thread is not available')
-    }
-    // Model and effort are read together before the thread opens: a switch meanwhile never pairs one model with
-    // another model's effort; it applies from the next turn.
-    const model = this.settings.selectedModel?.() ?? this.settings.model
-    const effort = this.settings.selectedEffort?.()
-    // Registered before thread/start so a stop during start-up is never missed.
-    const starting = { stop: false }
-    this.startingSides.add(starting)
-    let threadId: string
-    try {
-      if (reuse && !this.sideThreads.has(reuse)) {
-        // Marked guest before the RPC: a request Codex sends while the thread loads is already declined.
-        this.markForwardThread(reuse)
-        const resumed = await this.rpc.request('thread/resume', {
-          threadId: reuse, excludeTurns: true, ...this.guestThreadParams(),
-        })
-        if (object(resumed.thread).id !== reuse) throw new Error('Codex did not return the saved side thread')
-        this.rememberSideThread(reuse, typeof resumed.model === 'string' ? resumed.model : undefined)
-      }
-      threadId = reuse ?? await this.openSideThread(model, !!untrusted, forward)
-    } finally {
-      this.startingSides.delete(starting)
-    }
-    if (starting.stop) return { status: 'interrupted', text: '', threadId }
-    let finish!: Turn['finish']
-    const completed = new Promise<Result>(resolve => { finish = resolve })
-    const turn: Turn = {
-      threadId, stop: false, toolItems: 0, lastText: '', fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
-      ...(untrusted ? { untrusted: true as const } : {}),
-    }
-    this.sides.set(threadId, turn)
-    try {
-      const sendModel = !!model && model !== this.sideThreads.get(threadId)
-      options.beforeTurnStart?.()
-      const response = await this.rpc.request('turn/start', {
-        threadId,
-        ...(sendModel ? { model } : {}),
-        ...(effort ? { effort } : {}),
-        ...(forward
-          ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
-          : this.turnPermissions(threadId, !!untrusted)),
-        input: [
-          { type: 'text', text, text_elements: [] },
-          ...imagePaths.map(path => ({ type: 'localImage', path })),
-        ],
-      })
-      const id = object(response.turn).id
-      if (typeof id !== 'string') throw new Error('Codex did not return a side turn ID')
-      if (sendModel && this.sideThreads.has(threadId)) this.sideThreads.set(threadId, model)
-      if (!turn.id) this.setTurnId(turn, id)
-      onStarted?.(threadId, id)
-      return { ...await completed, threadId, turnId: id }
-    } finally {
-      if (this.sides.get(threadId) === turn) this.sides.delete(threadId)
-    }
-  }
-
   /**
    * Runs one member or guest turn on its own thread with the public profile
    * (read-only, no approvals, no shell, no MCP, no dynamic tools, own folder).
@@ -665,7 +566,7 @@ export class CodexSession {
       ...params, config: { ...object(params.config), 'features.shell_tool': true }, ephemeral: true,
     })
     const id = object(reply.thread).id
-    if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id) || this.publicThreads.has(id)) {
+    if (typeof id !== 'string' || !id || id === this.threadId || this.publicThreads.has(id)) {
       throw new Error('Codex did not return a hook proof thread ID')
     }
     this.proofThreads.add(id)
@@ -716,11 +617,7 @@ export class CodexSession {
   threadRole(threadId: string): ThreadRole {
     if (this.publicThreads.has(threadId)) return 'public'
     if (this.isForwardThread(threadId)) return 'guest'
-    if (this.agentSideThreads.has(threadId)) return 'agent'
     if (threadId === this.threadId) return 'owner'
-    const side = this.sides.get(threadId)
-    if (side) return side.untrusted ? 'agent' : 'owner'
-    if (this.sideThreads.has(threadId)) return 'owner'
     for (const turn of this.runningTurns()) {
       if (turn.children.has(threadId)) return this.roleOfTurn(turn)
     }
@@ -802,7 +699,7 @@ export class CodexSession {
   private async openPublicThread(profile: PublicTurnProfile): Promise<string> {
     const params = publicThreadParams(profile.cwd, profile.instructions, this.settings.publicWebSearch)
     const saved = profile.threadId
-    if (saved && saved !== this.threadId && !this.sideThreads.has(saved) && !this.proofThreads.has(saved)) {
+    if (saved && saved !== this.threadId && !this.isForwardThread(saved) && !this.proofThreads.has(saved)) {
       if (this.publicThreads.has(saved)) return saved
       try {
         const reply = await this.rpc.request('thread/resume', { ...params, threadId: saved, excludeTurns: true })
@@ -818,7 +715,7 @@ export class CodexSession {
     }
     const reply = await this.rpc.request('thread/start', params)
     const id = object(reply.thread).id
-    if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id)) {
+    if (typeof id !== 'string' || !id || id === this.threadId || this.isForwardThread(id)) {
       throw new Error('Codex did not return a public thread ID')
     }
     if (typeof reply.cwd === 'string' && reply.cwd !== profile.cwd) throw new PublicThreadRefused('Codex opened a public thread in another folder')
@@ -840,90 +737,9 @@ export class CodexSession {
     }
   }
 
-  // Interrupts every running side turn; true when there was one.
-  async stopSide(): Promise<boolean> {
-    const starting = [...this.startingSides].filter(side => !side.stop)
-    for (const side of starting) side.stop = true
-    const turns = [...this.sides.values()].filter(turn => !turn.stop)
-    for (const turn of turns) turn.stop = true
-    await Promise.all(turns.filter(turn => turn.id).map(turn =>
-      this.rpc.request('turn/interrupt', { threadId: turn.threadId, turnId: turn.id })))
-    return turns.length + starting.length > 0
-  }
-
-  private async openSideThread(model: string | undefined, untrusted: boolean, forward = false): Promise<string> {
-    // Deliberately not openThread: the main thread, its model and usage stay as they are.
-    const fork = untrusted ? undefined : await this.forkMainThread()
-    const reply = fork ?? await this.rpc.request('thread/start', {
-      // A forward discussion never inherits the owner's sandbox or approval mode, not even before its first turn.
-      ...(forward ? this.guestThreadParams() : { cwd: this.settings.cwd, ...this.permissions() }),
-      ...(model ? { model } : {}),
-      // A guest (untrusted) thread gets no client tool catalog: it could never call them (requestApproval refuses
-      // untrusted turns), and a tool it is not offered is a tool it cannot even try.
-      ...(this.settings.chatAction && !untrusted ? { dynamicTools: agentTools } : {}),
-    })
-    const id = object(reply.thread).id
-    if (typeof id !== 'string' || !id || id === this.threadId) throw new Error('Codex did not return a side thread ID')
-    if (forward) this.markForwardThread(id)
-    else if (untrusted) this.markAgentSideThread(id)
-    this.rememberSideThread(id, typeof reply.model === 'string' ? reply.model : fork ? undefined : model)
-    return id
-  }
-
-  // thread/start and thread/resume parameters of a forward discussion: read-only, no approvals, no client tools,
-  // and the owner's shell, patch, subagent, image and web tools switched off (GUEST_THREAD_CONFIG).
-  private guestThreadParams(): { cwd: string; approvalPolicy: 'never'; sandbox: 'read-only'; config: Record<string, unknown> } {
-    return { cwd: this.settings.cwd, approvalPolicy: 'never', sandbox: 'read-only', config: { ...GUEST_THREAD_CONFIG } }
-  }
-
+  // A forward discussion an older release opened (codex-guests.log): a guest for good.
   private isForwardThread(threadId: string): boolean {
-    return this.forwardThreads.has(threadId) || this.settings.guestThread?.(threadId) === true
-  }
-
-  private markForwardThread(threadId: string): void {
-    this.forwardThreads.add(threadId)
-    this.settings.onForwardThread?.(threadId)
-  }
-
-  private markAgentSideThread(threadId: string): void {
-    this.agentSideThreads.delete(threadId)
-    this.agentSideThreads.add(threadId)
-    const oldest = this.agentSideThreads.values().next()
-    if (this.agentSideThreads.size > 1024 && !oldest.done) this.agentSideThreads.delete(oldest.value)
-  }
-
-  private rememberSideThread(id: string, model: string | undefined): void {
-    this.sideThreads.set(id, model)
-    if (this.sideThreads.size > 64) {
-      for (const old of this.sideThreads.keys()) {
-        if (old !== id && !this.sides.has(old)) { this.sideThreads.delete(old); break }
-      }
-    }
-  }
-
-  // An ephemeral fork of the main thread shares its prompt prefix and, per the
-  // Codex source, its prompt-cache key. Undefined: start a fresh thread instead.
-  private async forkMainThread(): Promise<Record<string, unknown> | undefined> {
-    const main = this.threadId
-    if (!this.forkSides || !main || this.needsResume) return
-    // A running main turn is half-finished: fork up to the last finished turn
-    // (ThreadForkParams.lastTurnId) or, with none known, start a fresh thread.
-    const running = this.isRunning
-    const lastTurnId = this.lastMainTurn?.threadId === main ? this.lastMainTurn.id : undefined
-    if (running && !lastTurnId) return
-    try {
-      const reply = await this.rpc.request('thread/fork', {
-        threadId: main, cwd: this.settings.cwd, excludeTurns: true, ephemeral: true, ...this.permissions(),
-        ...(running ? { lastTurnId } : {}),
-      })
-      const id = object(reply.thread).id
-      if (typeof id === 'string' && id && id !== main) return reply
-    } catch {
-      // Refused (older App Server, root relay): handled below like a bad reply.
-    }
-    this.forkSides = false
-    this.settings.onWarning?.('Codex refused thread/fork for a side thread; side threads use thread/start from now on')
-    return undefined
+    return this.settings.guestThread?.(threadId) === true
   }
 
   async compact(): Promise<Result['status']> {
@@ -1053,27 +869,7 @@ export class CodexSession {
     if (id !== this.threadId) this.usage = undefined
     this.saveThread(id)
     if (this.mainRegistered !== id) await this.registerMain(id)
-    if (expected) await this.seedForkAnchor(id)
     return id
-  }
-
-  // A resumed thread finished its turns before this process saw any event, so
-  // the fork anchor comes from its history: the latest terminal turn. Best
-  // effort: with no answer an owner side starts a fresh thread, as before.
-  private async seedForkAnchor(threadId: string): Promise<void> {
-    if (!this.forkSides) return
-    try {
-      // The exact shape the root relay admits for thread/turns/list.
-      const result = await this.rpc.request('thread/turns/list', {
-        threadId, limit: 10, itemsView: 'full', sortDirection: 'desc',
-      }, 5000)
-      const turns = Array.isArray(result.data) ? result.data.map(object) : []
-      const last = turns.find(turn => typeof turn.id === 'string' && turn.id !== '' &&
-        (turn.status === 'completed' || turn.status === 'interrupted' || turn.status === 'failed'))
-      if (last && this.threadId === threadId) this.lastMainTurn = { threadId, id: last.id as string }
-    } catch {
-      this.settings.onWarning?.('Could not read the resumed Codex history; a side thread may start fresh')
-    }
   }
 
   private saveThread(id: string | null): void {
@@ -1130,15 +926,6 @@ export class CodexSession {
       }
     }
     const observedId = typeof params.turnId === 'string' ? params.turnId : object(params.turn).id
-    if (method === 'turn/completed' && typeof observedId === 'string' && typeof params.threadId === 'string' &&
-        params.threadId === this.threadId) {
-      this.lastMainTurn = { threadId: params.threadId, id: observedId }
-    }
-    if (typeof params.threadId === 'string' && this.sideThreads.has(params.threadId)) {
-      const side = this.sides.get(params.threadId)
-      if (side) this.receiveTurnEvent(side, method, params, false)
-      return
-    }
     if (method === 'turn/started' && typeof observedId === 'string' && typeof params.threadId === 'string' &&
         params.threadId === this.threadId && this.settings.mayRunGoal?.(params.threadId) &&
         (!this.active || !!this.active.id && this.active.id !== observedId)) {
@@ -1253,7 +1040,7 @@ export class CodexSession {
   }
 
   private runningTurns(): Turn[] {
-    return [this.active, this.goalTurn, ...this.sides.values(), ...this.publicTurns.values()].filter((turn): turn is Turn => !!turn?.id && !turn.stop)
+    return [this.active, this.goalTurn, ...this.publicTurns.values()].filter((turn): turn is Turn => !!turn?.id && !turn.stop)
   }
 
   private async approveInTurn(
@@ -1290,7 +1077,7 @@ export class CodexSession {
     const threadId = sessionId ?? operation?.threadId
     // Unidentified (no session, no turn): nothing shows it is not a guest thread, so no owner card.
     if (threadId === undefined) return 'decline'
-    if (this.publicThreads.has(threadId) || this.agentSideThreads.has(threadId) || this.isForwardThread(threadId)) return 'decline'
+    if (this.publicThreads.has(threadId) || this.isForwardThread(threadId)) return 'decline'
     if (!operation || !request.cwd) return approve(request)
     const matches = this.runningTurns().filter(turn => turn.threadId === operation.threadId)
       .flatMap(owner => [owner, ...owner.children.values()].filter(execution => execution.id === operation.turnId)

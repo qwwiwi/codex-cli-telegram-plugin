@@ -8,7 +8,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { EditOpts } from '../../src/channel/tools.js'
-import { routeWhileBusy, SideRegistry } from '../../src/codex/parallel.js'
 import { createLogger } from '../../src/log.js'
 import { createRateLimitedTelegramApi, SendCancelledError } from '../../src/safety/rate-limited-telegram-api.js'
 import { ContextHud } from '../../src/status/context-hud.js'
@@ -155,14 +154,4 @@ test('a HUD card send that hangs in flight does not hold the side card behind it
 
   expect(await settledWithin(card, 100)).toBe('resolved')
   chat.releaseAll()
-})
-
-test('three voices sent while the main turn runs all go to side turns up to the cap', () => {
-  const sides = new SideRegistry()
-  const routes = [1, 2, 3].map(id => {
-    const route = routeWhileBusy({ text: undefined }, { keywords: ['стоп'], maxParallel: 7, sides })
-    if (route.route === 'side') sides.begin(id, 'voice ' + id)
-    return route.route
-  })
-  expect(routes).toEqual(['side', 'side', 'side'])
 })

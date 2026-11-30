@@ -80,7 +80,7 @@ const rawBind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transf
 `))
 const bind = (deps: Record<string, unknown>): unknown => rawBind({ isTelegramForward, mayStartQueued, ...deps })
 
-test('/stop prevents a transcribed owner voice from starting a turn while the side stop is pending', async () => {
+test('/stop prevents a transcribed owner voice from starting a turn', async () => {
   const message: Message.VoiceMessage = {
     message_id: 1, date: 1,
     chat: { id: 42, type: 'private', first_name: 'Owner' },
@@ -88,8 +88,6 @@ test('/stop prevents a transcribed owner voice from starting a turn while the si
     voice: { file_id: 'voice', file_unique_id: 'voice', duration: 1 },
   }
   const transcription = Promise.withResolvers<MediaInput>()
-  const sideStopStarted = Promise.withResolvers<void>()
-  const sideStop = Promise.withResolvers<boolean>()
   const finished: number[] = []
   const warnings: unknown[] = []
   const forgotten: boolean[] = []
@@ -100,10 +98,6 @@ test('/stop prevents a transcribed owner voice from starting a turn while the si
     prepareMessages: () => {
       transcribing = true
       return transcription.promise
-    },
-    stopSide: () => {
-      sideStopStarted.resolve()
-      return sideStop.promise
     },
     startTurn: async () => {
       turnStarts++
@@ -118,19 +112,14 @@ test('/stop prevents a transcribed owner voice from starting a turn while the si
   const voice = run('voice')
   expect(transcribing).toBe(true)
   const stop = run('stop')
-  try {
-    await sideStopStarted.promise
-    transcription.resolve({ kind: 'input', text: 'Check the report', images: [], ownerTranscript: 'Check the report' })
-    await voice
-    expect(warnings).toEqual([])
-    expect(turnStarts).toBe(0)
-    expect(finished).toEqual([message.message_id])
-    // S3b: /stop during attachment preparation never reaches codex.stop(), yet it forgets the subagents.
-    expect(forgotten).toEqual([true])
-  } finally {
-    sideStop.resolve(true)
-    await stop
-  }
+  await stop
+  transcription.resolve({ kind: 'input', text: 'Check the report', images: [], ownerTranscript: 'Check the report' })
+  await voice
+  expect(warnings).toEqual([])
+  expect(turnStarts).toBe(0)
+  expect(finished).toEqual([message.message_id])
+  // S3b: /stop during attachment preparation never reaches codex.stop(), yet it forgets the subagents.
+  expect(forgotten).toEqual([true])
 })
 
 test('S1: a forwarded command runs on the main thread, never a side thread, and reaches no owner memory writer', async () => {

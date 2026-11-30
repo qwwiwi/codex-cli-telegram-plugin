@@ -13,8 +13,14 @@ import type { Message } from 'grammy/types'
 
 import type { Logger } from '../log.js'
 import type { CodexInbox } from './inbox.js'
-import { taskTitle } from './parallel.js'
 import { agentBody, agentLabel } from './provenance.js'
+
+// One line of a lost message for the recovery notice (side turns are gone since the single session; this
+// recovery settles side records an older release saved).
+function taskTitle(text: string | undefined): string {
+  const line = (text ?? '').replace(/\s+/gu, ' ').trim()
+  return (line.length > 80 ? line.slice(0, 79) + '…' : line) || 'сообщение с вложением'
+}
 
 export interface RecoveryNotice {
   text: string

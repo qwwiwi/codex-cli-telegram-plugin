@@ -76,6 +76,16 @@ export class PublicRouter implements PublicRunner {
   }
 }
 
+/**
+ * KROT_CODEX_MAX_PARALLEL: Codex turns at once, the owner's main thread included (1–8, default 2). Since the single
+ * session it only sizes the public lane; the owner's chat never runs a second thread.
+ */
+export function publicMaxParallel(env: Record<string, string | undefined>): number {
+  const raw = env.KROT_CODEX_MAX_PARALLEL?.trim()
+  const parsed = raw !== undefined && /^\d+$/u.test(raw) ? Number(raw) : NaN
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 8 ? parsed : 2
+}
+
 export interface PublicLaneOptions {
   /** KROT_PUBLIC_WORKSPACE_ROOT: absolute, outside the owner workspace and the state directory. */
   root: string

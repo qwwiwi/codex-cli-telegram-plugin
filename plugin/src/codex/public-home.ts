@@ -390,14 +390,6 @@ function readOwnerConfig(ownerCodexHome: string): Record<string, unknown> {
   }
 }
 
-/**
- * The owner's one codex-permission-hook PreToolUse command (config.toml or hooks.json), --thread-role
- * optional: the command the startup forward proof runs (forward-guard.ts). Throws like ownerHookCommand.
- */
-export function ownerPermissionHookCommand(ownerCodexHome: string): string {
-  return ownerHookCommand(ownerCodexHome, readOwnerConfig(ownerCodexHome), 'optional')
-}
-
 /** What the permission hook of a public home runs on; `bun` and `codexBuild` are part of the home hash. */
 export interface HookRuntime {
   /** Absolute path of the bun running the bridge (process.execPath): the only executable a public hook runs. */

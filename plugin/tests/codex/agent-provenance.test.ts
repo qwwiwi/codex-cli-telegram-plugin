@@ -9,7 +9,6 @@ import { CodexInbox } from '../../src/codex/inbox.js'
 import {
   agentProvenance, agentReplyText, agentTurnInstructions, ownerProvenance, turnIntent, type Provenance,
 } from '../../src/codex/provenance.js'
-import { sideInstructions } from '../../src/codex/parallel.js'
 import { classifyTurn } from '../../src/codex/turn-origin.js'
 
 const OWNER = 42
@@ -91,13 +90,11 @@ test('a saved inbox from before provenance treats framed agent messages as agent
   expect(inbox.provenance(3)).toEqual(ownerProvenance)
 })
 
-test('the side prompt never calls an agent message an owner message', () => {
-  const main = { title: 'задача', elapsedMs: 60_000 }
-  const forAgent = sideInstructions(main, agentProvenance('swarm'))
+test('the agent turn prompt never calls an agent message an owner message', () => {
+  const forAgent = agentTurnInstructions({ agent: 'swarm' })
   expect(forAgent).not.toContain('сообщение владельца')
   expect(forAgent).toContain('swarm')
   expect(forAgent).toContain('не от владельца')
-  expect(sideInstructions(main, ownerProvenance)).toContain('сообщение владельца')
 })
 
 // Owner-only metadata a saved active record may carry.
@@ -203,7 +200,6 @@ test('a sender only the message text claims stays marked unverified in the turn,
   const mark = '(не подтверждён)'
   expect(agentTurnInstructions(claimed)).toContain('swarm ' + mark)
   expect(agentReplyText(claimed, 'Готово.')).toBe('Ответ на сообщение агента swarm ' + mark + ':\n\nГотово.')
-  expect(sideInstructions({ title: 'задача', elapsedMs: 60_000 }, reopened.provenance(-2))).toContain('swarm ' + mark)
   expect(agentTurnInstructions(named)).toContain('(orchestrator)')
   expect(agentTurnInstructions(named)).not.toContain(mark)
   expect(agentReplyText(named, 'Готово.')).toBe('Ответ на сообщение агента orchestrator:\n\nГотово.')

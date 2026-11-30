@@ -176,12 +176,6 @@ export class CodexInbox {
     }))
   }
 
-  /** Side-eligible messages that waited for capacity, in inbox order. */
-  get queuedSideMessages(): Message[] {
-    const queued = new Set(this.state.queuedSides)
-    return this.state.ready.flatMap(([message]) => message && queued.has(message.message_id) ? [message] : [])
-  }
-
   /** The origin of the active turn, bound to the thread and turn saved for it; a record without one is a guest's. */
   get activeOrigin(): TurnOrigin | undefined {
     const active = this.state.active
@@ -222,6 +216,9 @@ export class CodexInbox {
     return 'accepted'
   }
 
+  // Single session: the bridge opens no side turn any more. beginSide, sendingSide and startSide only build the side
+  // records an older release saved, so side-recovery.ts (kept for one release) is tested against real state.
+
   /** Reserve a side before its first await, including when moving it out of the queue. */
   beginSide(message: Message, provenance: Provenance, queued = false): 'accepted' | 'duplicate' {
     if (!this.isOwner(message)) throw new Error('Codex inbox owner mismatch')
@@ -252,10 +249,6 @@ export class CodexInbox {
     if (!side?.notSent) return
     const { notSent: _notSent, ...sending } = side
     this.save({ ...this.state, sides: { ...this.state.sides, [key]: sending } })
-  }
-
-  isStartingSide(id: number): boolean {
-    return this.state.sides?.[String(id)]?.unconfirmed === true
   }
 
   /** Codex accepted the reserved side turn, or the side turn of the uncertain follow-up. */

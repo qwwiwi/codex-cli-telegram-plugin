@@ -46,7 +46,7 @@ import { removeOwnPinService } from './pin-service.js'
 import { HudAnchor } from './hud-anchor.js'
 import { CardCleanup } from './card-cleanup.js'
 import { sendAttachment } from './attachments.js'
-import { formatReminderEnabled, ownerTurn, questionFollowUpTurn, sideOwnerTurn } from './format-reminder.js'
+import { formatReminderEnabled, ownerTurn, questionFollowUpTurn } from './format-reminder.js'
 import { CacheStats, cacheStatusLine } from './cache-stats.js'
 import { codexAgentName, codexCommandSet, isBuiltInCommand, parseCodexCommand } from './commands.js'
 import { brainHookStatus, chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
@@ -68,8 +68,7 @@ import { startExternalTasks } from './external.js'
 import { agentWebhookSettings, startAgentWebhook, type AgentDelivery,
   type DeliverOutcome } from './agent-webhook.js'
 import { codexEnvironment, exactSecrets } from './environment.js'
-import { agentBody, agentLabel, agentProvenance, agentReplyText, agentTurnInstructions, ownerProvenance, turnIntent,
-  type Provenance } from './provenance.js'
+import { agentLabel, agentProvenance, agentReplyText, agentTurnInstructions, ownerProvenance, turnIntent } from './provenance.js'
 import { recoverInterruptedWork } from './side-recovery.js'
 import { deliverGoalFiles, savedGoalAnswer, savedTurnAnswer, shouldRecoverGoal } from './goal-delivery.js'
 import { deliverReplyPart, sendsAsRich, type PartStatus } from './reply-delivery.js'
@@ -88,7 +87,7 @@ import { CodexLeases, goalLeasePrefix, hideLeaseCompletions, type LeaseTicket } 
 import { LearningMemory } from './learning.js'
 import { createBrainBridge } from './brain-bridge.js'
 import { BRAIN_CALLBACK, BRAIN_UNAVAILABLE, MEMORY_REFUSED, MEMORY_WRITE_REFUSED, mayRunMemoryCommand } from './brain-commands.js'
-import { foreignProvenance, hasForeignReply, hasMemoryCue, isOwnerPrivateChat } from './brain-origin.js'
+import { hasMemoryCue, isOwnerPrivateChat } from './brain-origin.js'
 import { createOwnerEffects, createUnansweredQuestionHandler, type OwnerEffects } from './owner-effects.js'
 import {
   bridgeOrigin, classifyTurn, mainOrigin, ownerOrigin, ownerWords, parseTurnOrigin, storedOrigin, type TurnOrigin,
@@ -98,7 +97,6 @@ import { bridgeScope, resolveBrainHome } from '../../../codex-brain/src/store/pa
 import type { MemoryReply, TurnOutcome, TurnTicket } from '../../../codex-brain/src/contract.js'
 import { requestStructured, reviewLearning } from './learning-review.js'
 import { legacyCommand } from './legacy-command.js'
-import { SideDeliveries, sideEndNotice } from './side-delivery.js'
 import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
 import { RenderEyes, shownSent, type RenderView } from './render-eyes.js'
 import { isRenderPreviewTool, renderPreview } from './render-preview.js'
@@ -118,10 +116,6 @@ import { codexRollback, CodexUpdate, fetchTextOrUndefined, findOnPath, readCodex
 import { KeySpike, keyspikeUrl } from './keyspike.js'
 import { isCodexUpdateRequest, UpdateCommands } from './update-commands.js'
 import { armShutdownWatchdog, armStartupWatchdog } from './watchdogs.js'
-import {
-  parallelSettings, routeWhileBusy, SideRegistry, sideInstructions, taskTitle,
-} from './parallel.js'
-import { SideStatusCard, sideActivityLine, sideFirstStage, sideThinking } from './side-status.js'
 import { QueueNotices } from './queue-notice.js'
 import { mayStartQueued, steerWhileBusy } from './busy-routing.js'
 import {
@@ -131,7 +125,6 @@ import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
 import { bridgeThreadRole } from './thread-role.js'
-import { ForwardGuard } from './forward-guard.js'
 import { startupErrorMessage } from './startup-error.js'
 import {
   assertPublicHomesSafe, hookProofName, loadPublicPolicy, publicAppServerCommand, publicCodexEnv, publicCodexRuntime, publicRolesSummary,
@@ -140,7 +133,7 @@ import {
 import { runPublicGc, type GcOptions } from './public-gc.js'
 import { createPublicGeneration, openPublicGenerations } from './public-generations.js'
 import { publicIntake } from './public-intake.js'
-import { PublicLane, PublicRouter } from './public-lane.js'
+import { PublicLane, publicMaxParallel, PublicRouter } from './public-lane.js'
 import {
   doctorPublicRoles, proofCacheLine, provePublicHooks, startPublicBackends, type ProofCacheProblem, type StartedPublicRole,
 } from './public-backends.js'
@@ -733,14 +726,6 @@ async function main(): Promise<void> {
     let goalStarting: Promise<void> | undefined
     let hudReady = false
     let plans: TodoItem[] = []
-    // Parallel side threads (KROT_CODEX_PARALLEL=1); off keeps the single-thread flow.
-    const parallel = parallelSettings(process.env)
-    const sides = new SideRegistry()
-    // What each Codex thread put in the chat through its tools: a side turn that answered that way ends silently.
-    const sideDeliveries = new SideDeliveries()
-    // Status cards of running owner side turns, by side thread: they show that side thread's progress.
-    const sideCards = new Map<string, SideStatusCard>()
-    let mainStartedAt = 0
     let milestoneThread = ''
     let lastNativePlan: { turnId: string; pending: boolean } | undefined
     const selfRestartEnabled = process.platform === 'linux' && process.env.KROT_CODEX_SELF_RESTART === '1'
@@ -756,7 +741,7 @@ async function main(): Promise<void> {
     const bridgeIdle = () => !stopping && !task && !work.busy && !codex.isRunning && !goalActive && !externalQuestion &&
       !resetting && !recoveringInbox && !recoveringGoal && !deliveringGoal && !approvals?.isPending &&
       !questions.isPending && !inbox.active && inbox.size === 0 && !inbox.uncertainFollowUp &&
-      Object.keys(inbox.recoveredAlbums).length === 0 && sides.size === 0 && !admission.claiming
+      Object.keys(inbox.recoveredAlbums).length === 0 && !admission.claiming
     // The owner message whose turn asked for the agent-marker restart (S6 intent).
     let agentRestartOwnerId: number | undefined
     function plannedRestart(kind: RestartIntent['kind'], ownerMessageId: number | undefined, toCommit?: string): RestartAdmission {
@@ -810,9 +795,8 @@ async function main(): Promise<void> {
       // The one registration point of the owner's main thread (A1, N2): resume, start, fork and archive.
       onMain: id => brain.registerOwnerMain(id),
       aroundMainOpen: open => brain.mainOpen(open),
-      // A saved forward discussion stays a guest thread across restarts, before it is resumed again.
+      // A forward discussion an older release saved stays a guest thread.
       guestThread: id => inbox.isGuestThread(id),
-      onForwardThread: id => inbox.registerGuestThread(id),
       onThread: id => {
         try { controls.remember(id) } catch (error) { warnError(error, 'Could not remember the Codex conversation') }
       },
@@ -825,10 +809,6 @@ async function main(): Promise<void> {
       onActivity: (event, thread) => {
         brain.observe(event)
         work.receive(event, thread)
-        const sideThread = event.params.threadId
-        const card = typeof sideThread === 'string' ? sideCards.get(sideThread) : undefined
-        const line = card ? sideActivityLine(event, secrets) : undefined
-        if (card && line) card.show(sideThinking + '\n' + line)
         if (!thread || event.params.threadId !== thread) return
         if (controls.mirror && event.method === 'item/commandExecution/outputDelta' &&
             typeof event.params.delta === 'string' && typeof event.params.itemId === 'string') {
@@ -953,13 +933,10 @@ async function main(): Promise<void> {
         // R42: a picture for the agent only; nothing goes to Telegram, so it bypasses the action queue.
         if (isRenderPreviewTool(tool)) return Promise.resolve(renderPreview(args, { shown: id => renderEyes.shown(id), secrets }))
         const epoch = stopEpoch
-        const result = isComponentTool(tool)
+        return isComponentTool(tool)
           ? agentChat.component(key, tool, args, () => !stopping && epoch === stopEpoch && current())
           : agentChat.call(key, args, () => !stopping && epoch === stopEpoch && current(),
             id => downloadQuotedAttachment(telegram, quotedAttachments.get(id), ownerChat, paths.inbox))
-        // Counted before Codex sees the result, so before the turn that made the call can finish.
-        void result.then(value => sideDeliveries.record(key, value), () => undefined)
-        return result
       },
       // 958 item 2: a fresh root relay learns every persisted guest thread before the first thread opens.
       ...(proxy ? { command: ['/usr/bin/sudo', '-n', '--', proxy], relayGuestPins: () => inbox.guestThreads() } : {}),
@@ -987,13 +964,9 @@ async function main(): Promise<void> {
       busy: () => !bridgeIdle(),
       // Queued messages do not count: no turn is admitted during maintenance, they run after the restart.
       turnActive: () => Boolean(task || work.busy || codex.isRunning || goalActive || externalQuestion || recoveringInbox ||
-        recoveringGoal || deliveringGoal || sides.size > 0 || admission.claiming),
+        recoveringGoal || deliveringGoal || admission.claiming),
       sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
-      // The main thread may still be busy (startNext then returns): free side slots take queued messages anyway.
-      onIdle: () => {
-        startNext()
-        startQueuedSides()
-      },
+      onIdle: () => startNext(),
       restart: plannedRestart,
       trialPending: () => trialPending,
       recordAttempt: recordUpdateAttempt,
@@ -1047,8 +1020,6 @@ async function main(): Promise<void> {
     const publicProofCacheProblems: ProofCacheProblem[] = []
     // Thread-role denials the loopback endpoint answered; the hook proof of each role reads them.
     const hookDenials = new HookDenials()
-    // 958 item 1: forward discussions wait for the startup forward proof of the owner's permission hook.
-    const forwardGuard = new ForwardGuard()
     let publicRouter: PublicRouter | undefined
     if (publicRoot && publicPolicy && publicRuntime) {
       const policy = publicPolicy
@@ -1266,7 +1237,7 @@ async function main(): Promise<void> {
     // KROT_MULTIUSER=1: member and guest messages run here, apart from the owner's inbox,
     // on read-only no-shell threads of the role's own app-server; replies are plain text into the origin chat.
     publicLane = publicRoot ? new PublicLane({
-      root: publicRoot, stateDir: paths.root, maxParallel: parallel.maxParallel, runner: publicRouter ?? new PublicRouter({}), secrets,
+      root: publicRoot, stateDir: paths.root, maxParallel: publicMaxParallel(process.env), runner: publicRouter ?? new PublicRouter({}), secrets,
       // Rechecked at dispatch: a sender who lost access (or whose role changed) while queued never runs.
       authorize: item => accessStore ? currentPublicRole(item, {
         ownerId: ownerChat, roleOf: id => accessStore.roleOf(id), chat: id => accessStore.chat(id),
@@ -2118,11 +2089,7 @@ async function main(): Promise<void> {
         await codex.setGoal(controls.goalThread, 'paused')
         setGoalActive(false)
       }
-      const sideStopped = codex.sideRunning > 0 && await codex.stopSide().catch((error: unknown) => {
-        warnError(error, 'Could not stop a parallel Codex turn', { area: 'side-turn' })
-        return true
-      })
-      return (cancelMedia ? (cancelMedia(), true) : await codex.stop()) || sideStopped
+      return cancelMedia ? (cancelMedia(), true) : await codex.stop()
     }
 
     async function stop(): Promise<void> {
@@ -2408,190 +2375,6 @@ async function main(): Promise<void> {
       })
     }
 
-    function mainSummary() {
-      const first = inbox.active?.messages[0]
-      // Only the owner's own main turn is described: an isolated turn (a forward, another agent) carries foreign text.
-      const described = !first || ownerOrigin(inbox.activeOrigin) !== undefined
-      const title = !first ? goalActive ? 'цель агента' : 'текущая задача'
-        : described ? taskTitle(agentBody(first.text) ?? first.caption) : 'основная задача'
-      const step = described ? plans.find(item => item.status === 'in_progress')?.content ?? plans.at(-1)?.content : undefined
-      return {
-        title: redactSecrets(title, secrets),
-        ...(step ? { step } : {}),
-        elapsedMs: mainStartedAt ? Date.now() - mainStartedAt : 0,
-      }
-    }
-
-    // Starts queued side-eligible messages in inbox order while side slots are free.
-    // False when they cannot start now, so a newer message must not take a slot ahead of them.
-    function startQueuedSides(): boolean {
-      if (!parallel.enabled || resetting || recoveringInbox || recoveringGoal || deliveringGoal ||
-          !(task || goalActive || codex.isRunning) || admission.blocker() === 'maintenance') return false
-      for (const message of inbox.queuedSideMessages) {
-        if (1 + sides.size >= parallel.maxParallel) break
-        const decision = routeWhileBusy({ text: message.text?.trim() ?? message.caption,
-          replyTo: message.reply_to_message?.message_id }, { ...parallel, sides })
-        if (decision.route !== 'side') continue
-        try {
-          if (launchSide(message, decision.thread, inbox.provenance(message.message_id), true)) {
-            void queueNotices.pickedUp(message.message_id)
-          }
-        } catch (error) {
-          warnError(error, 'Could not claim a queued parallel turn')
-          return false
-        }
-      }
-      return true
-    }
-
-    function sideDone(epoch: number): void {
-      if (stopping) return
-      if (epoch === stopEpoch) startQueuedSides()
-      if (!task && !goalActive && !codex.isRunning && codex.sideRunning === 0) approvals?.cancelAll()
-      if (hudReady) hudAnchor.refresh()
-      startNext()
-      if (selfRestartEnabled) void bridgeRestart.check()
-    }
-
-    // Starts a side turn for one message; false leaves it to the usual path.
-    // The record stays in the inbox until the side turn finished (see side-recovery.ts).
-    function launchSide(message: Message, reuse: string | undefined, provenance: Provenance, queued = false): boolean {
-      // Under the maintenance reservation the message takes the usual path: it waits in the inbox.
-      if (admission.blocker() === 'maintenance') return false
-      const outcome = inbox.beginSide(message, provenance, queued)
-      if (outcome === 'duplicate') return true
-      if (hudReady) hudAnchor.ownerMessage()
-      const id = message.message_id
-      const epoch = stopEpoch
-      const agent = provenance.origin === 'agent'
-      const brainEnabled = brain.enabled
-      sides.begin(id, redactSecrets(taskTitle(agentBody(message.text) ?? message.caption), secrets), reuse)
-      const settleSide = () => {
-        try { inbox.finishSide(id) } catch (error) { warnError(error, 'Could not clear a finished parallel turn') }
-      }
-      // The owner sees at once that the message went to a parallel turn, not to the queue: a silent reply card,
-      // updated with the side turn's progress and removed once its answer is delivered or it ended.
-      const card = agent || id <= 0 ? undefined : new SideStatusCard(telegram, ownerChat, id,
-        { onError: (error, text) => warnError(error, text, { area: 'side-turn', messageId: id }) })
-      card?.show(sideFirstStage(message))
-      let cardThread: string | undefined
-      void (async () => {
-        let started = false
-        let brainTurn: BrainExecution | undefined
-        try {
-          // A reply to the bot's answer from the verified owner side thread it reuses brings nothing new into that
-          // fork; any other reply target that is not the owner's own words isolates the turn (see brain-origin.ts).
-          const target = message.reply_to_message
-          const trustedReply = brainEnabled && !agent && reuse !== undefined && target?.from?.is_bot === true &&
-            sides.threadOf(target.message_id) === reuse && await brain.isSafeSide(reuse, 'side').catch(() => false)
-          const sideOrigin = classifyTurn([message], ownerId, provenance,
-            { brain: brainEnabled, key: brainKey(message), side: true, ...(trustedReply ? { trustedReply } : {}) })
-          // `thread` set: Codex accepted the turn, keep it as a side job; unset: release the reservation.
-          const release = (thread?: string) => {
-            if (started) return
-            started = true
-            if (thread) inbox.startSide(id, thread, sideOrigin)
-            else inbox.finishSide(id)
-            startNext()
-          }
-          const input = await prepareMessages([message])
-          if (stopping || !inbox.isStartingSide(id)) return
-          if (epoch !== stopEpoch) {
-            // The owner stopped work while the attachment was being prepared.
-            release()
-            return
-          }
-          if (input.kind === 'error') {
-            release()
-            const ticket = await brain.turnStarting({ ...brainInput(message, sideOrigin, undefined, input.text), sessionId: 'unbound' })
-            if (ticket) await brain.turnDelivered(ticket, { status: 'failed', error: input.text })
-            await send(input.text)
-            return
-          }
-          const isolated = sideOrigin.isolate
-          const summary = isolated ? { title: 'основная задача', elapsedMs: 0 } : mainSummary()
-          // R42: the render note belongs to the owner's own words. Provenance decides, with Brain on or off (off,
-          // nothing isolates): a forwarded or foreign-reply side turn neither sees nor takes the pending note.
-          const ownWords = !isolated && !foreignProvenance(message, ownerId) && !hasForeignReply(message, ownerId, trustedReply)
-          const prompt = agent
-            ? [sideInstructions(summary, provenance), input.text].filter(Boolean).join('\n\n')
-            : sideOwnerTurn(formatReminderOn,
-              [sideInstructions(summary, provenance), chatContext([message]), ownWords ? renderEyes.takeNote() : '', input.text],
-              brainEnabled ? '' : agentChatInstructions)
-          card?.show(sideThinking)
-          const safeReuse = !brainEnabled || !reuse || await brain.isSafeSide(reuse, isolated ? 'guest' : 'side') ? reuse : undefined
-          brainTurn = brain.execution(sideOrigin.role, brainInput(message, sideOrigin, input.text))
-          const result = await brainTurn.run(() => codex.runSide(prompt, agent ? [] : input.images, safeReuse, thread => {
-            sides.attach(id, thread)
-            if (card) {
-              cardThread = thread
-              sideCards.set(thread, card)
-            }
-            release(thread)
-          }, {
-            untrusted: agent || isolated,
-            // Cleared right before turn/start: from then on the turn may reach Codex and a restart settles the
-            // record instead of re-queuing it; any restart before (attachments, thread/fork) re-queues the message.
-            beforeTurnStart: () => inbox.sendingSide(id),
-          }))
-          if (stopping) return
-          // Stopped while the side thread was still opening: Codex never took the turn.
-          if (!started) release()
-          if (result.status === 'completed' && result.text.trim()) {
-            // A finished answer is delivered even if the main task was stopped meanwhile.
-            const text = redactSecrets(hideLeaseCompletions(result.text), secrets)
-            if (brainTurn.ticket) await brain.turnAnswered(brainTurn.ticket, text)
-            let sent = false
-            const queued = await sendFinalText(text, sideOrigin, false, id > 0 ? id : undefined, undefined, messageId => {
-              sent = true
-              sides.remember(messageId, result.threadId)
-            }, brainTurn.ticket?.key)
-            // A reply waiting in the outbox is recorded when the outbox delivers it.
-            if (!queued) {
-              await recordBrainDelivery(brainTurn.ticket, sent ? { status: 'delivered' } :
-                { status: 'failed', error: 'Side reply delivery could not be confirmed' }, brainTurn, !agent)
-            }
-            settleSide()
-            log.info('Codex side reply delivered')
-          } else {
-            // A turn that answered through its tools (reaction, component, interim reply) ends silently.
-            // Counted for this turn's ID: a late receipt of an earlier turn on a reused thread is not this turn's.
-            const delivered = sideDeliveries.count(result.threadId, result.turnId)
-            if (delivered && brainTurn.ticket) await brain.turnAnswered(brainTurn.ticket, result.text)
-            await recordBrainDelivery(brainTurn.ticket, delivered ? { status: 'delivered' } :
-              result.status === 'interrupted' ? { status: 'cancelled' } :
-                { status: 'failed', error: 'Codex did not produce a side reply' }, brainTurn, !agent)
-            // A failed side turn is an error worth the journal; a finished or stopped one is not.
-            const ended = { area: 'side-turn', status: result.status, delivered, threadId: result.threadId, messageId: id }
-            if (result.status === 'failed') log.warn('Codex side turn ended without text', ended)
-            else log.info('Codex side turn ended without text', ended)
-            const notice = sideEndNotice(result.status, delivered)
-            if (notice && epoch === stopEpoch) await send(notice)
-          }
-        } catch (error) {
-          warnError(error, 'Could not finish a parallel Codex turn', { area: 'side-turn', messageId: id })
-          await recordBrainDelivery(brainTurn?.ticket, { status: 'failed', error: 'Side turn failed' }, brainTurn, !agent)
-          if (stopping) return
-          if (!started && inbox.isStartingSide(id)) {
-            // Codex never took it: put it back in the main queue.
-            inbox.finishSide(id, true)
-            resumeInbox()
-          } else if (epoch === stopEpoch) {
-            await send('Не удалось завершить параллельную задачу.').catch(() => undefined)
-          }
-        } finally {
-          // Keep records for recovery on shutdown or if the startup transition could not be saved.
-          if (!stopping && !inbox.isStartingSide(id)) settleSide()
-          sides.end(id)
-          if (cardThread !== undefined && sideCards.get(cardThread) === card) sideCards.delete(cardThread)
-          sideDone(epoch)
-          // The answer (or the notice) is in the chat now: the status card goes away.
-          await card?.close()
-        }
-      })().catch((error: unknown) => warnError(error, 'Could not finish a parallel Codex turn'))
-      return true
-    }
-
     async function steerClaimed(messages: Message[], turnId: string): Promise<void> {
       const id = messages[0]!.message_id
       const epoch = stopEpoch
@@ -2799,8 +2582,7 @@ async function main(): Promise<void> {
       }
       const hasInput = text || hasMedia(ctx.message) || hasRichBody(ctx.message) || unhandledContentKeys(ctx.message).length > 0
       // Single session: one Codex thread per chat. While a turn runs, the owner's message is steered into it;
-      // otherwise (idle, a refused steer, a forward, a foreign turn) it is the next turn. KROT_CODEX_PARALLEL no
-      // longer opens an owner side thread.
+      // otherwise (idle, a refused steer, a forward, a foreign turn) it is the next turn.
       const turnId = codex.steerableTurn
       if (steersNow(turnId, ctx.message, !!action, !!hasInput) && turnId) {
         try {
@@ -3024,8 +2806,6 @@ async function main(): Promise<void> {
       }
       const first = messages?.[0]
       if (!messages || !first) {
-        // Main is busy or idle with nothing to claim: free side slots may still take queued messages.
-        startQueuedSides()
         if (selfRestartEnabled) void bridgeRestart.check()
         return
       }
@@ -3033,7 +2813,6 @@ async function main(): Promise<void> {
       for (const taken of messages) void queueNotices.pickedUp(taken.message_id)
       const epoch = stopEpoch
       work.begin(first.message_id > 0 ? first.message_id : undefined)
-      mainStartedAt = Date.now()
       task = (async () => {
         let progressResult = 'Работа завершена'
         let brainTurn: BrainExecution | undefined
@@ -3252,8 +3031,7 @@ async function main(): Promise<void> {
             await send('Не удалось завершить задачу Codex.')
           }
         } finally {
-          // A running side turn may be waiting on its own approval card.
-          if (!goalActive && codex.sideRunning === 0) approvals?.cancelAll()
+          if (!goalActive) approvals?.cancelAll()
           cancelMedia = undefined
           work.finish()
           finishMirror(progressResult)
@@ -3267,8 +3045,6 @@ async function main(): Promise<void> {
           recoveryTimer = setTimeout(() => { void resumeRecoveredInbox() }, inboxRetryDelay())
         } else startNext()
       })
-      // The main turn is claimed: queued messages behind it may run as sides meanwhile.
-      startQueuedSides()
     }
 
     for (const [id, messages] of Object.entries(inbox.recoveredAlbums)) {
@@ -3395,11 +3171,11 @@ async function main(): Promise<void> {
           // Without approval cards (approval mode never) a confirm-tier call is declined, as before.
           request: request => stopping || !approvals ? Promise.resolve('decline')
             : session ? session.requestPolicyApproval(request) : approvals.request(request),
-          // The permission hook checks this in single-owner mode too, for forward discussions.
+          // The permission hook checks this in single-owner mode too: a thread of an old forward discussion stays guest.
           // A subagent asked about before its turn/started is verified by thread/read (resolveThreadRole).
           // B1: the persisted forward list is checked first, also before the session exists and while stopping.
           threadRole: threadId => bridgeThreadRole(threadId, {
-            guest: id => forwardGuard.isProofThread(id) || inbox.isGuestThread(id), session, stopping,
+            guest: id => inbox.isGuestThread(id), session, stopping,
           }),
           threadRoleReady: () => !!session && !stopping,
           multiuser: accessEnv.enabled,
@@ -3492,13 +3268,6 @@ async function main(): Promise<void> {
         })
         .catch(() => log.error('The public hook proof failed; public roles stay disabled'))
     }
-    // 958 item 1: the owner's permission hook is the only gate on the MCP servers a forward discussion
-    // inherits; it must deny a guest proof call through the endpoint above first. Local and bounded, so
-    // awaited: a recovered forward is not refused only because the proof had not finished.
-    await forwardGuard.prove({
-      codexHome: ownerCodexHome, rootRelay: !!proxy, bun: process.execPath, denials: hookDenials, timeoutMs: 15_000,
-    })
-    if (forwardGuard.reason) log.warn('Forward discussions are off until a restart: ' + forwardGuard.reason)
     if (recoveringInbox) void resumeRecoveredInbox()
     startNext()
     await poller.start()
