@@ -127,7 +127,7 @@ test('R3-A6: work that arrives while the service stops cancels the rollback and 
   writeFileSync(busy, JSON.stringify({ ...drained, ready: [[{ message_id: 11 }]] }))
   const result = command(repo, { ...env, SETUP_FILL_ON_STOP: busy }, 'bash', './rollback.sh', '--to', 'v063-deploy')
   expect(result.code).not.toBe(0)
-  expect(result.text).toContain('Служба запущена снова')
+  expect(result.text).toContain('Запускаю службу на прежней версии')
   expect(git('rev-parse', 'HEAD')).toBe(head)
   expect(existsSync(env.SETUP_ACTIVE)).toBe(true)
 })
@@ -139,6 +139,15 @@ test('R3-A6: update.sh never moves a copy back and says so; on a rollback branch
   expect(result.code).not.toBe(0)
   expect(result.text).toContain('ветке отката')
   expect(result.text).toContain('git switch feature/single-session')
+})
+
+test('R3-A6 review: a failure after the stop (the backup) never leaves the service down or the copy moved', () => {
+  const { root, repo, env, git, head } = fixture(drained)
+  writeFileSync(join(root, 'bin', 'tar'), '#!/usr/bin/env bash\nexit 2\n', { mode: 0o700 })
+  const result = command(repo, env, 'bash', './rollback.sh', '--to', 'v063-deploy')
+  expect(result.code).not.toBe(0)
+  expect(git('rev-parse', 'HEAD')).toBe(head)
+  expect(existsSync(env.SETUP_ACTIVE)).toBe(true)
 })
 
 test('R3-A6: rollback dry-run changes nothing', () => {

@@ -90,43 +90,46 @@ service_bound() {
 drained || setup_fail 'В очереди моста ещё есть работа. Дождись, пока /status покажет, что задач нет, и запусти откат снова.'
 service_bound || setup_fail 'Служба krotov-telegram.service не привязана к этой копии. Останови мост вручную и проверь настройку.'
 
-echo 'Останавливаю службу: новые сообщения Telegram и вебхука подождут до запуска.'
-systemctl --user stop "$unit"
-if ! drained; then
+restart_service() {
+  printf '%s\n' 'Откат не выполнен. Запускаю службу на прежней версии.' >&2
   systemctl --user start "$unit" || true
-  setup_fail 'Пока служба останавливалась, в очереди появилась работа. Служба запущена снова; повтори откат позже.'
-fi
-
-guest_bytes=0
-[[ ! -f $guests ]] || guest_bytes=$(stat -c '%s' -- "$guests")
-backup=$state_dir.before-rollback-$(date -u +%Y%m%dT%H%M%SZ).tar.gz
-echo "Сохраняю архив состояния: $backup"
-tar -czf "$backup" -C "$(dirname -- "$state_dir")" "$(basename -- "$state_dir")"
+}
 
 restore_previous() {
-  printf '%s\n' 'Возвращаю версию, с которой начинался откат.' >&2
+  printf '%s\n' 'Откат не выполнен. Возвращаю версию, с которой он начинался, и запускаю службу.' >&2
   git switch --quiet "$previous" 2>/dev/null || git switch --quiet --detach "$old" || true
   (cd "$setup_repo/plugin" && setup_install_deps) || true
   systemctl --user start "$unit" || true
 }
 
+echo 'Останавливаю службу: новые сообщения Telegram и вебхука подождут до запуска.'
+systemctl --user stop "$unit"
+# From here any exit before success (set -e included) starts the service again; after the switch it also
+# switches the copy back.
+trap restart_service EXIT
+drained || setup_fail 'Пока служба останавливалась, в очереди появилась работа. Повтори откат позже.'
+
+guest_bytes=0
+[[ ! -f $guests ]] || guest_bytes=$(stat -c '%s' -- "$guests")
+backup=$state_dir.before-rollback-$(date -u +%Y%m%dT%H%M%SZ).tar.gz
+echo "Сохраняю архив состояния: $backup"
+tar -czf "$backup" -C "$(dirname -- "$state_dir")" "$(basename -- "$state_dir")" ||
+  setup_fail 'Не удалось сохранить архив состояния.'
+
 echo "Переключаю копию на $branch."
+trap restore_previous EXIT
 if git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then git switch --quiet "$branch"
 else git switch --quiet -c "$branch" "$target"; fi
 # update.sh reads it to name the way forward from the rollback branch.
 git config "branch.$branch.krotovPrevious" "$previous"
-if ! (cd "$setup_repo/plugin" && setup_install_deps); then
-  restore_previous
-  setup_fail 'Не удалось установить зависимости старой версии. Копия и служба возвращены.'
-fi
+(cd "$setup_repo/plugin" && setup_install_deps) || setup_fail 'Не удалось установить зависимости старой версии.'
 if [[ -f $guests ]] && (( $(stat -c '%s' -- "$guests") < guest_bytes )); then
-  restore_previous
-  setup_fail 'Журнал гостевых потоков изменился. Копия и служба возвращены; архив состояния сохранён.'
+  setup_fail 'Журнал гостевых потоков изменился; архив состояния сохранён.'
 fi
 if ! systemctl --user start "$unit" || ! systemctl --user is-active --quiet "$unit"; then
-  restore_previous
-  setup_fail 'Старая версия не запустилась. Возвращена прежняя версия; архив состояния сохранён.'
+  setup_fail 'Старая версия не запустилась; архив состояния сохранён.'
 fi
+trap - EXIT
 printf '%s\n' "Откат выполнен: копия на ${target:0:12}, ветка $branch. Архив состояния: $backup" \
   "Вернуться вперёд: git switch $previous и перезапуск службы." \
   'Убери из AGENTS.md абзац о том, что мост сам начинает ход, когда субагент завершил работу: старая версия так не делает.'
