@@ -36,7 +36,9 @@ export function steerWhileBusy(input: BusyInput): boolean {
  * startNext is called again when the goal or the turn ends.
  */
 export function mayStartQueued(messages: readonly Message[], sender: Provenance,
-  state: { goalActive: boolean; running: boolean }): boolean {
+  state: { goalActive: boolean; running: boolean; foreignOrigin?: boolean }): boolean {
   if (!state.goalActive && !state.running) return true
-  return sender.origin === 'owner' && !messages.some(isTelegramForward)
+  // An owner message whose turn classifies as foreign (Brain on: a pasted quote, external_reply) runs untrusted:
+  // session.run would refuse it during the goal, so it waits like a forward.
+  return sender.origin === 'owner' && !state.foreignOrigin && !messages.some(isTelegramForward)
 }

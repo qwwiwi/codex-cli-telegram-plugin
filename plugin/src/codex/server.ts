@@ -137,7 +137,7 @@ import { PublicLane, publicMaxParallel, PublicRouter } from './public-lane.js'
 import {
   doctorPublicRoles, proofCacheLine, provePublicHooks, startPublicBackends, type ProofCacheProblem, type StartedPublicRole,
 } from './public-backends.js'
-import { CodexSession, readSavedMainThread } from './session.js'
+import { CodexSession, MainTurnBusyError, readSavedMainThread } from './session.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
 import { object } from './rpc.js'
@@ -2795,8 +2795,12 @@ async function main(): Promise<void> {
       let messages: Message[] | undefined
       // Untrusted input never goes out as turn/start while a main turn may run: Codex would steer it into that turn.
       const admit = (group: readonly Message[]) => {
-        const admitted = mayStartQueued(group, inbox.provenance(group[0]!.message_id),
-          { goalActive, running: codex.isRunning })
+        const sender = inbox.provenance(group[0]!.message_id)
+        // The same classification the turn gets below (a voice transcript never changes the role).
+        const foreignOrigin = (goalActive || codex.isRunning) && sender.origin === 'owner' &&
+          !ownerOrigin(classifyTurn(group, ownerId, sender, { brain: brain.enabled, key: brainKey(group[0]!),
+            continuation: isRestartVerificationMessage(group[0]!.message_id), replyBotId: bot.botInfo.id }))
+        const admitted = mayStartQueued(group, sender, { goalActive, running: codex.isRunning, foreignOrigin })
         if (!admitted) heldUntrusted = true
         return admitted
       }
@@ -3024,6 +3028,14 @@ async function main(): Promise<void> {
             : first.document ? 'document' : hasMedia(first) ? 'media' : 'text'
           log.info('Codex reply delivered', { input_type: inputType })
         } catch (error) {
+          // The session refused untrusted input before turn/start (the owner's goal turn runs): no turn ran, so the
+          // message goes back to the head of the queue and waits for the goal to end. No failure notice.
+          if (error instanceof MainTurnBusyError && !stopping && inbox.requeueUnstarted(first.message_id)) {
+            heldUntrusted = true
+            log.info('Untrusted turn held until the main-thread turn ends', { messageId: first.message_id })
+            progressResult = 'Работа отложена'
+            return
+          }
           warnError(error, 'Codex turn failed', { area: 'codex-turn', messageId: first.message_id })
           progressResult = 'Работа завершилась с ошибкой'
           if (!stopping && inbox.active?.outcome.stage !== 'ready') {

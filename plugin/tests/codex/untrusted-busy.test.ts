@@ -5,7 +5,9 @@ import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 import { mayStartQueued } from '../../src/codex/busy-routing.js'
 import { agentProvenance, ownerProvenance } from '../../src/codex/provenance.js'
-import { CodexSession } from '../../src/codex/session.js'
+import { CodexSession, MainTurnBusyError } from '../../src/codex/session.js'
+import { CodexInbox } from '../../src/codex/inbox.js'
+import { classifyTurn, ownerOrigin } from '../../src/codex/turn-origin.js'
 
 // Codex 0.172.0 answers turn/start on a thread whose turn is still running by steering the input into that turn
 // and returning the running turn's id (app-server turn_processor.rs:722-763, core session/turn_input.rs:457-527).
@@ -76,4 +78,39 @@ test('the queue holds untrusted input while the owner goal or any main turn may 
   const idle = { goalActive: false, running: false }
   expect(mayStartQueued([agent], agentProvenance('worker', true), idle)).toBe(true)
   expect(mayStartQueued([forward], ownerProvenance, idle)).toBe(true)
+})
+
+test('R3-B: with Brain on, an owner message carrying foreign text waits while the goal or a main turn runs', () => {
+  const quoted = message(4, { text: 'Глянь это', entities: [{ type: 'blockquote', offset: 0, length: 4 }] })
+  const forwardedCaption = message(5, { text: 'Глянь это', entities: [{ type: 'expandable_blockquote', offset: 0, length: 4 }] })
+  for (const item of [quoted, forwardedCaption]) {
+    const origin = classifyTurn([item], 42, ownerProvenance, { brain: true, key: 'k', replyBotId: 7 })
+    expect(ownerOrigin(origin)).toBeUndefined()
+    const foreignOrigin = !ownerOrigin(origin)
+    expect(mayStartQueued([item], ownerProvenance, { goalActive: true, running: false, foreignOrigin })).toBe(false)
+    expect(mayStartQueued([item], ownerProvenance, { goalActive: false, running: true, foreignOrigin })).toBe(false)
+    expect(mayStartQueued([item], ownerProvenance, { goalActive: false, running: false, foreignOrigin })).toBe(true)
+  }
+})
+
+test('R3-B: a turn refused because the main thread is busy goes back to the queue head, not left running', async () => {
+  const { session, emit, close } = scriptedSession()
+  const root = mkdtempSync(join(tmpdir(), 'krot-requeue-'))
+  try {
+    emit('turn/started', { threadId: 'main', turn: { id: 'goal-turn-1' } })
+    await expect(session.run('x', [], undefined, { untrusted: true })).rejects.toBeInstanceOf(MainTurnBusyError)
+    const inbox = new CodexInbox(root, 42)
+    expect(inbox.receive(message(8), ownerProvenance)).toBe('accepted')
+    expect(inbox.receive(message(9), ownerProvenance)).toBe('accepted')
+    const group = inbox.take()!
+    inbox.start(8, classifyTurn(group, 42, ownerProvenance, { brain: true, key: 'k' }))
+    expect(inbox.requeueUnstarted(8)).toBe(true)
+    expect(inbox.active).toBeUndefined()
+    expect(inbox.take()!.map(item => item.message_id)).toEqual([8])
+    // A record whose turn Codex accepted is never requeued: it would run twice.
+    inbox.start(8, classifyTurn(group, 42, ownerProvenance, { brain: true, key: 'k' }))
+    inbox.assignTurn(8, 'turn-1')
+    expect(inbox.requeueUnstarted(8)).toBe(false)
+    expect(inbox.active?.messages[0]?.message_id).toBe(8)
+  } finally { close(); rmSync(root, { recursive: true, force: true }) }
 })

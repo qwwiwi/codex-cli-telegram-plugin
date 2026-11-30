@@ -110,7 +110,7 @@ function turnStarts(rpc: HeldRpc): Json[] {
 
 test('F1: an agent turn runs read-only without network or approvals and the next owner turn restores the mode', async () => {
   const rpc = new HeldRpc()
-  const { session, complete, cwd } = fixture(rpc)
+  const { session, complete } = fixture(rpc)
   const agent = session.run('agent input', [], undefined, { untrusted: true })
   await until(() => turnStarts(rpc).length === 1)
   const thread = String(turnStarts(rpc)[0]!.threadId)

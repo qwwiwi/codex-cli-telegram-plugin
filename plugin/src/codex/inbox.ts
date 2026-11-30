@@ -366,6 +366,19 @@ export class CodexInbox {
     if (active?.outcome.stage === 'claimed') this.save({ ...pending, ready: [active.messages, ...pending.ready] })
   }
 
+  /**
+   * Puts the active record back at the head of the queue when Codex never accepted a turn for it (no turn id):
+   * the session refused it before turn/start, so it runs later instead of being lost. False otherwise.
+   */
+  requeueUnstarted(id: number): boolean {
+    const { active, ...pending } = this.state
+    if (active?.messages[0]?.message_id !== id) return false
+    const outcome = active.outcome
+    if (outcome.stage !== 'claimed' && !(outcome.stage === 'running' && outcome.turnId === undefined)) return false
+    this.save({ ...pending, ready: [active.messages, ...pending.ready] })
+    return true
+  }
+
   /** The turn started with this origin; owner work is kept only for an owner origin. */
   start(id: number, origin: TurnOrigin, work?: Work): void {
     const active = this.state.active

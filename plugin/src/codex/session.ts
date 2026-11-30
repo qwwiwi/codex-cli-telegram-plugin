@@ -47,6 +47,14 @@ export type CodexSandboxPolicy =
 // Per-turn options. An untrusted turn answers input the owner did not write
 // (another agent): it runs in workspace-write without approvals and never
 // reaches owner approval cards, owner questions or Telegram chat actions.
+/** run() refused untrusted input before any turn/start: the owner's goal turn runs on the main thread. */
+export class MainTurnBusyError extends Error {
+  constructor() {
+    super('A Codex turn is running on the main thread')
+    this.name = 'MainTurnBusyError'
+  }
+}
+
 export interface TurnOptions {
   untrusted?: boolean
 }
@@ -482,10 +490,10 @@ export class CodexSession {
     options: TurnOptions = {}): Promise<Result> {
     // Codex 0.172.0 answers turn/start on a thread whose turn still runs by steering the input into that turn
     // (turn_processor.rs:722-763): untrusted input would join the owner's goal turn with his permissions.
-    if (options.untrusted && this.goalTurn) throw new Error('A Codex turn is running on the main thread')
+    if (options.untrusted && this.goalTurn) throw new MainTurnBusyError()
     return this.withTurn(async (threadId, turn) => {
       if (options.untrusted) turn.untrusted = true
-      if (options.untrusted && this.goalTurn) throw new Error('A Codex turn is running on the main thread')
+      if (options.untrusted && this.goalTurn) throw new MainTurnBusyError()
       const model = this.settings.selectedModel?.() ?? this.settings.model
       const effort = this.settings.selectedEffort?.()
       const response = await this.rpc.request('turn/start', {
