@@ -416,6 +416,12 @@ Commits on top of `56e28ca`:
   it runs on the main thread with `untrusted: true` and no owner origin, Codex reads the result from its
   mailbox (Codex puts a v2 child's final answer there with `trigger_turn: false`,
   `core/src/agent/control/completion.rs`) and answers; an empty or `NO_REPLY` answer sends nothing.
+- Review fixes and S1b `3658644`: `/stop` forgets subagents also while idle; the wake id carries the child turn
+  id (a second `followup_task` turn wakes again); a wake arriving while the bridge finishes a turn is queued,
+  not dropped; a recovered wake sends nothing for an empty or `NO_REPLY` answer; a forward or other
+  foreign-origin turn runs with `untrusted: true` (approvals never, every approval declined).
+- Residual race: a child that finishes during its parent's last model request is not woken by the bridge
+  (a main turn was running); Codex then holds the result in the mailbox until the next main-thread turn.
 - S4 not done: with Brain on an agent webhook message still runs on an agent side thread.
 - S5 not done: the side, side-reply and forward-guard code stays for agent messages and old state.
 
