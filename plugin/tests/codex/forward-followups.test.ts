@@ -133,4 +133,3 @@ test('item 3: guest threads live in their own append-only store; inbox saves nev
     expect(restarted.isGuestThread('thread-2000')).toBe(false)
     expect(restarted.guestThreads()).toHaveLength(2002)
   }))
-

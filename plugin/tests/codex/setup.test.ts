@@ -239,6 +239,10 @@ test('[R18] the generated agent profile carries the single-session dispatcher ru
     expect(section).toContain(word)
   }
   expect(section).not.toContain('KROT_CODEX_PARALLEL')
+  // R3: subagents are set up with the rollout table (design 8.2), never the bare boolean /doctor warns about.
+  expect(profile).not.toContain('multi_agent_v2 = true')
+  expect(profile).toContain('[features.multi_agent_v2]')
+  expect(profile).toContain('multi_agent_mode_hint_text')
 })
 
 test('[R90] the generated agent profile says where the bridge error journal lives and how to read it', () => {
