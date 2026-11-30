@@ -1585,8 +1585,23 @@ export class CodexSession {
       return
     }
     if (!this.mainRunning()) this.flushSubagents(main)
+    // Per child (turn-roles.md 8.3), the same two calls with and without the root relay: thread/read first (Codex's
+    // own record must name the main thread as its parent; through the relay this read is what admits the second),
+    // then thread/turns/list. A refused or foreign read is reported with the child id; the child stays in the ledger.
     for (const [child] of this.subagents.children(main)) {
-      const turns = await this.sideTurns(child).catch(() => undefined)
+      const read = await this.rpc.request('thread/read', { threadId: child, includeTurns: false }, 5000)
+        .catch(() => undefined)
+      const thread = object(read?.thread)
+      const spawn = object(object(object(thread.source).subAgent).thread_spawn)
+      if (thread.id !== child || thread.parentThreadId !== main || spawn.parent_thread_id !== main || spawn.depth !== 1) {
+        this.settings.onWarning?.('Could not verify the subagent ' + child + ' after the start; it is checked again next time')
+        continue
+      }
+      const turns = await this.sideTurns(child).catch((error: unknown) => {
+        this.settings.onWarning?.('Could not read the turns of the subagent ' + child + ': ' +
+          (error instanceof Error ? error.message : String(error)))
+        return undefined
+      })
       const last = object(turns?.at(-1))
       if (this.threadId !== main || (last.status !== 'completed' && last.status !== 'failed') ||
           typeof last.id !== 'string') continue

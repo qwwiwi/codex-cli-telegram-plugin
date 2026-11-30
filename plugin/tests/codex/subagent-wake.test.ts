@@ -178,6 +178,9 @@ test('R3-A5: completions survive a bridge restart: a pending one and a child tha
       request: async (method: string, params: { threadId?: string }) => {
         if (method === 'thread/resume') return { thread: { id: 'main' }, model: 'gpt-test' }
         if (method === 'thread/read' && params.threadId === 'main') return { thread: { id: 'main', status: { type: 'idle' } } }
+        // Reconciliation reads each child's own record first (turn-roles.md 8.3).
+        if (method === 'thread/read') return { thread: { id: params.threadId, parentThreadId: 'main',
+          source: { subAgent: { thread_spawn: { parent_thread_id: 'main', depth: 1 } } } } }
         if (method === 'turn/start') return { turn: { id: 'main-turn-1' } }
         if (method === 'thread/turns/list') return { data: [...(turns[params.threadId ?? ''] ?? [])].reverse() }
         return {}
@@ -208,6 +211,72 @@ test('R3-A5: completions survive a bridge restart: a pending one and a child tha
     // A second reconcile (another restart) wakes nothing again.
     await second.session.reconcileSubagents()
     expect(after).toHaveLength(2)
+    second.session.close()
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('R-sol-3b reconcileSubagents wakes a child that finished while the bridge was down, through the relay', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krot-wake-relay-'))
+  const stateFile = join(root, 'thread.json')
+  writeFileSync(stateFile, JSON.stringify('main'))
+  // The root relay's rule (codex-root-relay.py, turn-roles.md 8.2): thread/turns/list of a child only after a
+  // thread/read whose answer Codex's own record vouched for; anything else is denied.
+  const make = (finished: Finished[], requests: string[]) => {
+    const vouched = new Set<string>()
+    const session = new CodexSession({
+      cwd: root, stateFile, env: process.env,
+      command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
+      onSubagentFinished: event => { finished.push(event) },
+    }, () => {})
+    const internals = session as unknown as { rpc: { close(): void; request: unknown }; receive(event: unknown): void }
+    internals.rpc.close()
+    internals.rpc = {
+      close: () => {},
+      request: async (method: string, params: { threadId?: string }) => {
+        requests.push(method + ' ' + (params.threadId ?? ''))
+        if (method === 'thread/resume') return { thread: { id: 'main' }, model: 'gpt-test' }
+        if (method === 'thread/read' && params.threadId === 'main') return { thread: { id: 'main', status: { type: 'idle' } } }
+        if (method === 'turn/start') return { turn: { id: 'main-turn-1' } }
+        if (method === 'thread/read' && params.threadId === 'child-1') {
+          vouched.add('child-1')
+          return { thread: { id: 'child-1', cwd: root, sessionId: 'main', parentThreadId: 'main',
+            source: { subAgent: { thread_spawn: { parent_thread_id: 'main', depth: 1 } } }, status: { type: 'notLoaded' } } }
+        }
+        // Another session's thread: the relay answers an empty record.
+        if (method === 'thread/read') return { thread: {} }
+        if (method === 'thread/turns/list') {
+          if (!vouched.has(params.threadId ?? '')) throw new Error('Krot relay denied request')
+          return { data: [{ id: 'c1-t2', status: 'completed', items: [] }, { id: 'c1-t1', status: 'completed', items: [] }], nextCursor: null }
+        }
+        return {}
+      },
+    }
+    return { session, emit: (method: string, p: Record<string, unknown>) => internals.receive({ method, params: p }) }
+  }
+  try {
+    const first = make([], [])
+    const turn = first.session.run('Запусти субагентов')
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    first.emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+    first.emit('item/started', spawned('main-turn-1', 'child-1'))
+    first.emit('item/started', spawned('main-turn-1', 'stranger'))
+    void turn.catch(() => undefined)
+    first.session.close()
+    const finished: Finished[] = []
+    const requests: string[] = []
+    const warnings: string[] = []
+    const second = make(finished, requests)
+    ;(second.session as unknown as { settings: { onWarning: (message: string) => void } }).settings.onWarning =
+      message => warnings.push(message)
+    await second.session.reconcileSubagents()
+    expect(finished).toEqual([{ threadId: 'child-1', turnId: 'c1-t2', path: 'research/report', status: 'completed' }])
+    expect(requests.indexOf('thread/read child-1')).toBeLessThan(requests.indexOf('thread/turns/list child-1'))
+    // A child Codex does not vouch for is never listed; it is reported, not swallowed.
+    expect(requests).not.toContain('thread/turns/list stranger')
+    expect(warnings.some(message => message.includes('stranger'))).toBe(true)
+    await second.session.reconcileSubagents()
+    expect(finished).toHaveLength(1)
     second.session.close()
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
