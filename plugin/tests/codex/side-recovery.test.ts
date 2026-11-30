@@ -79,6 +79,35 @@ test('F3: crash before turn/start answered – plain notice, record cleared and 
   expect(inbox.take()?.[0]?.message_id).toBe(6)
 })
 
+test('R3-A4: an owner follow-up whose steer was never sent goes back to the queue silently after a crash', async () => {
+  const { inbox } = crashedInbox(inbox => {
+    inbox.receive(message(5, 'первая задача'), ownerProvenance)
+    // The voice note is being transcribed (beginFollowUp done, turn/steer not sent) when the bridge dies.
+    expect(inbox.beginFollowUp(message(6, 'голосовое уточнение'), ownerProvenance)).toBe('accepted')
+    inbox.receive(message(7, 'следующая задача'), ownerProvenance)
+  })
+  const { deps, notices } = failingDeps()
+  await recoverInterruptedWork(inbox, deps)
+  expect(notices).toEqual([])
+  expect(inbox.uncertainFollowUp).toBeUndefined()
+  // Arrival order: 5, then the follow-up 6, then 7.
+  expect([inbox.take()?.[0]?.message_id]).toEqual([5])
+  inbox.finish(5)
+  expect([inbox.take()?.[0]?.message_id]).toEqual([6])
+})
+
+test('R3-A4: an owner follow-up whose steer RPC was sent keeps the uncertain notice', async () => {
+  const { inbox } = crashedInbox(inbox => {
+    expect(inbox.beginFollowUp(message(6, 'уточнение'), ownerProvenance)).toBe('accepted')
+    inbox.sendingFollowUp(6)
+  })
+  const { deps, notices } = failingDeps()
+  await recoverInterruptedWork(inbox, deps)
+  expect(notices.map(notice => notice.replyTo)).toEqual([6])
+  expect(notices[0]!.text).toContain('уточнение')
+  expect(inbox.isQueued(6)).toBe(false)
+})
+
 test('F3: crash after turn/start – the side job survives the restart and is settled without blocking', async () => {
   const { dir, inbox } = crashedInbox(inbox => {
     inbox.beginSide(message(-8, frameAgentMessage('Собери отчёт', 'swarm')), agentProvenance('swarm'))

@@ -44,6 +44,9 @@ type Active = { messages: Message[]; outcome: Outcome; work?: Work; origin?: Sto
 export type SideJob = { messages: Message[]; thread?: string; unconfirmed?: true; notSent?: true; origin?: StoredTurnOrigin }
 type Pending = { ready: Message[][]; albums: Record<string, Message[]>; accepted: number[]; active?: Active;
   followUp?: Message[]; followUpIndex?: number; sides?: Record<string, SideJob>;
+  // The follow-up's turn/steer has not been sent yet (still transcribing or preparing): a restart re-queues it.
+  // A record without it (sent, or saved by an older release) is uncertain.
+  followUpNotSent?: true;
   queuedSides?: number[];
   // Who wrote each held message, keyed by message id. Missing means "not the owner".
   origins?: Record<string, Provenance>
@@ -212,8 +215,21 @@ export class CodexInbox {
     if (this.state.accepted.includes(message.message_id)) return 'duplicate'
     if (this.state.followUp || this.state.ready.length + Object.keys(this.state.albums).length >= limit) return 'full'
     this.save({ ...this.state, accepted: [...this.state.accepted.slice(-299), message.message_id],
-      followUp: [message], followUpIndex: this.state.ready.length, origins: this.withOrigin(message, provenance) })
+      followUp: [message], followUpIndex: this.state.ready.length, followUpNotSent: true,
+      origins: this.withOrigin(message, provenance) })
     return 'accepted'
+  }
+
+  /** True while the uncertain follow-up's turn/steer was never sent: nothing of it reached Codex. */
+  get followUpNotSent(): boolean {
+    return !!this.state.followUp && this.state.followUpNotSent === true
+  }
+
+  /** The follow-up's turn/steer is about to be sent: from now on a restart cannot tell whether Codex got it. */
+  sendingFollowUp(id: number): void {
+    const { followUpNotSent: _notSent, ...rest } = this.state
+    if (this.state.followUp?.[0]?.message_id !== id || !this.state.followUpNotSent) return
+    this.save(rest)
   }
 
   // Single session: the bridge opens no side turn any more. beginSide, sendingSide and startSide only build the side
@@ -260,7 +276,7 @@ export class CodexInbox {
         [key]: { messages: side.messages, thread, origin: storedOrigin(origin) } } })
       return
     }
-    const { followUp, followUpIndex: _index, ...pending } = this.state
+    const { followUp, followUpIndex: _index, followUpNotSent: _notSent, ...pending } = this.state
     if (side || followUp?.[0]?.message_id !== id) return
     this.save({ ...pending, sides: { ...pending.sides,
       [key]: { messages: followUp, thread, origin: storedOrigin(origin) } } })
@@ -268,7 +284,7 @@ export class CodexInbox {
 
   /** Moves the uncertain follow-up out of the queue's way, keeping its record as a side job. */
   holdFollowUp(id: number): void {
-    const { followUp, followUpIndex: _index, ...pending } = this.state
+    const { followUp, followUpIndex: _index, followUpNotSent: _notSent, ...pending } = this.state
     if (followUp?.[0]?.message_id !== id) return
     this.save({ ...pending, sides: { ...pending.sides, [String(id)]: { messages: followUp, unconfirmed: true } } })
   }
@@ -293,7 +309,7 @@ export class CodexInbox {
   }
 
   finishFollowUp(id: number, enqueue = false): void {
-    const { followUp, followUpIndex, ...pending } = this.state
+    const { followUp, followUpIndex, followUpNotSent: _notSent, ...pending } = this.state
     if (followUp?.[0]?.message_id === id) {
       const ready = pending.ready.slice()
       if (enqueue) ready.splice(followUpIndex ?? ready.length, 0, followUp)
@@ -345,7 +361,7 @@ export class CodexInbox {
     const ready = this.state.ready.slice()
     const before = isForwardGroup(ordered) ? ready.findIndex(batch => batch[0]!.message_id > ordered[0]!.message_id) : -1
     if (!followUp) ready.splice(before < 0 ? ready.length : before, 0, ordered)
-    this.save(followUp ? { ...this.state, albums, followUp: ordered, followUpIndex: ready.length }
+    this.save(followUp ? { ...this.state, albums, followUp: ordered, followUpIndex: ready.length, followUpNotSent: true }
       : { ...this.state, albums, ready })
     return ordered
   }

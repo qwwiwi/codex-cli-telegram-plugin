@@ -78,19 +78,22 @@ function harness(options: { brainEnabled?: boolean; refuse?: string; prepare?: (
   const inbox = new CodexInbox(root, 42)
   const steers: Steer[] = []
   const sent: string[] = []
+  let onSteer: () => void = () => {}
   const bound = bindSteer({
     inbox, classifyTurn, ownerOrigin, ownerProvenance, followUpInstructions, withoutForeignReply,
     brainEnabled: options.brainEnabled ?? false,
     prepareMessages: async (messages: Message[]) => options.prepare?.(messages) ??
       { kind: 'input', text: messages[0]!.text ?? '', images: [] },
     steer: async (text: string, id: number, images: readonly string[], turn?: string) => {
+      onSteer()
       if (options.refuse) throw new Error(options.refuse)
       steers.push({ text, id, images, turn })
       return true
     },
     sent: async (text: string) => { sent.push(text) },
   }) as Bound
-  return { root, inbox, steers, sent, bound, close: () => rmSync(root, { recursive: true, force: true }) }
+  return { root, inbox, steers, sent, bound, onSteer: (hook: () => void) => { onSteer = hook },
+    close: () => rmSync(root, { recursive: true, force: true }) }
 }
 
 const chat = { id: 42, type: 'private' as const, first_name: 'Owner' }
@@ -195,6 +198,31 @@ test('R3-A1: a reply to the bot\'s own answer keeps its quote in the steer', asy
     expect(h.steers).toHaveLength(1)
     expect(prepared[0]![0]!.reply_to_message?.message_id).toBe(4)
   } finally { h.close() }
+})
+
+test('R3-A4: the follow-up is marked sent right before turn/steer goes out, never earlier', async () => {
+  let notSentDuringPrepare: boolean | undefined
+  let notSentDuringSteer: boolean | undefined
+  const h = harness({ prepare: messages => {
+    notSentDuringPrepare = h.inbox.followUpNotSent
+    return { kind: 'input', text: messages[0]!.text ?? '', images: [] }
+  } })
+  const steer = h.bound
+  try {
+    const message: Message = { message_id: 11, date: 1, chat, from, text: 'Уточнение' }
+    expect(h.inbox.beginFollowUp(message, ownerProvenance)).toBe('accepted')
+    expect(h.inbox.followUpNotSent).toBe(true)
+    h.onSteer(() => { notSentDuringSteer = h.inbox.followUpNotSent })
+    await steer.steerClaimed([message], 'turn-1')
+    expect(notSentDuringPrepare).toBe(true)
+    expect(notSentDuringSteer).toBe(false)
+  } finally { h.close() }
+})
+
+test('R3-A4: the poller reserves the follow-up and dispatches its steer without waiting, so a later /stop runs at once', () => {
+  const handler = section('      const turnId = codex.steerableTurn\n      if (steersNow(', '    function prepareMessages(')
+  expect(handler).toContain('void steerClaimed([ctx.message], turnId)')
+  expect(handler).not.toContain('await steerClaimed(')
 })
 
 test('S2: the bridge writes no busy, queue or side notices of its own and starts no owner side thread', () => {

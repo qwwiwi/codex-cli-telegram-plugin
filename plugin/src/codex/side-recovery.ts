@@ -39,7 +39,11 @@ export async function recoverInterruptedWork(inbox: CodexInbox, deps: RecoveryDe
   // Snapshot first: a follow-up held below becomes a side job and waits for the next recovery.
   const jobs = inbox.sideJobs
   const followUp = inbox.uncertainFollowUp
-  if (followUp) {
+  if (followUp && inbox.followUpNotSent && inbox.provenance(followUp.message_id).origin === 'owner') {
+    // Its turn/steer never went out (the bridge stopped while transcribing or preparing it): nothing reached
+    // Codex, so it waits in arrival order and runs as a turn of its own. No notice: it is not lost.
+    inbox.finishFollowUp(followUp.message_id, true)
+  } else if (followUp) {
     if (await settle(inbox, followUp, 'unconfirmed', deps)) inbox.finishFollowUp(followUp.message_id)
     else inbox.holdFollowUp(followUp.message_id)
   }

@@ -2393,6 +2393,8 @@ async function main(): Promise<void> {
             confirmedVoice: brain.enabled ? input.ownerTranscript : undefined,
           })
           if (ownerOrigin(origin)) {
+            // From here a restart cannot tell whether Codex got it (side-recovery.ts); before, it is re-queued.
+            inbox.sendingFollowUp(id)
             accepted = await codex.steer([followUpInstructions, agentChatInstructions, chatContext(messages), input.text]
               .filter(Boolean).join('\n\n'), id, input.images, turnId)
           }
@@ -2592,7 +2594,11 @@ async function main(): Promise<void> {
           if (outcome === 'duplicate') return
           if (outcome === 'accepted') {
             if (hudReady) hudAnchor.ownerMessage()
-            return await steerClaimed([ctx.message], turnId)
+            // Reserved (persisted) above; the steer runs on its own so a voice transcription never holds the
+            // poller: a /stop sent after the voice is handled at once, and steerClaimed sees its new epoch.
+            void steerClaimed([ctx.message], turnId)
+              .catch((error: unknown) => warnError(error, 'Could not route the Telegram follow-up'))
+            return
           }
         } catch (error) { warnError(error, 'Could not persist the Telegram follow-up') }
       }
