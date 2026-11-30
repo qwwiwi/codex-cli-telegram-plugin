@@ -173,6 +173,10 @@ type Settings = {
   onAdmissible?: () => void
   /** Something the owner must hear about the main thread's turn gate (a collision, a refused restore, ...). */
   onGateAlert?: (code: string) => void
+  /** The gate's goal hold changed (thread/goal/updated, thread/goal/set, thread/goal/get). */
+  onGoalChange?: (active: boolean) => void
+  /** The answer of an owner turn Codex started by itself from a late steer (source pending-input). */
+  onObservedResult?: (threadId: string, result: Result, source: Source) => void
 }
 
 type StartRequest = {
@@ -928,6 +932,9 @@ export class CodexSession {
         const data = this.mainTurn?.id === effect.turnId ? this.mainTurn : undefined
         const result: Result = { status: effect.status, text: data?.finalText ?? data?.lastText ?? '' }
         if (effect.source === 'goal') this.settings.onGoalResult?.(threadId, result)
+        // A turn Codex started from the owner's late steer is the owner's: its answer goes to him (orchestrator
+        // decision on turn-roles.md 12). An unexplained turn's answer is nobody's to deliver.
+        else if (effect.source === 'pending-input') this.settings.onObservedResult?.(threadId, result, effect.source)
         return
       }
       case 'goalResult': {
@@ -940,7 +947,9 @@ export class CodexSession {
         return
       }
       case 'steer':
+        return
       case 'goalChanged':
+        this.settings.onGoalChange?.(effect.active)
         return
       case 'admissible': {
         // A child that finished while the main thread was busy was kept pending: wake it now.
@@ -1428,6 +1437,13 @@ export class CodexSession {
     const observedId = typeof params.turnId === 'string' ? params.turnId : object(params.turn).id
     const main = typeof params.threadId === 'string' && params.threadId === this.threadId &&
       this.gate?.thread === params.threadId
+    if (main && method === 'thread/goal/updated') {
+      this.dispatch({ type: 'goalUpdated', status: object(params.goal).status === 'active' ? 'active' : 'off' })
+    }
+    if (main && method === 'thread/settings/updated') {
+      const settings = object(params.threadSettings)
+      this.dispatch({ type: 'settingsUpdated', mode: this.classifyMode(settings.approvalPolicy, settings.sandboxPolicy) })
+    }
     if (main && typeof observedId === 'string') this.receiveMainTurn(method, params, observedId)
     this.trackSubagent(method, params)
     if (typeof params.threadId === 'string' && params.threadId !== this.threadId && typeof observedId === 'string') {

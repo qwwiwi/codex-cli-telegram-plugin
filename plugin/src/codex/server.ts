@@ -157,6 +157,19 @@ const autonomyInstructions = 'Для большой задачи составь 
 let activeLedger: BootLedger | undefined
 // The bridge checkout; the exit paths below read the /update trial record from it.
 const bridgeRepoRoot = join(import.meta.dir, '..', '..', '..')
+
+// Owner notices for the turn gate's alerts (thread-gate.ts alertOwner).
+const gateAlerts: Record<string, string> = {
+  'turn-collision': 'Сообщение попало в уже идущий ход Codex. Этот ход остановлен, ограничения сохранены.',
+  'restore-refused': 'Codex не принял возврат обычного режима после чужого сообщения. Обычные задачи работают, /goal недоступна до перезапуска моста.',
+  'goal-from-untrusted-turn': 'Цель Codex появилась во время обработки чужого сообщения и поставлена на паузу. Если это твоя цель, запусти её через /goal.',
+  'mode-drift': 'Во время обработки чужого сообщения Codex сообщил о расширенных правах. Этот ход остановлен.',
+  'thread-unverified': 'Не удаётся проверить состояние диалога Codex. Новые задачи ждут, мост повторяет проверку.',
+}
+
+function gateAlertText(code: string): string {
+  return gateAlerts[code] ?? 'Мост Codex: ' + code
+}
 // Set when the startup watchdog ended this boot: a trial boot that hit it is rolled back at once (S9.5).
 let startupWatchdogFired = false
 
@@ -794,6 +807,16 @@ async function main(): Promise<void> {
       onSubagentFinished: event => wakeOnSubagent(event),
       // The main thread's turn gate is idle again (a turn ended, a restore answered, a goal ended): drain the queue.
       onAdmissible: () => { if (!stopping) setTimeout(startNext, 0) },
+      // What the owner must hear from the turn gate (turn-roles.md 3.3), once per connection each.
+      onGateAlert: code => {
+        if (!stopping) void send(gateAlertText(code)).catch(() => undefined)
+      },
+      // A turn Codex started from the owner's late steer is the owner's: its final answer goes to him.
+      onObservedResult: (thread, result) => {
+        if (stopping || result.status !== 'completed' || !result.text.trim() || thread !== codex.currentThread) return
+        void sendFinalText(result.text, bridgeOrigin(thread), false)
+          .catch((error: unknown) => warnError(error, 'Could not deliver the answer to a late steer', { area: 'delivery' }))
+      },
       // The one registration point of the owner's main thread (A1, N2): resume, start, fork and archive.
       onMain: id => brain.registerOwnerMain(id),
       aroundMainOpen: open => brain.mainOpen(open),

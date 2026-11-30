@@ -415,6 +415,91 @@ test('R-restart a restart during an untrusted turn keeps the restriction: direct
   }
 })
 
+function notifying(rpc: ScriptRpc) {
+  const alerts: string[] = []
+  const observed: Array<{ source: string; text: string; status: string }> = []
+  const goals: boolean[] = []
+  const state = fixture(rpc)
+  const settings = (state.session as unknown as { settings: Record<string, unknown> }).settings
+  settings.onGateAlert = (code: string) => alerts.push(code)
+  settings.onObservedResult = (_thread: string, result: { text: string; status: string }, source: string) =>
+    observed.push({ source, text: result.text, status: result.status })
+  settings.onGoalChange = (active: boolean) => goals.push(active)
+  return { ...state, alerts, observed, goals }
+}
+
+test('T41 session: a goal that turns active during an untrusted turn is paused and the owner is told', async () => {
+  const rpc = new ScriptRpc()
+  const { session, emit, complete, alerts, goals } = notifying(rpc)
+  const forward = session.run('forwarded post', [], undefined, { untrusted: true })
+  await until(() => session.isUntrustedTurn('main', 'turn-1'))
+  emit('thread/goal/updated', { threadId: 'main', goal: { status: 'active', objective: 'x' } })
+  await until(() => rpc.methods().includes('thread/goal/set'))
+  expect(rpc.calls.find(call => call.method === 'thread/goal/set')!.params).toMatchObject({ threadId: 'main', status: 'paused' })
+  expect(alerts).toEqual(['goal-from-untrusted-turn'])
+  expect(session.goalActive).toBe(true)
+  expect(goals).toEqual([true])
+  complete('turn-1')
+  await forward
+})
+
+test('T37 session: owner settings observed during an untrusted turn interrupt it and alert the owner', async () => {
+  const rpc = new ScriptRpc()
+  const { session, emit, complete, alerts } = notifying(rpc)
+  const forward = session.run('forwarded post', [], undefined, { untrusted: true })
+  await until(() => session.isUntrustedTurn('main', 'turn-1'))
+  emit('thread/settings/updated', { threadId: 'main',
+    threadSettings: { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } } })
+  await until(() => rpc.methods().includes('turn/interrupt'))
+  expect(alerts).toEqual(['mode-drift'])
+  expect(session.threadRole('main')).toBe('agent')
+  complete('turn-1', 'stopped', 'interrupted')
+  await forward
+  await until(() => rpc.methods().includes('thread/settings/update'))
+})
+
+test('T36 session: the goal hold follows thread/goal/updated and its end drains the queue', async () => {
+  const rpc = new ScriptRpc()
+  const { session, emit, admissible, goals } = notifying(rpc)
+  await session.setGoal((await session.attachGoalThread()), 'active', 'Ship it')
+  expect(session.goalActive).toBe(true)
+  await expect(session.run('owner words')).rejects.toMatchObject({ reason: 'goal' })
+  const before = admissible.length
+  emit('thread/goal/updated', { threadId: 'main', goal: { status: 'complete' } })
+  expect(session.goalActive).toBe(false)
+  expect(goals).toEqual([true, false])
+  expect(admissible.length).toBe(before + 1)
+})
+
+test('T26 session: the answer of a turn Codex starts from a late owner steer is delivered to the owner', async () => {
+  const rpc = new ScriptRpc()
+  const { session, started, complete, observed } = notifying(rpc)
+  const owner = session.run('owner task')
+  await until(() => session.steerableTurn === 'turn-1')
+  expect(await session.steer('and also this', 9)).toBe(true)
+  complete('turn-1', 'first answer')
+  expect((await owner).text).toBe('first answer')
+  started('p1')
+  expect(session.threadRole('main')).toBe('owner')
+  expect(session.steerableTurn).toBe('p1')
+  complete('p1', 'answer to the late steer')
+  expect(observed).toEqual([{ source: 'pending-input', text: 'answer to the late steer', status: 'completed' }])
+})
+
+test('T25 session: a goal turn is the owner\'s and its result goes to the goal delivery', async () => {
+  const rpc = new ScriptRpc()
+  const { session, started, complete, observed } = notifying(rpc)
+  const results: string[] = []
+  const settings = (session as unknown as { settings: Record<string, unknown> }).settings
+  settings.onGoalResult = (_thread: string, result: { text: string }) => results.push(result.text)
+  await session.setGoal((await session.attachGoalThread()), 'active', 'Ship it')
+  started('g1')
+  expect(session.threadRole('main')).toBe('owner')
+  complete('g1', 'goal done')
+  expect(results).toEqual(['goal done'])
+  expect(observed).toEqual([])
+})
+
 test('session: the close of the connection never ends a main-thread turn (D4)', async () => {
   const rpc = new ScriptRpc()
   const { session, closes } = fixture(rpc)
