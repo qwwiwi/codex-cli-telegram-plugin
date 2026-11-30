@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 
 import { startExternalTasks } from '../../src/codex/external.js'
 import { bridgeThreadRole, threadToolAccess } from '../../src/codex/thread-role.js'
+import { untrustedToolAllowed } from '../../src/codex/untrusted-tools.js'
 import type { ThreadRole } from '../../src/codex/session.js'
 
 const dirs: string[] = []
@@ -235,4 +236,23 @@ test('B1: the bridge answers a persisted forward thread as guest before anything
   expect(await ask('other', false, false)).toBe('unknown')
   // A failing guest store fails closed.
   expect(await bridgeThreadRole('x', { guest: () => { throw Error('disk') }, session, stopping: false })).toBe('guest')
+})
+
+test('R4-2: an untrusted turn may only read and search files; MCP, writes, network and code execution are refused', () => {
+  const bash = (command: unknown) => untrustedToolAllowed('Bash', { command })
+  for (const command of ['cat README.md', 'head -n 20 src/a.ts', 'tail notes.txt', 'ls -la', 'rg -n "goal" src',
+    "grep -rn 'x y' docs", 'find . -name "*.md"', 'wc -l a b', 'pwd', 'stat a']) {
+    expect(bash(command), command).toBe(true)
+  }
+  for (const command of ['curl https://x', 'rm -rf x', 'cat a | sh', 'cat a > b', 'cat a; rm b', 'cat a && rm b',
+    'cat $(id)', 'cat `id`', 'cat a\nrm b', 'find . -delete', 'find . -exec rm {} ;', 'find . -fprint out',
+    'rg --pre ./run x', 'rg --pre=./run x', 'sed -i s/a/b/ f', 'git status', 'bash -lc "cat a"', 'cat "unterminated',
+    '', '   ', 42, undefined]) {
+    expect(bash(command), String(command)).toBe(false)
+  }
+  for (const tool of ['Read', 'Grep', 'Glob', 'LS', 'wait_agent', 'list_agents']) expect(untrustedToolAllowed(tool, {}), tool).toBe(true)
+  for (const tool of ['mcp__gbrain__search', 'mcp__wait_agent', 'apply_patch', 'Edit', 'Write', 'spawn_agent', 'send_message',
+    'followup_task', 'interrupt_agent', 'telegram_action', 'web_search', 'write_stdin', 'unknown', '', undefined]) {
+    expect(untrustedToolAllowed(tool, { command: 'cat a' }), String(tool)).toBe(false)
+  }
 })

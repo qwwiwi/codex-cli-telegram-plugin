@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path'
 import { assessPolicy, policyHookOutput } from '../src/codex/legacy-policy.js'
 import { object } from '../src/codex/rpc.js'
 import { askThreadRole } from '../src/codex/thread-role.js'
+import { untrustedToolAllowed } from '../src/codex/untrusted-tools.js'
 
 // Check the bridge before the YAML policy. Forward discussions have no tools.
 // With a bridge configured (port and token), the YAML policy applies only to a thread the
@@ -11,7 +12,8 @@ import { askThreadRole } from '../src/codex/thread-role.js'
 // A YAML-only command (no port, no token file) never asks the bridge, so the bridge's startup
 // hook proof fails and it does not open forward discussions as Codex threads.
 const publicDenied = 'Инструменты недоступны в этом чате.'
-const bridgeDenied = 'Инструменты заблокированы: мост не подтвердил этот чат (мост недоступен или остановлен).'
+const agentDenied = 'Этот ход отвечает на чужой текст (пересланный пост, сообщение агента): можно только читать и искать файлы.'
+const bridgeDenied ='Инструменты заблокированы: мост не подтвердил этот чат (мост недоступен или остановлен).'
 
 function readToken(tokenFile: string | undefined): string | undefined {
   if (!tokenFile || !isAbsolute(tokenFile)) return
@@ -34,6 +36,11 @@ async function main(): Promise<ReturnType<typeof policyHookOutput>> {
     // A port or token file given but unusable is a bridge configured wrong, not "no bridge".
     const bridgeConfigured = Boolean(portText || tokenFile)
     if ((bridgeConfigured || roleCheck) && role?.allow !== true) return policyHookOutput(false, bridgeDenied)
+    // An untrusted turn (forward, agent webhook, subagent wake) only reads: MCP servers and other tools run
+    // outside its read-only sandbox. A read it may make still goes through the YAML rules below.
+    if (role?.role === 'agent' && !untrustedToolAllowed(input.tool_name, input.tool_input)) {
+      return policyHookOutput(false, agentDenied)
+    }
     const verdict = assessPolicy(readFileSync(policyFile, 'utf8'), input, scope,
       process.env.KROT_CODEX_APPROVAL_MODE === 'risky')
     if (verdict.tier !== 'confirm') return policyHookOutput(verdict.tier === 'allow', verdict.reason)

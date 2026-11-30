@@ -143,9 +143,22 @@ Mitigations, in order of value:
   `public-profile.ts` `publicTurnParams`; the root relay admits it, `root-relay.test.ts`
   "forward discussion"). The shell can read the workspace but cannot write or reach the network,
   every approval is declined, and an approval request that cannot be tied to a trusted running
-  turn never reaches the owner (`session.ts` `trustedFallback`). The next owner turn restores the
-  owner's configured mode. Still open: MCP tool calls are not sandboxed by Codex; they stay gated by
-  the `PreToolUse` policy hook only.
+  turn never reaches the owner (`session.ts` `trustedFallback`).
+- Codex 0.172.0 stores `turn/start` overrides in the thread settings for every later turn, and the
+  goal turns it starts by itself use those settings; `thread/goal/set` takes no sandbox fields. So
+  every owner `turn/start` carries the owner's mode, and `session.ts` `restoreOwnerMode` sends
+  `thread/settings/update` (experimental; the bridge opts into `experimentalApi`) once an untrusted
+  turn has ended and before every `thread/goal/set` with status `active`. A refused restore refuses
+  the goal instead of running it read-only. The restore is never sent while an untrusted turn runs:
+  Codex applies settings per step, so that turn would gain the owner's mode. The root relay admits
+  the restore only in the owner workspace shape on an owner thread.
+- MCP servers and other non-shell tools run outside the Codex sandbox. While an untrusted turn runs
+  on the main thread, the role endpoint answers `agent` for it (`session.ts` `threadRole`), and the
+  `PreToolUse` policy hook (`scripts/codex-permission-hook.ts`) then allows only file reads and
+  searches (`untrusted-tools.ts`: Read/Grep/Glob/LS, single plain `cat`/`head`/`tail`/`ls`/`wc`/
+  `stat`/`pwd`/`grep`/`rg`/`find` command lines) and the collaboration read tools `wait_agent` and
+  `list_agents`, so the subagent wake can still read its child's answer. Everything else, MCP
+  included, is refused. This needs the hook command with the bridge port and token.
 - Rejected: summarising each post in a tool-less one-shot thread first and passing only the
   summary. It restores a boundary but adds a second model call and a hidden thread per forward,
   and the owner loses "she sees the post itself".

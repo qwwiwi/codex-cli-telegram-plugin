@@ -1,10 +1,13 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 
+import { startExternalTasks } from '../../src/codex/external.js'
 import type { CodexEvent, CodexServerRequest, Json } from '../../src/codex/rpc.js'
 import { CodexSession, type ApprovalRequest } from '../../src/codex/session.js'
+import { subagentWakeMessage } from '../../src/codex/subagent-wake.js'
+import { bridgeThreadRole } from '../../src/codex/thread-role.js'
 
 const dirs: string[] = []
 const sessions: CodexSession[] = []
@@ -366,4 +369,92 @@ test('R4-1: when the owner mode cannot be restored, /goal is refused instead of 
   // Pausing needs no mode.
   await session.setGoal(thread, 'paused')
   expect(rpc.methods()).toContain('thread/goal/set')
+})
+
+// R4-2: the production permission hook asks the production role endpoint about this session's turns.
+const hookScript = join(import.meta.dir, '..', '..', 'scripts', 'codex-permission-hook.ts')
+const policyToken = 'q'.repeat(40)
+
+async function hookBridge(session: CodexSession, cwd: string) {
+  const policy = join(cwd, 'policy.yaml')
+  const tokenFile = join(cwd, 'policy-token')
+  // The owner's YAML allows everything: only the turn origin can refuse.
+  writeFileSync(policy, 'version: 1\ndefault_tier: allow\n')
+  writeFileSync(tokenFile, policyToken + '\n')
+  const server = await startExternalTasks(0, 'tasks-only', '123', () => { throw Error('Unexpected queued task') }, {
+    token: policyToken, request: async () => 'decline',
+    threadRole: id => bridgeThreadRole(id, { guest: () => false, session, stopping: false }), multiuser: false,
+  })
+  const address = server.address()
+  if (!address || typeof address === 'string') throw Error('Missing local address')
+  const allowed = async (threadId: string, turnId: string, tool: string, input: Json): Promise<boolean> => {
+    const child = Bun.spawn([process.execPath, hookScript, policy, String(address.port), tokenFile, 'main'], {
+      stdin: Buffer.from(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input,
+        session_id: threadId, turn_id: turnId, tool_use_id: 'u-' + tool, cwd })),
+      stdout: 'pipe', stderr: 'ignore',
+    })
+    const out = JSON.parse(await new Response(child.stdout).text()) as { hookSpecificOutput?: { permissionDecision?: string } }
+    await child.exited
+    return out.hookSpecificOutput?.permissionDecision !== 'deny'
+  }
+  const close = () => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections?.() })
+  return { allowed, close }
+}
+
+test('R4-2: an MCP call in a forward turn is refused by the permission hook; the same call in an owner turn is allowed', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc)
+  const bridge = await hookBridge(session, cwd)
+  try {
+    const mcp = { query: 'release notes' }
+    const forward = session.run('forwarded post', [], undefined, { untrusted: true })
+    await until(() => turnStarts(rpc).length === 1)
+    const thread = String(turnStarts(rpc)[0]!.threadId)
+    await until(() => session.isUntrustedTurn(thread, 'turn-1'))
+    // MCP servers run outside the Codex sandbox: the read-only turn policy does not hold them back.
+    expect(await bridge.allowed(thread, 'turn-1', 'mcp__gbrain__search', mcp)).toBe(false)
+    expect(await bridge.allowed(thread, 'turn-1', 'mcp__github__create_pull_request', { title: 'x' })).toBe(false)
+    expect(await bridge.allowed(thread, 'turn-1', 'apply_patch', { command: '*** Begin Patch\n*** End Patch' })).toBe(false)
+    expect(await bridge.allowed(thread, 'turn-1', 'Bash', { command: 'curl https://example.com' })).toBe(false)
+    // Reading and searching files stays possible.
+    expect(await bridge.allowed(thread, 'turn-1', 'Bash', { command: 'cat README.md' })).toBe(true)
+    expect(await bridge.allowed(thread, 'turn-1', 'Bash', { command: 'rg -n "goal" src' })).toBe(true)
+    complete(thread, 'turn-1')
+    await forward
+    const owner = session.run('owner input')
+    await until(() => turnStarts(rpc).length === 2)
+    await until(() => session.steerableTurn === 'turn-2')
+    expect(await bridge.allowed(thread, 'turn-2', 'mcp__gbrain__search', mcp)).toBe(true)
+    expect(await bridge.allowed(thread, 'turn-2', 'Bash', { command: 'curl https://example.com' })).toBe(true)
+    complete(thread, 'turn-2')
+    await owner
+  } finally {
+    await bridge.close()
+  }
+})
+
+test('R4-2: the subagent wake turn runs read-only, may still read the mailbox and reports the result', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc)
+  const bridge = await hookBridge(session, cwd)
+  try {
+    const wake = subagentWakeMessage({ threadId: 'child-1', turnId: 'child-turn-1', status: 'completed' }, 42)
+    const turn = session.run(wake.text!, [], undefined, { untrusted: true })
+    await until(() => turnStarts(rpc).length === 1)
+    const thread = String(turnStarts(rpc)[0]!.threadId)
+    expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+    await until(() => session.isUntrustedTurn(thread, 'turn-1'))
+    // The child's answer is already in the parent's mailbox (no tool needed); the collaboration read tools stay open.
+    for (const tool of ['wait_agent', 'list_agents']) {
+      expect(await bridge.allowed(thread, 'turn-1', tool, { targets: ['child-1'] })).toBe(true)
+    }
+    // Nothing else: no new work for subagents, no MCP, no writes.
+    for (const tool of ['spawn_agent', 'send_message', 'followup_task', 'interrupt_agent', 'mcp__gbrain__put_page']) {
+      expect(await bridge.allowed(thread, 'turn-1', tool, { message: 'x' })).toBe(false)
+    }
+    complete(thread, 'turn-1', 'Субагент закончил отчёт: 12 страниц.')
+    expect(await turn).toMatchObject({ status: 'completed', text: 'Субагент закончил отчёт: 12 страниц.' })
+  } finally {
+    await bridge.close()
+  }
 })

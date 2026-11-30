@@ -644,7 +644,12 @@ export class CodexSession {
   threadRole(threadId: string): ThreadRole {
     if (this.publicThreads.has(threadId)) return 'public'
     if (this.isForwardThread(threadId)) return 'guest'
-    if (threadId === this.threadId) return 'owner'
+    // The main thread runs owner and untrusted turns one after another: while an untrusted turn runs there its
+    // tool calls are an agent's (R4-2), so the permission hook holds them to reading files.
+    if (threadId === this.threadId) {
+      return [this.active, this.goalTurn].some(turn => turn?.threadId === threadId && turn.untrusted === true)
+        ? 'agent' : 'owner'
+    }
     for (const turn of this.runningTurns()) {
       if (turn.children.has(threadId)) return this.roleOfTurn(turn)
     }
