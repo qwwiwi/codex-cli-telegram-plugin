@@ -86,7 +86,7 @@ test('[R17] the instruction-conflict audit and a generic example profile are in 
   expect(audit).toContain('examples/AGENTS.example.md')
   expect(audit.match(/\*\*Resolution:\*\*/g)?.length ?? 0).toBeGreaterThanOrEqual(10)
   const example = read('examples/AGENTS.example.md')
-  for (const heading of ['## Rule order', '## Autonomy', '## Security', '## Subagents and parallel side threads']) {
+  for (const heading of ['## Rule order', '## Autonomy', '## Security', '## Main thread: dispatcher', '## Subagents']) {
     expect(example).toContain(heading)
   }
 })

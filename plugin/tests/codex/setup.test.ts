@@ -227,17 +227,18 @@ test('[R17] a saved workspace-write sandbox stays in place on an autonomous reru
   expect(hooksCall).not.toContain('--full-access')
 })
 
-test('[R18] the generated agent profile explains subagents and parallel side threads', () => {
+test('[R18] the generated agent profile carries the single-session dispatcher rule /doctor looks for', () => {
   const { repo, env, home } = checkout()
   const result = command(repo, env, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321', '--agent-name', 'Helper')
   expect(result.code, result.text).toBe(0)
   const profile = readFileSync(join(home, 'krotov-workspace/AGENTS.md'), 'utf8')
-  const section = profile.slice(profile.indexOf('## Субагенты и параллельные потоки'))
-  expect(section.startsWith('## Субагенты и параллельные потоки')).toBe(true)
-  for (const word of ['multi_agent_v2', 'spawn_agent', 'wait', 'close_agent', 'KROT_CODEX_PARALLEL']) {
+  expect(profile.split('\n')).toContain('## Main thread: dispatcher')
+  const section = profile.slice(profile.indexOf('## Main thread: dispatcher'))
+  for (const word of ['multi_agent_v2', 'spawn_agent', 'wait_agent', 'send_message', 'followup_task',
+    'Служебное сообщение моста', 'Пересланное сообщение']) {
     expect(section).toContain(word)
   }
-  expect(section).toMatch(/параллельн\S* поток/)
+  expect(section).not.toContain('KROT_CODEX_PARALLEL')
 })
 
 test('[R90] the generated agent profile says where the bridge error journal lives and how to read it', () => {

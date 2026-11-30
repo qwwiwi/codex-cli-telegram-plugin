@@ -352,13 +352,19 @@ max_concurrent_threads_per_session = 6
 Restart the service after the change. How subagents and the bridge fit
 together:
 
-- **Two kinds of parallel work.** A *subagent* is started by Codex inside a
-  turn for an independent part of the same task;
-  `max_concurrent_threads_per_session` caps them. A
-  *side thread* is started by the bridge (`KROT_CODEX_PARALLEL=1`) when the
-  owner sends a new message while a task runs; `KROT_CODEX_MAX_PARALLEL` caps
-  those (main thread included, 1 to 8, default 2). The two caps are separate
-  settings: subagents do not take bridge side-thread slots.
+- **One conversation per chat.** The owner's chat has exactly one Codex thread.
+  A new owner message while a task runs is steered into the running turn; the
+  agent (the main thread) answers short questions itself and hands work longer
+  than about a minute to a *subagent*, so it stays free.
+  `max_concurrent_threads_per_session` caps the subagents. The bridge no longer
+  opens an owner *side thread*: `KROT_CODEX_PARALLEL` and
+  `KROT_CODEX_MAX_PARALLEL` only affect messages from other agents.
+- **Results after the turn.** When a subagent finishes while the main thread is
+  idle, the bridge starts one turn on the main thread with a marked service
+  input (not the owner's words, no owner permissions), so the agent itself
+  reports the result in the chat.
+- **Check.** `/doctor` warns when `multi_agent_v2` is off or the live
+  `AGENTS.md` has no `## Main thread: dispatcher` section.
 - **Approvals.** An approval request from a subagent of a running turn shows up
   as the same Telegram approval card as one from the turn itself
   (`KROT_CODEX_APPROVALS=1`). The bridge accepts it only when the child thread
@@ -366,6 +372,6 @@ together:
 - **Status.** While subagents run, the status bubble keeps the task shown as
   busy.
 - **Agent profile.** The starter `AGENTS.md` written by `install.sh` has a short
-  section on when to use subagents and how to behave in a side thread. Add your
+  section on the dispatcher rule and subagents. Add your
   own rules there; an example profile is in
   [examples/AGENTS.example.md](../../examples/AGENTS.example.md).

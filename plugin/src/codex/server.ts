@@ -474,6 +474,7 @@ async function main(): Promise<void> {
       pendingUpdate: () => selfUpdate.pending(),
       codexUpdate: () => readCodexRecord(paths.root),
       stateDir: paths.root, brain: () => brain.status(),
+      singleSession: { codexHome: ownerCodexHome, workspace },
       updates: async () => {
         const last = updateAttempts.last()
         const guard = guardCopyProblem(paths.root)

@@ -310,6 +310,54 @@ export interface DoctorOptions {
   stateDir?: string
   /** R29: the update facts; reading them must not throw. */
   updates?: () => UpdateStatus | Promise<UpdateStatus>
+  /** Single session: the owner's CODEX_HOME and workspace, checked for subagents and the dispatcher rule. */
+  singleSession?: { codexHome: string; workspace: string }
+}
+
+/** The AGENTS.md heading of the dispatcher rule (examples/AGENTS.example.md); /doctor looks for this line. */
+export const DISPATCHER_HEADING = '## Main thread: dispatcher'
+
+function readOptional(path: string): string | undefined {
+  try { return readFileSync(path, 'utf8') } catch { return undefined }
+}
+
+// `[features] multi_agent_v2 = true`, or `features.multi_agent_v2 = true` at the top level. A line reader, not a
+// TOML parser: anything it cannot read counts as off, which only adds a warning.
+function multiAgentV2On(config: string | undefined): boolean {
+  let table = ''
+  for (const raw of (config ?? '').split(/\r?\n/u)) {
+    const line = raw.replace(/#.*$/u, '').trim()
+    const header = /^\[\s*([^\]]+?)\s*\]$/u.exec(line)
+    if (header) { table = header[1]!; continue }
+    const entry = /^([A-Za-z0-9_.]+)\s*=\s*(true|false)$/u.exec(line)
+    if (!entry) continue
+    const key = table ? table + '.' + entry[1] : entry[1]
+    if (key === 'features.multi_agent_v2') return entry[2] === 'true'
+  }
+  return false
+}
+
+/**
+ * Single session (docs/design/single-session.md, S3): the main thread stays free only when Codex has v2
+ * subagents and the agent's AGENTS.md tells it to delegate. Both are warnings: the bridge works without them.
+ */
+export function singleSessionProblems(paths: { codexHome: string; workspace: string }): DoctorProblem[] {
+  const problems: DoctorProblem[] = []
+  if (!multiAgentV2On(readOptional(join(paths.codexHome, 'config.toml')))) {
+    problems.push({
+      text: 'Субагенты multi_agent_v2 выключены: длинную задачу некому поручить, и основной диалог будет занят до её конца.',
+      fix: 'В CODEX_HOME/config.toml добавьте в раздел [features] строку multi_agent_v2 = true и отправьте /restart.',
+    })
+  }
+  const rule = [join(paths.workspace, 'AGENTS.md'), join(paths.codexHome, 'AGENTS.md')]
+    .some(path => readOptional(path)?.split(/\r?\n/u).some(line => line.trim() === DISPATCHER_HEADING))
+  if (!rule) {
+    problems.push({
+      text: 'В AGENTS.md нет правила диспетчера: агент может делать длинную задачу сам и не отвечать на новые сообщения.',
+      fix: 'Добавьте в AGENTS.md рабочей папки раздел «' + DISPATCHER_HEADING + '» из examples/AGENTS.example.md.',
+    })
+  }
+  return problems
 }
 
 /** The /update codex record as a /doctor fact (finished) or problem (cut off and not repaired). */
@@ -483,6 +531,7 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   const lowCache = cacheDoctorProblem(cache?.day)
   if (lowCache) report.problems.push(lowCache)
   if (options.renders) report.renders = renderDiffLines(options.renders().slice(0, 5))
+  if (options.singleSession) report.problems.push(...singleSessionProblems(options.singleSession))
   return report
 }
 
