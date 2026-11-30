@@ -166,6 +166,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     case 'thread/inject_items':
       respond({})
       break
+    case 'thread/settings/update':
+      respond({})
+      break
     case 'thread/goal/get':
       respond({ goal: goalState.current })
       break

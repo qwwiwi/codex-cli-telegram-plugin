@@ -21,12 +21,15 @@ class HeldRpc {
   readonly calls: Call[] = []
   private readonly held = new Map<string, Array<(value: Json) => void>>()
   private turns = 0
+  // Methods answered with an error (a Codex or relay that refuses them).
+  readonly fail = new Set<string>()
   constructor(private readonly hold = new Set<string>()) {}
 
   async initialize(): Promise<void> {}
 
   request(method: string, params: Json): Promise<Json> {
     this.calls.push({ method, params })
+    if (this.fail.has(method)) return Promise.reject(new Error('refused: ' + method))
     if (this.hold.has(method)) {
       return new Promise(resolve => {
         const queue = this.held.get(method) ?? []
@@ -126,9 +129,8 @@ test('F1: an agent turn runs read-only without network or approvals and the next
   await owner
   const plain = session.run('owner again')
   await until(() => turnStarts(rpc).length === 3)
-  // Owner turns that do not follow an agent turn are unchanged.
-  expect(turnStarts(rpc)[2]!.sandboxPolicy).toBeUndefined()
-  expect(turnStarts(rpc)[2]!.approvalPolicy).toBeUndefined()
+  // R4-1: every owner turn carries the owner mode; Codex keeps the last override for later turns.
+  expect(turnStarts(rpc)[2]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } })
   complete(thread, 'turn-3')
   await plain
 })
@@ -296,4 +298,72 @@ test('R3-A2: a session-only or cwd-less policy request during an untrusted turn 
   expect(approvals).toHaveLength(1)
   complete(threadId, 'turn-2')
   await owner
+})
+
+function settingsUpdates(rpc: HeldRpc): Json[] {
+  return rpc.calls.filter(call => call.method === 'thread/settings/update').map(call => call.params)
+}
+
+test('R4-1: an owner turn after a bridge restart sends the owner mode, so a restriction Codex kept never sticks', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc, { sandbox: 'workspace-write' })
+  // A fresh session knows nothing of the turns before the restart: the first owner turn still carries the mode.
+  const owner = session.run('owner input')
+  await until(() => turnStarts(rpc).length === 1)
+  expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'never' })
+  expectFullWorkspaceWrite(turnStarts(rpc)[0]!.sandboxPolicy, cwd)
+  complete(String(turnStarts(rpc)[0]!.threadId), 'turn-1')
+  await owner
+})
+
+test('R4-1: forward then /goal: the owner mode is restored before thread/goal/set, so the goal turns run in it', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc, { sandbox: 'workspace-write' })
+  const agent = session.run('forwarded post', [], undefined, { untrusted: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const thread = String(turnStarts(rpc)[0]!.threadId)
+  // While the untrusted turn runs nothing restores the mode: Codex applies settings per step, also to a running turn.
+  expect(settingsUpdates(rpc)).toEqual([])
+  complete(thread, 'turn-1')
+  await agent
+  rpc.calls.splice(0)
+  await session.setGoal(thread, 'active', 'Ship the release')
+  const methods = rpc.methods()
+  const goalAt = methods.indexOf('thread/goal/set')
+  expect(goalAt).toBeGreaterThan(-1)
+  // Goal turns start inside Codex from the thread settings: the restore must come before the goal.
+  expect(methods.slice(0, goalAt)).toContain('thread/settings/update')
+  const update = settingsUpdates(rpc).at(-1)!
+  expect(update).toMatchObject({ threadId: thread, approvalPolicy: 'never' })
+  expectFullWorkspaceWrite(update.sandboxPolicy, cwd)
+})
+
+test('R4-1: an untrusted turn restores the owner mode once it has ended, for a goal Codex continues by itself', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete } = fixture(rpc)
+  const agent = session.run('agent input', [], undefined, { untrusted: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const thread = String(turnStarts(rpc)[0]!.threadId)
+  expect(settingsUpdates(rpc)).toEqual([])
+  complete(thread, 'turn-1')
+  await agent
+  expect(settingsUpdates(rpc)).toEqual([
+    { threadId: thread, approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } },
+  ])
+})
+
+test('R4-1: when the owner mode cannot be restored, /goal is refused instead of running restricted', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete } = fixture(rpc)
+  const agent = session.run('forwarded post', [], undefined, { untrusted: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const thread = String(turnStarts(rpc)[0]!.threadId)
+  rpc.fail.add('thread/settings/update')
+  complete(thread, 'turn-1')
+  await agent
+  await expect(session.setGoal(thread, 'active', 'Ship the release')).rejects.toThrow()
+  expect(rpc.methods()).not.toContain('thread/goal/set')
+  // Pausing needs no mode.
+  await session.setGoal(thread, 'paused')
+  expect(rpc.methods()).toContain('thread/goal/set')
 })

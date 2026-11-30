@@ -273,8 +273,6 @@ export class CodexSession {
   // path Codex gave them and their completions not yet woken; persisted (subagent-ledger.ts). Cleared by /stop
   // and by any change of the main thread.
   private readonly subagents: SubagentLedger
-  // Threads whose last turn ran restricted; Codex keeps turn overrides for later turns.
-  private readonly restrictedThreads = new Set<string>()
   // Member and guest threads (public lane). They never fork, never become the
   // main thread, and every request from them is declined.
   private readonly publicThreads = new Set<string>()
@@ -394,6 +392,10 @@ export class CodexSession {
   async setGoal(threadId: string, status: 'active' | 'paused', objective?: string,
     origin: 'user' | 'automatic' = 'user'): Promise<void> {
     if (threadId !== this.threadId) throw new Error('Wrong goal thread')
+    // thread/goal/set takes no sandbox or approval fields (ThreadGoalSetParams): an active goal starts its turns
+    // with the thread settings, which the last untrusted turn may have left restricted. Restore them first; a
+    // refused restore refuses the goal rather than running it read-only.
+    if (status === 'active') await this.restoreOwnerMode(threadId)
     await this.rpc.request('thread/goal/set', {
       threadId, status, origin,
       ...(objective ? { objective, tokenBudget: null } : {}),
@@ -507,7 +509,7 @@ export class CodexSession {
         // The effort is sent with every turn: a fresh or resumed thread would otherwise fall back to the model default.
         ...(effort ? { effort } : {}),
         ...(this.settings.reasoningSummary ? { summary: 'auto' } : {}),
-        ...this.turnPermissions(threadId, !!options.untrusted),
+        ...this.turnPermissions(!!options.untrusted),
         input: [
           { type: 'text', text, text_elements: [] },
           ...imagePaths.map(path => ({ type: 'localImage', path })),
@@ -526,24 +528,33 @@ export class CodexSession {
     return this.runningTurns().some(turn => turn.threadId === threadId && turn.id === turnId && turn.untrusted === true)
   }
 
-  // Turn overrides: an untrusted turn is restricted; the next trusted turn on
-  // that thread restores the configured mode. Other turns send nothing extra.
-  private turnPermissions(threadId: string, untrusted: boolean):
-    { approvalPolicy?: 'on-request' | 'never'; sandboxPolicy?: CodexSandboxPolicy } {
-    if (untrusted) {
-      this.restrictedThreads.add(threadId)
-      // A forward's, webhook's or other agent's turn reads the workspace only: no writes, no network, no
-      // approvals. turn/start takes per-turn sandboxPolicy/approvalPolicy overrides (v2 TurnStartParams; the
-      // public lane sends the same readOnly policy, public-profile.ts publicTurnParams). Owner turns keep
-      // their configured mode, restored below on the next trusted turn.
-      return { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
-    }
-    if (!this.restrictedThreads.delete(threadId)) return {}
+  // Turn overrides. Codex 0.172.0 stores turn/start overrides in the thread settings for every later turn
+  // (turn_processor.rs turn_start_inner -> Op::ThreadSettings), including the goal turns it starts by itself.
+  // So every turn states its mode: an untrusted turn the restricted one, an owner turn the owner's.
+  private turnPermissions(untrusted: boolean):
+    { approvalPolicy: 'on-request' | 'never'; sandboxPolicy: CodexSandboxPolicy } {
+    // A forward's, webhook's or other agent's turn reads the workspace only: no writes, no network, no
+    // approvals (the public lane sends the same readOnly policy, public-profile.ts publicTurnParams).
+    if (untrusted) return { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
+    return this.ownerMode()
+  }
+
+  private ownerMode(): { approvalPolicy: 'on-request' | 'never'; sandboxPolicy: CodexSandboxPolicy } {
     const { approvalPolicy, sandbox } = this.permissions()
     return {
       approvalPolicy,
       sandboxPolicy: sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : this.workspaceWritePolicy(),
     }
+  }
+
+  /**
+   * Puts the owner's mode back into the thread settings without starting a turn (thread/settings/update,
+   * experimental in 0.172.0; the bridge opts into experimentalApi). Goal turns start inside Codex from these
+   * settings, so a goal after an untrusted turn would otherwise run read-only without network. Never called
+   * while an untrusted turn runs: Codex applies settings per step, so the running turn would gain the owner mode.
+   */
+  private async restoreOwnerMode(threadId: string): Promise<void> {
+    await this.rpc.request('thread/settings/update', { threadId, ...this.ownerMode() }, 10_000)
   }
 
   // Writes only inside the bridge workspace; network stays on because agent
@@ -787,6 +798,7 @@ export class CodexSession {
     this.busy = true
     this.stopRequested = false
     this.lastActivity = Date.now()
+    let started: Turn | undefined
     try {
       const threadId = await this.getThread()
       if (this.stopRequested) return { status: 'interrupted', text: '' }
@@ -796,10 +808,20 @@ export class CodexSession {
         threadId, stop: false, toolItems: 0, lastText: '', fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
       }
       this.active = turn
+      started = turn
       await start(threadId, turn)
       return await completed
     } finally {
       this.active = undefined
+      // The untrusted turn has ended: put the owner mode back before anything else may start on the thread, so a
+      // goal Codex continues by itself does not inherit the restriction. A failure is reported; the next owner
+      // turn and /goal restore the mode again.
+      if (started?.untrusted) {
+        await this.restoreOwnerMode(started.threadId).catch((error: unknown) => {
+          this.settings.onWarning?.('Could not restore the owner mode after an untrusted turn: ' +
+            (error instanceof Error ? error.message : String(error)))
+        })
+      }
       this.busy = false
       // A child that finished between the parent's turn/completed and here was kept pending: wake it now.
       const main = this.threadId

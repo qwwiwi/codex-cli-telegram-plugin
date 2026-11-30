@@ -673,10 +673,17 @@ test('root relay admits the turn/start the bridge sends for an agent turn and th
     await session.initialize()
     expect((await session.run('agent', [], undefined, { untrusted: true })).status).toBe('completed')
     expect((await session.run('owner')).status).toBe('completed')
-    const turns = (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [])
+    const thread = session.currentThread
+    if (!thread) throw new Error('No main thread')
+    // R4-1: forward, then /goal: the owner-mode restore the bridge sends must pass the relay too.
+    await session.run('forward', [], undefined, { untrusted: true })
+    await session.setGoal(thread, 'active', 'Ship the release')
+    const requests = (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [])
       .map(line => JSON.parse(line) as { method: string; params: Record<string, unknown> })
-      .filter(entry => entry.method === 'turn/start').map(entry => entry.params)
-    expect(turns.map(turn => turn.approvalPolicy)).toEqual(['never', 'on-request'])
+    const turns = requests.filter(entry => entry.method === 'turn/start').map(entry => entry.params)
+    expect(turns.map(turn => turn.approvalPolicy)).toEqual(['never', 'on-request', 'never'])
+    const restores = requests.filter(entry => entry.method === 'thread/settings/update').map(entry => entry.params)
+    expect(restores.length).toBeGreaterThanOrEqual(2)
     const check = Bun.spawnSync(['python3', '-B', '-c', `
 import json
 import runpy
@@ -685,11 +692,20 @@ ${localConfig}
 
 allowed = runpy.run_path(sys.argv[1])['allowed_request']
 config.workspace = sys.argv[2]
-turns = json.load(sys.stdin)
+turns, restores = json.load(sys.stdin)
 opened = {turn['threadId'] for turn in turns}
 for turn in turns:
     assert allowed({'method': 'turn/start', 'params': turn}, opened, config), turn
-`, relay, workspace], { stdin: Buffer.from(JSON.stringify(turns)), stderr: 'pipe' })
+for restore in restores:
+    assert allowed({'method': 'thread/settings/update', 'params': restore}, opened, config), restore
+    # Only the owner shape on an opened thread, never more than a turn/start may carry.
+    assert not allowed({'method': 'thread/settings/update', 'params': dict(restore, threadId='other')}, opened, config)
+    assert not allowed({'method': 'thread/settings/update', 'params': dict(restore, sandboxPolicy={'type': 'dangerFullAccess'})}, opened, config)
+    assert not allowed({'method': 'thread/settings/update', 'params': dict(restore, model='other')}, opened, config)
+    assert not allowed({'method': 'thread/settings/update', 'params': {'threadId': restore['threadId']}}, opened, config)
+    assert not allowed({'method': 'thread/settings/update', 'params': dict(restore, approvalPolicy='never', sandboxPolicy={'type': 'readOnly', 'networkAccess': False})}, opened, config)
+    assert not allowed({'method': 'thread/settings/update', 'params': restore}, opened, config, guest_opened={restore['threadId']})
+`, relay, workspace], { stdin: Buffer.from(JSON.stringify([turns, restores])), stderr: 'pipe' })
     expect(check.stderr.toString()).toBe('')
     expect(check.exitCode).toBe(0)
   } finally {
