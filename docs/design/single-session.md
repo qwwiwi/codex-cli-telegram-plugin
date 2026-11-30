@@ -361,11 +361,11 @@ File names are from the code; the live directory was not read **[?]**.
 
 ### Rollback
 
-Redeploy the previous commit. State stays compatible: the old loader treats the dropped fields
-as absent, and the guest log is append-only in both versions. The posts forwarded meanwhile live
-in the main thread; the old build simply opens a guest thread for the next forward. No feature
-flag is added: one more switch would be one more path to test, and the rollback is a deploy the
-bridge already does (`update.sh`).
+Move the copy back to the previous commit with `./rollback.sh --to <commit>` (section 8.5). State stays
+compatible: the old loader treats the dropped fields as absent, and the guest log is append-only in both
+versions. The posts forwarded meanwhile live in the main thread; the old build simply opens a guest thread for
+the next forward. No feature flag is added: one more switch would be one more path to test. `update.sh` cannot
+do the rollback: it only fast-forwards (`git merge-base --is-ancestor`, then `git merge --ff-only`).
 
 ## 5. Risks
 
@@ -604,11 +604,32 @@ no second thread any more.
 
 ### 8.5 Rollback
 
-Rollback = redeploy `a59fb02` (the live build before the single session). State stays compatible:
+Rollback = move the copy back to `a59fb02` (the live build before the single session) with `rollback.sh`.
+`update.sh` cannot do it: it only fast-forwards and refuses a copy that is not behind its upstream; on a
+`rollback/*` branch it stops and names the branch to switch back to.
+
+1. Drain (8.1 step 1): `/status` shows no task, no goal, nothing queued.
+2. Run from the copy, as the bridge user: `./rollback.sh --to a59fb02` (`--dry-run` prints the plan; the state
+   directory comes from `TELEGRAM_STATE_DIR` in `plugin/.env`, or `--state-dir`). It:
+   - refuses unless `codex-inbox.json` is drained (no `active`, `followUp`, `ready`, `albums`, `sides`);
+   - stops `krotov-telegram.service` (ingress quiescence: Telegram keeps the updates and the webhook is closed
+     until the start), checks the inbox again and, if work arrived meanwhile, starts the service and stops;
+   - archives the whole state directory to `<state dir>.before-rollback-<UTC time>.tar.gz` (mode 600) and
+     deletes nothing: `codex-guests.log`, `codex-thread.json`, Brain home stay; it refuses if the guest log
+     shrank;
+   - switches the copy to a local branch `rollback/<commit>` at the old commit (the current branch is untouched
+     and recorded for `update.sh`), installs dependencies and starts the service; any failure switches back,
+     reinstalls and starts the previous version.
+   Tested in `plugin/tests/codex/rollback.test.ts` (temp git copy, stubbed `systemctl`).
+3. Roll forward again: `git switch <previous branch>`, then `./update.sh --restart`.
+
+Left by this branch and ignored by `a59fb02`: `codex-subagents.json` (the subagent ledger) and the inbox field
+`followUpNotSent`. State stays compatible:
 - the old loader treats the dropped fields as absent;
 - the guest log is append-only in both versions;
 - the old build ignores the `[features.multi_agent_v2]` table, because the bridge does not read it. Codex reads
   it either way. To return to the old config too, replace the table with the line `multi_agent_v2 = true` under
   `[features]`.
 
-The owner's Russian AGENTS.md section can stay: it only describes delegation, which the old build allows too.
+The owner's Russian AGENTS.md section can stay except one paragraph: remove the line saying the bridge starts a
+turn when a subagent finished. `a59fb02` has no such wake, so the agent would wait for a report that never comes.

@@ -51,6 +51,11 @@ if (( restart )); then
 fi
 
 branch=$(git symbolic-ref --quiet --short HEAD) || setup_fail 'Переключись на ветку, которая отслеживает upstream.'
+# update.sh only fast-forwards: it never moves a copy back (that is rollback.sh) and never leaves a rollback branch.
+if [[ $branch == rollback/* ]]; then
+  previous=$(git config --get "branch.$branch.krotovPrevious") || previous='<прежняя ветка>'
+  setup_fail "Копия на ветке отката $branch: обновление её не меняет. Вернуться вперёд: git switch $previous, затем ./update.sh."
+fi
 upstream_remote=$(git config --get "branch.$branch.remote") || setup_fail 'У текущей ветки не настроен upstream.'
 [[ $upstream_remote != . && $upstream_remote != -* ]] || setup_fail 'Для обновления нужен удалённый upstream.'
 old=$(git rev-parse --verify HEAD)
@@ -60,7 +65,8 @@ if [[ $target == "$old" ]]; then
   printf '%s\n' 'Копия уже актуальна.'
   exit 0
 fi
-git merge-base --is-ancestor "$old" "$target" || setup_fail 'Ветка расходится с upstream. Разреши расхождение вручную.'
+git merge-base --is-ancestor "$old" "$target" ||
+  setup_fail 'Ветка расходится с upstream. Разреши расхождение вручную. Откат на старую версию делает ./rollback.sh --to <коммит>.'
 
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
