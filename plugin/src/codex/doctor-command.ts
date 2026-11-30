@@ -316,6 +316,8 @@ export interface DoctorOptions {
 
 /** The AGENTS.md heading of the dispatcher rule (examples/AGENTS.example.md); /doctor looks for this line. */
 export const DISPATCHER_HEADING = '## Main thread: dispatcher'
+/** The same rule in a Russian AGENTS.md (docs/design/single-session.md, Rollout). */
+export const DISPATCHER_HEADING_RU = '## Основной диалог: диспетчер'
 
 function readOptional(path: string): string | undefined {
   try { return readFileSync(path, 'utf8') } catch { return undefined }
@@ -407,11 +409,13 @@ export function singleSessionProblems(paths: { codexHome: string; workspace: str
     })
   }
   const rule = [join(paths.workspace, 'AGENTS.md'), join(paths.codexHome, 'AGENTS.md')]
-    .some(path => readOptional(path)?.split(/\r?\n/u).some(line => line.trim() === DISPATCHER_HEADING))
+    .some(path => readOptional(path)?.split(/\r?\n/u)
+      .some(line => line.trim() === DISPATCHER_HEADING || line.trim() === DISPATCHER_HEADING_RU))
   if (!rule) {
     problems.push({
       text: 'В AGENTS.md нет правила диспетчера: агент может делать длинную задачу сам и не отвечать на новые сообщения.',
-      fix: 'Добавьте в AGENTS.md рабочей папки раздел «' + DISPATCHER_HEADING + '» из examples/AGENTS.example.md.',
+      fix: 'Добавьте в AGENTS.md рабочей папки раздел «' + DISPATCHER_HEADING + '» из examples/AGENTS.example.md ' +
+        'или «' + DISPATCHER_HEADING_RU + '» из docs/design/single-session.md (раздел Rollout).',
     })
   }
   return problems

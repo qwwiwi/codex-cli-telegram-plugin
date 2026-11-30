@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DISPATCHER_HEADING, singleSessionProblems } from '../../src/codex/doctor-command.js'
+import { DISPATCHER_HEADING, DISPATCHER_HEADING_RU, singleSessionProblems } from '../../src/codex/doctor-command.js'
 
 // Single session S3: /doctor warns (never fails) when the main thread cannot act as a dispatcher.
 
@@ -56,6 +56,13 @@ test('S3: an AGENTS.md without the dispatcher rule (workspace or CODEX_HOME) get
   expect(problems[0]!.fix).toContain(DISPATCHER_HEADING)
   // The global AGENTS.md in CODEX_HOME is read by Codex too.
   writeFileSync(join(codexHome, 'AGENTS.md'), rule)
+  expect(singleSessionProblems({ codexHome, workspace })).toEqual([])
+}))
+
+test('S3 pass 2: the Russian dispatcher heading of the owner\'s AGENTS.md counts as the rule too', () => withHomes((codexHome, workspace) => {
+  writeFileSync(join(codexHome, 'config.toml'), table)
+  writeFileSync(join(workspace, 'AGENTS.md'), '# Тиранда\n\n' + DISPATCHER_HEADING_RU + '\n\nКороткий вопрос: отвечаю сама.\n')
+  expect(DISPATCHER_HEADING_RU).toBe('## Основной диалог: диспетчер')
   expect(singleSessionProblems({ codexHome, workspace })).toEqual([])
 }))
 
