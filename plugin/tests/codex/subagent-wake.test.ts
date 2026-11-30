@@ -78,7 +78,7 @@ test('S3b: a subagent that finishes after its main turn ended reports once, with
   } finally { close() }
 })
 
-test('S3b: no wake while the main thread runs (Codex delivers the result into that turn), nor after an interrupt', async () => {
+test('R3-A5: a child that finishes during the parent turn (maybe its final request) wakes once when the parent ends', async () => {
   const finished: Finished[] = []
   const { session, emit, close } = fakeSession(event => finished.push(event))
   try {
@@ -91,13 +91,85 @@ test('S3b: no wake while the main thread runs (Codex delivers the result into th
     emit('item/started', spawned('main-turn-1', 'child-2'))
     emit('turn/started', { threadId: 'child-2', turn: { id: 'child-turn-2' } })
     emit('turn/completed', { threadId: 'child-1', turn: { id: 'child-turn-1', status: 'completed' } })
+    // No wake while the parent runs: it may still read the mailbox itself.
     expect(finished).toEqual([])
     emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'completed' } })
     await turn
+    // The parent ended: Codex answers NO_REPLY to the wake when it already reported the result.
+    expect(finished).toEqual([{ threadId: 'child-1', turnId: 'child-turn-1', path: 'research/report', status: 'completed' }])
     // Interrupted (closed by the parent, /stop): Codex sends no result, so there is nothing to report.
     emit('turn/completed', { threadId: 'child-2', turn: { id: 'child-turn-2', status: 'interrupted' } })
+    emit('turn/completed', { threadId: 'child-1', turn: { id: 'child-turn-1', status: 'completed' } })
+    expect(finished).toHaveLength(1)
+  } finally { close() }
+})
+
+test('R3-A5: a thread that merely starts a turn while the main turn runs is no subagent and wakes nothing', async () => {
+  const finished: Finished[] = []
+  const { session, emit, close } = fakeSession(event => finished.push(event))
+  try {
+    const turn = session.run('Работаю')
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+    // Another thread (a public lane, another client of the relay): Codex does not report it as a spawned child.
+    emit('turn/started', { threadId: 'stranger', turn: { id: 's-1' } })
+    emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'completed' } })
+    await turn
+    await Bun.sleep(5)
+    emit('turn/completed', { threadId: 'stranger', turn: { id: 's-1', status: 'completed' } })
     expect(finished).toEqual([])
   } finally { close() }
+})
+
+test('R3-A5: completions survive a bridge restart: a pending one and a child that finished while the bridge was down', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krot-wake-restart-'))
+  const stateFile = join(root, 'thread.json')
+  writeFileSync(stateFile, JSON.stringify('main'))
+  const make = (finished: Finished[], turns: Record<string, unknown[]>) => {
+    const session = new CodexSession({
+      cwd: root, stateFile, env: process.env,
+      command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
+      onSubagentFinished: event => { finished.push(event) },
+    }, () => {})
+    const internals = session as unknown as { rpc: { close(): void; request: unknown }; receive(event: unknown): void }
+    internals.rpc.close()
+    internals.rpc = {
+      close: () => {},
+      request: async (method: string, params: { threadId?: string }) => {
+        if (method === 'thread/resume') return { thread: { id: 'main' }, model: 'gpt-test' }
+        if (method === 'turn/start') return { turn: { id: 'main-turn-1' } }
+        if (method === 'thread/turns/list') return { data: [...(turns[params.threadId ?? ''] ?? [])].reverse() }
+        return {}
+      },
+    }
+    return { session, emit: (method: string, p: Record<string, unknown>) => internals.receive({ method, params: p }) }
+  }
+  try {
+    const before: Finished[] = []
+    const first = make(before, {})
+    const turn = first.session.run('Запусти двух субагентов')
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    first.emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+    first.emit('item/started', spawned('main-turn-1', 'child-1'))
+    first.emit('item/started', spawned('main-turn-1', 'child-2'))
+    // child-1 ends during the parent's final request; the bridge dies before the parent ends.
+    first.emit('turn/completed', { threadId: 'child-1', turn: { id: 'c1-t1', status: 'completed' } })
+    expect(before).toEqual([])
+    // The process dies: its turn never settles.
+    void turn.catch(() => undefined)
+    first.session.close()
+    // After the restart: child-1 is still pending; child-2 finished while the bridge was down.
+    const after: Finished[] = []
+    const second = make(after, { 'child-2': [{ id: 'c2-t1', status: 'completed' }], 'child-1': [{ id: 'c1-t1', status: 'completed' }] })
+    await second.session.reconcileSubagents()
+    expect(after.map(item => [item.threadId, item.turnId])).toEqual([['child-1', 'c1-t1'], ['child-2', 'c2-t1']])
+    // A second reconcile (another restart) wakes nothing again.
+    await second.session.reconcileSubagents()
+    expect(after).toHaveLength(2)
+    second.session.close()
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 test('S3b: /stop forgets the running subagents, so their later end starts nothing', async () => {

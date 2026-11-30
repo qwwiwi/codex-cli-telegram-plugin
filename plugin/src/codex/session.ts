@@ -11,6 +11,7 @@ import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.j
 import { publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
 import { publicSkillsProblem, type PublicAllow } from './multiuser-readiness.js'
 import type { SubagentFinished } from './subagent-wake.js'
+import { SubagentLedger, subagentLedgerPath } from './subagent-ledger.js'
 
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel'
 
@@ -268,8 +269,9 @@ export class CodexSession {
   private active: Turn | undefined
   private goalTurn: Turn | undefined
   // Single session S3b: subagent threads of the main thread, kept past the turn that started them, with the task
-  // path Codex gave them. Cleared by /stop and by any change of the main thread.
-  private readonly subagents = new Map<string, { path?: string }>()
+  // path Codex gave them and their completions not yet woken; persisted (subagent-ledger.ts). Cleared by /stop
+  // and by any change of the main thread.
+  private readonly subagents: SubagentLedger
   // Threads whose last turn ran restricted; Codex keeps turn overrides for later turns.
   private readonly restrictedThreads = new Set<string>()
   // Member and guest threads (public lane). They never fork, never become the
@@ -282,6 +284,7 @@ export class CodexSession {
   constructor(private readonly settings: Settings, onClose: () => void) {
     this.threadId = readSavedMainThread(settings.stateFile)
     this.needsResume = this.threadId !== null
+    this.subagents = new SubagentLedger(subagentLedgerPath(settings.stateFile), message => settings.onWarning?.(message))
 
     this.rpc = new CodexRpc(settings.cwd, settings.env, event => this.receive(event), () => {
       this.active?.finish({ status: 'failed', text: '' })
@@ -797,6 +800,9 @@ export class CodexSession {
     } finally {
       this.active = undefined
       this.busy = false
+      // A child that finished between the parent's turn/completed and here was kept pending: wake it now.
+      const main = this.threadId
+      if (main && !this.mainRunning()) for (const event of this.subagents.takePending(main)) this.emitSubagent(event)
     }
   }
 
@@ -979,43 +985,87 @@ export class CodexSession {
    */
   private trackSubagent(method: string, params: Record<string, unknown>): void {
     const threadId = params.threadId
-    if (typeof threadId !== 'string' || !this.threadId) return
-    const mainRunning = [this.active, this.goalTurn].some(turn => turn?.threadId === this.threadId)
-    if (threadId === this.threadId) {
+    const main = this.threadId
+    if (typeof threadId !== 'string' || !main) return
+    if (threadId === main) {
+      // The parent turn ended: every child that finished while it ran is woken now (R3: one that ended during the
+      // parent's final model request was never read). The wake waits in the inbox behind the turn's own record.
+      if (method === 'turn/completed') {
+        for (const event of this.subagents.takePending(main)) this.emitSubagent(event)
+        return
+      }
       if (method !== 'item/started' && method !== 'item/completed') return
       const item = object(params.item)
-      if (item.type !== 'subAgentActivity' || typeof item.agentThreadId !== 'string' || item.agentThreadId === this.threadId ||
+      if (item.type !== 'subAgentActivity' || typeof item.agentThreadId !== 'string' || item.agentThreadId === main ||
           (item.kind !== 'started' && item.kind !== 'interacted')) return
-      const path = typeof item.agentPath === 'string' ? item.agentPath : this.subagents.get(item.agentThreadId)?.path
-      this.rememberSubagent(item.agentThreadId, path)
+      this.subagents.remember(main, item.agentThreadId, typeof item.agentPath === 'string' ? item.agentPath : undefined)
       return
     }
     if (method === 'thread/closed') {
-      this.subagents.delete(threadId)
+      this.subagents.forget(main, threadId)
       return
     }
-    if (method === 'turn/started' && mainRunning && !this.subagents.has(threadId)) {
-      this.rememberSubagent(threadId, undefined)
+    // Another thread starting a turn while the main turn runs is a child only when Codex says it spawned it.
+    if (method === 'turn/started' && this.mainRunning() && !this.subagents.has(main, threadId)) {
+      void this.verifySubagent(main, threadId)
       return
     }
-    if (method !== 'turn/completed' || !this.subagents.has(threadId) || mainRunning) return
+    if (method !== 'turn/completed') return
     const status = object(params.turn).status
-    if (status !== 'completed' && status !== 'failed') return
-    const path = this.subagents.get(threadId)?.path
     const turnId = object(params.turn).id
-    // One wake per finished subagent turn; a later followup_task turn registers it again.
-    this.subagents.delete(threadId)
+    if (status !== 'completed' && status !== 'failed') return
+    this.childFinished(main, threadId, typeof turnId === 'string' ? turnId : undefined, status)
+  }
+
+  private mainRunning(): boolean {
+    return [this.active, this.goalTurn].some(turn => turn?.threadId === this.threadId)
+  }
+
+  /** A known child's turn finished: one wake per child turn, now when the parent is idle, else when it ends. */
+  private childFinished(main: string, threadId: string, turnId: string | undefined, status: 'completed' | 'failed'): void {
+    if (!this.subagents.has(main, threadId) || !this.subagents.markReported(main, threadId, turnId)) return
+    const path = this.subagents.children(main).get(threadId)?.path
+    const event: SubagentFinished = { threadId, ...(turnId ? { turnId } : {}), ...(path ? { path } : {}), status }
+    // Without a turn id a duplicate notification cannot be told apart: the child is dropped after one wake.
+    if (!turnId) this.subagents.forget(main, threadId)
+    if (this.mainRunning()) this.subagents.addPending(main, event)
+    else this.emitSubagent(event)
+  }
+
+  private emitSubagent(event: SubagentFinished): void {
     try {
-      this.settings.onSubagentFinished?.({ threadId, ...(typeof turnId === 'string' ? { turnId } : {}),
-        ...(path ? { path } : {}), status })
+      this.settings.onSubagentFinished?.(event)
     } catch {
       // The bridge's handler logs its own failures; an event never breaks the session.
     }
   }
 
-  private rememberSubagent(threadId: string, path: string | undefined): void {
-    if (!this.subagents.has(threadId) && this.subagents.size >= 128) return
-    this.subagents.set(threadId, path ? { path } : {})
+  // Codex's own record of a spawned child (the approvalExecution check): its parent is the main thread.
+  private async verifySubagent(main: string, threadId: string): Promise<void> {
+    if (this.publicThreads.has(threadId) || this.proofThreads.has(threadId) || this.isForwardThread(threadId)) return
+    const read = await this.rpc.request('thread/read', { threadId, includeTurns: false }).catch(() => undefined)
+    const thread = object(read?.thread)
+    const spawn = object(object(object(thread.source).subAgent).thread_spawn)
+    if (thread.id !== threadId || thread.parentThreadId !== main || spawn.parent_thread_id !== main ||
+        spawn.depth !== 1 || this.threadId !== main) return
+    this.subagents.remember(main, threadId, undefined)
+  }
+
+  /**
+   * Startup (R3): wakes the completions the last process kept pending, then asks Codex about every known child
+   * and wakes each whose latest turn finished and was never reported (it ended while the bridge was down).
+   */
+  async reconcileSubagents(): Promise<void> {
+    const main = this.threadId
+    if (!main) return
+    if (!this.mainRunning()) for (const event of this.subagents.takePending(main)) this.emitSubagent(event)
+    for (const [child] of this.subagents.children(main)) {
+      const turns = await this.sideTurns(child).catch(() => undefined)
+      const last = object(turns?.at(-1))
+      if (this.threadId !== main || (last.status !== 'completed' && last.status !== 'failed') ||
+          typeof last.id !== 'string') continue
+      this.childFinished(main, child, last.id, last.status)
+    }
   }
 
   private receiveTurnEvent(active: Turn, method: string, params: Record<string, unknown>, progress: boolean): void {

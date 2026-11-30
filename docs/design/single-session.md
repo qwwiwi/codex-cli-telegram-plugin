@@ -428,8 +428,15 @@ Commits on top of `56e28ca`:
   id (a second `followup_task` turn wakes again); a wake arriving while the bridge finishes a turn is queued,
   not dropped; a recovered wake sends nothing for an empty or `NO_REPLY` answer; a forward or other
   foreign-origin turn runs with `untrusted: true` (approvals never, every approval declined).
-- Residual race: a child that finishes during its parent's last model request is not woken by the bridge
-  (a main turn was running); Codex then holds the result in the mailbox until the next main-thread turn.
+- Residual race (closed in the R3 fix loop, below): a child that finishes during its parent's last model
+  request was not woken by the bridge (a main turn was running).
+- R3 fix loop: `subagent-ledger.ts` persists the main thread's children and every completion seen while a main
+  turn runs (`codex-subagents.json` beside the thread state). Such a completion is woken when the parent turn
+  ends (one extra restricted turn; Codex answers `NO_REPLY` when the running turn already reported it); at
+  startup `reconcileSubagents` wakes the pending ones and every known child whose latest turn finished while the
+  bridge was down (`thread/turns/list`). A thread that only starts a turn while a main turn runs becomes a child
+  only when `thread/read` names the main thread as its spawn parent (depth 1); an unrelated thread never wakes.
+  The main thread stays free: no `Stop`-hook wait.
 
 Pass 2 (on top of `1583b4b`, after merging the research `e49d29a`, `docs/research/codex-steer-subagents.md`):
 

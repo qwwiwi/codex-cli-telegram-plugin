@@ -3290,6 +3290,10 @@ async function main(): Promise<void> {
     }
     if (recoveringInbox) void resumeRecoveredInbox()
     startNext()
+    // Single session S3b (R3): completions the last process kept pending, and children that finished while the
+    // bridge was down, wake the main thread once each (wakeOnSubagent queues them behind recovered work).
+    void codex.reconcileSubagents()
+      .catch((error: unknown) => warnError(error, 'Could not reconcile subagents after the start', { area: 'subagent-wake' }))
     await poller.start()
   } finally {
     shutdown()
