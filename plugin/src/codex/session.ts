@@ -830,10 +830,16 @@ export class CodexSession {
           (error: unknown) => { if (rpcFailure(error) === 'rejected') back({ type: 'startRefused', token: effect.token }) })
         return
       case 'sendRestore':
-        void this.restoreOwnerMode(threadId).then(() => back({ type: 'restoreOk' }), (error: unknown) => {
-          this.settings.onWarning?.('Could not restore the owner mode: ' + (error instanceof Error ? error.message : String(error)))
-          back({ type: 'restoreRefused' })
-        })
+        // thread/settings/update (experimental in 0.172.0; the bridge opts into experimentalApi) puts the owner's
+        // mode back into the thread settings without starting a turn. A success means "applied" (F4). It has no
+        // private timeout: an unanswered restore closes the connection (T38), it never lets the next turn in (D2).
+        void this.rpc.request('thread/settings/update', { threadId, ...this.ownerMode() }).then(
+          () => back({ type: 'restoreOk' }),
+          (error: unknown) => {
+            if (rpcFailure(error) !== 'rejected') return
+            this.settings.onWarning?.('Could not restore the owner mode: ' + (error instanceof Error ? error.message : String(error)))
+            back({ type: 'restoreRefused' })
+          })
         return
       case 'sendGoalSet': {
         const request = effect.token !== undefined ? this.goalRequests.get(effect.token) : undefined
@@ -972,16 +978,6 @@ export class CodexSession {
       approvalPolicy,
       sandboxPolicy: sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : this.workspaceWritePolicy(),
     }
-  }
-
-  /**
-   * Puts the owner's mode back into the thread settings without starting a turn (thread/settings/update,
-   * experimental in 0.172.0; the bridge opts into experimentalApi). Goal turns start inside Codex from these
-   * settings, so a goal after an untrusted turn would otherwise run read-only without network. Never called
-   * while an untrusted turn runs: Codex applies settings per step, so the running turn would gain the owner mode.
-   */
-  private async restoreOwnerMode(threadId: string): Promise<void> {
-    await this.rpc.request('thread/settings/update', { threadId, ...this.ownerMode() }, 10_000)
   }
 
   // Writes only inside the bridge workspace; network stays on because agent

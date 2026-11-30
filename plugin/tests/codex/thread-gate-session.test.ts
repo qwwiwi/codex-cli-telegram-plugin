@@ -319,6 +319,26 @@ test('T16 session: an untrusted turn\'s end sends one restore and admits nothing
   expect(existsSync(join(String(dirs.at(-1)), 'codex-turn-gate.json'))).toBe(true)
 })
 
+test('R-sol-2 a restore that gets no answer admits no turn and closes the connection', async () => {
+  const rpc = new ScriptRpc()
+  rpc.hold.add('thread/settings/update')
+  const { session, complete, closes } = fixture(rpc)
+  const forward = session.run('forwarded post', [], undefined, { untrusted: true })
+  await until(() => session.isUntrustedTurn('main', 'turn-1'))
+  complete('turn-1')
+  await forward
+  await until(() => rpc.held.length === 1)
+  // The restore is a state-changing RPC: it has no private timeout, only the fatal one of rpc.ts.
+  expect(rpc.held[0]!.nonFatal).toBeUndefined()
+  await expect(session.run('forwarded post', [], undefined, { untrusted: true })).rejects.toMatchObject({ reason: 'transition' })
+  expect(count(rpc, 'turn/start')).toBe(1)
+  rpc.timeout('thread/settings/update')
+  expect(closes()).toBe(1)
+  await expect(session.run('owner words')).rejects.toBeInstanceOf(TurnRefusedError)
+  expect(count(rpc, 'turn/start')).toBe(1)
+  expect(session.threadRole('main')).toBe('agent')
+})
+
 test('T18/T19 session: /goal restores first and fails clearly when the restore is refused; a goal waits for the restore', async () => {
   const rpc = new ScriptRpc()
   rpc.hold.add('thread/settings/update')
