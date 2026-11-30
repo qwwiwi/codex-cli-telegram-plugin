@@ -267,3 +267,32 @@ test('item 4: a hook request with neither a session ID nor a turn ID is declined
   expect(await session.requestPolicyApproval({ kind: 'file', target: '*** Begin Patch', cwd })).toBe('decline')
   expect(asked).toEqual([])
 })
+
+test('R3-A2: a session-only or cwd-less policy request during an untrusted turn never reaches the owner approval', async () => {
+  const rpc = new HeldRpc()
+  const approvals: ApprovalRequest[] = []
+  const { session, complete, cwd } = fixture(rpc, {
+    approve: async request => { approvals.push(request); return 'accept' },
+  })
+  const agent = session.run('agent input', [], undefined, { untrusted: true })
+  await until(() => turnStarts(rpc).length === 1)
+  const threadId = String(turnStarts(rpc)[0]!.threadId)
+  await until(() => session.isUntrustedTurn(threadId, 'turn-1'))
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd, sessionId: threadId })).toBe('decline')
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id',
+    operation: { threadId, turnId: 'turn-1', itemId: 'i1' } })).toBe('decline')
+  expect(approvals).toEqual([])
+  complete(threadId, 'turn-1')
+  await agent
+  // No running turn: nothing proves a trusted turn asked, so no owner card either.
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd, sessionId: threadId })).toBe('decline')
+  expect(approvals).toEqual([])
+  // A trusted owner turn on the same thread keeps its session-only fallback.
+  const owner = session.run('owner input')
+  await until(() => turnStarts(rpc).length === 2)
+  await until(() => session.steerableTurn === 'turn-2')
+  expect(await session.requestPolicyApproval({ kind: 'command', target: 'id', cwd, sessionId: threadId })).toBe('accept')
+  expect(approvals).toHaveLength(1)
+  complete(threadId, 'turn-2')
+  await owner
+})

@@ -1078,15 +1078,12 @@ export class CodexSession {
     // Unidentified (no session, no turn): nothing shows it is not a guest thread, so no owner card.
     if (threadId === undefined) return 'decline'
     if (this.publicThreads.has(threadId) || this.isForwardThread(threadId)) return 'decline'
-    if (!operation || !request.cwd) return approve(request)
+    if (!operation || !request.cwd) return this.trustedFallback(threadId) ? approve(request) : 'decline'
     const matches = this.runningTurns().filter(turn => turn.threadId === operation.threadId)
       .flatMap(owner => [owner, ...owner.children.values()].filter(execution => execution.id === operation.turnId)
         .map(execution => ({ owner, execution })))
     const scope = matches.length === 1 ? matches[0] : await this.approvalExecution(operation.threadId, operation.turnId)
-    if (!scope) {
-      const untrusted = this.runningTurns().some(turn => turn.untrusted && turn.threadId === operation.threadId)
-      return untrusted ? 'decline' : approve(request)
-    }
+    if (!scope) return this.trustedFallback(operation.threadId) ? approve(request) : 'decline'
     if (scope.owner.untrusted) return 'decline'
     const { owner, execution } = scope
     const canRecordReceipt = owner.threadId === operation.threadId
@@ -1104,6 +1101,16 @@ export class CodexSession {
       })
     }
     return decision
+  }
+
+  /**
+   * An approval request the bridge cannot tie to one execution reaches the owner only when a trusted turn
+   * provably runs on that thread (or is its subagent's parent) and no untrusted turn does: a forward's or
+   * another agent's turn never gets an owner card, and neither does a request while no turn runs.
+   */
+  private trustedFallback(threadId: string): boolean {
+    const owners = this.runningTurns().filter(turn => turn.threadId === threadId || turn.children.has(threadId))
+    return owners.length > 0 && owners.every(turn => !turn.untrusted)
   }
 
   private async approvalExecution(threadId: string, turnId: string): Promise<{ owner: Turn; execution: Execution } | undefined> {
