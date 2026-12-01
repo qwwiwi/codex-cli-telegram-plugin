@@ -129,7 +129,23 @@ test('S4: a webhook message is queued for the main thread while busy, and never 
       expect(inbox.size).toBe(1)
       expect(steers).toEqual([])
       expect(resumed).toEqual([true])
-      expect(notices).toHaveLength(1)
+      expect(notices).toEqual([])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+})
+
+test('review server.ts:3292 an inter-agent webhook gets its HTTP acknowledgment and no Telegram receipt, busy or idle', () => {
+  for (const busy of [true, false]) {
+    const root = mkdtempSync(join(tmpdir(), 'krot-agent-receipt-'))
+    try {
+      const inbox = new CodexInbox(root, 42)
+      const notices: string[] = []
+      const deliver = bindDeliver({ inbox, busy, steers: [], resumed: [], notices, agentProvenance, randomUUID, createHash }) as
+        (delivery: { input: string; notice: string; agentId: string; senderVerified: boolean; deliveryId?: string }) => string
+      expect(deliver({ input: agentText, notice: 'Сообщение от агента worker: Собери отчёт', agentId: 'worker',
+        senderVerified: true, deliveryId: 'r-' + String(busy) })).toBe('accepted')
+      // Only Codex speaks to the owner: the bot writes no line of its own before the turn runs.
+      expect(notices).toEqual([])
     } finally { rmSync(root, { recursive: true, force: true }) }
   }
 })

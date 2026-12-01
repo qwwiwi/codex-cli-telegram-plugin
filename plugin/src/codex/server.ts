@@ -3290,12 +3290,11 @@ async function main(): Promise<void> {
         from: { id: Number(ownerChat), is_bot: false, first_name: 'Telegram' },
       }
       const provenance = agentProvenance(delivery.agentId, delivery.senderVerified)
-      const notify = () => { void send(redactSecrets(delivery.notice, secrets)).catch((error: unknown) => warnError(error, 'Could not notify the owner about an agent message')) }
       // Single session S4: always the main thread's queue. Idle, startNext runs it as a foreign-origin turn; busy, it
-      // waits for its own turn (never a steer into the owner's turn, never a side thread).
+      // waits for its own turn (never a steer into the owner's turn, never a side thread). The sender's HTTP answer
+      // is the acknowledgment; the bot writes no receipt to the owner (item 11: only Codex speaks).
       const outcome = inbox.receive(message, provenance)
       if (outcome !== 'accepted') return outcome
-      notify()
       if (hudReady) hudAnchor.ownerMessage()
       resumeInbox()
       return 'accepted'
