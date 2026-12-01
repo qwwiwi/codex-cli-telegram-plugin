@@ -9,6 +9,7 @@ import { CodexInbox } from '../../src/codex/inbox.js'
 import type { MediaInput } from '../../src/codex/media.js'
 import { isTelegramForward } from '../../src/telegram/forward.js'
 import { PersistBackoff, requeueRefused } from '../../src/codex/queued-turn.js'
+import { TurnRefusedError } from '../../src/codex/session.js'
 
 // Bind the production server callbacks without starting a Telegram poller.
 const server = readFileSync(join(import.meta.dir, '../../src/codex/server.ts'), 'utf8')
@@ -24,16 +25,17 @@ const rawBind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transf
     classifyOrigin, ownerOrigin = origin => origin, turnIntent = () => ({}), ownerWords = () => undefined,
     forwardRoute = () => undefined, recordMemory = async () => {}, complete = () => {},
     journalInput = () => {}, startSideTurn = startTurn, sent = async () => {}, realInbox, isTelegramForward, requeueRefused, persistBackoff,
-    finishOrdinaryReply = async () => {}, forgotten = [],
+    finishOrdinaryReply = async () => {}, forgotten = [], timers = [],
     ownerTurn = (_, parts) => parts.filter(Boolean).join(String.fromCharCode(10)) } = deps
   const noop = () => {}
   let task, cancelMedia, mainStartedAt, recoveringInbox, recoveryTimer, stopEpoch = 0, heldUntrusted = false
-  const setTimeout = () => {}
+  // A fake clock: timers are recorded (callback, delay) and fired by the test.
+  const setTimeout = (callback, delay) => { timers.push({ callback, delay }); return {} }
   const inboxRetryDelay = () => 1000
   const stopping = false, goalActive = false, ownerId = 42, selfRestartEnabled = false
   const restartHandoff = undefined, goalStarting = undefined, proxy = false
   const bridgeRestart = { cancel: noop }
-  const ownerEffects = { withdrawPendingTask: noop, rememberBlocker: noop, replyAttachments: (_, text) => ({ text, files: [] }) }
+  const ownerEffects = { withdrawPendingTask: noop, rememberBlocker: noop, settlePendingTask: noop, replyAttachments: (_, text) => ({ text, files: [] }) }
   const questions = { cancel: noop }, approvals = undefined, sides = { size: 1 }
   const codex = { stopSide, sideRunning: sides.size, stop: async () => false, run: startTurn, runSide: startSideTurn,
     forgetSubagents: () => { forgotten.push(true) } }
@@ -242,6 +244,56 @@ test('review server.ts:2907 a crash while the start waits in preflight keeps the
     await run('message')
     await run('pending')
     expect(seen).toEqual([['preflight', true], ['sent', false]])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opus B1 M3b/M3c/M3d: a start refused for an unwritable gate record waits for its backoff timer, which restarts the queue', async () => {
+  const message: Message = {
+    message_id: 9, date: 1,
+    chat: { id: 42, type: 'private', first_name: 'Owner' },
+    from: { id: 42, is_bot: false, first_name: 'Owner' },
+    text: 'Проверь логи',
+  }
+  const root = mkdtempSync(join(tmpdir(), 'krot-persist-backoff-'))
+  const inbox = new CodexInbox(root, 42)
+  const timers: Array<{ callback: () => void; delay: number }> = []
+  let starts = 0
+  const warnings: unknown[] = []
+  const run = bind({
+    realInbox: inbox, classifyOrigin: classifyTurn, ownerOrigin, ownerWords, turnIntent, timers,
+    prepareMessages: async ([item]: Message[]) => ({ kind: 'input', text: item!.text, images: [] }),
+    startTurn: async () => {
+      starts++
+      if (starts === 1) throw new TurnRefusedError('persist')
+      return { status: 'completed', text: 'Готово' }
+    },
+    finishOrdinaryReply: async () => {
+      const id = inbox.active?.messages[0]?.message_id
+      if (id !== undefined) inbox.finish(id)
+    },
+    warnError: (error: unknown) => { warnings.push(error) },
+  }) as (action: string) => Promise<void>
+  try {
+    expect(inbox.receive(message, ownerProvenance)).toBe('accepted')
+    await run('message')
+    await run('pending')
+    expect(warnings).toEqual([])
+    // Refused: the message is back at the head of the queue and one retry timer is armed (M3b).
+    expect(starts).toBe(1)
+    expect(inbox.isQueued(message.message_id)).toBe(true)
+    expect(timers.map(timer => timer.delay)).toEqual([1000])
+    // The gate's admissible signal or the end of the task call startNext at once: the hold keeps it waiting (M3c).
+    await run('message')
+    await run('pending')
+    expect(starts).toBe(1)
+    // The timer fires: it releases the hold and starts the queue itself (M3d).
+    timers[0]!.callback()
+    await run('pending')
+    expect(starts).toBe(2)
+    expect(inbox.isQueued(message.message_id)).toBe(false)
+    expect(inbox.active).toBeUndefined()
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
