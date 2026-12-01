@@ -347,6 +347,8 @@ export class CodexSession {
   // path Codex gave them and their completions not yet woken; persisted (subagent-ledger.ts). Cleared by /stop
   // and by any change of the main thread.
   private readonly subagents: SubagentLedger
+  // The running turn of each known subagent (child thread -> turn id), seen from its turn/started; in memory only.
+  private readonly childTurns = new Map<string, string>()
   // Member and guest threads (public lane). They never fork, never become the
   // main thread, and every request from them is declined.
   private readonly publicThreads = new Set<string>()
@@ -1286,9 +1288,21 @@ export class CodexSession {
     })
   }
 
-  /** Single session S3b: the owner stopped the work; a subagent that ends later starts no turn of its own. */
-  forgetSubagents(): void {
+  /**
+   * Single session S3b: the owner stopped the work. Every subagent turn still running is interrupted first (review
+   * server.ts:2117: forgetting alone left it working), then the ledger forgets the children, so one that ends later
+   * starts no turn of its own. Returns how many child turns were asked to stop.
+   */
+  forgetSubagents(): number {
+    const running = [...this.childTurns]
+    this.childTurns.clear()
+    for (const [threadId, turnId] of running) {
+      // Codex answers turn/interrupt once the turn has ended (F12): nobody waits for it.
+      void this.rpc.request('turn/interrupt', { threadId, turnId }, 600_000).catch(() =>
+        this.settings.onWarning?.('Could not interrupt the subagent ' + threadId))
+    }
     this.subagents.clear()
+    return running.length
   }
 
   /**
@@ -1296,12 +1310,12 @@ export class CodexSession {
    * interrupt's answer is not awaited (Codex holds it until the turn has ended, F12).
    */
   async stop(): Promise<boolean> {
-    this.forgetSubagents()
+    const children = this.forgetSubagents()
     if (this.opening) {
       this.stopBeforeStart = true
       return true
     }
-    if (!this.gate?.turn) return false
+    if (!this.gate?.turn) return children > 0
     this.dispatch({ type: 'requestStop' })
     return true
   }
@@ -1377,7 +1391,10 @@ export class CodexSession {
     const tempPath = path + '.' + randomUUID() + '.tmp'
     writeFileSync(tempPath, JSON.stringify(id) + '\n', { mode: 0o600, flag: 'wx' })
     renameSync(tempPath, path)
-    if (id !== this.threadId) this.subagents.clear()
+    if (id !== this.threadId) {
+      this.subagents.clear()
+      this.childTurns.clear()
+    }
     // T40: another main thread drops the old thread's gate; the new one gets its own when it is opened.
     if (this.gate && this.gate.thread !== id) {
       this.gate = undefined
@@ -1512,14 +1529,20 @@ export class CodexSession {
       this.subagents.forget(main, threadId)
       return
     }
+    const turnId = object(params.turn).id
     // Another thread starting a turn while the main turn runs is a child only when Codex says it spawned it.
     if (method === 'turn/started' && this.mainRunning() && !this.subagents.has(main, threadId)) {
-      void this.verifySubagent(main, threadId)
+      void this.verifySubagent(main, threadId, typeof turnId === 'string' ? turnId : undefined)
+      return
+    }
+    // A known child's running turn: /stop interrupts it before the ledger forgets the child (review server.ts:2117).
+    if (method === 'turn/started' && this.subagents.has(main, threadId) && typeof turnId === 'string') {
+      this.childTurns.set(threadId, turnId)
       return
     }
     if (method !== 'turn/completed') return
+    if (this.childTurns.get(threadId) === turnId) this.childTurns.delete(threadId)
     const status = object(params.turn).status
-    const turnId = object(params.turn).id
     if (status !== 'completed' && status !== 'failed') return
     this.childFinished(main, threadId, typeof turnId === 'string' ? turnId : undefined, status)
   }
@@ -1567,7 +1590,7 @@ export class CodexSession {
   }
 
   // Codex's own record of a spawned child (the approvalExecution check): its parent is the main thread.
-  private async verifySubagent(main: string, threadId: string): Promise<void> {
+  private async verifySubagent(main: string, threadId: string, turnId?: string): Promise<void> {
     if (this.publicThreads.has(threadId) || this.proofThreads.has(threadId) || this.isForwardThread(threadId)) return
     const read = await this.rpc.request('thread/read', { threadId, includeTurns: false }).catch(() => undefined)
     const thread = object(read?.thread)
@@ -1575,6 +1598,7 @@ export class CodexSession {
     if (thread.id !== threadId || thread.parentThreadId !== main || spawn.parent_thread_id !== main ||
         spawn.depth !== 1 || this.threadId !== main) return
     this.subagents.remember(main, threadId, undefined)
+    if (turnId) this.childTurns.set(threadId, turnId)
   }
 
   /**

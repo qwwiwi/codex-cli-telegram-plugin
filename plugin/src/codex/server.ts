@@ -2099,8 +2099,9 @@ async function main(): Promise<void> {
       stopEpoch++
       cancelPendingBridgeRestart()
       inbox.cancelContinuation()
-      // A subagent that ends after /stop wakes nothing, also when no main turn was running.
-      codex.forgetSubagents()
+      // A subagent still running is interrupted, and one that ends after /stop wakes nothing, also when no main
+      // turn was running.
+      const children = codex.forgetSubagents()
       ownerEffects.withdrawPendingTask(codex.currentThread)
       approvals?.cancelAll()
       questions.cancel()
@@ -2109,7 +2110,7 @@ async function main(): Promise<void> {
         await codex.setGoal(controls.goalThread, 'paused')
         setGoalActive(false)
       }
-      return cancelMedia ? (cancelMedia(), true) : await codex.stop()
+      return cancelMedia ? (cancelMedia(), true) : (await codex.stop()) || children > 0
     }
 
     async function stop(): Promise<void> {

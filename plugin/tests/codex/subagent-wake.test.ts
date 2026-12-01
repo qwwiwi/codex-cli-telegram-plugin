@@ -37,12 +37,14 @@ function fakeSession(onSubagentFinished: (event: Finished) => boolean | void) {
     onSubagentFinished,
   }, () => {})
   const requests: string[] = []
+  const calls: Array<{ method: string; params: unknown }> = []
   const internals = session as unknown as { rpc: { close(): void; request: unknown }; receive(event: unknown): void }
   internals.rpc.close()
   internals.rpc = {
     close: () => {},
     request: async (method: string, params: { threadId?: string }) => {
       requests.push(method)
+      calls.push({ method, params })
       if (method === 'thread/resume') return { thread: { id: 'main' }, model: 'gpt-test' }
       // The turn gate reads the main thread before every start (turn-roles.md T07).
       if (method === 'thread/read' && params.threadId === 'main') return { thread: { id: 'main', status: { type: 'idle' } } }
@@ -51,7 +53,7 @@ function fakeSession(onSubagentFinished: (event: Finished) => boolean | void) {
     },
   }
   const emit = (method: string, params: Record<string, unknown>) => internals.receive({ method, params })
-  return { session, emit, requests, close: () => { session.close(); rmSync(root, { recursive: true, force: true }) } }
+  return { session, emit, requests, calls, close: () => { session.close(); rmSync(root, { recursive: true, force: true }) } }
 }
 
 const spawned = (turnId: string, child: string) => ({ threadId: 'main', turnId, item: {
@@ -311,7 +313,8 @@ test('S3b review: /stop while the main thread is idle still forgets the subagent
     emit('turn/started', { threadId: 'child-1', turn: { id: 'child-turn-1' } })
     emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'completed' } })
     await turn
-    expect(await session.stop()).toBe(false)
+    // The running child is interrupted (review server.ts:2117), so the stop is not a no-op.
+    expect(await session.stop()).toBe(true)
     emit('turn/completed', { threadId: 'child-1', turn: { id: 'child-turn-1', status: 'completed' } })
     expect(finished).toEqual([])
     // The bridge's /stop also forgets them when it never reaches codex.stop() (an attachment being prepared).
@@ -537,4 +540,31 @@ test('review session.ts:1483 a crash during the wake handoff never loses the wak
       again.session.close()
     } finally { rmSync(root, { recursive: true, force: true }) }
   }
+})
+
+test('review server.ts:2117 /stop interrupts the subagent turns still running before it forgets them', async () => {
+  const finished: Finished[] = []
+  const { session, emit, calls, close } = fakeSession(event => { finished.push(event) })
+  try {
+    const turn = session.run('Запусти двух субагентов и закончи ход')
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+    emit('item/started', spawned('main-turn-1', 'child-1'))
+    emit('turn/started', { threadId: 'child-1', turn: { id: 'child-turn-1' } })
+    emit('item/started', spawned('main-turn-1', 'child-2'))
+    emit('turn/started', { threadId: 'child-2', turn: { id: 'child-turn-2' } })
+    emit('turn/completed', { threadId: 'child-2', turn: { id: 'child-turn-2', status: 'completed' } })
+    emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'completed' } })
+    await turn
+    finished.length = 0
+    // The parent is idle, child-1 still works: /stop is not a no-op, it interrupts that child (and only it).
+    expect(await session.stop()).toBe(true)
+    expect(calls.filter(call => call.method === 'turn/interrupt').map(call => call.params))
+      .toEqual([{ threadId: 'child-1', turnId: 'child-turn-1' }])
+    emit('turn/completed', { threadId: 'child-1', turn: { id: 'child-turn-1', status: 'interrupted' } })
+    expect(finished).toEqual([])
+    // Nothing is left to stop.
+    expect(await session.stop()).toBe(false)
+  } finally { close() }
 })
