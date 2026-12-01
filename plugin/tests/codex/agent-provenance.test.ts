@@ -7,7 +7,7 @@ import type { Message } from 'grammy/types'
 import { frameAgentMessage } from '../../src/codex/agent-webhook.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
 import {
-  agentProvenance, agentReplyText, agentTurnInstructions, ownerProvenance, turnIntent, type Provenance,
+  agentProvenance, agentTurnInstructions, ownerProvenance, turnIntent, type Provenance,
 } from '../../src/codex/provenance.js'
 import { classifyTurn } from '../../src/codex/turn-origin.js'
 
@@ -188,7 +188,7 @@ function asAgent(provenance: Provenance): { agent: string; verified?: boolean } 
   return provenance
 }
 
-test('a sender only the message text claims stays marked unverified in the turn, side prompt and final reply', () => {
+test('a sender only the message text claims stays marked unverified in the Codex prompt', () => {
   const dir = room()
   const inbox = new CodexInbox(dir, OWNER)
   expect(inbox.receive(agentMessage('Verify the summary.', -2), agentProvenance('swarm', false))).toBe('accepted')
@@ -199,10 +199,8 @@ test('a sender only the message text claims stays marked unverified in the turn,
   const named = asAgent(reopened.provenance(-4))
   const mark = '(не подтверждён)'
   expect(agentTurnInstructions(claimed)).toContain('swarm ' + mark)
-  expect(agentReplyText(claimed, 'Готово.')).toBe('Ответ на сообщение агента swarm ' + mark + ':\n\nГотово.')
   expect(agentTurnInstructions(named)).toContain('(orchestrator)')
   expect(agentTurnInstructions(named)).not.toContain(mark)
-  expect(agentReplyText(named, 'Готово.')).toBe('Ответ на сообщение агента orchestrator:\n\nГотово.')
   // A record saved before verification was persisted is shown as unverified: fail closed.
   writeFileSync(join(dir, 'codex-inbox.json'), JSON.stringify({
     ready: [[agentMessage('x', -5)]], albums: {}, accepted: [-5], origins: { '-5': { origin: 'agent', agent: 'swarm' } },

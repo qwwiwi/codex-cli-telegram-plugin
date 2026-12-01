@@ -68,7 +68,7 @@ import { startExternalTasks } from './external.js'
 import { agentWebhookSettings, startAgentWebhook, type AgentDelivery,
   type DeliverOutcome } from './agent-webhook.js'
 import { codexEnvironment, exactSecrets } from './environment.js'
-import { agentLabel, agentProvenance, agentReplyText, agentTurnInstructions, ownerProvenance, turnIntent } from './provenance.js'
+import { agentLabel, agentProvenance, agentTurnInstructions, ownerProvenance, turnIntent } from './provenance.js'
 import { recoverInterruptedWork } from './side-recovery.js'
 import { deliverGoalFiles, savedGoalAnswer, savedTurnAnswer, shouldRecoverGoal } from './goal-delivery.js'
 import { deliverReplyPart, sendsAsRich, type PartStatus } from './reply-delivery.js'
@@ -2772,7 +2772,7 @@ async function main(): Promise<void> {
         return
       }
       const reply = hideQuestionMarker(hideContinuationMarker(hideLeaseCompletions(result.text)))
-      inbox.complete(id, { text: redactSecrets(agentReplyText(sender, reply), secrets), files: [] })
+      inbox.complete(id, { text: redactSecrets(reply, secrets), files: [] })
       await finishOrdinaryReply(epoch, false, brainTurn)
       log.info('Codex answered an agent message', { agent })
     }

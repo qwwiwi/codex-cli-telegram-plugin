@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 import { CodexInbox } from '../../src/codex/inbox.js'
-import { agentProvenance, agentTurnInstructions, agentReplyText, agentLabel } from '../../src/codex/provenance.js'
+import { agentProvenance, agentTurnInstructions, agentLabel } from '../../src/codex/provenance.js'
 import { CodexSession } from '../../src/codex/session.js'
 import {
   SUBAGENT_WAKE_AGENT, SUBAGENT_WAKE_PREFIX, isSubagentWake, recoveredWakeReply, silentWakeReply, subagentWakeMessage,
@@ -408,7 +408,7 @@ test('S3b: the wake input is a marked service message from the bridge, never the
 // The production wake turn: runAgentTurn bound without a Telegram poller.
 
 const bindAgentTurn = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
-  const { inbox, run, runSide, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentReplyText,
+  const { inbox, run, runSide, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions,
     agentLabel, isSubagentWake, silentWakeReply, brainEnabled } = deps
   const ownerId = 42, stopping = false, secrets = []
   const brain = { enabled: brainEnabled, execution: () => ({ run: start => start() }) }
@@ -439,7 +439,7 @@ for (const brainEnabled of [false, true]) {
       const sent: string[] = []
       const finished: string[] = []
       const runAgentTurn = bindAgentTurn({
-        inbox, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentReplyText, agentLabel,
+        inbox, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentLabel,
         isSubagentWake, silentWakeReply, brainEnabled,
         run: async (prompt: string, _images: unknown, _save: unknown, options: { untrusted?: boolean }) => {
           runs.push({ prompt, untrusted: options.untrusted === true })
@@ -468,7 +468,7 @@ test('S3b: a wake turn with nothing new to say, or one that fails, writes nothin
       const sent: string[] = []
       const finished: string[] = []
       const runAgentTurn = bindAgentTurn({
-        inbox, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentReplyText, agentLabel,
+        inbox, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentLabel,
         isSubagentWake, silentWakeReply, brainEnabled: false,
         run: async () => result, runSide: async () => result,
       }) as (first: Message, text: string, sender: { agent: string; verified?: boolean }, epoch: number) => Promise<void>

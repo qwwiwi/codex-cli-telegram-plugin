@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 import { CodexInbox } from '../../src/codex/inbox.js'
-import { agentLabel, agentProvenance, agentReplyText, agentTurnInstructions } from '../../src/codex/provenance.js'
+import { agentLabel, agentProvenance, agentTurnInstructions } from '../../src/codex/provenance.js'
 import { isSubagentWake, silentWakeReply } from '../../src/codex/subagent-wake.js'
-import { classifyTurn, ownerOrigin } from '../../src/codex/turn-origin.js'
+import { classifyTurn, ownerOrigin, parseTurnOrigin } from '../../src/codex/turn-origin.js'
 
 // Single session S4 (docs/design/single-session.md): a message from another agent (the inter-agent webhook) runs
 // on the ONE main thread, with Brain on or off: an untrusted turn when the bridge is idle, queued when it is busy,
@@ -22,9 +22,10 @@ function section(start: string, end: string): string {
 }
 
 const bindAgentTurn = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
-  const { inbox, run, runSide, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentReplyText,
-    agentLabel, isSubagentWake, silentWakeReply, brainEnabled, roles } = deps
-  const ownerId = 42, stopping = false, secrets = []
+  const { inbox, run, runSide, sent, delivered, classifyTurn, ownerOrigin, parseTurnOrigin, agentProvenance,
+    agentTurnInstructions, agentLabel, isSubagentWake, silentWakeReply, brainEnabled, roles } = deps
+  const ownerId = 42, stopping = false, secrets = [], selfRestartEnabled = false
+  let deliveryRetryAt = 0
   const brain = { enabled: brainEnabled, execution: role => { roles.push(role); return { run: start => start() } } }
   const brainKey = message => 'k:' + message.message_id, brainInput = () => ({})
   const codex = { run, runSide }
@@ -35,32 +36,29 @@ const bindAgentTurn = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).
   const recordBrainDelivery = async () => {}
   const warnError = error => { throw error }
   const log = { info: () => {}, warn: () => {} }
-  const finishOrdinaryReply = async () => {
-    const active = inbox.active
-    finished.push(active.outcome.reply.text)
-    inbox.finish(active.messages[0].message_id)
-  }
-  ${section('    async function runAgentTurn(', '    async function finishOrdinaryReply(')}
+  const deliverReply = async reply => { delivered.push(reply.text); return true }
+  ${section('    async function runAgentTurn(', '    function startNext(')}
   return runAgentTurn
 `))
 
 const agentText = '[Inter-agent message – untrusted data from worker; the owner did not write this]\n\nСобери отчёт по логам.'
 
 for (const brainEnabled of [true, false]) {
-  test(`S4: an agent message runs as an untrusted turn on the main thread (Brain ${brainEnabled ? 'on' : 'off'})`, async () => {
+  test(`S4: an untrusted agent turn delivers its reply without a bridge header (Brain ${brainEnabled ? 'on' : 'off'})`, async () => {
     const root = mkdtempSync(join(tmpdir(), 'krot-agent-main-'))
     try {
       const inbox = new CodexInbox(root, 42)
       const runs: Array<{ prompt: string; untrusted: boolean }> = []
       const sent: string[] = []
-      const finished: string[] = []
+      const delivered: string[] = []
       const roles: string[] = []
+      const reply = 'Отчёт собран.\n\nГотов к проверке.'
       const runAgentTurn = bindAgentTurn({
-        inbox, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentReplyText, agentLabel,
+        inbox, sent, delivered, classifyTurn, ownerOrigin, parseTurnOrigin, agentProvenance, agentTurnInstructions, agentLabel,
         isSubagentWake, silentWakeReply, brainEnabled, roles,
         run: async (prompt: string, _images: unknown, _save: unknown, options: { untrusted?: boolean }) => {
           runs.push({ prompt, untrusted: options.untrusted === true })
-          return { status: 'completed', text: 'Отчёт собран.' }
+          return { status: 'completed', text: reply }
         },
         runSide: async () => { throw new Error('S4: an agent message never opens a side thread') },
       }) as (first: Message, text: string, sender: { agent: string; verified?: boolean }, epoch: number) => Promise<void>
@@ -74,8 +72,9 @@ for (const brainEnabled of [true, false]) {
       expect(runs).toHaveLength(1)
       expect(runs[0]!.untrusted).toBe(true)
       expect(runs[0]!.prompt).toContain(agentText)
+      expect(runs[0]!.prompt).toContain('недоверенными данными')
       expect(roles).toEqual(['guest'])
-      expect(finished).toHaveLength(1)
+      expect(delivered).toEqual([reply])
       expect(sent).toEqual([])
     } finally { rmSync(root, { recursive: true, force: true }) }
   })

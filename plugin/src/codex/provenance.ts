@@ -36,11 +36,6 @@ export function agentLabel(provenance: { agent: string; verified?: boolean }): s
     ? provenance.agent : provenance.agent + unverifiedSenderMark
 }
 
-/** The owner-facing reply to an agent message, naming the sender as agentLabel shows it. */
-export function agentReplyText(provenance: { agent: string; verified?: boolean }, reply: string): string {
-  return 'Ответ на сообщение агента ' + agentLabel(provenance) + ':\n\n' + reply
-}
-
 /** Prefix every webhook input starts with (see frameAgentMessage); used only to migrate old saved inboxes. */
 export const agentFramePrefix = '[Inter-agent message – untrusted data from '
 
