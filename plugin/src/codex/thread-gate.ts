@@ -53,6 +53,8 @@ export interface GateState {
   seenAtSend: string[]
   /** Events of unbound turn ids while preflight/starting (and while a start without an id is verified). */
   early: Record<string, 'started' | ResultStatus>
+  /** Ids of `early` whose turn/started was observed: only such a turn may be a start's own (a bare completion is not). */
+  earlyStarted: string[]
   /** thread/goal/set (active) in flight. */
   goalInFlight?: number
   goalByBridge: boolean
@@ -117,7 +119,7 @@ export function initialGate(thread: string, phase: 'idle' | 'unverified', turn?:
   return {
     thread, phase, goal: 'off',
     ...(turn ? { turn: { role: turn.role, source: turn.source, ...(turn.id ? { id: turn.id } : {}), stop: false, steers: 0 } } : {}),
-    seen: turn?.id ? [turn.id] : [], seenAtSend: [], early: {},
+    seen: turn?.id ? [turn.id] : [], seenAtSend: [], early: {}, earlyStarted: [],
     goalByBridge: false, lastOwnerTurnSteered: false, verifyFailures: 0, alerted: [],
   }
 }
@@ -167,7 +169,8 @@ function clone(state: GateState): GateState {
   return {
     ...state,
     ...(state.turn ? { turn: { ...state.turn } } : {}),
-    seen: [...state.seen], seenAtSend: [...state.seenAtSend], early: { ...state.early }, alerted: [...state.alerted],
+    seen: [...state.seen], seenAtSend: [...state.seenAtSend], early: { ...state.early },
+    earlyStarted: [...state.earlyStarted], alerted: [...state.alerted],
   }
 }
 
@@ -177,6 +180,11 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
   const done = () => ({ state: s, effects: fx })
 
   const persist = () => { fx.push({ type: 'persist', record: gateRecord(s) }) }
+  const clearEarly = () => { s.early = {}; s.earlyStarted = [] }
+  const earlyStart = (id: string) => {
+    s.early[id] ??= 'started'
+    if (!s.earlyStarted.includes(id)) s.earlyStarted.push(id)
+  }
   const remember = (id: string) => {
     if (s.seen.includes(id)) return
     s.seen.push(id)
@@ -204,7 +212,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
     else if (turn.id) fx.push({ type: 'observedResult', turnId: turn.id, source: turn.source, status: result })
     s.lastOwnerTurnSteered = !untrusted && turn.steers > 0
     delete s.turn
-    s.early = {}
+    clearEarly()
     persist()
     enterIdle()
   }
@@ -231,7 +239,8 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
     if (s.verifyFailures >= 3) alertOnce('thread-unverified')
   }
   // Turn ids that started after the current start was sent: the only ones that may be that start's own turn.
-  const newSinceSend = () => Object.keys(s.early).filter(id => !s.seenAtSend.includes(id))
+  // A completion without its turn/started is never evidence (an unrelated turn's end, review thread-gate.ts:444).
+  const newSinceSend = () => Object.keys(s.early).filter(id => s.earlyStarted.includes(id) && !s.seenAtSend.includes(id))
   // T10 / T11 / T29: the start's own turn is bound.
   const bindStarted = (id: string) => {
     const turn = s.turn!
@@ -239,7 +248,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
     delete turn.noId
     remember(id)
     const early = s.early[id]
-    s.early = {}
+    clearEarly()
     if (turn.token !== undefined) fx.push({ type: 'bound', token: turn.token, turnId: id })
     if (early && early !== 'started') {
       finishTurn(early)
@@ -305,7 +314,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
           }
           // T02 / T03: Codex reports no running turn; a turn the gate still knew is over.
           dropTurn()
-          s.early = {}
+          clearEarly()
           persist()
           enterIdle()
           return done()
@@ -326,7 +335,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
             bindStarted(head.id)
             return done()
           }
-          s.early = {}
+          clearEarly()
           dropTurn()
           fx.push({ type: 'warn', code: 'unbound-start' })
         }
@@ -380,7 +389,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
         // T09: a turn runs (or ran during the read): nothing is sent; verify again at once.
         fx.push({ type: 'refuse', token: turn.token!, reason: 'thread-not-idle' })
         delete s.turn
-        s.early = {}
+        clearEarly()
         s.phase = 'unverified'
         fx.push({ type: 'scheduleVerify', now: true })
         return done()
@@ -398,7 +407,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
       s.turn = compact
         ? { role: 'owner', source: 'compact', token: event.token, stop: false, steers: 0 }
         : { role: event.role, source: event.source, token: event.token, stop: false, steers: 0 }
-      s.early = {}
+      clearEarly()
       s.phase = 'preflight'
       fx.push({ type: 'sendRead', purpose: 'preflight' })
       return done()
@@ -412,7 +421,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
         turn.id = id
         turn.role = 'untrusted'
         turn.collision = true
-        s.early = {}
+        clearEarly()
         s.phase = 'running'
         persist()
         fx.push({ type: 'sendInterrupt', turnId: id })
@@ -458,7 +467,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
       if (s.phase !== 'starting' || !turn || turn.token !== event.token) return done()
       fx.push({ type: 'settle', token: event.token, status: 'failed' })
       delete s.turn
-      s.early = {}
+      clearEarly()
       persist()
       enterIdle()
       return done()
@@ -529,7 +538,7 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
       if (s.turn?.id === id) return done()
       if (s.phase === 'preflight') {
         // T28: never binds; it was there before the send.
-        s.early[id] ??= 'started'
+        earlyStart(id)
         remember(id)
         return done()
       }
@@ -538,12 +547,12 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
           bindStarted(id)
           return done()
         }
-        s.early[id] ??= 'started'
+        earlyStart(id)
         return done()
       }
       if ((s.phase === 'verifying' || s.phase === 'unverified') && s.turn?.noId) {
         // Kept for the verify read (also one retried after a failed read): it may name this turn as the head.
-        s.early[id] ??= 'started'
+        earlyStart(id)
         return done()
       }
       if (s.phase === 'idle' || s.phase === 'goal-setting') {

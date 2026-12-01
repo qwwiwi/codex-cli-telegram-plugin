@@ -594,3 +594,20 @@ test('review thread-gate.ts:256 a goal continuation is the owner\'s only for a g
   // The owner's own /goal keeps its continuations the owner's (T25).
   expect(step(goalOn(), { type: 'turnStarted', id: 'g1' }).state.turn).toMatchObject({ role: 'owner', source: 'goal' })
 })
+
+test('review thread-gate.ts:444 a start without an id never binds a completion it never saw start', () => {
+  const sent = () => step(idle(), { type: 'requestStart', role: 'owner', source: 'owner', token: 1 }, readIdle).state
+  // An unrelated turn's completion arrives while the owner start awaits its reply; then the reply carries no id.
+  const malformed = step(sent(), { type: 'turnCompleted', id: 'x7', status: 'completed' }, { type: 'startMalformed', token: 1 })
+  expect(types(malformed.effects)).not.toContain('bound')
+  expect(malformed.effects).not.toContainEqual({ type: 'settle', token: 1, status: 'completed' })
+  expect(malformed.state.phase).toBe('verifying')
+  // The verify read reports idle: the completion still is not the start's; the request fails visibly.
+  const read = step(malformed.state, readIdle)
+  expect(read.effects).toContainEqual({ type: 'settle', token: 1, status: 'failed' })
+  expect(types(read.effects)).not.toContain('bound')
+  // Same while the verify read runs: a bare completion never binds.
+  const during = step(malformed.state, { type: 'turnCompleted', id: 'x8', status: 'completed' }, readIdle)
+  expect(during.effects).toContainEqual({ type: 'settle', token: 1, status: 'failed' })
+  expect(types(during.effects)).not.toContain('bound')
+})
