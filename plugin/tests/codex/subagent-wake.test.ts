@@ -479,3 +479,62 @@ test('S3b: a wake turn with nothing new to say, or one that fails, writes nothin
     } finally { rmSync(root, { recursive: true, force: true }) }
   }
 })
+
+test('review session.ts:1483 a crash during the wake handoff never loses the wake: pending is durable until the inbox took it', async () => {
+  for (const when of ['parent idle', 'parent running'] as const) {
+    const root = mkdtempSync(join(tmpdir(), 'krot-wake-handoff-'))
+    const stateFile = join(root, 'thread.json')
+    const ledgerFile = join(root, 'codex-subagents.json')
+    writeFileSync(stateFile, JSON.stringify('main'))
+    const make = (onSubagentFinished: (event: Finished) => boolean) => {
+      const session = new CodexSession({
+        cwd: root, stateFile, env: process.env,
+        command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'], onSubagentFinished,
+      }, () => {})
+      const internals = session as unknown as { rpc: { close(): void; request: unknown }; receive(event: unknown): void }
+      internals.rpc.close()
+      internals.rpc = {
+        close: () => {},
+        request: async (method: string, params: { threadId?: string }) => {
+          if (method === 'thread/resume') return { thread: { id: 'main' }, model: 'gpt-test' }
+          if (method === 'thread/read' && params.threadId === 'main') return { thread: { id: 'main', status: { type: 'idle' } } }
+          if (method === 'thread/read') return { thread: { id: params.threadId, parentThreadId: 'main',
+            source: { subAgent: { thread_spawn: { parent_thread_id: 'main', depth: 1 } } } } }
+          if (method === 'turn/start') return { turn: { id: 'main-turn-1' } }
+          if (method === 'thread/turns/list') return { data: [{ id: 'c1-t1', status: 'completed' }] }
+          return {}
+        },
+      }
+      return { session, emit: (method: string, p: Record<string, unknown>) => internals.receive({ method, params: p }) }
+    }
+    try {
+      // What the disk holds at the moment the bridge is asked to queue the wake: a crash right then leaves this.
+      let onDisk: string | undefined
+      const first = make(() => { onDisk = readFileSync(ledgerFile, 'utf8'); return true })
+      const turn = first.session.run('Запусти субагента')
+      await Bun.sleep(0)
+      await Bun.sleep(0)
+      first.emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+      first.emit('item/started', spawned('main-turn-1', 'child-1'))
+      if (when === 'parent running') first.emit('turn/completed', { threadId: 'child-1', turn: { id: 'c1-t1', status: 'completed' } })
+      first.emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'completed' } })
+      await turn
+      if (when === 'parent idle') first.emit('turn/completed', { threadId: 'child-1', turn: { id: 'c1-t1', status: 'completed' } })
+      expect(onDisk).toBeDefined()
+      first.session.close()
+      // The process died inside the handoff, before the inbox saved the wake.
+      writeFileSync(ledgerFile, onDisk!)
+      const after: Finished[] = []
+      const second = make(event => { after.push(event); return true })
+      await second.session.reconcileSubagents()
+      expect([when, after.map(item => item.turnId)]).toEqual([when, ['c1-t1']])
+      // Taken by the inbox: the ledger no longer holds it, and another restart wakes nothing again.
+      const third: Finished[] = []
+      const again = make(event => { third.push(event); return true })
+      await again.session.reconcileSubagents()
+      expect(third).toEqual([])
+      second.session.close()
+      again.session.close()
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+})

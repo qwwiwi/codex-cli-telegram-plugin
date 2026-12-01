@@ -1521,13 +1521,23 @@ export class CodexSession {
 
   /** A known child's turn finished: one wake per child turn, now when the parent is idle, else when it ends. */
   private childFinished(main: string, threadId: string, turnId: string | undefined, status: 'completed' | 'failed'): void {
-    if (!this.subagents.has(main, threadId) || !this.subagents.markReported(main, threadId, turnId)) return
-    const path = this.subagents.children(main).get(threadId)?.path
-    const event: SubagentFinished = { threadId, ...(turnId ? { turnId } : {}), ...(path ? { path } : {}), status }
+    const child = this.subagents.children(main).get(threadId)
+    if (!child || (turnId !== undefined && child.reported === turnId)) return
+    const event: SubagentFinished = { threadId, ...(turnId ? { turnId } : {}), ...(child.path ? { path: child.path } : {}), status }
+    // Durable first (review session.ts:1483): the completion is pending on disk before it counts as reported, and it
+    // leaves the ledger only once the inbox took the wake (flushSubagents).
+    const kept = this.subagents.addPending(main, event)
+    this.subagents.markReported(main, threadId, turnId)
     // Without a turn id a duplicate notification cannot be told apart: the child is dropped after one wake.
     if (!turnId) this.subagents.forget(main, threadId)
-    if (this.mainRunning()) this.subagents.addPending(main, event)
-    else if (!this.emitSubagent(event)) this.subagents.addPending(main, event)
+    if (this.mainRunning()) {
+      if (!kept) this.settings.onWarning?.('The subagent ledger is full; the completion of ' + threadId + ' wakes nothing')
+      return
+    }
+    if (!kept && !this.emitSubagent(event)) {
+      this.settings.onWarning?.('The subagent ledger is full; the completion of ' + threadId + ' wakes nothing')
+    }
+    this.flushSubagents(main)
   }
 
   /** False when the bridge did not take the wake (stopping, inbox full): the caller keeps it pending. */
@@ -1540,10 +1550,10 @@ export class CodexSession {
     }
   }
 
-  /** Wakes every pending completion of the main thread; one the bridge refuses stays pending. */
+  /** Wakes every pending completion of the main thread; each leaves the ledger only once the bridge took it. */
   private flushSubagents(main: string): void {
-    for (const event of this.subagents.takePending(main)) {
-      if (!this.emitSubagent(event)) this.subagents.addPending(main, event)
+    for (const event of this.subagents.pendingOf(main)) {
+      if (this.emitSubagent(event)) this.subagents.removePending(main, event)
     }
   }
 

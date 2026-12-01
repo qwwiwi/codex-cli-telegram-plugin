@@ -99,21 +99,29 @@ export class SubagentLedger {
     this.save({ ...this.state, children })
   }
 
-  /** A completion seen while the parent turn ran: woken when it ends. */
-  addPending(thread: string, event: SubagentFinished): void {
+  /** A finished child turn not yet woken. False when the ledger is full and could not keep it. */
+  addPending(thread: string, event: SubagentFinished): boolean {
     const current = this.forThread(thread)
-    if (current.pending.length >= LIMIT) return
-    if (current.pending.some(item => item.threadId === event.threadId && item.turnId === event.turnId)) return
+    if (current.pending.some(item => item.threadId === event.threadId && item.turnId === event.turnId)) return true
+    if (current.pending.length >= LIMIT) return false
     this.save({ ...current, pending: [...current.pending, FinishedSchema.parse(event)] })
+    return true
   }
 
-  /** Takes every pending completion of this main thread. */
-  takePending(thread: string): SubagentFinished[] {
-    if (this.state?.thread !== thread || !this.state.pending.length) return []
-    const pending = this.state.pending
-    this.save({ ...this.state, pending: [] })
-    return pending.map(item => ({ threadId: item.threadId, status: item.status,
+  /**
+   * Every pending completion of this main thread, left in the ledger: each is removed (removePending) only once the
+   * bridge's inbox durably took its wake, so a crash in between wakes it again (the inbox drops the repeat by id).
+   */
+  pendingOf(thread: string): SubagentFinished[] {
+    if (this.state?.thread !== thread) return []
+    return this.state.pending.map(item => ({ threadId: item.threadId, status: item.status,
       ...(item.turnId === undefined ? {} : { turnId: item.turnId }), ...(item.path === undefined ? {} : { path: item.path }) }))
+  }
+
+  removePending(thread: string, event: SubagentFinished): void {
+    if (this.state?.thread !== thread) return
+    const pending = this.state.pending.filter(item => item.threadId !== event.threadId || item.turnId !== event.turnId)
+    if (pending.length !== this.state.pending.length) this.save({ ...this.state, pending })
   }
 
   /** /stop or a change of the main thread: nothing of the old work wakes anything. */
