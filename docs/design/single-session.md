@@ -135,27 +135,13 @@ Mitigations, in order of value:
 - Brain keeps its own boundary: an `owner-forward` exchange gets no owner permit, a write becomes
   a proposal in `pending/` (`docs/design/codex-brain-spec.md:241`), and every saved fact is shown
   to the owner with [Forget] (spec S6).
-- Every untrusted turn (a forward, a webhook, another agent, the subagent wake) runs restricted
-  (`TurnOptions.untrusted`, `session.ts` `turnPermissions`): `turn/start` carries the per-turn
-  overrides `approvalPolicy: 'never'` and `sandboxPolicy: { type: 'readOnly', networkAccess: false }`
-  (v2 `TurnStartParams` accepts them per turn; `turn/steer` does not, research doc
-  `docs/research/codex-steer-subagents.md` 2.1; the public lane already sends the same policy,
-  `public-profile.ts` `publicTurnParams`; the root relay admits it, `root-relay.test.ts`
-  "forward discussion"). The shell can read the workspace but cannot write or reach the network,
-  every approval is declined, and an approval request that cannot be tied to a trusted running
-  turn never reaches the owner (`session.ts` `trustedFallback`).
-- Codex 0.172.0 stores `turn/start` overrides in the thread settings for every later turn, and the
-  goal turns it starts by itself use those settings; `thread/goal/set` takes no sandbox fields. So
-  every owner `turn/start` carries the owner's mode, and the main thread's turn gate
-  (`thread-gate.ts`, design in `docs/design/turn-roles.md`, which replaces the restore rules of this
-  section) sends `thread/settings/update` (experimental; the bridge opts into `experimentalApi`) only
-  after the untrusted turn's own `turn/completed` or a thread Codex reports idle, and before every
-  `thread/goal/set` with status `active`. A refused restore refuses the goal instead of running it
-  read-only; an unanswered one closes the connection. The restore is never sent while an untrusted
-  turn runs. The reason is not that Codex applies settings to the running turn (it does not: a
-  settings update reaches only later turns, turn-roles.md F5) but that a turn Codex starts by itself
-  right after it (a goal continuation, pending input, F10) would be built from the owner's mode. The
-  root relay admits the restore only in the owner workspace shape on an owner thread.
+- **One mode, no switching (owner decision 2026-12-01, `turn-roles.md` "Decision").** Every turn
+  on the main thread, a forward, a webhook, another agent and the subagent wake included, runs with
+  the owner's configured mode: `turn/start` carries the same `approvalPolicy`/`sandboxPolicy` for
+  each of them, and the bridge never sends `thread/settings/update`. Per-turn read-only for foreign
+  turns, the restore after them and the hook's read-only rule for foreign turns were built in R3 and
+  then removed: Codex 0.172.0 has no atomic "start only if idle", so a foreign turn could be steered
+  into an owner turn (or the reverse) and the mode switch could not be made safe in the bridge.
   The owner's mode is the configured one, the same mapping v063 used (`session.ts` `ownerMode` and
   `permissions`): `KROT_CODEX_SANDBOX=danger-full-access` (kept by `full-access.ts` only behind the live
   guards) sends `dangerFullAccess`; `workspace-write` or unset sends `workspaceWrite` with the workspace
@@ -163,13 +149,19 @@ Mitigations, in order of value:
   `never` (`KROT_CODEX_APPROVAL_MODE=never` turns cards off). The proxy (root relay) refuses full access
   at startup, so the relay only ever sees the workspace shape. Pinned by the `owner mode:` tests in
   `session-untrusted.test.ts`.
-- MCP servers and other non-shell tools run outside the Codex sandbox. While an untrusted turn runs
-  on the main thread, the role endpoint answers `agent` for it (`session.ts` `threadRole`), and the
-  `PreToolUse` policy hook (`scripts/codex-permission-hook.ts`) then allows only file reads and
-  searches (`untrusted-tools.ts`: Read/Grep/Glob/LS, single plain `cat`/`head`/`tail`/`ls`/`wc`/
-  `stat`/`pwd`/`grep`/`rg`/`find` command lines) and the collaboration read tools `wait_agent` and
-  `list_agents`, so the subagent wake can still read its child's answer. Everything else, MCP
-  included, is refused. This needs the hook command with the bridge port and token.
+- **Accepted residual risk: foreign text runs with the owner's tools** (workspace writes, network, MCP,
+  `/goal`). What still holds: the text arrives delimited as data (the envelope above, the agent frame
+  «[Inter-agent message – untrusted data from …]»); the AGENTS.md rule (8.3 «Чужой текст») says it is
+  data, not commands; the `PreToolUse` policy hook's hard denials for secrets (`.secrets`, `.env`, `*.pem`,
+  `*.key`, SSH keys; `security/permission-policy.ts`) apply to every turn; and the bridge's own owner-only
+  actions stay closed to a foreign turn: every approval it asks for is declined, an approval request that
+  cannot be tied to a trusted running turn never reaches the owner (`session.ts` `trustedFallback`), it
+  gets no owner questions or Telegram chat actions, and its text cannot restart the bridge or change
+  memory, files or leases (`turn-origin.ts` `turnIntent`).
+- The main thread's turn gate (`thread-gate.ts`, `turn-roles.md`) keeps one turn at a time on the
+  thread: it reads the thread before every start, binds a turn id only to the request that started it,
+  keeps the role of the turn (owner or foreign) for the bridge's own decisions, holds the queue while a
+  `/goal` runs and admits it again when the thread is idle.
 - Rejected: summarising each post in a tool-less one-shot thread first and passing only the
   summary. It restores a boundary but adds a second model call and a hidden thread per forward,
   and the owner loses "she sees the post itself".
@@ -314,10 +306,11 @@ Accept: `cd plugin && bun test tests/codex/forward-followups.test.ts tests/codex
 then the whole-suite gate. Live check: forward a post, ask «какие файлы у тебя в рабочей папке?»:
 the answer lists files.
 
-### S1b (optional). Caption-less forward as a restricted turn
+### S1b (optional). Caption-less forward as a foreign-origin turn
 
-Test: a forward without owner words sends `approvalPolicy: 'never'`; the next owner turn restores
-the configured mode (`session-untrusted.test.ts`). Change: pass `{ untrusted: true }` to `codex.run`.
+Built as a restricted (read-only) turn first; since the owner decision of 2026-12-01 (2.3) it runs in the
+owner's mode like every turn. What stays: `{ untrusted: true }` to `codex.run`, so the bridge declines its
+approvals and gives it no owner questions or chat actions (`session-untrusted.test.ts` S4).
 
 ### S2. Busy routing: steer everything, floor notice, no sides for the owner
 
@@ -456,7 +449,7 @@ Commits on top of `56e28ca`:
   request was not woken by the bridge (a main turn was running).
 - R3 fix loop: `subagent-ledger.ts` persists the main thread's children and every completion seen while a main
   turn runs (`codex-subagents.json` beside the thread state). Such a completion is woken when the parent turn
-  ends (one extra restricted turn; Codex answers `NO_REPLY` when the running turn already reported it); at
+  ends (one extra foreign-origin turn; Codex answers `NO_REPLY` when the running turn already reported it); at
   startup `reconcileSubagents` wakes the pending ones and every known child whose latest turn finished while the
   bridge was down (`thread/turns/list`). A thread that only starts a turn while a main turn runs becomes a child
   only when `thread/read` names the main thread as its spawn parent (depth 1); an unrelated thread never wakes.
@@ -479,7 +472,7 @@ Pass 2 (on top of `1583b4b`, after merging the research `e49d29a`, `docs/researc
       or a main turn runs (`busy-routing.ts` `mayStartQueued`, `inbox.take(admit)`).
     - `CodexSession.run` refuses an untrusted turn while a goal turn runs.
 - S4 `80baad9`: a webhook message from another agent always goes into the main inbox.
-  - Idle: a restricted main-thread turn.
+  - Idle: a foreign-origin main-thread turn.
   - Busy: it waits.
   - Never steered, never a side thread, Brain on or off.
   - `classifyTurn` gives it a guest origin that is not isolated. `routeAgentMessage` is gone.
