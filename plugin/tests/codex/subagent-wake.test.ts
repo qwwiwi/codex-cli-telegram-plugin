@@ -59,7 +59,7 @@ function fakeSession(onSubagentFinished: (event: Finished) => boolean | void) {
 const spawned = (turnId: string, child: string) => ({ threadId: 'main', turnId, item: {
   type: 'subAgentActivity', id: 'a-' + child, kind: 'started', agentThreadId: child, agentPath: 'research/report' } })
 
-test('S3b: a subagent that finishes after its main turn ended reports once, with its thread and task path', async () => {
+test('[R03] S3b: a subagent that finishes after its main turn ended reports once, with its thread and task path', async () => {
   const finished: Finished[] = []
   const { session, emit, close } = fakeSession(event => { finished.push(event) })
   try {
@@ -82,7 +82,7 @@ test('S3b: a subagent that finishes after its main turn ended reports once, with
   } finally { close() }
 })
 
-test('R3-A5: a child that finishes during the parent turn (maybe its final request) wakes once when the parent ends', async () => {
+test('[R03] R3-A5: a child that finishes during the parent turn (maybe its final request) wakes once when the parent ends', async () => {
   const finished: Finished[] = []
   const { session, emit, close } = fakeSession(event => { finished.push(event) })
   try {

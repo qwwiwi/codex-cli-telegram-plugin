@@ -61,7 +61,7 @@ test('[R10] release notes, the changelog and a Releases link for v0.1.0 are publ
   expect(line!).toContain('CHANGELOG.md')
 })
 
-test('[R15][R18] the operator guide shows how to enable Codex subagents with the v2 table and its hint text', () => {
+test('[R03][R15][R18] the operator guide shows how to enable Codex subagents with the v2 table and its hint text', () => {
   const doc = read('plugin/docs/install.md')
   const section = doc.slice(doc.indexOf('## Codex subagents'))
   expect(section.startsWith('## Codex subagents')).toBe(true)

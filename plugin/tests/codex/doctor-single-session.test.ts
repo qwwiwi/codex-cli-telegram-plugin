@@ -20,7 +20,7 @@ function withHomes(run: (codexHome: string, workspace: string) => void) {
 const table = '[features.multi_agent_v2]\nenabled = true\nmulti_agent_mode_hint_text = """\nYou are a dispatcher.\nDelegate.\n"""\n'
 const rule = DISPATCHER_HEADING + '\nКороткий вопрос: отвечаю сам. Задача дольше минуты: субагент.\n'
 
-test('S3: no warning when the multi_agent_v2 table with the hint text is on and AGENTS.md has the dispatcher rule', () => withHomes((codexHome, workspace) => {
+test('[R03] S3: no warning when the multi_agent_v2 table with the hint text is on and AGENTS.md has the dispatcher rule', () => withHomes((codexHome, workspace) => {
   writeFileSync(join(codexHome, 'config.toml'), 'model = "gpt-5"\n\n[features]\ngoals = true\n\n' + table)
   writeFileSync(join(workspace, 'AGENTS.md'), '# Agent\n\n' + rule)
   expect(singleSessionProblems({ codexHome, workspace })).toEqual([])
