@@ -28,7 +28,7 @@ const rawBind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transf
     finishOrdinaryReply = async () => {}, forgotten = [], timers = [],
     ownerTurn = (_, parts) => parts.filter(Boolean).join(String.fromCharCode(10)) } = deps
   const noop = () => {}
-  let task, cancelMedia, mainStartedAt, recoveringInbox, recoveryTimer, stopEpoch = 0, heldUntrusted = false
+  let task, cancelMedia, mainStartedAt, recoveringInbox, recoveryTimer, liveFollowUp, stopEpoch = 0, heldUntrusted = false
   // A fake clock: timers are recorded (callback, delay) and fired by the test.
   const setTimeout = (callback, delay) => { timers.push({ callback, delay }); return {} }
   const inboxRetryDelay = () => 1000

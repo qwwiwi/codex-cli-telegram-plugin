@@ -2097,20 +2097,26 @@ async function main(): Promise<void> {
 
     async function cancelCurrentTurn(): Promise<boolean> {
       stopEpoch++
-      cancelPendingBridgeRestart()
-      inbox.cancelContinuation()
-      // A subagent still running is interrupted, and one that ends after /stop wakes nothing, also when no main
-      // turn was running.
-      const children = codex.forgetSubagents()
-      ownerEffects.withdrawPendingTask(codex.currentThread)
-      approvals?.cancelAll()
-      questions.cancel()
-      await goalStarting?.catch(() => undefined)
-      if (controls.goalThread && controls.goalThread === codex.currentThread && goalActive) {
-        await codex.setGoal(controls.goalThread, 'paused')
-        setGoalActive(false)
+      const followUp = liveFollowUp
+      try {
+        cancelPendingBridgeRestart()
+        inbox.cancelContinuation()
+        // A subagent still running is interrupted, and one that ends after /stop wakes nothing, also when no main
+        // turn was running.
+        const children = codex.forgetSubagents()
+        ownerEffects.withdrawPendingTask(codex.currentThread)
+        approvals?.cancelAll()
+        questions.cancel()
+        await goalStarting?.catch(() => undefined)
+        if (controls.goalThread && controls.goalThread === codex.currentThread && goalActive) {
+          await codex.setGoal(controls.goalThread, 'paused')
+          setGoalActive(false)
+        }
+        return cancelMedia ? (cancelMedia(), true) : (await codex.stop()) || children > 0
+      } finally {
+        // Releasing the follow-up can start a queued turn. Request the interrupt first.
+        followUp?.controller.abort()
       }
-      return cancelMedia ? (cancelMedia(), true) : (await codex.stop()) || children > 0
     }
 
     async function stop(): Promise<void> {
@@ -2246,6 +2252,7 @@ async function main(): Promise<void> {
       }
       resetting = true
       try {
+        liveFollowUp?.controller.abort()
         if (name === 'new' && (task || codex.isRunning || goalActive)) {
           await cancelCurrentTurn()
           await task
@@ -2396,10 +2403,12 @@ async function main(): Promise<void> {
       })
     }
 
-    let liveFollowUpId: number | undefined
+    let liveFollowUp: { id: number; controller: AbortController } | undefined
     async function steerClaimed(messages: Message[], turnId: string): Promise<void> {
       const id = messages[0]!.message_id
-      liveFollowUpId = id
+      const controller = new AbortController()
+      // The inbox admits only one follow-up at a time.
+      liveFollowUp = { id, controller }
       const epoch = stopEpoch
       let accepted = false
       try {
@@ -2409,7 +2418,7 @@ async function main(): Promise<void> {
         const sanitized = withoutForeignReply(messages, ownerId, bot.botInfo.id)
         const input = await prepareMessages(sanitized)
         if (stopping || inbox.uncertainFollowUp?.message_id !== id) return
-        if (input.kind === 'input' && epoch === stopEpoch &&
+        if (input.kind === 'input' && epoch === stopEpoch && !controller.signal.aborted &&
             !(selfRestartEnabled && ownerRequestedBridgeRestart(restartOwnerText(messages[0]!, input.ownerTranscript), !proxy))) {
           // Only the owner's own words join his running turn (with Brain on: his confirmed voice, no pasted
           // foreign text); anything else runs as a turn of its own with its own origin.
@@ -2421,14 +2430,13 @@ async function main(): Promise<void> {
             // From here a restart cannot tell whether Codex got it (side-recovery.ts); before, it is re-queued.
             inbox.sendingFollowUp(id)
             accepted = await codex.steer([followUpInstructions, agentChatInstructions, chatContext(sanitized), input.text]
-              .filter(Boolean).join('\n\n'), id, input.images, turnId)
+              .filter(Boolean).join('\n\n'), id, input.images, turnId, { signal: controller.signal })
           }
         }
       } catch { log.info('Could not steer the current turn; preserving Telegram follow-up') }
-      finally { liveFollowUpId = undefined }
+      finally { liveFollowUp = undefined }
       if (stopping) return
-      // Refused (no active turn, a compact or review turn, another turn id) or not the owner's words: it waits
-      // silently in arrival order and runs as the next turn.
+      // Without confirmed delivery, the follow-up waits silently in arrival order and runs as its own turn.
       inbox.finishFollowUp(id, !accepted)
       if (accepted) log.info('Codex active turn received a Telegram follow-up', { album: messages.length > 1 })
       startNext()
@@ -3133,7 +3141,7 @@ async function main(): Promise<void> {
         inbox.retryClaim()
         // Never quotes a synthetic id; a refused notice does not block clearing the record.
         await recoverInterruptedWork(inbox, {
-          liveFollowUpId,
+          liveFollowUpId: liveFollowUp?.id,
           send: async notice => {
             await withoutDeletedQuote(id => telegram.sendMessage(ownerChat, notice.text,
               id === undefined ? {} : { reply_to_message_id: id }), notice.replyTo)

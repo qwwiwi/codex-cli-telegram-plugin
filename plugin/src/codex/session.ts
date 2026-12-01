@@ -1230,12 +1230,13 @@ export class CodexSession {
 
   /**
    * Steers the owner's running turn. A gate refusal returns false and a Codex refusal throws.
-   * After the response deadline, the steer stays pending until the RPC answers or history shows the input.
+   * After the response deadline, a late answer or history can still confirm delivery. If reconciliation
+   * runs out of attempts or is cancelled, return false so the owner input can run as its own turn.
    */
   async steer(text: string, messageId: number, imagePaths: readonly string[] = [], expected = this.steerableTurn,
-    options: { retryHistory?: false } = {}): Promise<boolean> {
+    options: { retryHistory?: false; signal?: AbortSignal } = {}): Promise<boolean> {
     const gate = this.gate
-    if (!gate || expected === undefined) return false
+    if (!gate || expected === undefined || options.signal?.aborted) return false
     const admitted = this.dispatch({ type: 'requestSteer', expected }).some(effect => effect.type === 'steer' && effect.admitted)
     if (!admitted) return false
     const epoch = this.gateEpoch
@@ -1244,6 +1245,9 @@ export class CodexSession {
     const signal = controller.signal
     const { promise: deadline, resolve: onTimeout } = Promise.withResolvers<void>()
     const history = deadline.then(() => this.reconcileSteer(gate.thread, expected, text, signal, options.retryHistory !== false))
+    const { promise: cancelled, resolve: cancel } = Promise.withResolvers<false>()
+    const onAbort = () => cancel(false)
+    options.signal?.addEventListener('abort', onAbort, { once: true })
     try {
       const ack = this.rpc.request('turn/steer', {
         threadId: gate.thread,
@@ -1255,7 +1259,8 @@ export class CodexSession {
         onTimeout()
         return history
       })
-      const delivered = await Promise.race([ack, history])
+      const delivered = await Promise.race([ack, history, cancelled])
+      // An uncertain steer may have reached Codex, so it still counts for T26.
       settled(true)
       return delivered
     } catch (error) {
@@ -1263,6 +1268,7 @@ export class CodexSession {
       settled(rpcFailure(error) !== 'rejected')
       throw error
     } finally {
+      options.signal?.removeEventListener('abort', onAbort)
       controller.abort()
     }
   }
@@ -1270,7 +1276,7 @@ export class CodexSession {
   // Pending input may appear in a later turn, even after the first history read.
   private async reconcileSteer(threadId: string, turnId: string, text: string, signal: AbortSignal, retry: boolean): Promise<boolean> {
     await this.turnEnded(turnId, signal)
-    for (let delay = 250; ; delay = Math.min(delay * 2, 30_000)) {
+    for (let remaining = retry ? 4 : 1, delay = 250; remaining > 0; remaining--, delay *= 2) {
       signal.throwIfAborted()
       // The exact shape the root relay admits for thread/turns/list.
       const list = await this.rpc.request('thread/turns/list', {
@@ -1284,9 +1290,9 @@ export class CodexSession {
       if (at >= 0 && turns.slice(0, at + 1).some(turn => Array.isArray(turn.items) && turn.items.map(object).some(item =>
         item.type === 'userMessage' && Array.isArray(item.content) &&
         item.content.map(object).some(part => part.type === 'text' && part.text === text)))) return true
-      if (!retry) return false
-      await sleep(delay, undefined, { signal })
+      if (remaining > 1) await sleep(delay, undefined, { signal })
     }
+    return false
   }
 
   /** Waits until the target leaves the gate or the steer is settled. */

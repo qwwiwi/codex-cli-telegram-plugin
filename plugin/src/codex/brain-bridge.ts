@@ -52,7 +52,7 @@ interface BridgeInput extends TurnStartInput {
   tsIn?: string
 }
 
-type RpcRequest = (method: string, params: Json, timeout?: number) => Promise<Json>
+type RpcRequest = CodexRpc['request']
 type BridgeRole = SessionIntent['role']
 interface ExecutionState {
   role: BridgeRole
@@ -554,7 +554,7 @@ export function createBrainBridge(options: BrainOptions) {
     migrate: migrateIfPossible, lastHandoff: () => readJson(lastDeliveryPath, HandoffSchema),
   })
 
-  async function request(send: RpcRequest, method: string, params: Json, timeout?: number): Promise<Json> {
+  async function request(send: RpcRequest, method: string, params: Json, timeout?: Parameters<RpcRequest>[2]): Promise<Json> {
     if (!['thread/start', 'thread/resume', 'thread/fork', 'thread/compact/start', 'turn/start'].includes(method)
       || !config().enabled) {
       return send(method, params, timeout)

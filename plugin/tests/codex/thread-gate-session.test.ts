@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { CodexRpcError, type CodexEvent, type CodexRpc, type Json } from '../../src/codex/rpc.js'
+import { withoutForeignReply } from '../../src/codex/busy-routing.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { ownerProvenance } from '../../src/codex/provenance.js'
 import { requeueRefused } from '../../src/codex/queued-turn.js'
 import { CodexSession, TurnRefusedError } from '../../src/codex/session.js'
-import { legacyOwnerOrigin } from '../../src/codex/turn-origin.js'
+import { classifyTurn, legacyOwnerOrigin, ownerOrigin } from '../../src/codex/turn-origin.js'
 
 // CodexSession driven through the turn gate (docs/design/turn-roles.md) against an in-memory app-server.
 
@@ -140,8 +141,8 @@ function fixture(rpc: ScriptRpc, at?: string) {
     record: () => JSON.parse(readFileSync(join(cwd, 'codex-turn-gate.json'), 'utf8')) as Json }
 }
 
-async function until(check: () => boolean): Promise<void> {
-  for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 2))
+async function until(check: () => boolean, attempts = 200): Promise<void> {
+  for (let i = 0; i < attempts && !check(); i++) await new Promise(resolve => setTimeout(resolve, 2))
   expect(check()).toBe(true)
 }
 
@@ -547,8 +548,8 @@ for (const history of ['times out', 'omits pending input'] as const) {
     const { session, complete } = fixture(rpc)
     const owner = session.run('owner task')
     await until(() => session.steerableTurn === 'turn-1')
-    let outcome: boolean | 'pending' | undefined = 'pending'
-    const steer = session.steer('one more thing', 7).then(value => { outcome = value })
+    let pending = true
+    const steer = session.steer('one more thing', 7).finally(() => { pending = false })
     await until(() => rpc.held.length === 1)
     rpc.timeout('turn/steer')
     complete('turn-1')
@@ -557,12 +558,11 @@ for (const history of ['times out', 'omits pending input'] as const) {
     if (history === 'times out') rpc.timeout('thread/turns/list')
     else rpc.release('thread/turns/list', { data: [historyTurn('turn-1', 'owner task')] })
     await Bun.sleep(10)
-    expect(outcome).toBe('pending')
+    expect(pending).toBe(true)
     expect(count(rpc, 'thread/turns/list')).toBe(1)
     await until(() => rpc.held.some(call => call.method === 'thread/turns/list'))
     rpc.release('thread/turns/list', { data: [historyTurn('pending-turn', 'one more thing'), historyTurn('turn-1', 'owner task')] })
-    await steer
-    expect(outcome).toBe(true)
+    expect(await steer).toBe(true)
     expect(count(rpc, 'turn/steer')).toBe(1)
     expect(count(rpc, 'turn/start')).toBe(1)
   })
@@ -593,6 +593,104 @@ test('972 a correlated late steer response can settle an inconclusive history re
     expect(count(rpc, 'thread/turns/list')).toBe(1)
   }
 })
+
+// Bind the production follow-up and command callbacks without starting the Telegram poller.
+const server = readFileSync(join(import.meta.dir, '../../src/codex/server.ts'), 'utf8')
+function serverSection(from: string, to: string): string {
+  const start = server.indexOf(from)
+  const end = server.indexOf(to, start + 1)
+  if (start < 0 || end < 0) throw new Error('Missing server callback: ' + from.trim())
+  return server.slice(start, end)
+}
+const bindSteerCommands = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+  const { codex, inbox, drains, classifyTurn, ownerOrigin, ownerProvenance, withoutForeignReply } = deps
+  const noop = () => {}
+  const ownerId = 42, ownerChat = '42', bot = { botInfo: { id: 7 } }
+  const stopping = false, recoveringInbox = false, recoveringGoal = false, deliveringGoal = false
+  let stopEpoch = 0, resetting = false, plans = []
+  const task = undefined, goalActive = false, goalStarting = undefined, cancelMedia = undefined
+  const selfRestartEnabled = false, brain = { enabled: false }, brainKey = () => 'test:1'
+  const followUpInstructions = '', agentChatInstructions = '', chatContext = noop
+  const prepareMessages = async ([message]) => ({ kind: 'input', text: message.text, images: [] })
+  const bridgeRestart = { cancel: noop }, restartHandoff = undefined
+  const ownerEffects = { withdrawPendingTask: noop }, questions = { cancel: noop }, approvals = undefined
+  const controls = {}, work = { hasBackground: false }, memory = undefined
+  const send = async () => {}, telegram = { sendMessage: send }, hud = { updateNow: noop }
+  const log = { info: noop }, commands = { accepts: () => true }
+  const warnError = error => { throw error }
+  const startNext = () => { if (!resetting) drains.push(codex.currentThread) }
+  ${serverSection('    let liveFollowUp', '    // Owner input only:')}
+  ${serverSection('    function cancelPendingBridgeRestart()', '    async function handleMemory(')}
+  ${serverSection('    async function handleCommand(', '    bot.callbackQuery([HUD_PREFIX')}
+  return { steerClaimed, handleCommand }
+`)) as (deps: {
+  codex: CodexSession; inbox: CodexInbox; drains: Array<string | null>; classifyTurn: typeof classifyTurn;
+  ownerOrigin: typeof ownerOrigin; ownerProvenance: typeof ownerProvenance; withoutForeignReply: typeof withoutForeignReply;
+}) => {
+  steerClaimed: (messages: ReturnType<typeof ownerMessage>[], turnId: string) => Promise<void>;
+  handleCommand: (name: string, args: string) => Promise<void>;
+}
+
+function ownerMessage(message_id: number, text: string) {
+  return { message_id, text, date: 1, chat: { id: 42, type: 'private' as const, first_name: 'Owner' },
+    from: { id: 42, is_bot: false, first_name: 'Owner' } }
+}
+
+for (const scenario of ['history omits the steer', 'history refuses every read', '/stop during the hold', '/new during the hold'] as const) {
+  test(`972 releases the inbox and requeues the owner input once when ${scenario}`, async () => {
+    const rpc = new ScriptRpc()
+    rpc.hold.add('turn/steer')
+    rpc.hold.add('thread/turns/list')
+    const { session, complete, cwd } = fixture(rpc)
+    const inbox = new CodexInbox(cwd, 42)
+    const drains: Array<string | null> = []
+    const { steerClaimed, handleCommand } = bindSteerCommands({ codex: session, inbox, drains,
+      classifyTurn, ownerOrigin, ownerProvenance, withoutForeignReply })
+    const owner = session.run('owner task')
+    await until(() => session.steerableTurn === 'turn-1')
+    const message = ownerMessage(7, 'one more thing')
+    const later = ownerMessage(8, 'later owner input')
+    expect(inbox.beginFollowUp(message, ownerProvenance)).toBe('accepted')
+    const followUp = steerClaimed([message], 'turn-1')
+    try {
+      await until(() => rpc.held.some(call => call.method === 'turn/steer'))
+      rpc.timeout('turn/steer')
+      complete('turn-1')
+      await owner
+      inbox.receive(later, ownerProvenance)
+      await until(() => count(rpc, 'thread/turns/list') === 1)
+      expect(inbox.take()).toBeUndefined()
+
+      if (scenario === '/stop during the hold' || scenario === '/new during the hold') {
+        await handleCommand(scenario === '/stop during the hold' ? 'stop' : 'new', '')
+      } else {
+        for (let read = 1; read <= 4; read++) {
+          await until(() => count(rpc, 'thread/turns/list') === read, 750)
+          if (scenario === 'history refuses every read') rpc.refuse('thread/turns/list')
+          else rpc.release('thread/turns/list', { data: [historyTurn('turn-1', 'owner task')] })
+        }
+      }
+
+      const state = await Promise.race([followUp.then(() => 'released'), Bun.sleep(200).then(() => 'held')])
+      expect(state).toBe('released')
+      expect(count(rpc, 'thread/turns/list')).toBe(scenario.startsWith('/') ? 1 : 4)
+      const deadline = rpc.calls.find(call => call.method === 'turn/steer')?.nonFatal
+      expect(typeof deadline === 'object' && deadline.signal.aborted).toBe(true)
+      expect(drains.length).toBeGreaterThan(0)
+      expect(drains.every(thread => thread === (scenario === '/new during the hold' ? null : 'main'))).toBe(true)
+      const saved = new CodexInbox(cwd, 42)
+      expect(saved.uncertainFollowUp).toBeUndefined()
+      expect(saved.take()).toEqual([message])
+      saved.finish(message.message_id)
+      expect(saved.take()).toEqual([later])
+      saved.finish(later.message_id)
+      expect(saved.take()).toBeUndefined()
+    } finally {
+      rpc.close()
+      await followUp
+    }
+  })
+}
 
 test('972 a failed inbox sent-marker write prevents turn/start and permits a safe retry', async () => {
   const rpc = new ScriptRpc()

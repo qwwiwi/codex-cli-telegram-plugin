@@ -66,7 +66,7 @@ const bindSteer = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).tran
   const launchSideReply = () => false
   const watcher = { maybeAutoReply: async () => ({ replied: false }) }
   const queueNotices = { notify: async (_id, text) => sent(text), pickedUp: async () => {} }
-  ${section('    let liveFollowUpId:', '    // Owner input only: Telegram updates')}
+  ${section('    let liveFollowUp:', '    // Owner input only: Telegram updates')}
   return { steerClaimed, starts: () => starts }
 `))
 
