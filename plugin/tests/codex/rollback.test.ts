@@ -198,3 +198,20 @@ exit 0
   expect(readFileSync(envFile, 'utf8')).toBe(original)
   expect(existsSync(env.SETUP_ACTIVE)).toBe(true)
 })
+
+test('opus B3 review: a failed copy of plugin/.env never overwrites the intact file', () => {
+  const { root, repo, env, git, head, old } = fixture(drained)
+  const envFile = join(repo, 'plugin/.env')
+  const original = readFileSync(envFile, 'utf8') + 'KROT_AUTO_UPDATE=1\n'
+  writeFileSync(envFile, original, { mode: 0o600 })
+  // The backup copy dies half way (a full disk): it leaves a truncated file behind and fails.
+  writeFileSync(join(root, 'bin', 'cp'), `#!/usr/bin/env bash
+if [[ "\${@: -1}" == *.env ]]; then printf 'TELEGRAM_STATE' > "\${@: -1}"; exit 1; fi
+exec /bin/cp "$@"
+`, { mode: 0o700 })
+  const result = command(repo, env, 'bash', './rollback.sh', '--to', old)
+  expect(result.code).not.toBe(0)
+  expect(git('rev-parse', 'HEAD')).toBe(head)
+  expect(readFileSync(envFile, 'utf8')).toBe(original)
+  expect(existsSync(env.SETUP_ACTIVE)).toBe(true)
+})

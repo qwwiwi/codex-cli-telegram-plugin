@@ -97,7 +97,8 @@ restart_service() {
 
 restore_previous() {
   printf '%s\n' 'Откат не выполнен. Возвращаю версию, с которой он начинался, и запускаю службу.' >&2
-  [[ -z ${env_backup:-} || ! -f $env_backup ]] || cp -p -- "$env_backup" "$env_file" || true
+  # Only once plugin/.env was replaced: a backup copy that failed half way must never overwrite the intact file.
+  (( ${env_replaced:-0} )) && cp -p -- "$env_backup" "$env_file" || true
   git switch --quiet "$previous" 2>/dev/null || git switch --quiet --detach "$old" || true
   (cd "$setup_repo/plugin" && setup_install_deps) || true
   systemctl --user start "$unit" || true
@@ -130,6 +131,7 @@ awk '/^[[:space:]]*(export[[:space:]]+)?KROT_(UPDATE_BRANCH|AUTO_UPDATE)=/ { pri
   END { print "KROT_AUTO_UPDATE=0" }' "$env_backup" > "$env_next" || setup_fail 'Не удалось подготовить plugin/.env.'
 chmod 600 -- "$env_next"
 mv -f -- "$env_next" "$env_file"
+env_replaced=1
 echo 'Самообновление старой версии выключено: в plugin/.env KROT_AUTO_UPDATE=0, KROT_UPDATE_BRANCH закомментирован.'
 echo "Прежний plugin/.env сохранён: $env_backup"
 if git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then git switch --quiet "$branch"
