@@ -326,7 +326,9 @@ export class CodexInbox {
     const group = message.media_group_id
     if (group && !/^[a-zA-Z0-9_-]{1,64}$/.test(group)) throw new Error('Invalid Telegram media group')
     const count = this.state.ready.length + Object.keys(this.state.albums).length + Number(!!this.state.followUp)
-    if (count >= limit && (!group || !Object.hasOwn(this.state.albums, group))) return 'full'
+    // The limit holds foreign input (agents, webhooks, wakes) back; the owner's own message is always kept
+    // (review server.ts:2437): Telegram has advanced past it, so refusing it here would lose it.
+    if (count >= limit && provenance.origin !== 'owner' && (!group || !Object.hasOwn(this.state.albums, group))) return 'full'
     const accepted = [...this.state.accepted.slice(-299), message.message_id]
     const origins = this.withOrigin(message, provenance)
     const existing = group && Object.hasOwn(this.state.albums, group) ? this.state.albums[group]! : []

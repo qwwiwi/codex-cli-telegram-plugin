@@ -2436,7 +2436,8 @@ async function main(): Promise<void> {
       try {
         const outcome = inbox.receive(message, ownerProvenance)
         if (outcome === 'full') {
-          await send('Очередь заполнена. Отправь это сообщение позже.')
+          // Only an eleventh item of one album can be refused now; no bot-made notice (single session, item 11).
+          log.warn('An owner message was not queued: its album is full', { messageId: message.message_id })
         } else if (outcome === 'accepted') {
           // Keep the HUD card under the owner's latest message (bursts coalesce in HudAnchor).
           if (hudReady) hudAnchor.ownerMessage()

@@ -137,3 +137,14 @@ test('opus B2: while the restart recovery runs, an owner message is queued, neve
   await Bun.sleep(5)
   expect(live.calls).toContain('steer')
 })
+
+test('review server.ts:2437 a full queue never drops an owner message and the bot writes no notice of its own', async () => {
+  const { inbox, calls, deliver } = harness()
+  const messages = Array.from({ length: 20 }, (_, index) => text('сообщение ' + index))
+  for (const message of messages) await deliver(message)
+  expect(calls.filter(call => call.startsWith('send:'))).toEqual([])
+  for (const message of messages) expect(inbox.isQueued(message.message_id)).toBe(true)
+  // Input from another agent still meets the limit.
+  const agent = { ...text('agent'), message_id: -5 }
+  expect(inbox.receive(agent, agentProvenance('peer'))).toBe('full')
+})
