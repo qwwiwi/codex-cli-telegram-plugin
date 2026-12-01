@@ -97,6 +97,7 @@ restart_service() {
 
 restore_previous() {
   printf '%s\n' 'Откат не выполнен. Возвращаю версию, с которой он начинался, и запускаю службу.' >&2
+  [[ -z ${env_backup:-} || ! -f $env_backup ]] || cp -p -- "$env_backup" "$env_file" || true
   git switch --quiet "$previous" 2>/dev/null || git switch --quiet --detach "$old" || true
   (cd "$setup_repo/plugin" && setup_install_deps) || true
   systemctl --user start "$unit" || true
@@ -118,6 +119,19 @@ tar -czf "$backup" -C "$(dirname -- "$state_dir")" "$(basename -- "$state_dir")"
 
 echo "Переключаю копию на $branch."
 trap restore_previous EXIT
+# The old build's /update and automatic update (self-update.ts) fetch KROT_UPDATE_BRANCH from origin even on a
+# branch without an upstream, so with it set they would fast-forward the rollback branch back to the new code.
+# For the rolled-back copy both are switched off in plugin/.env (values are never printed); the previous file is
+# kept beside it and put back if the rollback fails.
+env_backup=${backup%.tar.gz}.env
+cp -p -- "$env_file" "$env_backup" || setup_fail 'Не удалось сохранить копию plugin/.env.'
+env_next=${backup%.tar.gz}.env-next
+awk '/^[[:space:]]*(export[[:space:]]+)?KROT_(UPDATE_BRANCH|AUTO_UPDATE)=/ { print "# rollback.sh: " $0; next } { print }
+  END { print "KROT_AUTO_UPDATE=0" }' "$env_backup" > "$env_next" || setup_fail 'Не удалось подготовить plugin/.env.'
+chmod 600 -- "$env_next"
+mv -f -- "$env_next" "$env_file"
+echo 'Самообновление старой версии выключено: в plugin/.env KROT_AUTO_UPDATE=0, KROT_UPDATE_BRANCH закомментирован.'
+echo "Прежний plugin/.env сохранён: $env_backup"
 if git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then git switch --quiet "$branch"
 else git switch --quiet -c "$branch" "$target"; fi
 # update.sh reads it to name the way forward from the rollback branch.
@@ -131,5 +145,5 @@ if ! systemctl --user start "$unit" || ! systemctl --user is-active --quiet "$un
 fi
 trap - EXIT
 printf '%s\n' "Откат выполнен: копия на ${target:0:12}, ветка $branch. Архив состояния: $backup" \
-  "Вернуться вперёд: git switch $previous и перезапуск службы." \
+  "Вернуться вперёд: git switch $previous, верни plugin/.env из $env_backup и перезапусти службу." \
   'Убери из AGENTS.md абзац о том, что мост сам начинает ход, когда субагент завершил работу: старая версия так не делает.'

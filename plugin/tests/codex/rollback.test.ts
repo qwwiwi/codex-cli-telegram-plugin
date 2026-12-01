@@ -88,7 +88,7 @@ test('R3-A6: rollback moves a drained copy back to the old commit with ingress s
   // The single-session branch is untouched: rolling forward again is a plain switch.
   expect(git('rev-parse', 'feature/single-session')).not.toBe(old)
   expect(readFileSync(join(state, 'codex-guests.log'), 'utf8')).toBe('guest-thread-1\nguest-thread-2\n')
-  const backups = readdirSync(join(root, 'state')).filter(name => name.startsWith('tyrande.before-rollback-'))
+  const backups = readdirSync(join(root, 'state')).filter(name => name.startsWith('tyrande.before-rollback-') && name.endsWith('.tar.gz'))
   expect(backups).toHaveLength(1)
   const listing = command(root, env, 'tar', '-tzf', join(root, 'state', backups[0]!))
   expect(listing.text).toContain('tyrande/codex-guests.log')
@@ -156,4 +156,45 @@ test('R3-A6: rollback dry-run changes nothing', () => {
   expect(result.code, result.text).toBe(0)
   expect(git('rev-parse', 'HEAD')).toBe(head)
   expect(existsSync(calls)).toBe(false)
+})
+
+test('opus B3: rollback switches the old build\'s self-update off, so /update or the timer cannot fast-forward it back', () => {
+  const { root, repo, env, git, old } = fixture(drained)
+  const envFile = join(repo, 'plugin/.env')
+  const original = readFileSync(envFile, 'utf8') + 'KROT_UPDATE_BRANCH=feature/single-session\nKROT_AUTO_UPDATE=1\n'
+  writeFileSync(envFile, original, { mode: 0o600 })
+  const result = command(repo, env, 'bash', './rollback.sh', '--to', old)
+  expect(result.code, result.text).toBe(0)
+  expect(git('rev-parse', 'HEAD')).toBe(old)
+  expect(result.text).not.toContain('never-printed')
+  expect(result.text).toContain('KROT_AUTO_UPDATE=0')
+  const active = readFileSync(envFile, 'utf8').split('\n').filter(line => line && !line.startsWith('#'))
+  // No branch to fetch from (the rollback branch has no upstream), automatic update off; the rest is kept.
+  expect(active.filter(line => line.startsWith('KROT_UPDATE_BRANCH='))).toEqual([])
+  expect(active.filter(line => line.startsWith('KROT_AUTO_UPDATE='))).toEqual(['KROT_AUTO_UPDATE=0'])
+  expect(active).toContain('TELEGRAM_BOT_TOKEN=never-printed')
+  expect(command(root, env, 'stat', '-c', '%a', envFile).text.trim()).toBe('600')
+  // The previous file is kept beside the state archive (outside the checkout), private, for the way forward.
+  const saved = readdirSync(join(root, 'state')).filter(name => name.startsWith('tyrande.before-rollback-') && name.endsWith('.env'))
+  expect(saved).toHaveLength(1)
+  expect(readFileSync(join(root, 'state', saved[0]!), 'utf8')).toBe(original)
+  expect(command(root, env, 'stat', '-c', '%a', join(root, 'state', saved[0]!)).text.trim()).toBe('600')
+})
+
+test('opus B3: a rollback that fails after the switch puts plugin/.env back as it was', () => {
+  const { root, repo, env, git, head, old } = fixture(drained)
+  const envFile = join(repo, 'plugin/.env')
+  const original = readFileSync(envFile, 'utf8') + 'KROT_UPDATE_BRANCH=feature/single-session\nKROT_AUTO_UPDATE=1\n'
+  writeFileSync(envFile, original, { mode: 0o600 })
+  // The old build's dependencies cannot be installed: the rollback is undone.
+  writeFileSync(join(root, 'bin', 'bun'), `#!/usr/bin/env bash
+if [[ "$1" == --no-env-file && "$2" == -e ]]; then exec "$SETUP_REAL_BUN" "$@"; fi
+[[ "$*" != *install* || -e "$SETUP_REPO/../rolled-forward" ]] || { : > "$SETUP_REPO/../rolled-forward"; exit 1; }
+exit 0
+`, { mode: 0o700 })
+  const result = command(repo, env, 'bash', './rollback.sh', '--to', old)
+  expect(result.code).not.toBe(0)
+  expect(git('rev-parse', 'HEAD')).toBe(head)
+  expect(readFileSync(envFile, 'utf8')).toBe(original)
+  expect(existsSync(env.SETUP_ACTIVE)).toBe(true)
 })

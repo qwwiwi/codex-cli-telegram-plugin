@@ -643,9 +643,16 @@ Rollback = move the copy back to `a59fb02` (the live build before the single ses
      shrank;
    - switches the copy to a local branch `rollback/<commit>` at the old commit (the current branch is untouched
      and recorded for `update.sh`), installs dependencies and starts the service; any failure switches back,
-     reinstalls and starts the previous version.
-   Tested in `plugin/tests/codex/rollback.test.ts` (temp git copy, stubbed `systemctl`).
-3. Roll forward again: `git switch <previous branch>`, then `./update.sh --restart`.
+     reinstalls and starts the previous version;
+   - switches the old build's self-update off before the switch: in `plugin/.env` every `KROT_UPDATE_BRANCH=`
+     and `KROT_AUTO_UPDATE=` line is commented out and `KROT_AUTO_UPDATE=0` is appended (values never printed).
+     Without this, `a59fb02`'s `/update` or its update timer fetches `KROT_UPDATE_BRANCH` from `origin` even on a
+     branch with no upstream (`self-update.ts:449`) and fast-forwards `rollback/<commit>` back to the new code.
+     The previous file is kept as `<state dir>.before-rollback-<UTC time>.env` (mode 600) and is put back if the
+     rollback fails.
+   Tested in `plugin/tests/codex/rollback.test.ts` (temp git copy, stubbed `systemctl`), including «opus B3».
+3. Roll forward again: `git switch <previous branch>`, put `plugin/.env` back from the saved `.env` file (or set
+   `KROT_UPDATE_BRANCH` / `KROT_AUTO_UPDATE` as before), then `./update.sh --restart`.
 
 Left by this branch and ignored by `a59fb02`: `codex-subagents.json` (the subagent ledger) and the inbox field
 `followUpNotSent`. State stays compatible:
