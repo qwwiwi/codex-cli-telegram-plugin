@@ -1,10 +1,14 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { CodexRpcError, type CodexEvent, type Json } from '../../src/codex/rpc.js'
+import { CodexRpcError, type CodexEvent, type CodexRpc, type Json } from '../../src/codex/rpc.js'
+import { CodexInbox } from '../../src/codex/inbox.js'
+import { ownerProvenance } from '../../src/codex/provenance.js'
+import { requeueRefused } from '../../src/codex/queued-turn.js'
 import { CodexSession, TurnRefusedError } from '../../src/codex/session.js'
+import { legacyOwnerOrigin } from '../../src/codex/turn-origin.js'
 
 // CodexSession driven through the turn gate (docs/design/turn-roles.md) against an in-memory app-server.
 
@@ -16,8 +20,9 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-type Call = { method: string; params: Json; nonFatal: number | undefined }
-type Held = { method: string; nonFatal: number | undefined; resolve: (value: Json) => void; reject: (error: Error) => void }
+type Deadline = Parameters<CodexRpc['request']>[2]
+type Call = { method: string; params: Json; nonFatal: Deadline }
+type Held = { method: string; nonFatal: Deadline; resolve: (value: Json) => void; reject: (error: Error) => void }
 
 /** The HeldRpc of session-untrusted.test.ts, extended: scripted reads and turn/start replies, reject, timeout. */
 class ScriptRpc {
@@ -35,7 +40,7 @@ class ScriptRpc {
 
   async initialize(): Promise<void> {}
 
-  request(method: string, params: Json, nonFatal?: number): Promise<Json> {
+  request(method: string, params: Json, nonFatal?: Deadline): Promise<Json> {
     this.calls.push({ method, params, nonFatal })
     if (this.stopped) return Promise.reject(new CodexRpcError('closed', 'closed'))
     if (this.hold.has(method)) {
@@ -55,6 +60,11 @@ class ScriptRpc {
   /** The RPC timer fired: a non-fatal request fails, a fatal one closes the connection (rpc.ts). */
   timeout(method: string): void {
     for (const call of this.take(method)) {
+      if (typeof call.nonFatal === 'object') {
+        this.held.push(call)
+        call.nonFatal.onTimeout()
+        continue
+      }
       call.reject(new CodexRpcError('timeout', 'Codex did not answer the request'))
       if (call.nonFatal === undefined) this.close()
     }
@@ -91,6 +101,7 @@ class ScriptRpc {
       return { data: head ? [head] : [], nextCursor: null }
     }
     if (method === 'turn/start') return this.starts.shift() ?? { turn: { id: 'turn-' + ++this.turns } }
+    if (method === 'turn/steer') return { turnId: params.expectedTurnId }
     return {}
   }
 }
@@ -528,27 +539,100 @@ test('review session.ts:1232 a steer whose ACK times out is reconciled by Codex 
     threadId: 'main', limit: 10, itemsView: 'full', sortDirection: 'desc' })
 })
 
-test('review session.ts:1232 a timed-out steer missing from Codex history runs as the next turn (no loss); an unreadable history prefers no loss', async () => {
-  for (const history of ['missing', 'unreadable'] as const) {
+for (const history of ['times out', 'omits pending input'] as const) {
+  test(`972 a timed-out steer stays held when history ${history} and is delivered after a retry`, async () => {
     const rpc = new ScriptRpc()
     rpc.hold.add('turn/steer')
+    rpc.hold.add('thread/turns/list')
     const { session, complete } = fixture(rpc)
     const owner = session.run('owner task')
     await until(() => session.steerableTurn === 'turn-1')
-    const steer = session.steer('one more thing', 7)
+    let outcome: boolean | 'pending' | undefined = 'pending'
+    const steer = session.steer('one more thing', 7).then(value => { outcome = value })
     await until(() => rpc.held.length === 1)
     rpc.timeout('turn/steer')
-    if (history === 'missing') rpc.heads.push(historyTurn('turn-1', 'owner task') as unknown as { id: string; status: string })
-    else rpc.hold.add('thread/turns/list')
     complete('turn-1')
     await owner
-    if (history === 'unreadable') {
-      await until(() => rpc.held.some(call => call.method === 'thread/turns/list'))
-      rpc.refuse('thread/turns/list')
+    await until(() => rpc.held.some(call => call.method === 'thread/turns/list'))
+    if (history === 'times out') rpc.timeout('thread/turns/list')
+    else rpc.release('thread/turns/list', { data: [historyTurn('turn-1', 'owner task')] })
+    await Bun.sleep(10)
+    expect(outcome).toBe('pending')
+    expect(count(rpc, 'thread/turns/list')).toBe(1)
+    await until(() => rpc.held.some(call => call.method === 'thread/turns/list'))
+    rpc.release('thread/turns/list', { data: [historyTurn('pending-turn', 'one more thing'), historyTurn('turn-1', 'owner task')] })
+    await steer
+    expect(outcome).toBe(true)
+    expect(count(rpc, 'turn/steer')).toBe(1)
+    expect(count(rpc, 'turn/start')).toBe(1)
+  })
+}
+
+test('972 a correlated late steer response can settle an inconclusive history read', async () => {
+  for (const accepted of [true, false]) {
+    const rpc = new ScriptRpc()
+    rpc.hold.add('turn/steer')
+    rpc.hold.add('thread/turns/list')
+    const { session, complete } = fixture(rpc)
+    const owner = session.run('owner task')
+    await until(() => session.steerableTurn === 'turn-1')
+    const steer = session.steer('one more thing', 7).catch((error: unknown) => error)
+    await until(() => rpc.held.length === 1)
+    rpc.timeout('turn/steer')
+    complete('turn-1')
+    await owner
+    await until(() => rpc.held.some(call => call.method === 'thread/turns/list'))
+    rpc.release('thread/turns/list', { data: [] })
+    if (accepted) {
+      rpc.release('turn/steer', { turnId: 'turn-1' })
+      expect(await steer).toBe(true)
+    } else {
+      rpc.refuse('turn/steer')
+      expect(await steer).toMatchObject({ kind: 'rejected' })
     }
-    // False: the server requeues the message and it runs as the next turn.
-    expect(await steer).toBe(false)
+    expect(count(rpc, 'thread/turns/list')).toBe(1)
   }
+})
+
+test('972 a failed inbox sent-marker write prevents turn/start and permits a safe retry', async () => {
+  const rpc = new ScriptRpc()
+  rpc.hold.add('turn/start')
+  const { session, complete, cwd, warnings } = fixture(rpc)
+  const inbox = new CodexInbox(cwd, 42)
+  const id = 5
+  const message = { message_id: id, date: 1, text: 'owner task', chat: { id: 42, type: 'private' as const, first_name: 'Owner' },
+    from: { id: 42, is_bot: false, first_name: 'Owner' } }
+  inbox.receive(message, ownerProvenance)
+  inbox.take()
+  inbox.start(id, legacyOwnerOrigin(id))
+  const file = join(cwd, 'codex-inbox.json')
+  const backup = file + '.backup'
+  const attempt = session.run(message.text, [], undefined, { onSend: () => {
+    // Let the real atomic write fail at rename while the previous inbox remains intact.
+    renameSync(file, backup)
+    mkdirSync(file)
+    try { inbox.sendingTurn(id) } finally {
+      rmdirSync(file)
+      renameSync(backup, file)
+    }
+  } }).catch((error: unknown) => error)
+  await until(() => warnings.some(message => message.includes('Could not mark a turn as sent')))
+  expect(new CodexInbox(cwd, 42).active?.outcome).toEqual({ stage: 'running', notSent: true })
+  expect(count(rpc, 'turn/start')).toBe(0)
+  const refusal = await attempt
+  expect(refusal).toMatchObject({ reason: 'persist' })
+  expect(requeueRefused(inbox, id, refusal)?.reason).toBe('persist')
+  expect(inbox.take()?.[0]?.message_id).toBe(id)
+  inbox.start(id, legacyOwnerOrigin(id))
+  rpc.hold.delete('turn/start')
+  const retry = session.run(message.text, [], undefined, { onSend: () => inbox.sendingTurn(id) })
+  await until(() => session.steerableTurn === 'turn-1')
+  const recovered = new CodexInbox(cwd, 42)
+  recovered.retryClaim()
+  expect(recovered.isQueued(id)).toBe(false)
+  expect(count(rpc, 'turn/start')).toBe(1)
+  complete('turn-1')
+  await retry
 })
 
 test('review server.ts:2907 session: onSend runs right before turn/start, never for a start the preflight refused', async () => {

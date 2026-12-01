@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { resolve as resolvePath } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { CodexRpc, CodexRpcError, object, type CodexEvent, type CodexServerRequest, type Json } from './rpc.js'
 import {
   canReplace, hookRole, initialGate, isBusy, reduce, steerTarget,
@@ -332,8 +333,8 @@ export class CodexSession {
   private readonly gateQueue: GateEvent[] = []
   private readonly gateWaiters: Array<() => void> = []
   private readonly startWaiters: Array<() => void> = []
-  // Checks of reconcileSteer waiting for a turn to leave the gate; each re-arms itself while the turn is still there.
-  private readonly turnWaiters: Array<() => void> = []
+  // Steer history checks wait for the target turn to leave the gate.
+  private readonly turnWaiters = new Set<() => void>()
   // The gate's thread reads: only the answer of the latest one is a gate event (a superseded verify read's late
   // "idle" must never answer a later preflight or verification).
   private readSeq = 0
@@ -708,7 +709,7 @@ export class CodexSession {
       // A stale record of another thread reads as no turn anyway.
     }
     this.gate = initialGate(threadId, 'idle')
-    for (const check of this.turnWaiters.splice(0)) check()
+    for (const check of this.turnWaiters) check()
   }
 
   /** Feeds one event to the gate and runs its effects; events raised meanwhile are queued, in order. */
@@ -742,7 +743,7 @@ export class CodexSession {
     if (phase !== 'preflight' && phase !== 'starting') {
       for (const wake of this.startWaiters.splice(0)) wake()
     }
-    for (const check of this.turnWaiters.splice(0)) check()
+    for (const check of this.turnWaiters) check()
     return first ?? []
   }
 
@@ -825,9 +826,12 @@ export class CodexSession {
       case 'sendTurnStart': {
         const start = this.starts.get(effect.token)
         if (!start) return
-        // The caller's record leaves "not sent" first (review server.ts:2907); a failure there never holds the start.
+        // The inbox must record the send before Codex can accept the start.
         try { start.onSend?.() } catch (error) {
+          start.persistFailed = true
+          back({ type: 'startRefused', token: effect.token })
           this.settings.onWarning?.('Could not mark a turn as sent: ' + (error instanceof Error ? error.message : String(error)))
+          return
         }
         const model = this.settings.selectedModel?.() ?? this.settings.model
         const effort = this.settings.selectedEffort?.()
@@ -1225,67 +1229,77 @@ export class CodexSession {
   }
 
   /**
-   * Steers the owner's running turn. False when the gate refuses (the message becomes the next turn); Codex's own
-   * refusal throws. When Codex does not answer in time the input may or may not have been taken: the answer waits
-   * until that turn has ended and then comes from Codex's own history (reconcileSteer): true when the turn holds the
-   * input, false (run it as the next turn) when it does not or the history cannot be read (no loss before no duplicate).
+   * Steers the owner's running turn. A gate refusal returns false and a Codex refusal throws.
+   * After the response deadline, the steer stays pending until the RPC answers or history shows the input.
    */
-  async steer(text: string, messageId: number, imagePaths: readonly string[] = [], expected = this.steerableTurn): Promise<boolean> {
+  async steer(text: string, messageId: number, imagePaths: readonly string[] = [], expected = this.steerableTurn,
+    options: { retryHistory?: false } = {}): Promise<boolean> {
     const gate = this.gate
     if (!gate || expected === undefined) return false
     const admitted = this.dispatch({ type: 'requestSteer', expected }).some(effect => effect.type === 'steer' && effect.admitted)
     if (!admitted) return false
     const epoch = this.gateEpoch
     const settled = (ok: boolean) => { if (this.gateEpoch === epoch) this.dispatch({ type: 'steerSettled', turnId: expected, ok }) }
+    const controller = new AbortController()
+    const signal = controller.signal
+    const { promise: deadline, resolve: onTimeout } = Promise.withResolvers<void>()
+    const history = deadline.then(() => this.reconcileSteer(gate.thread, expected, text, signal, options.retryHistory !== false))
     try {
-      await this.rpc.request('turn/steer', {
+      const ack = this.rpc.request('turn/steer', {
         threadId: gate.thread,
         expectedTurnId: expected,
         clientUserMessageId: String(messageId),
         input: [{ type: 'text', text, text_elements: [] }, ...imagePaths.map(path => ({ type: 'localImage', path }))],
-      }, 10_000)
+      }, { timeoutMs: 10_000, onTimeout, signal }).then(reply => {
+        if (reply.turnId === expected) return true
+        onTimeout()
+        return history
+      })
+      const delivered = await Promise.race([ack, history])
+      settled(true)
+      return delivered
     } catch (error) {
-      const kind = rpcFailure(error)
       // A steer Codex may still have taken keeps counting for T26; one it refused does not.
-      settled(kind !== 'rejected')
-      if (kind === 'timeout') return this.reconcileSteer(gate.thread, expected, text)
+      settled(rpcFailure(error) !== 'rejected')
       throw error
+    } finally {
+      controller.abort()
     }
-    settled(true)
-    return true
   }
 
-  /**
-   * A steer Codex did not acknowledge in time (review session.ts:1232): neither re-run (a duplicate) nor dropped (a
-   * loss). Once the steered turn has ended, Codex's history of it, and of any later turn (pending input Codex started
-   * as a turn of its own), says whether the input was taken: a userMessage item carrying exactly this text.
-   */
-  private async reconcileSteer(threadId: string, turnId: string, text: string): Promise<boolean> {
-    await this.turnEnded(turnId)
-    try {
+  // Pending input may appear in a later turn, even after the first history read.
+  private async reconcileSteer(threadId: string, turnId: string, text: string, signal: AbortSignal, retry: boolean): Promise<boolean> {
+    await this.turnEnded(turnId, signal)
+    for (let delay = 250; ; delay = Math.min(delay * 2, 30_000)) {
+      signal.throwIfAborted()
       // The exact shape the root relay admits for thread/turns/list.
       const list = await this.rpc.request('thread/turns/list', {
         threadId, limit: 10, itemsView: 'full', sortDirection: 'desc',
-      }, 5000)
-      const turns = Array.isArray(list.data) ? list.data.map(object) : []
+      }, 5000).catch((error: unknown) => {
+        if (rpcFailure(error) === 'closed') throw error
+        return undefined
+      })
+      const turns = Array.isArray(list?.data) ? list.data.map(object) : []
       const at = turns.findIndex(turn => turn.id === turnId)
-      if (at < 0) return false
-      return turns.slice(0, at + 1).some(turn => Array.isArray(turn.items) && turn.items.map(object).some(item =>
+      if (at >= 0 && turns.slice(0, at + 1).some(turn => Array.isArray(turn.items) && turn.items.map(object).some(item =>
         item.type === 'userMessage' && Array.isArray(item.content) &&
-        item.content.map(object).some(part => part.type === 'text' && part.text === text)))
-    } catch {
-      this.settings.onWarning?.('Could not read the history of a steered turn; the follow-up runs as the next turn')
-      return false
+        item.content.map(object).some(part => part.type === 'text' && part.text === text)))) return true
+      if (!retry) return false
+      await sleep(delay, undefined, { signal })
     }
   }
 
-  /** Resolves once the main thread's gate no longer holds this turn (ended, replaced or closed). */
-  private turnEnded(turnId: string): Promise<void> {
+  /** Waits until the target leaves the gate or the steer is settled. */
+  private turnEnded(turnId: string, signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
       const check = () => {
-        if (this.gate?.turn?.id !== turnId || this.gate.phase === 'closed') resolve()
-        else this.turnWaiters.push(check)
+        if (!signal.aborted && this.gate?.turn?.id === turnId && this.gate.phase !== 'closed') return
+        this.turnWaiters.delete(check)
+        signal.removeEventListener('abort', check)
+        resolve()
       }
+      this.turnWaiters.add(check)
+      signal.addEventListener('abort', check)
       check()
     })
   }

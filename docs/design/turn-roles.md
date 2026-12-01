@@ -420,7 +420,7 @@ timeout of `rpc.request` (`rpc.ts:89-95`), so an unanswered restore ends in T38,
 | `turn/start` | `startRefused` -> T14: caller gets `failed`; untrusted -> `mode unknown` -> restore | fatal 30 s -> T38 | T38 | record says `turn: { role, no id }`. Restart: T01 -> verify. Thread idle: the turn never started or is over -> T02/T03, the inbox record is recovered or requeued (7). Thread active: T04 binds the head turn with the recorded role |
 | `turn/start` success without `turn.id` | `startMalformed` -> T13 (`verifying`); never a restore from here | - | - | as above |
 | `thread/compact/start` | as `turn/start` refused, owner role | fatal -> T38 | T38 | record `turn: { owner, compact }`; verify |
-| `turn/steer` | `steerSettled(false)`; message requeued; no phase change | non-fatal 10 s: counted as accepted for `turn.steers` (T26 stays explainable); the follow-up stays held (it blocks the queue) until the steered turn has ended, then Codex's own history decides (`session.ts` `reconcileSteer`): a `userMessage` with the exact steered text in that turn or a later one means delivered (no re-run); absent, or the history unreadable, means it runs as the next turn (no loss before no duplicate). Residual: pending input that Codex starts as a turn only after that read can still run twice. Tests: `thread-gate-session.test.ts` "review session.ts:1232" (two) | T38 | inbox `followUp` record decides as today (`side-recovery.ts`, `inbox.ts:224-233`) |
+| `turn/steer` | `steerSettled(false)`; message requeued; no phase change | 10 s: still counted in `turn.steers` (T26). The follow-up stays held while the original RPC can still answer. After the target turn ends, history reads retry with backoff until a `userMessage` in that turn or a later one contains the exact steered text, or the RPC answers. A missing item or unreadable history leaves delivery pending. | T38 | inbox `followUp` record decides as today (`side-recovery.ts`, `inbox.ts:224-233`) |
 | `turn/interrupt` | `interruptRefused` -> T31 (`verifying`) | Codex holds the response until the turn ends (F12), so the request gets a **non-fatal** timeout of 10 min and nobody awaits it (fixes D8): no change; the stop stays requested; the watchdog (`server.ts:1585-1600`) may close the connection | T38 | record keeps the turn; verify |
 | `thread/settings/update` (restore) | `restoreRefused` -> T19: `idle`, mode unchanged, `/goal` refused, owner told once per connection | **fatal** 30 s -> T38 | T38 | record still says `mode: restricted`. Restart: resume reply gives the real mode (F6) -> T02 or T03 |
 | `thread/goal/set` (active) | `goalSetRefused` -> T23, owner sees the `/goal` error | fatal -> T38 | T38 | restart reads `thread/goal/get`; `goal` follows Codex |
@@ -818,12 +818,12 @@ text above did not cover.
       foreign turn created or re-set gets untrusted continuations.
     - T13: a start without an id binds only a turn whose `turn/started` was seen after the send
       (`earlyStarted`); a bare completion is never evidence.
-    - Steer timeout (section 6, `turn/steer`): reconciled by Codex history once the turn has ended (no re-run of
-      a taken steer, no loss of one that was not taken).
+    - Steer timeout (section 6, `turn/steer`): after the turn ends, a matching history item or the original RPC
+      response resolves the held follow-up. A confirmed refusal allows a fresh start.
     - Wakes: pending first, `markReported` second, removed only after the inbox accepted (`pendingOf` /
       `removePending`).
-    - The inbox's running record stays `notSent` until `turn/start` goes out (`TurnOptions.onSend`); a restart
-      re-queues it (`retryClaim`).
+    - The inbox clears `notSent` before sending `turn/start` (`TurnOptions.onSend`). If the write fails, the
+      send is refused and retried with persistence backoff. A restart re-queues `notSent` records (`retryClaim`).
     - `/stop` interrupts every running child turn before the ledger forgets the children.
     - No bot-made lines for a full queue (the owner's message is always kept) or for an inter-agent webhook.
     - No single-message steer while the restart recovery runs (as for albums).

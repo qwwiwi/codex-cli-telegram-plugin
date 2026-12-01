@@ -28,6 +28,7 @@ export interface RecoveryNotice {
 }
 
 export interface RecoveryDeps {
+  liveFollowUpId?: number | undefined
   send: (notice: RecoveryNotice) => Promise<void>
   /** Keeps the body of an agent message whose turn was lost. */
   deadLetter: (record: { agent: string; messageId: number; text: string; stage: 'unconfirmed' | 'interrupted' }) => void
@@ -38,7 +39,8 @@ export interface RecoveryDeps {
 export async function recoverInterruptedWork(inbox: CodexInbox, deps: RecoveryDeps): Promise<void> {
   // Snapshot first: a follow-up held below becomes a side job and waits for the next recovery.
   const jobs = inbox.sideJobs
-  const followUp = inbox.uncertainFollowUp
+  const savedFollowUp = inbox.uncertainFollowUp
+  const followUp = savedFollowUp?.message_id === deps.liveFollowUpId ? undefined : savedFollowUp
   if (followUp && inbox.followUpNotSent && inbox.provenance(followUp.message_id).origin === 'owner') {
     // Its turn/steer never went out (the bridge stopped while transcribing or preparing it): nothing reached
     // Codex, so it waits in arrival order and runs as a turn of its own. No notice: it is not lost.

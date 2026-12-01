@@ -7,7 +7,7 @@ import { withoutForeignReply } from '../../src/codex/busy-routing.js'
 
 // Bind the production steerClaimed (server.ts) with stubs, the way server-voice-stop.test.ts binds startNext.
 const server = readFileSync(join(import.meta.dir, '../../src/codex/server.ts'), 'utf8')
-const start = server.indexOf('    async function steerClaimed(')
+const start = server.indexOf('    let liveFollowUpId:')
 const end = server.indexOf('    // Owner input only: Telegram updates', start)
 if (start < 0 || end < 0) throw new Error('Could not locate steerClaimed in server.ts')
 const bind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`

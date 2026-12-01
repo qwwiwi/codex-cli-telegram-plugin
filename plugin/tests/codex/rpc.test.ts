@@ -45,6 +45,26 @@ test('C1 a request on a closed connection is kind closed', async () => {
   expect((await failure(rpc.request('ping', {}))).kind).toBe('closed')
 })
 
+test('972 a steer deadline leaves the correlated RPC response available', async () => {
+  const rpc = new CodexRpc(process.cwd(), process.env, () => {}, () => {}, [process.execPath, '-e', `
+    setTimeout(() => {
+      console.log(JSON.stringify({ id: 99, result: { turnId: 'unrelated' } }));
+      console.log(JSON.stringify({ id: 0, result: { turnId: 'target' } }));
+    }, 50);
+    setInterval(() => {}, 1000);
+  `])
+  const controller = new AbortController()
+  let timedOut = false
+  try {
+    const deadline = { timeoutMs: 5, onTimeout: () => { timedOut = true }, signal: controller.signal }
+    expect(await rpc.request('late', {}, deadline)).toEqual({ turnId: 'target' })
+    expect(timedOut).toBe(true)
+    const pending = failure(rpc.request('silent', {}, deadline))
+    controller.abort()
+    expect((await pending).kind).toBe('closed')
+  } finally { rpc.close() }
+})
+
 test('a timed-out worker probe keeps the connection usable', async () => {
   let closed = false
   const rpc = new CodexRpc(process.cwd(), process.env, () => {}, () => { closed = true }, [process.execPath, '-e', `

@@ -38,6 +38,12 @@ type Pending = {
   timer: ReturnType<typeof setTimeout>
 }
 
+type SoftDeadline = {
+  timeoutMs: number
+  onTimeout: () => void
+  signal: AbortSignal
+}
+
 export class CodexRpc {
   private readonly child: ChildProcessWithoutNullStreams
   private readonly pending = new Map<number, Pending>()
@@ -108,19 +114,39 @@ export class CodexRpc {
   /**
    * Sends one request. Without `nonFatalTimeoutMs` an unanswered request closes the connection after
    * `fatalTimeoutMs`: it fails with kind `timeout`, every other pending request with kind `closed`.
+   * A soft deadline notifies the caller while keeping the request pending until a response, abort, or close.
    */
-  request(method: string, params: Json, nonFatalTimeoutMs?: number, fatalTimeoutMs = 30_000): Promise<Json> {
-    if (this.stopped) return Promise.reject(new CodexRpcError('closed', 'Codex App Server has stopped'))
+  request(method: string, params: Json, nonFatalTimeoutMs?: number | SoftDeadline, fatalTimeoutMs = 30_000): Promise<Json> {
+    const deadline = typeof nonFatalTimeoutMs === 'object' ? nonFatalTimeoutMs : undefined
+    if (this.stopped || deadline?.signal.aborted) {
+      return Promise.reject(new CodexRpcError('closed', 'Codex RPC is closed'))
+    }
     const id = this.nextId++
-    return new Promise((resolve, reject) => {
+    let abort: (() => void) | undefined
+    const response = new Promise<Json>((resolve, reject) => {
       const timer = setTimeout(() => {
+        if (deadline) {
+          deadline.onTimeout()
+          return
+        }
         this.pending.delete(id)
         reject(new CodexRpcError('timeout', 'Codex did not answer the request'))
         if (nonFatalTimeoutMs === undefined) this.close()
-      }, nonFatalTimeoutMs ?? fatalTimeoutMs)
+      }, typeof nonFatalTimeoutMs === 'number' ? nonFatalTimeoutMs : deadline?.timeoutMs ?? fatalTimeoutMs)
       this.pending.set(id, { resolve, reject, timer })
+      if (deadline) {
+        abort = () => {
+          this.pending.delete(id)
+          clearTimeout(timer)
+          reject(new CodexRpcError('closed', 'Codex RPC was cancelled'))
+        }
+        deadline.signal.addEventListener('abort', abort, { once: true })
+      }
       this.write({ id, method, params })
     })
+    return deadline ? response.finally(() => {
+      if (abort) deadline.signal.removeEventListener('abort', abort)
+    }) : response
   }
 
   close(): void {

@@ -108,6 +108,20 @@ test('R3-A4: an owner follow-up whose steer RPC was sent keeps the uncertain not
   expect(inbox.isQueued(6)).toBe(false)
 })
 
+test('972 runtime inbox recovery preserves a follow-up that the live steer still owns', async () => {
+  const { dir, inbox } = crashedInbox(() => {})
+  inbox.beginFollowUp(message(6, 'уточнение'), ownerProvenance)
+  inbox.sendingFollowUp(6)
+  const { deps, notices } = failingDeps()
+  const runtimeDeps = { ...deps, liveFollowUpId: 6 }
+  await recoverInterruptedWork(inbox, runtimeDeps)
+  expect(notices).toEqual([])
+  expect(inbox.uncertainFollowUp?.message_id).toBe(6)
+  // The live claim is process-local. Startup still settles the uncertain follow-up.
+  await recoverInterruptedWork(new CodexInbox(dir, OWNER), deps)
+  expect(notices.map(notice => notice.replyTo)).toEqual([6])
+})
+
 test('F3: crash after turn/start – the side job survives the restart and is settled without blocking', async () => {
   const { dir, inbox } = crashedInbox(inbox => {
     inbox.beginSide(message(-8, frameAgentMessage('Собери отчёт', 'swarm')), agentProvenance('swarm'))
