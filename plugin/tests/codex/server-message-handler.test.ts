@@ -122,3 +122,18 @@ test('opus B1 M5a/M5c/M5d: a forwarded /restart, /new, «остановись»,
   expect(calls.filter(call => call.startsWith('command:') || call === 'stop')).toEqual([])
   for (const message of messages) expect(inbox.isQueued(message.message_id)).toBe(true)
 })
+
+test('opus B2: while the restart recovery runs, an owner message is queued, never steered into the recovered turn', async () => {
+  const { inbox, calls, deliver } = harness({ steerable: 't-recovered', recoveringInbox: true })
+  const message = text('и ещё вот это')
+  await deliver(message)
+  await Bun.sleep(5)
+  expect(calls).not.toContain('steer')
+  expect(inbox.uncertainFollowUp).toBeUndefined()
+  expect(inbox.isQueued(message.message_id)).toBe(true)
+  // Without the recovery the same message joins the running owner turn.
+  const live = harness({ steerable: 't-live' })
+  await live.deliver(text('и ещё вот это'))
+  await Bun.sleep(5)
+  expect(live.calls).toContain('steer')
+})

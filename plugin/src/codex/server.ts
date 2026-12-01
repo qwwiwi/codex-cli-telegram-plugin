@@ -2370,9 +2370,10 @@ async function main(): Promise<void> {
       startNext()
     }
 
-    // Whether the owner's message joins the running turn now (busy-routing.ts).
+    // Whether the owner's message joins the running turn now (busy-routing.ts). Never while the restart recovery
+    // runs (as for albums): a recovery tick would settle the in-flight steer as unconfirmed and drop its record.
     function steersNow(turnId: string | undefined, message: Message, action: boolean, hasInput: boolean): boolean {
-      return steerWhileBusy({
+      return !recoveringInbox && steerWhileBusy({
         steerableTurn: turnId, forwarded: isTelegramForward(message), album: !!message.media_group_id,
         chatAction: action, hasInput, active: inbox.active ? { origin: inbox.activeOrigin } : undefined,
       })
