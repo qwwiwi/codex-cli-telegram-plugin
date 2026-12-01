@@ -3,51 +3,229 @@
 Fork of Krotov-plugin by Pavel Krotov (Apache-2.0, see [NOTICE](NOTICE)); fork point
 upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANGES.md).
 
-## Unreleased
+## v0.6.3 – 2026-11-29
 
-- Masking sees exactly what the reader sees: messages and edits leave the bridge as the text Telegram shows plus its formatting beside it, never as HTML or Markdown. A registered value split by formatting, written with character codes or hidden in a link target is masked in the shown text, and the formatting around it is kept. A link whose label or target held a value arrives as its masked label, not clickable.
-- Tables now arrive as formatted text: a reply with a table, a formula or another Rich-only element goes as a normal formatted message, the table as an aligned monospace block (formatting inside cells is shown as plain text). Rich Message edits go as text edits. The `richMessages` config block is still read but has no effect.
-- A reply cut into several messages is saved once as its masked shown text with the cut positions. After a restart it continues where it stopped: a value registered meanwhile is masked even when its first half already went out, and the saved reply keeps no unmasked value. If Telegram refuses the formatting of a message, the same text goes once more without it. A reply that was being delivered at the moment of the upgrade may stop early; the bridge then says «Часть ответа могла не дойти после обновления. Попроси повторить.»
-- A reply held back by a Telegram flood wait is queued as one entry with its masked shown text, not message by message. A value registered while it waits is masked even when its first half already went out, and cutting the reply again never pushes another queued reply out. Replies queued by the previous version are joined into one entry per reply and masked on the first start; the queue file then keeps no unmasked value.
-- Widgets arrive as text: `send_component` sends the text version of a chart, graph or card instead of an interactive widget.
-- Guest answers, photo and document captions and the widget caption are masked in the shown text too, and a value registered while a send waits for a rate-limit retry is masked in the retried request. A guest file answer whose caption masking grows past 1024 characters is refused before the file is uploaded.
-- Multi-user Codex starts in fresh, private role-home generations and carries over eligible thread history. A separate Bun process retires old login copies and generations. `/doctor` lists generations it could not safely remove.
-  - History that cannot be read (for example a file without read permission) no longer gets lost: the old folder is kept, the import is retried at the next start, and `/doctor` names the folder.
-  - The cleanup process removes only the old folders its bridge listed under the token lock and stops if that bridge is gone, so it can never touch a home built by a newer bridge.
-  - The links and sockets Codex itself creates in a home on each start are removed, so old generations no longer pile up in quarantine with extra login copies. `/doctor` shows how many folders are in quarantine.
-  - The hook proof is saved as one exclusive file per home hash (`<role>.hook-proof-<hash>.json`) and is never written through a planted link.
-  - The generation marker (`complete.json`) and the hook proof are written to a temporary file, synced to disk and then linked into place, so a crash or a full disk never leaves a half-written one. Imported chat files and their folders are synced to disk before the marker appears.
-  - Cleanup stops when any generation marker is damaged or names a missing generation: no generation folder is removed, old login copies are still removed, and `/doctor` names the folder. Chats in a damaged generation are still copied into the new home.
-  - `/doctor` shows damaged generation paths and the boot guard warning before verbose journal entries.
-  - A hook proof that passed but could not be saved no longer disables the role: `/doctor` shows a separate line and the proof runs again at the next start. A broken proof file is ignored and cleaned up.
-  - Multi-user mode refuses to start, with a clear message, when the state folder's file system does not support hard links. The message now reaches the console and the owner notice, and the bridge stops as for a setup error instead of restarting.
-  - The startup console shows the hard-link cause and remediation before the state path so both fit even with long paths.
-  - A folder whose import must be retried is never cleaned up, even after its own marker is lost: the next start copies its chats, and each new marker keeps naming it until a start has copied it completely.
-  - Rollback to v0.5: chats created after the upgrade live in `codex-public/generations/` and v0.5 does not see them; upgrading again does not import what v0.5 wrote during the rollback.
-- Bridge updates and boot recovery share a kernel lock per Git checkout, so a live updater cannot lose its lock to age-based takeover.
-- The boot guard keeps the update lock to itself: a git or bun process left running after it no longer blocks the next recovery. `/update` says when `flock` is missing or the lock cannot be taken, instead of reporting an update in progress.
-- Refreshing the installed boot guard keeps its file mode at `0600`.
-- A reply whose shown text joins a registered value across markup (`MA**SK**ME`) is planned, queued, previewed and sent as its masked plain text, so no saved plan, outbox entry or draft picture keeps the value. A message that masking grows past Telegram's limit is refused before the request and goes through the split plain fallback instead of being lost. Resumed plain fallbacks mask a token across their saved cuts while keeping their receipts. Rich Message edits and the key spike's fixed texts go through the safe wrapper; rich sends and edits report the Markdown they sent, and an edit updates the message's preview.
-- Telegram render diagnostics use the redacted document body for previews, match deferred replies by outbox UUID, and atomically remove legacy history excerpts on load. Corrupt history is moved aside with a warning.
-- Plain-text fallbacks mask a token that dropping the HTML tags exposes, in the sent reply and in its preview. Render diagnostics record the document body the outbox actually uploaded and a resumed plain piece that went as a document. Render history is never moved aside or rewritten after it changed on disk since it was read, and no save replaces a corrupt history file until it is moved aside.
-- Outbound redaction has one choke point: the safe Telegram wrapper masks each final message, reports the text and format it actually sent, and every render record (diffs, previews, deferred texts and documents) keeps only that. A plain fallback masks the whole plain text before cutting it into messages, so a cut no longer splits a token or separates it from its `Bearer` prefix; a reply whose visible text still holds a secret across an HTML cut goes as that masked plain fallback, and an HTML message whose visible text holds one goes masked as plain text. Secrets registered after start are masked in their escaped HTML forms too. A render history that exists but cannot be read blocks saves until it can be read.
-- Codex Brain saves direct owner instructions from text or transcribed voice in private chat. Optional save notices (`KROT_BRAIN_SAVE_NOTICE=on`) give a `/memory forget <id>` command for each shown entry.
-- `/memory forget <id>` deletes immediately in Brain and legacy learning. Brain keeps its revision check. `/memory pending` shows text commands by default, and `KROT_BRAIN_REVIEW_BUTTONS=on` enables review and page buttons.
-- Text `/memory approve <id>` refuses updates to facts whose revision changed after the proposal was created.
-- Typed and transcribed voice replies to the bot's own messages count as direct owner input. Replies that reference forwarded or foreign content stay non-direct.
+[Release notes in English and Russian](docs/releases/v0.6.3.md).
 
-## Install by link and `/doctor tests`
+- A forwarded post keeps its origin: the channel, chat or person it came from,
+  the original date, the author signature and a link to the original post when
+  Telegram provides one.
+- Codex also receives the rest of the forward's Telegram metadata: formatting
+  entities, quotes, media details and album grouping.
+- A follow-up question about a forward stays with that forward, whether it comes
+  as text, a caption, a reply to the post or a voice message. "The last one"
+  picks the newest forward when several came in.
+- A discussion of a forwarded post runs as a read-only guest thread, without
+  approvals, chat tools or owner tools, also after a restart.
+- Forward discussions open only if the bridge verifies the permission hook at
+  startup. They are disabled under the root relay.
+- Threads with an unknown role are denied tool access while the bridge is
+  starting or stopping. Guest threads are recorded in a separate store.
+- If the discussion of a forward can no longer be opened, the bridge asks you to
+  forward the post again.
 
-- Added [AGENT_INSTALL.md](AGENT_INSTALL.md): a step-by-step install guide for a Codex agent given the repository link (prerequisites, clone, `./install.sh`, `bun test`, `/doctor tests`, report to the owner). Both READMEs link it.
-- Added `/doctor tests`: a short smoke set (settings parse, Telegram `getMe` for the expected bot, Codex App Server handshake, hooks pack, writable state directory) with pass or fail per check; secrets are masked.
+## v0.6.2 – 2026-11-28
 
-## Automatic update
+[Release notes in English and Russian](docs/releases/v0.6.2.md).
 
-- Added opt-in automatic update (`KROT_AUTO_UPDATE=1`, every `KROT_AUTO_UPDATE_HOURS`, default 6) and the owner command `/cc update`: a new fast-forward commit is checked in a staged copy (tests and doctor) and applied only while the bridge is idle. After its health mark a new commit stays on probation for 10 minutes; a third crash rolls it back. A rolled-back commit is marked bad and never installed automatically again. `/doctor` shows the setting, the current commit, the last update attempt and the bad commits. [Automatic update](plugin/docs/install.md#automatic-update).
+- A word added to the masking list after a reply was prepared is now masked in
+  the saved queue and in each outgoing reply message.
+- Documents generated by the reply tool are masked again right before each upload
+  attempt. Queued final-reply documents are masked when queued and checked again
+  as the queue prepares them for delivery. A check at each upload attempt for
+  queued documents is planned in the [roadmap](ROADMAP.md#next-v070).
+- A word on the masking list can no longer form across two messages of a reply.
+- If a queued reply can't be masked, the queue skips it and continues sending
+  other replies.
+- The test suite runs faster.
+- Removed the old Telegram HTML validator.
 
-## Usage analytics
+## v0.6.1 – 2026-11-28
 
-- Added the owner command `/usage` and a local JSON export for token trends and observed subscription quota. [Usage analytics](docs/usage-analytics.md).
+[Release notes in English and Russian](docs/releases/v0.6.1.md).
+
+- Masking checks exactly the text the reader sees, including values split by
+  formatting or written with character codes. Links with a protected value in
+  the label or destination become non-clickable. This also applies to edits,
+  guest answers, and photo and document captions.
+- A reply that spans several messages is saved and queued together. After a
+  restart or rate-limit wait, delivery continues from the last sent message
+  and masks values registered in the meantime. The bridge also migrates and
+  masks existing queued replies on first start. If Telegram rejects formatting,
+  the bridge retries once with the same text as plain text.
+- Tables arrive as formatted text with aligned monospace columns. Rich Message
+  edits become text edits. The `richMessages` setting has no effect.
+- `send_component` delivers charts, diagrams, and cards as text.
+- `/doctor` shows damaged generation paths and the boot guard warning before
+  verbose journal entries.
+- If hard links are unavailable, the startup console shows the cause and remedy
+  before the state path, so both fit even when the path is long.
+- Refreshing the installed boot guard keeps its file permissions at `0600`.
+- Known limitation. A value registered after a reply was prepared may stay
+  unmasked in the local queue file until the file is next saved.
+
+## v0.6.0 – 2026-11-28
+
+[Release notes in English and Russian](docs/releases/v0.6.0.md).
+
+- Multi-user mode creates fresh Codex homes for members and guests at each start
+  and carries over eligible thread history. The bridge keeps history it could
+  not copy and retries at the next start. `/doctor` reports copy failures,
+  quarantined homes, and damaged generation records that stop cleanup.
+- A failed write to the hook-check cache leaves the role available. `/doctor`
+  reports the write failure and the bridge repeats the check at the next start.
+- Multi-user mode requires hard links in the bridge state directory. If the file
+  system lacks support, the console and owner notice explain how to proceed.
+- Updates and startup recovery share a lock per checkout. Child processes cannot
+  keep the lock after recovery ends. `/update` explains when `flock` is missing or
+  the lock cannot be acquired.
+- New Telegram reply plans mask values that become visible when formatting is
+  removed. Plain-text fallbacks mask across message cuts and split text that
+  grows beyond Telegram's limit during masking.
+- Render diagnostics use the text or document body sent to Telegram. Opening
+  render history removes legacy excerpts and moves corrupt history aside with a
+  warning. Editing a Rich Message also updates its preview.
+
+## v0.5.2 – 2026-11-27
+
+- The bridge guard blocks service changes that target the bridge through broad
+  `systemctl` selectors. It checks each command in a chain independently.
+- Owner voice transcripts in private chat follow the same memory rules as typed
+  messages, with no confirmation card. Replies to the bot's own messages can
+  count as direct owner input. Replies to forwarded or foreign content cannot
+  grant memory write access.
+- `/stop` prevents an in-flight transcription from starting a Codex turn after cancellation.
+- Memory save notices are off by default. Set `KROT_BRAIN_SAVE_NOTICE=on` for a
+  text notice with a `/memory forget <id>` command.
+- `/memory forget <id>` deletes immediately in Brain and legacy learning. Brain
+  still checks the fact's revision before deleting it.
+- `/memory pending` shows text commands by default. Set
+  `KROT_BRAIN_REVIEW_BUTTONS=on` for review and page buttons. Text approval
+  refuses to overwrite a fact that changed since the proposal was created.
+
+## v0.5.1 – 2026-11-27
+
+[Release notes in English and Russian](docs/releases/v0.5.1.md).
+
+### Fixed
+
+- Staged update tests use a 60 s per-test timeout (`KROT_UPDATE_TEST_TIMEOUT_MS`) (#20).
+- `install.sh --service-name`; refuse a service owned by another checkout (#18).
+- Inter-agent sender in both header forms; `KROT_AGENT_WEBHOOK_OWNER_NOTICE=full|brief|off` (#17, #21).
+- Local-file links render as code without downgrading the reply (#14).
+- `/mirror` shows commands only and collapses after the turn (#15).
+- Widgets are switched off after Telegram refuses them; `/doctor` shows it (#16).
+- `/doctor` warns about MCP servers without automatic approval when approvals are off (#12).
+- Known problems: D-Bus inside the workspace-write sandbox (#13).
+
+## v0.5.0 – 2026-11-27
+
+[Release notes in English and Russian](docs/releases/v0.5.0.md).
+
+### Added
+
+- Multi-user roles and chats behind `KROT_MULTIUSER=1`, off by default. The owner
+  stays the only person with full access; members and guests are added with
+  `/users` (list, add, remove, role, one-time invite code) or `KROT_MEMBER_USER_IDS`,
+  and groups are approved with `/chats`. Member and guest messages run in their
+  own Codex app-server per role, with a clean settings folder, an allowlist of
+  skills and URL-only MCP servers (`public-access.toml`), and a permission hook
+  (`--thread-role`) that denies every tool call from their threads. The bridge
+  refuses to start in this mode until the hook, the policy token and
+  `KROT_PUBLIC_WORKSPACE_ROOT` are set and each role passes a live hook check.
+  Their exchanges are journalled in Brain as foreign and never enter owner memory.
+  [Setup](plugin/docs/claude-compatibility.md)
+- Render "eyes": after every reply the bridge compares what Telegram shows with
+  the model's text (raw markup, broken HTML, a reply sent as a file, a block split
+  across messages). The next turn gets one short note, the `render_preview` tool
+  shows a Telegram-like picture of a reply or a draft, and `/doctor` lists the last
+  render diffs. The history file keeps metadata only, never reply text.
+- `/doctor tests`: a short smoke set (settings parse, Telegram `getMe` for the
+  expected bot, Codex App Server handshake, hooks pack, writable state directory)
+  with pass or fail per check; secrets are masked.
+- Install by link: [AGENT_INSTALL.md](AGENT_INSTALL.md) walks a Codex agent from the
+  repository link to a tested install and a report to the owner. Both READMEs link it.
+- Automatic self-update, off by default (`KROT_AUTO_UPDATE=1`, every
+  `KROT_AUTO_UPDATE_HOURS`, default 6), and the owner command `/cc update`. A new
+  fast-forward commit is checked in a staged copy (tests and doctor) and applied
+  only while the bridge is idle. After its health mark it stays on probation for
+  10 minutes; a third crash rolls it back, and a rolled-back commit is never
+  installed automatically again. `/doctor` shows the setting, the last attempt and
+  the bad commits. [Automatic update](plugin/docs/install.md#automatic-update)
+- `/status` and `/doctor` show the prompt-cache share of Codex input.
+
+### Fixed
+
+- Brain: foreign text (forwards, replies to another person's message) stays out of
+  owner side threads, and a side reply target is judged by the same provenance rule
+  as an incoming message. Member and guest exchanges stay out of the owner's recent
+  window and of the handoff scan.
+- Compaction and side turns wait while a restart or an update is in progress.
+- Multi-user configuration errors stop the bridge with the fatal exit code (78) and
+  are printed.
+
+## v0.4.0 – 2026-11-27
+
+[Release notes in English and Russian](docs/releases/v0.4.0.md).
+
+### Added
+
+- Full access in approval mode `never` requires verified system-wide managed hooks.
+  Run `./install.sh --hooks` as the dedicated bridge user, run the printed
+  `sudo install …` line as an administrator, then rerun the installer and check
+  `/doctor`. The hooks protect `AGENTS.md` and `AGENTS.override.md` in Codex home.
+- Codex Brain stores owner facts and open tasks in the private memory directory.
+  Forwarded and foreign input is isolated from owner memory. PreCompact saves a
+  handoff before compaction, and the SessionStart hook sets its additional context limit
+  to 6,000. Open `/memory` to inspect or manage the store.
+- `/usage` shows local token trends for 1, 7 or 30 days, and the analytics
+  script exports JSON. [Usage analytics](docs/usage-analytics.md) · [#9](https://github.com/qwwiwi/codex-cli-telegram-plugin/pull/9)
+- Fresh installations with Brain off default to native Codex memories for the
+  local backend when Codex has no explicit setting. `--no-memories` skips the
+  default. [Native memory settings](plugin/docs/install.md#native-codex-memories) · [#10](https://github.com/qwwiwi/codex-cli-telegram-plugin/pull/10)
+
+### Fixed
+
+- Telegram retries recheck the bot-wide cooldown before sending, including when
+  another request extends the pause during a retry. [#4](https://github.com/qwwiwi/codex-cli-telegram-plugin/issues/4)
+- Telegram reply splitting preserves tag, entity and text boundaries. The
+  bridge migrates saved legacy queue entries before replay, redacting across
+  old chunk cuts and preserving delivery receipts. [#7](https://github.com/qwwiwi/codex-cli-telegram-plugin/issues/7)
+
+## v0.3.1.1
+
+Fix release on top of v0.3.1. Release notes: [docs/releases/v0.3.1.1.md](docs/releases/v0.3.1.1.md).
+
+### Fixed
+
+- Paragraphs are preserved in long replies. Plain prose goes as Telegram HTML with the
+  empty line between paragraphs kept; a Rich Message is used only for Markdown that only
+  Telegram renders (a table, math, a task list, `<details>`, a footnote). Long HTML
+  replies are split on tag and entity boundaries within Telegram's parsed length, and
+  owner-requested edits are rendered as HTML too.
+- Inter-agent messages show their real sender, marked verified or unverified. The sender
+  comes from `fromAgent` or the `X-From-Agent` header (verified), else from a leading
+  `[Inter-agent от <sender> → <recipient>]` line (shown as «не подтверждён»,
+  unverified), else `unknown`; `agentId` is no longer used for display. The
+  verification survives restarts and is carried into the Codex turn, the side prompt,
+  the recovery notice and the final reply.
+- Parallel replies without false "parallel stream" errors: replies no longer stall behind
+  status edits and the HUD card. Owner replies get their own send queue and reserved
+  slots of the per-chat minute budget, status edits leave room for sends, the HUD card
+  move skips stale refreshes, and a queue notice is sent only to a message that still
+  waits and is cancelled on pickup.
+- Secrets are redacted in the source text before HTML rendering on the reply and edit
+  paths, and in queued and replayed messages: saved reply parts from an older outbox are
+  joined, redacted and re-split on load, so a secret cut across two parts is masked
+  before replay.
+- Link-preserving fallback: when Telegram refuses a part's HTML, the plain-text fallback
+  keeps link destinations after their text («text (url)») while the part fits Telegram's
+  limit, instead of escaping the whole HTML.
+- A refused diagram is sent as a numbered flow instead of raw node kinds and index pairs.
+
+### Known limitations
+
+- See [issue #7](https://github.com/qwwiwi/codex-cli-telegram-plugin/issues/7).
 
 ## v0.1.0 – 2026-11-26
 

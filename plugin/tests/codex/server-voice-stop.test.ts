@@ -62,7 +62,7 @@ const rawBind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transf
   const chatContext = noop, hasMedia = () => false
   const learning = undefined, memory = undefined
   const config = { ask_user_question: { enabled: false } }
-  const autonomyInstructions = '', renderEyes = { takeNote: noop }, agentChatInstructions = ''
+  const autonomyInstructions = '', renderEyes = { takeNote: noop }, agentChatInstructions = noop
   const agentChat = { flush: async () => {}, componentDelivery: noop, componentTexts: noop }
   const continuationReply = async () => {}
   const finalAfterComponents = () => 'keep'
@@ -115,7 +115,9 @@ test('/stop prevents a transcribed owner voice from starting a turn', async () =
   expect(transcribing).toBe(true)
   const stop = run('stop')
   await stop
-  transcription.resolve({ kind: 'input', text: 'Check the report', images: [], ownerTranscript: 'Check the report' })
+  // The old confirmation card skipped transcripts over 2,000 characters.
+  const transcript = 'Check the report. '.repeat(125)
+  transcription.resolve({ kind: 'input', text: transcript, images: [], ownerTranscript: transcript })
   await voice
   expect(warnings).toEqual([])
   expect(turnStarts).toBe(0)

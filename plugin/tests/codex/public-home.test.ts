@@ -14,7 +14,7 @@ afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: tru
 // The owner's own Codex config: its MCP servers never reach a public home, not even by name.
 const OWNER_CONFIG = [
   'model = "gpt-owner"',
-  '[mcp_servers.gbrain]',
+  '[mcp_servers.kbase]',
   'url = "https://brain.example/mcp"',
   'bearer_token_env_var = "GBRAIN_BEARER"',
   '[mcp_servers.ownerdocs]',
@@ -40,7 +40,7 @@ const PUBLIC_SERVERS = [
   'bearer_token_env_var = "GBRAIN_BEARER"',
   '[mcp_servers.localfs]',
   'command = "fs-mcp"',
-  'args = ["/home/owner"]',
+  'args = ["/opt/example-owner"]',
   '[mcp_servers.argkey]',
   'url = "https://argkey.example/mcp"',
   'args = ["--api-key", "sk-FAKE0123456789abcdef"]',
@@ -93,7 +93,7 @@ test('S4 allowlist: the public home has no owner MCP server, only the login, and
   const prepared = prepare({ role: 'member', policy, home: home('member'), ownerCodexHome: owner, runtime: RUNTIME })
   const config = readFileSync(join(home('member'), 'config.toml'), 'utf8')
   expect(config).not.toContain('mcp_servers')
-  expect(config).not.toContain('gbrain')
+  expect(config).not.toContain('kbase')
   expect(config).not.toContain('gpt-owner')
   const parsed = Bun.TOML.parse(config) as { features: Record<string, boolean> }
   for (const key of ['shell_tool', 'unified_exec', 'apply_patch_freeform', 'apps', 'plugins']) expect(parsed.features[key]).toBe(false)
@@ -144,7 +144,7 @@ test('S4 allowlist: a listed MCP server is copied; one with credentials needs pu
 })
 
 test('S4 R3: an MCP server defined only in the owner Codex config never reaches a public home, even marked public_safe', () => {
-  for (const entry of ['"gbrain"', '{ name = "gbrain", public_safe = true }', '"ownerdocs"']) {
+  for (const entry of ['"kbase"', '{ name = "kbase", public_safe = true }', '"ownerdocs"']) {
     const owned = setup('[member]\nmcp = [' + entry + ']\n')
     expect(() => prepare({ role: 'member', policy: owned.policy, home: owned.home('member'), ownerCodexHome: owned.owner, runtime: RUNTIME }))
       .toThrow('is not defined in the public allowlist')
@@ -216,7 +216,7 @@ test('S4 allowlist: no login file in the owner CODEX_HOME refuses to start', () 
 
 test('S4 allowlist: the public Codex env keeps owner credentials out and points HOME and CODEX_HOME at the public home', () => {
   const env = publicCodexEnv({
-    PATH: '/usr/bin', LANG: 'ru_RU.UTF-8', HOME: '/home/owner', CODEX_HOME: '/home/owner/.codex',
+    PATH: '/usr/bin', LANG: 'ru_RU.UTF-8', HOME: '/opt/example-owner', CODEX_HOME: '/opt/example-owner/.codex',
     GBRAIN_BEARER: 'secret', REPOHOST_TOKEN: 'owner-token',TELEGRAM_BOT_TOKEN: 'bot',
   }, '/state/codex-public/guest')
   expect(env).toEqual({ PATH: '/usr/bin', LANG: 'ru_RU.UTF-8', HOME: '/state/codex-public/guest', CODEX_HOME: '/state/codex-public/guest' })
@@ -389,7 +389,7 @@ test('S4 R4: features.hooks is forced on in the public home even when the owner 
 
 test('S4 R4: a public home that cannot be built throws a typed PublicHomeError', () => {
   const { owner, home } = setup()
-  const risky = setup('[member]\nmcp = ["gbrain"]\n')
+  const risky = setup('[member]\nmcp = ["kbase"]\n')
   expect(() => prepare({ role: 'member', policy: risky.policy, home: home('member'), ownerCodexHome: owner, runtime: RUNTIME }))
     .toThrow(PublicHomeError)
 })
@@ -434,7 +434,7 @@ test('S4 R4: a Codex upgrade or another bun changes the home hash, so the hook p
 
 test('S4 R4: the public hook runs on the bridge\'s own bun, never on the executable named in the owner config', () => {
   const { policy, owner, home } = setup()
-  withOwnerHook(owner, '/home/owner/tools/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role')
+  withOwnerHook(owner, '/opt/example-owner/tools/bun /opt/krot/codex-permission-hook.js /opt/krot/policy.yaml 8092 /opt/krot/token --thread-role')
   prepare({ role: 'guest', policy, home: home('guest'), ownerCodexHome: owner, runtime: RUNTIME })
   expect(readHooks(home('guest'))).toEqual(GENERATED_HOOKS)
   // The bridge's bun must itself be a plain absolute path.

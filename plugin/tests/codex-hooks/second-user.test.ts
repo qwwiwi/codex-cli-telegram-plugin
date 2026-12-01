@@ -95,7 +95,7 @@ test('[second-user]with an untrusted bridge-uid PreToolUse keeps the fail-closed
     const result = await runMain('PreToolUse', pre(command), env(), recording, undefined, untrusted(OTHER_UID))
     const output = JSON.parse(result.stdout) as { hookSpecificOutput: { permissionDecision: string; permissionDecisionReason: string } }
     expect({ command, decision: output.hookSpecificOutput.permissionDecision }).toEqual({ command, decision: 'deny' })
-    expect(output.hookSpecificOutput.permissionDecisionReason).not.toMatch(/Вожд|(?<![а-яё])мост|(?<![а-яё])бот(?![а-яё])|doctor|Telegram|телеграм|gbrain|bridge/i)
+    expect(output.hookSpecificOutput.permissionDecisionReason).not.toMatch(/(?<![а-яё])мост|(?<![а-яё])бот(?![а-яё])|doctor|Telegram|телеграм|gbrain|bridge/i)
   }
   expect(JSON.parse((await runMain('PreToolUse', pre('ls'), env(), recording, undefined, untrusted(OTHER_UID))).stdout)).toEqual({})
   // Unreadable input still fails closed.
@@ -210,6 +210,6 @@ test('[second-user]end to end through the installed launcher: a user whose bridg
   }
   const deny = launch('PreToolUse', pre('rm -rf /'))
   expect({ code: deny.exitCode, stdout: deny.stdout.toString() }).toEqual({ code: 2, stdout: '' })
-  expect(deny.stderr.toString()).toStartWith('Заблокировано защитой Тиранды: ')
+  expect(deny.stderr.toString()).toStartWith('Заблокировано защитой Codex: ')
   expect(requests).toBe(0)
 }, 30_000)

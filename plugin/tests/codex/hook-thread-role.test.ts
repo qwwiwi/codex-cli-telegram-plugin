@@ -138,7 +138,7 @@ test('S4: with --thread-role the hook denies every tool of a public thread and a
     const args = [policy, String(address.port), tokenFile, 'main', '--thread-role']
     expect(denied(await runHook(args, call('Bash', 'pub')))).toBe(true)
     expect(denied(await runHook(args, call('apply_patch', 'pub')))).toBe(true)
-    expect(denied(await runHook(args, { ...call('Bash', 'pub'), tool_name: 'mcp__gbrain__search', tool_input: {} }))).toBe(true)
+    expect(denied(await runHook(args, { ...call('Bash', 'pub'), tool_name: 'mcp__kbase__search', tool_input: {} }))).toBe(true)
     expect(denied(await runHook(args, call('Bash', 'main')))).toBe(false)
     // No session ID: nothing to vouch for the thread.
     expect(denied(await runHook(args, { ...call('Bash', 'main'), session_id: undefined }))).toBe(true)

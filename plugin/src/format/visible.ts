@@ -434,7 +434,7 @@ export function maskString(text: string, secrets: ReadonlyArray<string> | undefi
 
 // Separators tried, in order, at the start of a piece whose seam with the text already sent would complete a
 // registered value. Visible characters only: Telegram trims the leading whitespace of a message.
-const SEAM_SEPARATORS = ['…', '·', '|'] as const
+const SEAM_SEPARATORS: readonly string[] = ['…', '·', '|']
 
 // True when a registered value starts in `sent` and ends in `next` (it would read whole across the two messages).
 function spansSeam(sent: string, next: string, secrets: ReadonlyArray<string> | undefined): boolean {

@@ -213,13 +213,13 @@ test('S4: the probe follows mcpServerStatus/list nextCursor and joins every page
   const entry = { authStatus: 'unsupported', tools: {}, resources: [], resourceTemplates: [] }
   rpc.mcpPages = [
     { data: [{ name: 'docs', ...entry }], nextCursor: '1' },
-    { data: [{ name: 'gbrain', ...entry, runtimeStatus: 'connected' }], nextCursor: null },
+    { data: [{ name: 'kbase', ...entry, runtimeStatus: 'connected' }], nextCursor: null },
   ]
   const { session, publicDir } = fixture(rpc)
   const probe = await session.probePublicProfile(publicDir)
   const threadId = String((probe.reply.thread as { id: string }).id)
   expect(rpc.of('mcpServerStatus/list')).toEqual([{ threadId }, { threadId, cursor: '1' }])
-  expect((probe.mcp.data as Array<{ name: string }>).map(server => server.name)).toEqual(['docs', 'gbrain'])
+  expect((probe.mcp.data as Array<{ name: string }>).map(server => server.name)).toEqual(['docs', 'kbase'])
   expect(probe.mcp.nextCursor).toBeNull()
 })
 

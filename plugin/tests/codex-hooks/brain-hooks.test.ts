@@ -88,7 +88,7 @@ test('startup prefixes the stored HOT and recent tail, with identical bytes on c
   const boundary = readFileSync(paths().boundary(input.session_id), 'utf8')
   for (let i = 0; i < 10; i++) {
     expect(await event('UserPromptSubmit', { ...input, turn_id: `turn-${i}`, prompt: 'Continue' })).toEqual({ stdout: '{}', code: 0 })
-    expect(digest(context(await start('startup')))).toBe(digest(output.split('\n\nВходящие gbrain')[0]!))
+    expect(digest(context(await start('startup')))).toBe(digest(output.split('\n\nВходящие задачи')[0]!))
   }
   expect(readFileSync(paths().boundary(input.session_id), 'utf8')).toBe(boundary)
 })

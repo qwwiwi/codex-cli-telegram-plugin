@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Writable } from 'node:stream'
 
-import { RenderEyes, renderHistoryFiles, type RenderDiff, type RenderHistoryFiles } from '../../src/codex/render-eyes.js'
+import { RenderEyes, renderHistoryFiles, type RenderDiff, type RenderHistoryFiles, type ShownPart } from '../../src/codex/render-eyes.js'
 import { createLogger } from '../../src/log.js'
 
 const filename = 'render-diffs.json'
@@ -121,7 +121,7 @@ test('[R42] no save replaces a corrupt history until it is moved aside', async (
       renderHistoryFiles.rename(from, to)
     } }
     const eyes = new RenderEyes({ file, files })
-    const part = { format: 'plain' as const, text: 'plain' }
+    const part: ShownPart = { format: 'plain', text: 'plain' }
     eyes.record({ source: 'plain', parts: [{ ...part, messageId: 401 }] })
     await new Promise(resolve => setImmediate(resolve))
     // The quarantine failed again: the corrupt file stays as it was and nothing replaced it.
@@ -154,7 +154,7 @@ test('[R42] an unreadable history blocks every save until it can be read, then k
       return renderHistoryFiles.read(path)
     } }
     const eyes = new RenderEyes({ file, files })
-    const part = { format: 'plain' as const, text: 'plain' }
+    const part: ShownPart = { format: 'plain', text: 'plain' }
     eyes.record({ source: 'plain', parts: [{ ...part, messageId: 401 }] })
     await new Promise(resolve => setImmediate(resolve))
     // Still unreadable at the first save: the history on disk is left exactly as it was.

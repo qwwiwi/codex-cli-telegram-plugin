@@ -1,4 +1,4 @@
-// Final fix loop of the masking rebuild (control review of fix loop 1): a value whose match ends in characters the
+// Reply masking regressions: a value whose match ends in characters the
 // marker keeps (seam span), a legacy migration whose pending part masking cannot cut, a plain reply the cutter
 // cannot pack, and the origin of a legacy outbox reply re-split after redaction.
 import { afterEach, expect, test } from 'bun:test'

@@ -148,7 +148,7 @@ test('[R17] the same managed launcher protects each invoker’s Codex home', asy
     // The launcher answers a deny itself: exit 2, the reason on stderr, nothing on stdout.
     if (result.exitCode === 2) {
       expect(result.stdout.toString()).toBe('')
-      expect(result.stderr.toString()).toStartWith('Заблокировано защитой Тиранды: ')
+      expect(result.stderr.toString()).toStartWith('Заблокировано защитой Codex: ')
       return 'deny'
     }
     expect({ code: result.exitCode, stdout: result.stdout.toString() }).toEqual({ code: 0, stdout: '{}\n' })
@@ -374,7 +374,7 @@ describe('R3 B3 + sol(b): a root-owned interpreter and a live self-test', () => 
     installStaged(staging, etc)
     const launcher = join(etc, 'hooks', 'run')
     // It keeps the verdict contract (exit 3 becomes exit 2 with the prefix) but not the fixed cwd and clean env.
-    writeFileSync(launcher, `#!/bin/sh\nreason=$('${process.execPath}' '${etc}/hooks/codex-hooks.js' "$1" launcher-verdict)\n[ $? -eq 0 ] && exit 0\necho "Заблокировано защитой Тиранды: $reason" >&2\nexit 2\n`)
+    writeFileSync(launcher, `#!/bin/sh\nreason=$('${process.execPath}' '${etc}/hooks/codex-hooks.js' "$1" launcher-verdict)\n[ $? -eq 0 ] && exit 0\necho "Заблокировано защитой Codex: $reason" >&2\nexit 2\n`)
     chmodSync(launcher, 0o755)
     const probe = selfTest(etc)
     expect(probe.ok).toBe(false)

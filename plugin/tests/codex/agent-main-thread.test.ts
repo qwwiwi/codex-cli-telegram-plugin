@@ -24,7 +24,7 @@ function section(start: string, end: string): string {
 const bindAgentTurn = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
   const { inbox, run, runSide, sent, delivered, classifyTurn, ownerOrigin, parseTurnOrigin, agentProvenance,
     agentTurnInstructions, agentLabel, isSubagentWake, silentWakeReply, brainEnabled, roles } = deps
-  const ownerId = 42, stopping = false, secrets = [], selfRestartEnabled = false
+  const ownerId = 42, stopping = false, secrets = [], selfRestartEnabled = false, agentNoticesEnabled = true
   let deliveryRetryAt = 0
   const brain = { enabled: brainEnabled, execution: role => { roles.push(role); return { run: start => start() } } }
   const brainKey = message => 'k:' + message.message_id, brainInput = () => ({})

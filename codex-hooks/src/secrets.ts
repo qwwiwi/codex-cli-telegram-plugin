@@ -19,7 +19,7 @@ export function scrub(ctx: Pick<HookContext, 'secrets'>, value: string): string 
 }
 
 // Values of environment variables that look like secrets (names with TOKEN, KEY, SECRET, PASS,
-// BEARER), plus any extra known value such as the gbrain key read from its file.
+// BEARER), plus any extra known value such as the MCP credential read from its file.
 export function knownSecrets(env: Record<string, string | undefined>, extra: Array<string | undefined>): string[] {
   const values = Object.entries(env)
     .filter(([name, value]) => /TOKEN|KEY|SECRET|PASS|BEARER/i.test(name) && typeof value === 'string')

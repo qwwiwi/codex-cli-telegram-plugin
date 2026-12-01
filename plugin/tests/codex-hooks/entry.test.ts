@@ -121,16 +121,16 @@ test('[R17] without an agent id the gbrain hooks make no request and log one lin
   expect(seen).toEqual([])
   const lines = hooksLog().trim().split('\n')
   expect(lines).toHaveLength(1)
-  expect(lines[0]).toContain('gbrain hooks skipped')
+  expect(lines[0]).toContain('MCP hooks skipped')
   expect(lines[0]).toContain('CODEX_HOOKS_AGENT_ID')
 })
 
 test('[R17] without any gbrain URL the gbrain hooks skip with one log line', async () => {
   const out = await runHook('SessionStart', startInput(), { CODEX_HOOKS_AGENT_ID: 'agent-b' }, home, noProcess)
-  expect(out).not.toContain('gbrain MCP')
+  expect(out).not.toContain('Сервер MCP недоступен')
   const lines = hooksLog().trim().split('\n')
   expect(lines).toHaveLength(1)
-  expect(lines[0]).toContain('gbrain hooks skipped')
+  expect(lines[0]).toContain('MCP hooks skipped')
   expect(lines[0]).toContain('mcp_servers')
 })
 
@@ -193,6 +193,6 @@ test.skipIf(process.geteuid?.() === 0)('[R17] a HOME without read or search perm
 })
 
 test('[R17] the bearer is never sent over plain http to a non-loopback host', async () => {
-  const client = createGbrain('http://gbrain.example.com/mcp', 'secret-key', 500)
+  const client = createGbrain('http://mcp.example.com/mcp', 'secret-key', 500)
   await expect(client.call('recall', {})).rejects.toThrow(/https/)
 })

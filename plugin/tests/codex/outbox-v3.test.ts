@@ -46,7 +46,7 @@ function open(dir: string, secrets: string[], warnings: string[] = [], maxItems?
   return { outbox, wire }
 }
 
-const html = { parse_mode: 'HTML' as const, ownerReply: true }
+const html: SendMessageOpts = { parse_mode: 'HTML', ownerReply: true }
 
 test('v2 parts of one reply with a value across their cut become one masked item; a grown body is cut again', async () => {
   const long = 'ж'.repeat(4090) + VALUE

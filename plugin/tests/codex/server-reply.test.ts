@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Writable } from 'node:stream'
 
-import type { SendDocumentOpts, SendMessageOpts, TelegramApi } from '../../src/channel/tools.js'
+import type { SendDocumentOpts, SendMessageOpts, SendRichMessageResult, TelegramApi } from '../../src/channel/tools.js'
 import { normalizeChatReply } from '../../src/codex/continuation.js'
 import { ErrorJournal } from '../../src/codex/error-log.js'
 import { ownerTurn, stableTurnPrefix } from '../../src/codex/format-reminder.js'
@@ -471,7 +471,7 @@ function safeRecordingTelegram(secrets: readonly string[], options: { flood?: ()
     },
     editMessageText: unused, setMessageReaction: unused, sendChatAction: unused, sendPhoto: unused,
     downloadFile: unused, deleteMessage: unused, answerGuestQuery: unused, sendWidget: unused,
-    sendRichMessage: async () => ({ fallback: true as const }),
+    sendRichMessage: async (): Promise<SendRichMessageResult> => ({ fallback: true }),
   }
   const quiet = new Writable({ write(_chunk, _encoding, done) { done() } })
   return { messages, safe: createSafeTelegramApi(raw, createLogger('test', { stream: quiet }), secrets) }
@@ -508,15 +508,16 @@ const bearerValue = 'Zq7Kp2Wm9X'
 
 // Synthetic secrets at every offset around each cut: a registered value and a pattern token behind its prefix.
 const registered = 'Kv9-registered-77'
+const fallbackLink = '<a href="file:///tmp/a">x</a>'
 const shapes: [string, (filler: string) => string, string][] = [
-  ['plain fallback, registered', filler => '[x](file:///tmp/a) ' + filler + ' ' + registered + ' tail', registered],
-  ['plain fallback, bearer', filler => '[x](file:///tmp/a) ' + filler + ' Bearer **' + bearerValue + '** tail', bearerValue],
+  ['plain fallback, registered', filler => fallbackLink + ' ' + filler + ' ' + registered + ' tail', registered],
+  ['plain fallback, bearer', filler => fallbackLink + ' ' + filler + ' Bearer **' + bearerValue + '** tail', bearerValue],
   ['HTML, registered', filler => filler + ' **' + registered + '** tail', registered],
   ['HTML, bearer', filler => filler + ' Bearer **' + bearerValue + '** tail', bearerValue],
   ['document, registered', filler => '```\n' + filler + ' ' + registered + ' ' + ' '.repeat(8200) + 'end\n```', registered],
   ['document, bearer', filler => '```\n' + filler + ' Bearer ' + bearerValue + ' ' + ' '.repeat(8200) + 'end\n```', bearerValue],
   // Markup inside a registered value: source masking misses it, only the text Telegram shows joins it.
-  ['plain fallback, markup-split registered', filler => '[x](file:///tmp/a) ' + filler + ' MA**SK**ME tail', 'MASKME'],
+  ['plain fallback, markup-split registered', filler => fallbackLink + ' ' + filler + ' MA**SK**ME tail', 'MASKME'],
   ['HTML, markup-split registered', filler => filler + ' MA**SK**ME tail', 'MASKME'],
 ]
 // What Telegram shows for a sent message: HTML is parsed, anything else is literal.

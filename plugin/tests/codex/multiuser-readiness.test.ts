@@ -113,10 +113,10 @@ test('S4 probe: the public thread must see exactly the allowlisted MCP servers a
   const expected = { mcp: ['docs'], skills: ['faq'] }
   expect(publicCapabilitiesProblem({ mcp: mcp(['docs', 'connected']), skills: skills('faq'), apps: { data: [] } }, expected)).toBeUndefined()
   // The owner's servers merged in (the live 0.172 finding) or account connectors: refuse.
-  expect(publicCapabilitiesProblem({ mcp: mcp(['docs', 'connected'], ['gbrain', 'connected']), skills: skills('faq') }, expected)).toContain('gbrain')
+  expect(publicCapabilitiesProblem({ mcp: mcp(['docs', 'connected'], ['kbase', 'connected']), skills: skills('faq') }, expected)).toContain('kbase')
   expect(publicCapabilitiesProblem({ mcp: mcp(['codex_apps', 'starting']), skills: skills('faq') }, { mcp: [], skills: ['faq'] })).toContain('codex_apps')
   // A disabled entry is not reachable; an allowlisted server that failed to start is not "more".
-  expect(publicCapabilitiesProblem({ mcp: mcp(['gbrain', 'disabled'], ['docs', 'failed']), skills: skills('faq'), apps: { data: [], nextCursor: null } }, expected))
+  expect(publicCapabilitiesProblem({ mcp: mcp(['kbase', 'disabled'], ['docs', 'failed']), skills: skills('faq'), apps: { data: [], nextCursor: null } }, expected))
     .toBeUndefined()
   expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills('faq', 'superpowers') }, { mcp: [], skills: ['faq'] })).toContain('superpowers')
   expect(publicCapabilitiesProblem({ mcp: mcp(), skills: skills() }, { mcp: [], skills: ['faq'] })).toContain('faq')
@@ -152,8 +152,8 @@ test('S4 probe: checkPublicProfile runs the probe in a fresh folder and joins bo
     return rest
   } }
   expect(await checkPublicProfile(noConfig, cwd, { mcp: [], skills: ['faq'] })).toContain('config/read')
-  const leaky = { probePublicProfile: async (dir: string) => ({ ...(await good.probePublicProfile(dir)), mcp: mcp(['gbrain', 'connected']) }) }
-  expect(await checkPublicProfile(leaky, cwd, { mcp: [], skills: ['faq'] })).toContain('gbrain')
+  const leaky = { probePublicProfile: async (dir: string) => ({ ...(await good.probePublicProfile(dir)), mcp: mcp(['kbase', 'connected']) }) }
+  expect(await checkPublicProfile(leaky, cwd, { mcp: [], skills: ['faq'] })).toContain('kbase')
   const down = { probePublicProfile: async () => { throw new Error('closed') } }
   expect(await checkPublicProfile(down, cwd, { mcp: [], skills: [] })).toContain('probe')
 })

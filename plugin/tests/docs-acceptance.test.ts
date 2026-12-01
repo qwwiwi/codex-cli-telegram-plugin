@@ -110,6 +110,23 @@ test('[R07][R09] both READMEs show a picture of how the bridge works, and the im
   }
 })
 
+test('[R07] both READMEs describe masked text and Telegram entities for replies', () => {
+  for (const [path, heading] of [
+    ['README.md', '## How replies are formatted'],
+    ['README.ru.md', '## Как оформляются ответы'],
+  ] as const) {
+    const section = read(path).split(`${heading}\n`)[1]?.split('\n## ')[0]
+    expect(section).toContain('`text`')
+    expect(section).toContain('`entities`')
+    expect(section).not.toMatch(/sendRichMessage|HTML fallback|Запасной путь — HTML/)
+  }
+})
+
+test('[R09] the reply sequence shows masked text and entities', () => {
+  const reply = read('docs/ARCHITECTURE.md').split('\n').find(line => line.startsWith('    S->>T:'))
+  expect(reply).toContain('text + entities (masked)')
+})
+
 test('[R11] the ideas for the next release are kept in ROADMAP.md with a done-when criterion each', () => {
   const roadmap = read('ROADMAP.md')
   expect(roadmap).toContain('## Done in v0.1.0')
@@ -158,6 +175,36 @@ test('README badges use plain shields.io paths without escape sequences that mob
       expect(parts, url).toHaveLength(3)
       expect(parts[2], url).toMatch(/^[0-9A-F]{6}$/)
     }
+  }
+})
+
+// Each README with the heading of its contributors section and the heading where its bottom part
+// (documentation links, license and credits) starts.
+const readmes = [
+  { path: 'README.md', contributors: '## Contributors', bottom: '## Documentation' },
+  { path: 'README.ru.md', contributors: '## Участники', bottom: '## Документация' },
+]
+
+test('[R08] both READMEs credit jasonqwwen with a GitHub link in a contributors section near the end', () => {
+  for (const readme of readmes) {
+    const lines = read(readme.path).split('\n')
+    const start = lines.indexOf(readme.contributors)
+    expect(start, readme.path).toBeGreaterThan(lines.indexOf(readme.bottom))
+    const next = lines.findIndex((line, index) => index > start && line.startsWith('## '))
+    const section = lines.slice(start, next === -1 ? undefined : next).join('\n')
+    expect(section, readme.path).toContain('[jasonqwwen](https://github.com/jasonqwwen)')
+    // The credit to the original plugin author stays.
+    expect(lines.join('\n'), readme.path).toContain('([github.com/PashaKrot](https://github.com/PashaKrot))')
+  }
+})
+
+test('[R36] both READMEs mention the fork and upstream only in their bottom part', () => {
+  for (const readme of readmes) {
+    const lines = read(readme.path).split('\n')
+    const bottom = lines.indexOf(readme.bottom)
+    expect(bottom, readme.path).toBeGreaterThan(0)
+    const early = lines.slice(0, bottom).filter(line => /\b(fork|upstream)|форк/i.test(line))
+    expect(early, readme.path).toEqual([])
   }
 })
 

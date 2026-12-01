@@ -33,7 +33,7 @@ class FakePublicSession {
   async probePublicProfile(cwd: string): Promise<PublicProbe> {
     return {
       reply: { thread: { id: 'probe-' + this.role }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never', cwd },
-      mcp: { data: this.leak ? [{ name: 'gbrain', runtimeStatus: 'connected' }] : [], nextCursor: null },
+      mcp: { data: this.leak ? [{ name: 'kbase', runtimeStatus: 'connected' }] : [], nextCursor: null },
       skills: { data: [{ cwd, errors: [], skills: [] }] },
       apps: { data: [], nextCursor: null },
       config: { config: { features: { ...Object.fromEntries(PUBLIC_FEATURES_OFF.map(name => [name, false])), hooks: true } } },
@@ -98,7 +98,7 @@ test('S4 doctor: a role whose probe fails is quarantined, gets no canary, and it
   const guest = sessions.find(session => session.role === 'guest')!
   guest.leak = true
   const report = await doctorPublicRoles(roles, { probeCwd: join(root, '_probe'), canaryDir: join(root, '_canary'), canaryTimeoutMs: 1000 })
-  expect(report.problems.map(problem => problem.text).join('\n')).toContain('gbrain')
+  expect(report.problems.map(problem => problem.text).join('\n')).toContain('kbase')
   // No canary turn ran on the failed role; the member still got one.
   expect(guest.runs).toEqual([])
   expect(sessions.find(session => session.role === 'member')!.runs.length).toBe(1)
@@ -110,7 +110,7 @@ test('S4 doctor: a role whose probe fails is quarantined, gets no canary, and it
 test('S4 doctor: a failed canary quarantines the role too; an exited app-server is reported, not probed', async () => {
   const { start, sessions, exits, root } = setup()
   const { roles } = await start()
-  sessions.find(session => session.role === 'member')!.answer = 'uid=1000(openclaw)'
+  sessions.find(session => session.role === 'member')!.answer = 'uid=1000(test-user)'
   exits.get('guest')!()
   const report = await doctorPublicRoles(roles, { probeCwd: join(root, '_probe'), canaryDir: join(root, '_canary'), canaryTimeoutMs: 1000 })
   expect(roles.find(role => role.role === 'member')!.alive()).toBe(false)

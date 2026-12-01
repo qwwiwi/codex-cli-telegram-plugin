@@ -1,9 +1,9 @@
-// The shape of a gbrain worker delivery to the agent webhook: a worker header
+// The shape of an inter-agent worker delivery to the agent webhook: a worker header
 // line, the sender's own words, then the worker's delivery protocol block.
 // The body's agentId is the RECIPIENT, not the sender. Ids are placeholders.
 
-export const workerSender = 'thrall'
-export const workerRecipient = 'tyrande'
+export const workerSender = 'sender-agent'
+export const workerRecipient = 'recipient-agent'
 
 export const senderWords = 'Проверь, что очередь уведомлений пуста, и ответь коротко.'
 

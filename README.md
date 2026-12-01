@@ -12,7 +12,7 @@
 [![Platform: Linux, macOS](https://img.shields.io/badge/platform-Linux%2C%20macOS-696A61?labelColor=1A1B18&color=696A61&style=flat-square)](#requirements)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-696A61?labelColor=1A1B18&color=696A61&style=flat-square)](#license-and-credits)
 
-**Releases:** [GitHub releases](https://github.com/qwwiwi/codex-cli-telegram-plugin/releases) · current: v0.1.0 (pre-release), [release notes](RELEASE_NOTES_v0.1.0.md) · [CHANGELOG.md](CHANGELOG.md)
+**Releases:** [GitHub releases](https://github.com/qwwiwi/codex-cli-telegram-plugin/releases) · current v0.6.3 · [release notes](docs/releases/v0.6.3.md) · [v0.1.0 notes](RELEASE_NOTES_v0.1.0.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## Your own Codex agent in a private Telegram chat.
 
@@ -65,6 +65,8 @@ The installer asks for the token (hidden input), prints a one-time code and asks
 | `--approval-mode never\|standard\|risky` | approval cards: `never` (default for a new install, autonomous, no cards), `standard` or `risky` (see [Security](#security-model)) |
 | `--non-interactive --token-file PATH` | no prompts; token from a private file |
 | `--owner-id ID` / `--pair-code CODE` | owner by numeric ID, or by a pre-sent `krotov-<uuid>` code |
+| `--hooks` / `--no-hooks` | install (default) or skip the Codex hooks pack |
+| `--no-memories` | skip the native Codex memory default on a fresh install |
 | `--dry-run` | print the plan and exit |
 
 Manual setup on Ubuntu or Debian: [plugin/docs/quickstart.md](plugin/docs/quickstart.md). Setup by an AI agent: [INSTALL-WITH-AGENT.md](INSTALL-WITH-AGENT.md). On macOS there is no installer and no systemd unit; set `plugin/.env` by hand and run `bun run start` in `plugin/`.
@@ -85,12 +87,12 @@ Manual setup on Ubuntu or Debian: [plugin/docs/quickstart.md](plugin/docs/quicks
 - Text, voice (transcribed), photos, documents, albums, forwards and replies with quoted context.
 - A live status message while Codex works, moved below new messages so it stays visible.
 - What the agent is thinking: the status message streams the latest line of Codex's reasoning summary instead of a static `reasoning...` (on for a new install; `TELEGRAM_STATUS_THOUGHTS=0` turns it off).
-- `/mirror on` shows a compact live feed of commands Codex runs.
+- `/mirror on` shows one line per recent command and collapses to a summary when the turn ends.
 - Approval cards for commands, file changes and MCP tool calls; question cards when Codex asks you to choose.
 - `/goal` for long tasks with a completion criterion; unfinished tasks continue in the next turn.
 - Optional pinned HUD: context window use, model, plan, autonomy mandate, Codex limits; moves to the bottom after each turn.
 - A new message while a long task runs is steered into the running turn; longer work goes to Codex subagents.
-- Widget answers: Codex can show numbers, charts, steps, plans and comparisons as a Telegram widget built from [html-components](https://github.com/qwwiwi/html-components), with a plain-text fallback ([details](docs/ARCHITECTURE.md#widget-components)).
+- Component answers show numbers, charts, steps, plans and comparisons as text in Telegram. [Component tools](docs/ARCHITECTURE.md#widget-components)
 - Saved conversations: `/cc resume`, export to a file, model choice.
 - Codex Brain is on by default. Manage facts, tasks, suggestions, and handoffs from `/memory` in the owner’s private chat. [Memory guide](plugin/docs/learning.md)
 
@@ -100,7 +102,9 @@ Set `GROQ_API_KEY` in `plugin/.env`. A voice message is downloaded and sent to t
 
 ## How replies are formatted
 
-Codex writes Markdown. The bridge first tries a **Rich Message**: Telegram's `sendRichMessage`, which renders Markdown on Telegram's side, one message up to 32768 bytes. It is used when the reply has no files, fits the limit, has no expandable quote and carries Markdown only Telegram renders (a table, math, a task list, `<details>` or a footnote). Any other reply goes as HTML: in a Rich Message Telegram shows paragraphs without the empty line between them. If Telegram rejects rich messages, the bridge switches them off for the rest of the process and uses the **HTML fallback**: Markdown converted to Telegram HTML and split into 4096-character parts; on an HTML parse error the part is resent as plain text. Turn rich messages off with `TELEGRAM_RICH_MESSAGES=0`.
+Codex writes Markdown. The bridge renders it locally into visible `text` and Telegram `entities` for formatting, masks protected values in the rendered text, then splits long replies into messages and sends each part with its entities. Tables use aligned monospace columns, and widgets such as charts and cards arrive as text. If Telegram rejects a message’s entities, the bridge retries once with the same text without formatting.
+
+`TELEGRAM_RICH_MESSAGES` is still read for compatibility and has no effect on how Codex replies reach Telegram.
 
 ## Commands
 
@@ -139,23 +143,24 @@ Approval modes:
 
 | Setting | Codex behaviour | When to use |
 |---|---|---|
-| `KROT_CODEX_APPROVALS=1` + `KROT_CODEX_APPROVAL_MODE=never` (set by the installer), or `KROT_CODEX_APPROVALS` unset | sandbox `workspace-write`, policy `never`: no approval cards of any kind (commands, files, MCP and GitHub connector calls); the agent never waits for you, actions that need approval fail | default: an autonomous agent working inside the workspace |
+| `KROT_CODEX_APPROVALS=1` + `KROT_CODEX_APPROVAL_MODE=never` (set by the installer), or `KROT_CODEX_APPROVALS` unset | sandbox `workspace-write` until managed hooks qualify for full access, policy `never`: no approval cards of any kind (commands, files, MCP and GitHub connector calls); the agent never waits for you, actions that need approval fail | default: an autonomous agent working inside the workspace |
 | `KROT_CODEX_APPROVALS=1` + `KROT_CODEX_APPROVAL_MODE=standard` (`--approval-mode standard`) | sandbox `workspace-write`, approval policy `on-request`: Codex asks before actions outside the sandbox; you get a card with the exact command or diff | when you want to confirm actions outside the workspace |
 | `KROT_CODEX_APPROVALS=1` + `KROT_CODEX_APPROVAL_MODE=risky` | as `standard`, but routine requests are decided by the bridge's policy and only risky or unclear ones reach you | when cards come too often |
-| `KROT_CODEX_SANDBOX=danger-full-access`, `KROT_CODEX_APPROVALS` unset | no sandbox, no cards: Codex can use the network and write anywhere the OS user can | only for a dedicated unprivileged OS user on a machine you can rebuild |
+| `KROT_CODEX_SANDBOX=danger-full-access`, with verified managed hooks in approval mode `never` | Codex can use the network and write anywhere the OS user can | only for a dedicated unprivileged OS user |
 
 `danger-full-access` cannot be combined with `KROT_CODEX_PROXY`.
 
-### Codex hooks pack
+### Full access and managed hooks
 
-An autonomous agent gets no approval cards, so the optional hooks pack in [`codex-hooks/`](codex-hooks/README.md) puts deterministic checks inside Codex itself. `./install.sh --hooks` installs it; a fresh install in mode `never` gets it by default (`--no-hooks` skips it). It registers five Codex hook events in `~/.codex/hooks.json`:
+On Linux, full access lets the agent write wherever its dedicated system user can write. Run `./install.sh --hooks` as that user. Have an administrator review and run the single `sudo install …` line printed by the installer, then rerun `./install.sh --hooks` and check `/doctor` in Telegram or run `bun run doctor` from `plugin/`. In approval mode `never`, the bridge enables full access after it verifies the root-owned hooks. If verification fails, it uses the workspace sandbox.
 
-- **Before a shell command:** blocks `rm -r` on `/`, `~` or a variable path, force push, remote branch delete, history rewrite, `reset --hard` on main, DROP/TRUNCATE on a non-local database, `sudo`, `curl | sh` and printing `.env`, keys or `~/.secrets`; a push to main, a push or `gh pr merge` without a green `scripts/check.sh` on that commit, and a merge without `--match-head-commit`. The model gets the reason in Russian. These guards fail closed: a crash or an overrun of the hook blocks the call, and in the managed install so do a missing bun or a killed hook (the launcher decides itself and answers every block with exit code 2 and a reason that starts with «Заблокировано защитой Тиранды: »; Codex 0.172 has no `onFailure` setting).
-- **After a tool call:** warns the model when the output holds a token-shaped secret and writes a one-line activity log without outputs.
-- **Session start and each owner message:** gbrain inbox, tasks and memory recall, active briefs, a config sanity check, a nudge to record corrections in `learning/` and to split big asks between subagents.
-- **End of a turn:** returns the turn once if it claims «готово» without a test, leaves uncommitted or unpushed work, or has open PRs older than two hours; then sends a turn summary to gbrain.
+The hooks protect `AGENTS.md` and `AGENTS.override.md` in Codex home. For host-wide setup and protecting those files with the Linux immutable flag, see the [hooks guide](codex-hooks/README.md).
 
-Every hook can be switched off in `~/.config/krotov-plugin/codex-hooks.json`. The gbrain hooks need your agent id and the addresses of your gbrain MCP servers (from that file, env or the `[mcp_servers]` entries of the Codex `config.toml`, see [codex-hooks/README.md](codex-hooks/README.md)); without them they skip. Codex runs new hooks only after you trust them: open `codex` once in a terminal as the bridge user and confirm; `bun run doctor` shows whether the hooks are registered and trusted.
+### Brain memory
+
+Brain is on by default. It keeps facts and open tasks from your private chat so a new or shortened conversation can pick up where you left off. Forwarded and foreign text stays separate from your owner memory. Send `/memory` to see what is stored or `/memory off` to switch Brain off.
+
+On a new installation with Brain off at startup, the local backend defaults to native Codex memory when you have left the setting unset. See the [Brain guide](plugin/docs/learning.md) and [native memory settings](plugin/docs/install.md#native-codex-memories).
 
 ## One thread per chat
 
@@ -169,7 +174,7 @@ Settings live in `plugin/.env` (environment) and an optional `config.json` in th
 
 ## Update and uninstall
 
-Update (fast-forward from the upstream branch, tests and `doctor` run on a staged copy first):
+Update (fast-forward from the tracked branch, tests and `doctor` run on a staged copy first):
 
 ```bash
 ./update.sh            # then restart when the bot is idle
@@ -215,7 +220,7 @@ grep -h '"level":"error"' ~/.local/state/krotov-plugin/errors-*.jsonl | tail -n 
 - [plugin/docs/install.md](plugin/docs/install.md): deployment guide and Telegram commands
 - [plugin/docs/root-backend.md](plugin/docs/root-backend.md): separate Codex App Server through a local relay
 - [Codex Brain and legacy memory migration](plugin/docs/learning.md)
-- [CHANGES.md](CHANGES.md): changes in this fork
+- [CHANGES.md](CHANGES.md): implementation history
 
 Developer tests: `bun test` in `plugin/`.
 
@@ -231,3 +236,7 @@ Based on Krotov-plugin by Pavel Krotov ([github.com/PashaKrot](https://github.co
 - steering a message into the running turn, with Codex subagents for longer work
 
 Details and dates: [CHANGES.md](CHANGES.md). License: [Apache-2.0](LICENSE), notices: [NOTICE](NOTICE). Modifications by Dashi Eshiev (qwwiwi) and contributors. Issues and PRs welcome.
+
+## Contributors
+
+- [jasonqwwen](https://github.com/jasonqwwen)

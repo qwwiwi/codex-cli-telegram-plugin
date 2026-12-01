@@ -11,7 +11,7 @@ import { createTelegramStack } from '../../src/codex/telegram-stack.js'
 import { cutPoints, mask } from '../../src/format/visible.js'
 import { createLogger } from '../../src/log.js'
 import { MaskFixedPointError } from '../../src/safety/pre-send-error.js'
-import { FAKE_TOKEN, fakeBotApi, type FakeBotApi } from './fake-bot-api.js'
+import { FAKE_TOKEN, fakeBotApi, type FakeAnswer, type FakeBotApi } from './fake-bot-api.js'
 
 const OWNER = '42'
 const VALUE = 'MASKME'
@@ -114,7 +114,7 @@ test('[S4][B1] the effective upload file name is masked: an explicit one and the
 
 // ─── S7: guest answers and rich edits ──────────────────────────────────
 
-const entityRefusal = { ok: false as const, error_code: 400, description: "Bad Request: can't parse entities: unsupported" }
+const entityRefusal: FakeAnswer = { ok: false, error_code: 400, description: "Bad Request: can't parse entities: unsupported" }
 
 test('[S7] a guest answer whose entities Telegram refuses goes once more as the same text without them', async () => {
   const { api, telegram } = stack()

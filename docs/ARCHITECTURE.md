@@ -81,7 +81,7 @@ Owner-granted autonomy mandates ("leases") and the open-question registry, one J
 
 ### `channel/`
 
-The MCP tool surface of the Claude version (reply, react, edit, pin). Codex does not register these tools. The bridge uses only `createTelegramApi` from `tools.ts`, which wraps grammY and sends `sendRichMessage` and `sendWidget` through the raw API, and the widget limits in `widget.ts`.
+This directory contains the Telegram transport and the legacy MCP tools of the Claude version (reply, react, edit, pin). The Codex bridge uses the grammY transport from `createTelegramApi` in `tools.ts`. Its text sends pass through the wire guard and reach Telegram as text and entities.
 
 - `tools.ts`: `TelegramApi` and `createTelegramApi` (used); the rest is legacy
 - `widget.ts`: size and chat checks for `sendWidget`
@@ -100,12 +100,12 @@ Commands of the Claude/tmux version: `/keys` keystrokes into a tmux pane, out-of
 
 ### `format/`
 
-Markdown to Telegram HTML, message splitting and Rich Message payloads. Used directly by Codex replies.
+Local rendering and message splitting for Codex replies.
 
-- `html.ts`: `markdownToTelegramHtml`, `isTelegramHtmlParseError`
-- `chunk.ts`: `splitMessage`
+- `html.ts`: `markdownToTelegramHtml` produces intermediate markup for local rendering
+- `visible.ts`: renders visible text and entities, masks protected values and cuts the text into message-sized pieces
 - `paragraphs.ts`: `splitLongBlock`, the paragraph safety net for a long final answer without blank lines
-- `rich.ts`: `contentFitsRichLimits` (32768 UTF-8 bytes), `buildRichMessagePayload`
+- `rich.ts`: legacy Rich Message payload helpers
 - `render-png.ts`: `renderTelegramPng`, the Telegram-like PNG behind `render_preview` (bitmap font, no image dependency)
 
 ### `hooks/`
@@ -136,14 +136,14 @@ Multichat routing of the Claude version, one tmux `claude` session per chat. Not
 
 The layers in front of the Telegram API, built in `main()`:
 
-1. **safe**: secret redaction, HTML validation, the rich latch,
-2. **rate-limited**: a queue that waits out 429 / flood-wait,
-3. **reliable**: retries and a dead-letter record.
+1. **safe** renders and masks visible text with entities and retries once without entities if Telegram rejects them.
+2. **rate-limited** queues calls and waits out 429 responses.
+3. **reliable** handles retries and records dead letters.
 
 Also here: the optional durable outbox, open-question detection and reminders, the ask-guard and secret redaction.
 
 - `safe-telegram-api.ts`, `rate-limited-telegram-api.ts`, `reliable-telegram-api.ts`
-- `rich-latch.ts`: switches rich sends off for the process after a capability error
+- `rich-latch.ts`: capability latch for legacy callers. The Codex bridge leaves it unwired, so the safe wrapper routes rich send requests back to the text delivery path before they reach the transport.
 - `outbox.ts`, `redact.ts`, `open-question.ts`, `open-question-sweep.ts`
 
 ### `security/`
@@ -189,7 +189,7 @@ Shared HTTP helpers for `codex/external.ts` (capped body reads, schema parsing, 
 - `install.sh`, `update.sh`, `plugin/scripts/setup-common.sh`: Linux installer and updater
 - `plugin/scripts/doctor.ts` (`bun run doctor`): environment check
 - `plugin/scripts/codex-permission-hook.ts`: YAML policy hook run inside Codex (see [plugin/docs/claude-compatibility.md](../plugin/docs/claude-compatibility.md))
-- `codex-hooks/`: optional Codex hooks pack, separate from the bridge process. Codex runs `bun codex-hooks/src/main.ts <Event>` for SessionStart, UserPromptSubmit, PreToolUse, PostToolUse and Stop; `dispatch.ts` runs the enabled hooks of the event and renders the Codex output JSON (deny, additionalContext, Stop block). Only `main.ts` spawns programs (git, gh); `entry.ts` and every hook take the runner and the gbrain MCP client from the context, so tests drive them with fakes. State (turn record, check receipts, reminders, activity log) lives in `~/.local/state/krotov-plugin/codex-hooks`. It shares `findSecretKinds`/`redactSecrets` with `plugin/src/safety/redact.ts`; `install.ts` registers the hooks and backs the doctor check (`KROT_CODEX_HOOKS=1`). See [codex-hooks/README.md](../codex-hooks/README.md)
+- `codex-hooks/`: optional Codex hooks pack, separate from the bridge process. Codex runs `bun codex-hooks/src/main.ts <Event>` for SessionStart, PreCompact, UserPromptSubmit, PreToolUse, PostToolUse and Stop; `dispatch.ts` runs the enabled hooks of the event and renders the Codex output JSON (deny, additionalContext, Stop block). Only `main.ts` spawns programs (git, gh); `entry.ts` and every hook take the runner and the optional MCP client from the context, so tests drive them with fakes. State (turn record, check receipts, reminders, activity log) lives in `~/.local/state/krotov-plugin/codex-hooks`. It shares `findSecretKinds`/`redactSecrets` with `plugin/src/safety/redact.ts`; `install.ts` registers the hooks and backs the doctor check (`KROT_CODEX_HOOKS=1`). See [codex-hooks/README.md](../codex-hooks/README.md)
 - `plugin/scripts/codex-root-relay.py`, `root_backend.py`, `codex-root-health.py`: relay to a separate app-server (see [plugin/docs/root-backend.md](../plugin/docs/root-backend.md))
 - `examples/`: systemd units and a relay config example
 - `plugin/vendor/html-components/`: the vendored Telegram widget packs (MIT, see its `LICENSE` and `VENDOR.md`)
@@ -228,7 +228,9 @@ Shared HTTP helpers for `codex/external.ts` (capped body reads, schema parsing, 
 8. **Status and mirror.** Each event goes to `CodexWorkStatus` (`codex/work-status.ts`), which edits the status bubble: `working -- Ns` and up to three lines of current activity. When the bot sends a new message, the bubble is reposted below it.
 
    **Thoughts.** With `status.thoughts.enabled` (`TELEGRAM_STATUS_THOUGHTS=1`, written by `install.sh` for a new install) the owner `turn/start` carries `summary: "auto"`, and the bubble shows the agent's thinking in place of `reasoning...`: `item/reasoning/summaryTextDelta` deltas of the current summary part (`summaryIndex`; `item/reasoning/summaryPartAdded` starts a new one), or the last entry of `summary` on a completed `reasoning` item, and commentary `agentMessage` items. The text loses its `**bold**` part titles, is redacted line by line (`redactSecrets` with the configured secrets), cut to its latest `max_lines` / `max_chars` tail (default 3 lines, 280 characters) and shown line by line, each line word-wrapped to 45-character rows (`status/activity-renderer.ts`, which also caps any thought at the schema maxima of 8 lines and 2000 characters, so the bubble stays under the 4096-character edit limit), and while streaming the last, unfinished word is held back, so half a secret the redactor cannot match yet never shows. Edits come at most once per `read_throttle_ms` and end on the latest text; each one still goes through the shared Telegram rate limiter and 429 cooldown. Only the owner thread's reasoning is shown, and it is cleared when the turn completes. Under `KROT_CODEX_PROXY` the bridge does not send `summary` (the root relay admits a fixed `turn/start` key set); the server's own Codex config decides there. The mirror (`codex/mirror.ts`) edits one silent message with the stage and the last lines of command output, at most once per second.
-9. **Reply.** On `turn/completed` the final text goes through `deliverReply` and `sendFinalText`. A reply that is one block over 600 characters without a blank line is first split into paragraphs at sentence ends (`splitLongBlock`, `format/paragraphs.ts`); code blocks, list items, links, inline code and bold spans are never cut. The bridge tries a Rich Message first (`sendRichMessage`, Markdown rendered by Telegram, up to 32768 bytes) when the reply has no files, fits the limit, has no expandable quote and carries Markdown only Telegram renders: a table, math, a task list, `<details>` or a footnote (`sendsAsRich`, `codex/reply-delivery.ts`). Prose goes as HTML because a Rich Message shows paragraphs without the empty line between them. Otherwise, or after the rich latch has switched off, it converts Markdown to Telegram HTML, splits it into parts and sends them with `parse_mode: 'HTML'`, falling back to plain text on a parse error. Each part's delivery is saved in `codex-inbox.json`, together with the chunk plan (`textPlan`) saved before the first part is sent, so a resumed delivery sends exactly the chunks its `text:N` receipts count; receipts saved without a plan (a bridge before paragraph grouping) resume with that version's chunking (`splitLongBlockLegacy`). Files follow as attachments.
+9. **Reply.** On `turn/completed` the final text goes through `deliverReply` and `sendFinalText`. A reply that is one block over 600 characters without a blank line is first split into paragraphs at sentence ends (`splitLongBlock`, `format/paragraphs.ts`), preserving code blocks, list items, links, inline code and bold spans. The bridge renders Markdown locally through intermediate HTML into visible text and Telegram entities with UTF-16 offsets (`format/visible.ts`). Tables use aligned monospace columns. The bridge masks the whole visible reply before cutting it into message parts, aiming for 4000 UTF-16 units within the 4096-unit limit. It sends each part via `sendMessage` with `text` and `entities` and omits `parse_mode`. If Telegram rejects the entities, the safe wrapper retries once with the same text and no formatting.
+
+   For an inbox reply, `codex-inbox.json` stores the masked text, entities and cuts in `textPlan` before the first part is sent. The `text:N` receipts track delivery. On resume and before continuing delivery, the bridge masks the saved plan again using the current values and recalculates pending cuts. The wire guard checks each attempt, including across a boundary with earlier parts. A reply that cannot be cut can go as a `reply.txt` document. Files follow as attachments.
 10. **HUD.** After the turn the HUD card is refreshed in place (`updateNow`); it does not move. The card was already moved under the owner's message when that message was accepted (step 3), and the reply waited for it to land. Then `startNext` takes the next queued message.
 
 ```mermaid
@@ -257,7 +259,7 @@ sequenceDiagram
     C->>A: decision
     A-->>C: turn/completed
     C-->>S: final answer
-    S->>T: sendRichMessage or HTML parts (after the card landed)
+    S->>T: sendMessage with text + entities (masked) after the card landed
     S->>W: hud.updateNow (card refreshed in place)
     T-->>U: reply
 ```
@@ -343,46 +345,34 @@ Each pin makes Telegram post a "pinned a message" service line. `codex/pin-servi
 
 ## Widget components
 
-The model can answer with a visual widget instead of a wall of text: key numbers, a chart, steps, a plan with dates, a comparison. The widgets are the Telegram packs of [qwwiwi/html-components](https://github.com/qwwiwi/html-components), vendored in `plugin/vendor/html-components` at a pinned commit (see its `VENDOR.md`). Nothing is fetched at runtime.
+The model can send key numbers, charts, steps, plans and comparisons as text. The component schemas and examples come from the Telegram packs of [qwwiwi/html-components](https://github.com/qwwiwi/html-components), vendored in `plugin/vendor/html-components` at a pinned commit (see its `VENDOR.md`). The bridge renders a text version of the data locally.
 
-**Tools.** A trusted thread (`thread/start`) gets three dynamic tools next to `telegram_action` (`agentTools` in `codex/chat-actions.ts`):
+**Tools.** A trusted thread (`thread/start`) gets three dynamic tools next to `telegram_action` (`agentTools` in `codex/chat-actions.ts`).
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `component_schema` | `component` | returns the pack's JSON schema and a working example; sends nothing |
-| `send_component` | `component`, `data`, optional `caption`, optional `target` (a known message to reply to) | renders the pack and sends it with Bot API `sendWidget` |
-| `update_component` | `message_id`, `component`, `data` | sends a new widget with the new data and deletes the old one; only an id this bridge run sent as a component is accepted |
+| `component_schema` | `component` | returns the pack's JSON schema and a working example |
+| `send_component` | `component`, `data`, optional `caption`, optional `target` (a known message to reply to) | sends a text version of the component data |
+| `update_component` | `message_id`, `component`, `data` | sends updated data as text and leaves the previous message in place. It accepts only component IDs from the current bridge run. |
 
-There are 16 packs: `kpi`, `bars`, `progress`, `steps`, `compare`, `pros-cons`, `faq`, `status`, `flowchart`, `architecture`, `line-area`, `donut`, `timeline-roadmap`, `radar`, `bars3d`, `network3d`. The turn instructions (`componentInstructions` in `codex/components.ts`) tell the model when to use one, to add 1–2 lines of text about a shown widget, and to end the turn with an empty final answer when the data went out as text.
+There are 16 packs: `kpi`, `bars`, `progress`, `steps`, `compare`, `pros-cons`, `faq`, `status`, `flowchart`, `architecture`, `line-area`, `donut`, `timeline-roadmap`, `radar`, `bars3d`, `network3d`.
 
-**Path of a component call.** App-server sends `item/tool/call`; `CodexSession` accepts only the names in `agentTools`, only for a trusted running turn, and passes the tool name to the bridge. `AgentChatActions.component` runs the call on the same queue as `telegram_action`, so a component and an interim reply keep their order, and returns one result per call ID, so a replayed call never sends a second widget. `AgentComponents` (`codex/components.ts`) then:
+App-server sends `item/tool/call`. `CodexSession` accepts tools from `agentTools` for a trusted running turn. `AgentChatActions.component` queues the call alongside `telegram_action` and returns one result per call ID. `AgentComponents` (`codex/components.ts`) waits for the HUD card, renders and masks the text, then sends it through the regular text transport or reuses a confirmed message with the same text from that turn. A successful send returns `delivery: "text"` and its message ID. The message becomes a known target for `telegram_action`.
 
-1. waits for the HUD card (`hudAnchor.settled()`), like every answer, so the chat reads owner message, HUD card, widget;
-2. renders the pack. A chart pack (`flowchart`, `architecture`, `line-area`, `radar`, `donut`, `bars3d`, `network3d`, `timeline-roadmap`) over the size budget is rendered again as its **static variant** without the chart script; the result then carries `"variant":"static"`;
-3. checks the payload (`channel/widget.ts`: html ≤ 32768 bytes and ≤ 4096 bytes after zlib, caption ≤ 1024 characters) and sends it through the usual safe → rate-limited → reliable chain. `sendWidget` uses the chat's send queue and token bucket like `sendMessage`, is never retried after a timeout or 5xx (a retry could show it twice), and its html is never rewritten by redaction: html that looks like it carries a secret is refused before sending;
-4. when Telegram refuses a widget threaded under a message with a 400 whose code ends in `ALLOWED` (such as a `*_NOT_ALLOWED` code), sends it once more without `reply_parameters`: a 400 means nothing was shown, so this cannot double-post;
-5. when the widget cannot be shown (data does not match the schema, still over the budget, Telegram refuses it), sends the same data **once as plain text** and tells the model not to resend it and to end the turn with an empty final answer. When a send fails after Telegram may have taken it (timeout, 5xx), nothing else is sent and the result says the delivery status is unknown.
-
-**Final answer after a component.** `AgentChatActions.componentDelivery` remembers per Codex turn whether its components were shown (`widget`) or fell back to text (`text`), and `componentTexts` the fallback texts that reached the chat; `finalAfterComponents` (`codex/components.ts`) decides what the bridge does with the final answer. An empty final answer after a component sends nothing, not even the "no answer" notice. After a text fallback, a final answer that repeats a delivered fallback text (compared with whitespace collapsed) is dropped too. Any other final answer goes out, however short: it may carry a new result, such as a rollback.
-
-**When a widget is refused.** The tool result carries Telegram's error description, for example `Telegram не принял виджет: Call to 'sendWidget' failed! (400: Bad Request: <CODE>)`. The secret redactor keeps UPPER_SNAKE codes readable (`safety/redact.ts`), so the code in the hint and the logs is the one Telegram sent. A refusal that stays after the retry without the reply, or that is not about the reply, is on the Telegram side: check the code against the Bot API widget documentation and the bot's settings in BotFather. `doctor` does not probe widget support: this bridge knows of no Bot API field that reports it.
-
-A sent component becomes a known message for `telegram_action`, so the model can pin it (reactions go only on inbound owner messages). The IDs `update_component` may replace live in memory; after a restart the model sends a new component.
-
-**Result.** The tool returns JSON such as `{"tool":"send_component","ok":true,"message_ids":[77],"delivery":"widget"}`; `delivery` is `widget`, `text` or `unknown`, and `hint` explains a fallback.
+`finalAfterComponents` suppresses an empty final answer or one that repeats the component text after whitespace is collapsed. A final answer with new information is delivered normally.
 
 **Root relay.** `plugin/scripts/codex-root-relay.py` admits exactly this tool list (`CHAT_TOOLS`) on `thread/start` and checks each call's arguments against it. When the tools change, update both catalogs; a test compares them.
 
 ## Render eyes (R42)
 
-After every send to the owner (final and interim replies) the bridge records what Telegram shows and diffs it against the model's text (`codex/render-eyes.ts`): the parts with their format (`HTML`, `plain`, `document`, `rich`) and message IDs, blank-line separators that vanished, and at most one degradation per kind: `raw_markup` (an escaped entity, a tag, `**`, `~~` or a Markdown escape shown as characters outside code), `broken_tags` (an HTML part refused by the validator or by Telegram, sent as plain text), `dropped_markup` (a reply sent as a `.txt` file, or formatted text sent plain) and `split_mid_block` (a code block, quote or line cut between two messages).
+After every send to the owner (final and interim replies) the bridge records what Telegram shows and diffs it against the model's text (`codex/render-eyes.ts`): the parts with their diagnostic format (`HTML` for formatted entity text, `plain` for unformatted text, `document` for a file) and message IDs, blank-line separators that vanished, and at most one degradation per kind: `raw_markup` (an escaped entity, a tag, `**`, `~~` or a Markdown escape shown as characters outside code), `broken_tags` (a part recorded as plain text after starting on a formatted path), `dropped_markup` (a reply sent as a `.txt` file, or formatted text sent plain) and `split_mid_block` (a code block, quote or line cut between two messages).
 
 - Each degradation is a `warn` in area `render` (kind and message ID only, no text), so it lands in the error journal. The journal line and the history file are written one macrotask after the send path returned (`setImmediate`), so their fsync never delays a delivery result or a transport rejection; a write failure is itself a `render` warn.
 - A reply whose parts the outbox queued after a flood wait is recorded when the outbox delivered its last queued part (`onDeferredDelivery` → `RenderEyes.delivered`), with the message IDs Telegram gave them; a part queued by an earlier bridge run is not recorded.
 - The next owner turn gets one short note, «в прошлом ответе Telegram показал X вместо Y», once per kind, after the stable prefix (so the prompt-cache prefix stays byte-identical). Guest-isolated turns get none.
 - `/doctor` lists the last 5 diffs; `<state dir>/render-diffs.json` keeps the last 20 as metadata only: formats, message IDs, collapsed blank lines and per degradation its kind and a fixed code from a closed list (`tag:b`, `entity:amp`, `bold`, `split:code`, an unknown tag as bare `tag`), never the reply's text. The offending markup (at most 24 characters, masked like the journal) stays in memory for the next-turn note; sent parts stay in memory for `render_preview`. Neither is written to disk.
 
-`render_preview` (`codex/render-preview.ts`) is a fourth client-owned tool of trusted threads: with `message_id` (a reply this bridge run sent) or `text` (a draft, rendered through the same renderer, chunker and validator as a final reply) it returns the facts as JSON plus a Telegram-like PNG (`format/render-png.ts`: a 5×7 bitmap font for ASCII and Cyrillic, any other character drawn as a box, a PNG written with `node:zlib`; no image dependency). It sends nothing to Telegram. The root relay admits its result only as text plus one `data:image/png;base64` URL.
+`render_preview` (`codex/render-preview.ts`) is a fourth client-owned tool of trusted threads: with `message_id` (a reply this bridge run sent) or `text` (a draft, rendered, masked and split using the final reply’s formatting logic) it returns the facts as JSON plus a Telegram-like PNG (`format/render-png.ts`: a 5×7 bitmap font for ASCII and Cyrillic, any other character drawn as a box, a PNG written with `node:zlib`; no image dependency). It sends nothing to Telegram. The root relay admits its result only as text plus one `data:image/png;base64` URL.
 
 ## One thread per chat
 
@@ -454,7 +444,8 @@ Only the variables below are read from the environment by `RuntimeEnvSchema`.
 | `TELEGRAM_ALBUM_FLUSH_MS` | how long to wait for all parts of a photo album |
 | `GROQ_API_KEY` | Groq key for voice transcription |
 | `KROT_CODEX_APPROVAL_MODE` | `standard` (default when unset), `risky` or `never` (what `install.sh` writes for a new install unless `--approval-mode` says otherwise); `risky` needs `KROT_CODEX_APPROVALS=1`; `never` turns every approval card off even when `KROT_CODEX_APPROVALS=1` (`codex/approval-mode.ts`) |
-| `KROT_CODEX_SANDBOX` | `workspace-write` (default) or `danger-full-access` |
+| `KROT_CODEX_SANDBOX` | `workspace-write` (default) or `danger-full-access` with verified system-wide managed hooks |
+| `KROT_CODEX_MEMORIES_DEFAULT` | `1` opts in to the native-memory default for the local backend when Brain is off at startup |
 | `TELEGRAM_WEBHOOK_HOST` | host of the inherited webhook config block; the Codex local endpoint always binds `127.0.0.1` |
 | `TELEGRAM_WEBHOOK_PORT` | port of the local HTTP endpoint for external tasks (with `TELEGRAM_WEBHOOK_TOKEN`) |
 | `TELEGRAM_WEBHOOK_TOKEN` | bearer token of that local endpoint; the endpoint starts only when both are set |
@@ -474,8 +465,8 @@ Only the variables below are read from the environment by `RuntimeEnvSchema`.
 | `TELEGRAM_ASK_USER_QUESTION_TIMEOUT_MS` | question card timeout (default 300000) |
 | `TELEGRAM_ASK_USER_QUESTION_ALLOWED_USER_IDS` | CSV of users who may answer question cards (inherited) |
 | `TELEGRAM_ASK_USER_QUESTION_MAX_PREVIEW_CHARS` | maximum preview length on a question card |
-| `TELEGRAM_RICH_MESSAGES` | `0`/`false`/`no`/`off` turns Rich Messages off; anything else on (default on) |
-| `TELEGRAM_RICH_MESSAGES_PER_CHAT_OPT_OUT` | CSV of chat IDs that always get the HTML path |
+| `TELEGRAM_RICH_MESSAGES` | Read into the legacy `richMessages.enabled` setting for compatibility. Codex reply delivery always uses formatted text. |
+| `TELEGRAM_RICH_MESSAGES_PER_CHAT_OPT_OUT` | CSV of chat IDs read into the legacy `richMessages.perChatOptOut` setting for compatibility. Codex reply delivery always uses formatted text. |
 | `TELEGRAM_HUD_ENABLED` | turns the HUD on (default off); a falsy value forces it off |
 | `TELEGRAM_STATUS_THOUGHTS` | streams the agent's redacted reasoning summary in the status bubble (`status.thoughts.enabled`, default off; `install.sh` writes `1` for a new install); a falsy value forces it off |
 | `TELEGRAM_OUTBOX_ENABLED` | turns on the persistent outbox for replies blocked by a long flood-wait (default off) |

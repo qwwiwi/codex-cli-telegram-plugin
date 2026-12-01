@@ -112,7 +112,7 @@ test('[S1/S4] a multi-user configuration error is fatal (78), never a crash loop
     expect(exitCodeFor(new Error(message))).toBe(EXIT.fatalConfig)
     expect(fatalReason(new Error(message))).toBe(message)
   }
-  const home = new PublicHomeError('MCP server "gbrain" carries credentials; mark it public_safe')
+  const home = new PublicHomeError('MCP server "kbase" carries credentials; mark it public_safe')
   expect(exitCodeFor(home)).toBe(EXIT.fatalConfig)
   expect(fatalReason(home)).toBe(PUBLIC_HOME_FATAL)
   // A live probe of a role's app-server may fail for a passing reason: a spaced restart, as for any crash.

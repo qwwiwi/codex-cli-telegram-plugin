@@ -156,16 +156,16 @@ describe('PostToolUse', () => {
 
 describe('UserPromptSubmit', () => {
   test('[R17] recall injects gbrain facts for the owner message', async () => {
-    const { ctx, calls } = fake('UserPromptSubmit', { prompt: 'Как мы настраивали оплату в EdgeLab?' },
+    const { ctx, calls } = fake('UserPromptSubmit', { prompt: 'Как мы настраивали оплату в проекте?' },
       { gbrain: async () => 'факт 1\nфакт 2\nфакт 3\nфакт 4\nфакт 5\nфакт 6' })
     const out = await dispatch(ctx) as { hookSpecificOutput: { additionalContext: string } }
-    expect(calls[0]).toEqual(['recall', 'recall', { limit: 5, query: 'Как мы настраивали оплату в EdgeLab?' }])
+    expect(calls[0]).toEqual(['recall', 'recall', { limit: 5, query: 'Как мы настраивали оплату в проекте?' }])
     expect(out.hookSpecificOutput.additionalContext).toContain('факт 5')
     expect(out.hookSpecificOutput.additionalContext).not.toContain('факт 6')
   })
 
   test('[R17] an unreachable gbrain fails open with a log line', async () => {
-    const { ctx, logs } = fake('UserPromptSubmit', { prompt: 'Как мы настраивали оплату в EdgeLab?' })
+    const { ctx, logs } = fake('UserPromptSubmit', { prompt: 'Как мы настраивали оплату в проекте?' })
     expect(await dispatch(ctx)).toEqual({})
     expect(logs.join('\n')).toMatch(/recall/)
   })
@@ -248,10 +248,10 @@ describe('SessionStart', () => {
     expect(await dispatch(ctx)).toEqual({})
     expect(calls).toEqual([])
     expect(pings).toEqual([])
-    expect(logs).toEqual(['gbrain hooks skipped: no agent id'])
+    expect(logs).toEqual(['MCP hooks skipped: no agent id'])
     const stop = fake('Stop', { last_assistant_message: 'ok', stop_hook_active: false }, { gbrainOff: 'no agent id' })
     expect(await dispatch(stop.ctx)).toEqual({})
-    expect(stop.logs.filter(line => line.includes('gbrain'))).toEqual(['gbrain hooks skipped: no agent id'])
+    expect(stop.logs.filter(line => line.includes('MCP hooks skipped'))).toEqual(['MCP hooks skipped: no agent id'])
   })
 
   test('[R17] session sanity reports config problems and asks the owner to run /doctor', async () => {
@@ -261,7 +261,7 @@ describe('SessionStart', () => {
       config: { enabled: { ...DEFAULT_CONFIG.enabled, 'gbrain-inbox': false, 'active-briefs': false } },
     })
     const out = JSON.stringify(await dispatch(ctx))
-    for (const fragment of ['model', 'approval', 'multi_agent', 'gbrain', 'AGENTS.md', 'запусти /doctor']) expect(out).toContain(fragment)
+    for (const fragment of ['model', 'approval', 'multi_agent', 'MCP', 'AGENTS.md', 'запусти /doctor']) expect(out).toContain(fragment)
     // /doctor is the owner's Telegram command: the agent passes it on instead of running a script itself.
     expect(out).toContain('владельц')
     expect(out).not.toContain('bun run doctor')
@@ -274,7 +274,7 @@ describe('SessionStart', () => {
     })
     const out = JSON.stringify(await dispatch(ctx))
     expect([...pings].sort()).toEqual(['recall', 'swarm', 'tasks'])
-    expect(out).toContain('gbrain MCP недоступен: recall')
+    expect(out).toContain('Сервер MCP недоступен: recall')
   })
 
   test('[R17] a sane session adds nothing', async () => {

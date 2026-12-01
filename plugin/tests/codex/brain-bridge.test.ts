@@ -9,7 +9,7 @@ import { remember } from '../../../codex-brain/src/permit/remember.js'
 import { scopePaths } from '../../../codex-brain/src/store/paths.js'
 import { RuntimeEnvSchema } from '../../src/config.js'
 import { BRAIN_UNAVAILABLE } from '../../src/codex/brain-commands.js'
-import { hasMemoryCue } from '../../src/codex/brain-origin.js'
+import { classifyBrainOrigin, hasMemoryCue } from '../../src/codex/brain-origin.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { LearningMemory } from '../../src/codex/learning.js'
 import type { MediaInput } from '../../src/codex/media.js'
@@ -71,7 +71,7 @@ function section(start: string, end: string): string {
 }
 
 const runMainInput = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
-  const { brain, first, input, ownerProvenance, classifyTurn, hasMemoryCue, ownerWords, questions, onTurn } = deps
+  const { brain, first, input, ownerProvenance, classifyBrainOrigin, classifyTurn, hasMemoryCue, ownerWords, questions, onTurn } = deps
   const ownerId = 42, brainScope = 'test', verification = false, stopping = false, epoch = 0, stopEpoch = 0
   const bot = { botInfo: { id: 7 } }
   const messages = [first], sender = ownerProvenance
@@ -97,6 +97,7 @@ const deliverBrain = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).t
 const runLegacyMemory = new Function('deps', 'args', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
   const { send, sendMemory, learning } = deps
   const brain = { enabled: false }
+  const legacyForget = new Map(), randomUUID = () => 'fixture-callback'
   ${section('    async function handleMemory(', '    async function handleCommand(')}
   return handleMemory(args)
 `))
@@ -127,7 +128,7 @@ function telegramMessage(json: unknown): Message {
 
 async function mainInput(bridge: Bridge, first: Message, input: MediaInput, asked: unknown[],
   onTurn: (origin: ReturnType<typeof classifyTurn>, execution: ReturnType<Bridge['execution']>) => Promise<void>): Promise<void> {
-  await runMainInput({ brain: bridge, first, input, ownerProvenance, classifyTurn,
+  await runMainInput({ brain: bridge, first, input, ownerProvenance, classifyBrainOrigin, classifyTurn,
     hasMemoryCue, ownerWords, questions: { ask: async (questions: unknown) => { asked.push(questions); return {} } }, onTurn })
 }
 

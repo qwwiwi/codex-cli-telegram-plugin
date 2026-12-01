@@ -145,8 +145,20 @@ test('plainTextWithLinks decodes entities and preserves unknown tags', () => {
   expect(plainTextWithLinks(html)).toBe('&'.repeat(1_000) + '<div>')
 })
 
+test('local Markdown links keep their label and escaped path without downgrading surrounding HTML', () => {
+  const html = markdownToTelegramHtml('**See** [Runbook](file:///tmp/runbook.md) [Local](/tmp/a&b.ts:21) [Docs](https://example.org)')
+  expect(html).toBe('<b>See</b> Runbook (<code>file:///tmp/runbook.md</code>) Local (<code>/tmp/a&amp;b.ts:21</code>) <a href="https://example.org">Docs</a>')
+  expect(hasBalancedTags(html)).toBe(true)
+})
+
+test('local Markdown paths preserve backticks, asterisks and underscores as literal text', () => {
+  const html = markdownToTelegramHtml('[`Open`](/tmp/`draft`/*plan*/_v2_.md) `[example](/tmp/file)`')
+  expect(html).toBe('<code>Open</code> (<code>/tmp/`draft`/*plan*/_v2_.md</code>) <code>[example](/tmp/file)</code>')
+  expect(hasBalancedTags(html)).toBe(true)
+})
+
 test('plainTextWithLinks appends the destination to the link label', () => {
-  const html = markdownToTelegramHtml('See [Open runbook](file:///tmp/runbook.md) now')
+  const html = 'See <a href="file:///tmp/runbook.md">Open runbook</a> now'
   expect(plainTextWithLinks(html)).toBe('See Open runbook (file:///tmp/runbook.md) now')
 })
 

@@ -1,5 +1,5 @@
-// A minimal MCP client over streamable HTTP for gbrain: initialize, notifications/initialized,
-// tools/call. Every request has its own timeout; callers treat any error as "gbrain offline".
+// A minimal MCP client over streamable HTTP: initialize, notifications/initialized,
+// tools/call. Every request has its own timeout; callers treat any error as "MCP server offline".
 // The token is sent only in the Authorization header and never logged.
 import { record, type Json, type McpClient } from './types.js'
 
@@ -49,7 +49,7 @@ export function createGbrain(url: string, token: string | undefined, timeoutMs: 
   async function post(payload: Json): Promise<Response> {
     // The key travels only over https; plain http is allowed to a loopback address alone, where
     // it never leaves the machine. The caller logs the error.
-    if (token && !bearerTransportOk(url)) throw new Error(`refusing to send the gbrain key over plain http to ${new URL(url).host}: use https`)
+    if (token && !bearerTransportOk(url)) throw new Error(`refusing to send an MCP credential over plain http to ${new URL(url).host}: use https`)
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',

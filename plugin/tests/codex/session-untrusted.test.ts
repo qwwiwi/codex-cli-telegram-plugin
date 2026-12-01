@@ -82,6 +82,7 @@ function fixture(rpc: HeldRpc, options: {
     Promise<{ contentItems: [{ type: 'inputText'; text: string }]; success: boolean }>
   // 'unset': KROT_CODEX_SANDBOX is not set, so the session gets no sandbox (server.ts startupSandbox).
   sandbox?: 'workspace-write' | 'danger-full-access' | 'unset'
+  widgetsAvailable?: () => boolean
 } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'krot-codex-untrusted-'))
   dirs.push(cwd)
@@ -91,6 +92,7 @@ function fixture(rpc: HeldRpc, options: {
     command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
     ...(options.approve ? { approve: options.approve } : {}),
     ...(options.chatAction ? { chatAction: options.chatAction } : {}),
+    ...(options.widgetsAvailable ? { widgetsAvailable: options.widgetsAvailable } : {}),
   }, () => {})
   sessions.push(session)
   const internals = session as unknown as SessionInternals
@@ -243,6 +245,22 @@ test('[R12][R13] a trusted Codex thread is offered the component tools and their
   expect(routed).toEqual([['component_schema', { component: 'kpi' }]])
   complete(threadId, 'turn-1')
   expect((await run).status).toBe('completed')
+})
+
+test('a new owner thread omits send_component when widgets are unavailable', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete } = fixture(rpc, {
+    chatAction: async () => ({ contentItems: [{ type: 'inputText', text: 'ok' }], success: true }),
+    widgetsAvailable: () => false,
+  })
+  const owner = session.run('owner input')
+  await until(() => turnStarts(rpc).length === 1)
+  complete(String(turnStarts(rpc)[0]!.threadId), 'turn-1')
+  await owner
+  const starts = rpc.calls.filter(call => call.method === 'thread/start')
+  expect(starts).toHaveLength(1)
+  const tools = (starts[0]!.params as { dynamicTools?: Array<{ name: string }> }).dynamicTools
+  expect(tools?.map(tool => tool.name)).toEqual(['telegram_action', 'update_component', 'component_schema', 'render_preview'])
 })
 
 test('item 2: on connect the session pins every persisted guest thread on the root relay, in bounded chunks', async () => {

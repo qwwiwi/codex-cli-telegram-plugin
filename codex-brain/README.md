@@ -4,11 +4,8 @@ Memory module of the Codex Telegram plugin ("Codex Brain", milestone M5). It has
 dependency: the bridge (`plugin/src/codex/`), the hooks pack (`codex-hooks/`) and the `brain`
 CLI all use it through the interfaces in `src/contract.ts`.
 
-Design: `docs/design/codex-brain-spec.md`. Slice plan: `docs/design/brain/slices.md`.
-
-Status: slices S0-S4 – the shared contract, the file store and config, the journal and recent
-(S1), facts, permits and the `brain` CLI (S2), HOT snapshot and handoff (S3), rolling summary,
-daily digest and archive (S4). Hook steps and bridge wiring arrive in S5-S6.
+Brain provides a local journal, owner facts, open tasks, summaries and context handoff.
+For Telegram commands and migration, see the [memory guide](../plugin/docs/learning.md).
 
 ## On by default
 
@@ -33,7 +30,7 @@ else may move it; `CODEX_BRAIN_HOME` is honoured only by the CLI and tests
 (`resolveBrainHome(env, { allowOverride: true })`).
 
 Each scope (`local` for the terminal, `b-<hash>` for a bridge pair) is a directory with the
-layout of spec §5.1, created by `ensureScope(brainHome, scope)`:
+layout shown below, created by `ensureScope(brainHome, scope)`:
 
 ```
 <brain_home>/
@@ -50,8 +47,8 @@ layout of spec §5.1, created by `ensureScope(brainHome, scope)`:
             evicted.jsonl   plan.json   questions.json   note.json   lock/
 ```
 
-One deviation from §5.1: the session registry sits in `<brain_home>/sessions/`, not under a
-scope, because a hook knows only its `session_id` and must find the scope from it. `sessions`,
+A hook looks up its `session_id` in the shared registry at `<brain_home>/sessions/`.
+`sessions`,
 `intents` and `lock` are therefore not valid scope names.
 
 How a session gets its scope: the bridge records an intent before `thread/start`; the
@@ -80,8 +77,7 @@ Directories are `0700`, files `0600`. External ids (sessions, turns, proposals) 
 ## The contract
 
 `src/contract.ts` holds every type, zod schema, constant and interface shared between slices.
-After S0 it changes only through a request to the orchestrator. In-memory fakes of all its
-interfaces are in `plugin/tests/brain/fakes.ts`.
+In-memory fakes of its interfaces are in `plugin/tests/brain/fakes.ts`.
 
 ## Memory provenance
 

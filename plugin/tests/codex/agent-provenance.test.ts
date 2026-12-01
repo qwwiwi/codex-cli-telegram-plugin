@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
@@ -9,7 +9,7 @@ import { CodexInbox } from '../../src/codex/inbox.js'
 import {
   agentProvenance, agentTurnInstructions, ownerProvenance, turnIntent, type Provenance,
 } from '../../src/codex/provenance.js'
-import { classifyTurn } from '../../src/codex/turn-origin.js'
+import { classifyTurn, ownerOrigin, parseTurnOrigin } from '../../src/codex/turn-origin.js'
 
 const OWNER = 42
 const dirs: string[] = []
@@ -187,6 +187,31 @@ function asAgent(provenance: Provenance): { agent: string; verified?: boolean } 
   if (provenance.origin !== 'agent') throw new Error('expected an agent provenance')
   return provenance
 }
+
+test('off mode settles an agent reply recovered from the inbox without echoing it', async () => {
+  const provenance = agentProvenance('swarm')
+  const text = 'Готово.'
+  const inbox = savedActive(room(), {
+    messages: [agentMessage('Verify the summary.')], outcome: { stage: 'ready', reply: { text, files: [] } },
+  }, { '-7': provenance })
+  const source = readFileSync(join(import.meta.dir, '../../src/codex/server.ts'), 'utf8')
+  const start = source.indexOf('    async function finishOrdinaryReply(')
+  const end = source.indexOf('    function startNext()', start)
+  if (start < 0 || end < 0) throw new Error('Could not locate the reply callback')
+  const echoed: string[] = []
+  const finish: unknown = new Function('inbox', 'parseTurnOrigin', 'ownerOrigin', 'deliverReply',
+    new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+      const agentNoticesEnabled = false, selfRestartEnabled = false, stopping = false
+      let deliveryRetryAt = 0
+      const brainRecovery = async () => undefined, recordBrainDelivery = async () => {}
+      ${source.slice(start, end)}
+      return finishOrdinaryReply
+    `))(inbox, parseTurnOrigin, ownerOrigin, async (reply: { text: string }) => { echoed.push(reply.text); return true })
+  if (typeof finish !== 'function') throw new Error('Could not bind the reply callback')
+  await finish(0, true)
+  expect(echoed).toEqual([])
+  expect(inbox.active).toBeUndefined()
+})
 
 test('a sender only the message text claims stays marked unverified in the Codex prompt', () => {
   const dir = room()

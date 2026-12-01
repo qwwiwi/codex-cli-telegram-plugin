@@ -99,7 +99,8 @@ test('R1 a partial marker of a faulted start never makes its unreadable import s
 })
 
 test('R2 a fault at any publish step leaves the marker absent or complete, and the history survives', () => {
-  for (const step of ['open', 'write', 'fsync', 'link', 'unlink', 'dirsync'] as const) {
+  const steps: PublishStep[] = ['open', 'write', 'fsync', 'link', 'unlink', 'dirsync']
+  for (const step of steps) {
     const f = fixture()
     const a = f.boot().generation
     addRollout(a.path)

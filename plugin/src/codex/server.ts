@@ -65,7 +65,7 @@ import { claudeArchiveContext, claudeArchiveDates, claudeArchiveSessions, format
   readClaudeArchive, sendConversation } from './conversation-export.js'
 import { CodexInbox, recoveredTurn, type InboxReply } from './inbox.js'
 import { startExternalTasks } from './external.js'
-import { agentWebhookSettings, startAgentWebhook, type AgentDelivery,
+import { agentOwnerNoticeMode, agentWebhookSettings, startAgentWebhook, type AgentDelivery,
   type DeliverOutcome } from './agent-webhook.js'
 import { codexEnvironment, exactSecrets } from './environment.js'
 import { agentLabel, agentProvenance, agentTurnInstructions, ownerProvenance, turnIntent } from './provenance.js'
@@ -79,7 +79,8 @@ import {
 } from './restart-bridge.js'
 import { BridgeRestartHandoff, isRestartVerificationMessage } from './restart-handoff.js'
 import { readHandoffContext } from './handoff-context.js'
-import { AgentChatActions, agentChatInstructions as baseChatInstructions, chatContextPrefix, executeChatAction, isChatAction, requestedChatAction,
+import { AgentChatActions, agentChatInstructions as baseChatInstructions,
+  chatContextPrefix, executeChatAction, isChatAction, requestedChatAction,
   downloadQuotedAttachment, safeActionTarget, type ChatAction } from './chat-actions.js'
 import { AgentComponents, finalAfterComponents, isComponentTool } from './components.js'
 import { ackInbound, ackReactionMode, parseReactionPalette, reactionInstructions } from './reactions.js'
@@ -101,6 +102,7 @@ import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
 import { RenderEyes, shownSent, type RenderView } from './render-eyes.js'
 import { isRenderPreviewTool, renderPreview } from './render-preview.js'
 import { EXIT } from './exit-codes.js'
+import { bridgeUnitName } from './unit-contract.js'
 import { startupFailureExit } from './startup-failure.js'
 import { TurnAdmission } from './turn-admission.js'
 import { BootLedger, HealthMark } from './boot-ledger.js'
@@ -123,6 +125,7 @@ import {
 } from './subagent-wake.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
 import { CodexMirror } from './mirror.js'
+import { codexAppServerCommand } from './native-memories.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
 import { bridgeThreadRole } from './thread-role.js'
 import { startupErrorMessage } from './startup-error.js'
@@ -191,6 +194,7 @@ async function main(): Promise<void> {
   const ackMode = ackReactionMode(env)
   const reactionPalette = parseReactionPalette(env.KROT_REACTION_PALETTE)
   const agentChatInstructions = baseChatInstructions + ' ' + reactionInstructions(reactionPalette)
+  const agentNoticesEnabled = agentOwnerNoticeMode(process.env.KROT_AGENT_WEBHOOK_OWNER_NOTICE) !== 'off'
   // Throws on KROT_CODEX_APPROVAL_MODE=risky without KROT_CODEX_APPROVALS=1.
   const approvalSetup = resolveApprovalSetup({
     KROT_CODEX_APPROVALS: process.env.KROT_CODEX_APPROVALS,
@@ -361,6 +365,7 @@ async function main(): Promise<void> {
     safe: async entry => entry,
   })
   const bridgeRepo = join(import.meta.dir, '..', '..', '..')
+  const unitName = bridgeUnitName(process.env.KROT_CODEX_SERVICE_NAME)
   const sendOwner = (text: string) => reliableTelegram.sendMessage(String(ownerId), redactSecrets(text, secrets), {})
   const proxy = process.env.KROT_CODEX_PROXY
   if (!proxy) {
@@ -381,7 +386,7 @@ async function main(): Promise<void> {
     ...(process.env.KROT_UPDATE_BRANCH ? { branch: process.env.KROT_UPDATE_BRANCH } : {}),
     // The unit must run the guard copy outside the checkout: an update cannot delete or break that one.
     guardInstalled: async () => {
-      const unit = await runCommand('systemctl', ['--user', 'show', '--property=ExecStartPre', '--value', 'krotov-telegram.service'],
+      const unit = await runCommand('systemctl', ['--user', 'show', '--property=ExecStartPre', '--value', unitName],
         { cwd: bridgeRepo, timeoutMs: 10_000 })
       return unit.code === 0 && unit.stdout.includes(guardCopy) && existsSync(guardCopy)
     },
@@ -439,7 +444,7 @@ async function main(): Promise<void> {
       log.error('Update rolled back after failed boots', { from: report.from, to: report.to, markedBad: Boolean(bad) })
       notify('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало нормально, поэтому я вернул прежнюю версию ' +
         report.from.slice(0, 12) + '. Бот работает как раньше.' + badText +
-        ' Причину видно на сервере: journalctl --user -u krotov-telegram.service -n 80')
+        ` Причину видно на сервере: journalctl --user -u ${unitName} -n 80`)
     } else if (report?.kind === 'rollback_failed') {
       log.error('Update rollback failed', { from: report.from, to: report.to, markedBad: Boolean(bad) })
       notify('⚠️ Обновление до ' + report.to.slice(0, 12) + ' не заработало, и вернуть версию ' + report.from.slice(0, 12) +
@@ -708,6 +713,7 @@ async function main(): Promise<void> {
     })
     effects = ownerEffects
     const codexEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => codexEnvironment.test(name)))
+    codexEnv.KROT_CODEX_SERVICE_NAME = unitName
     if (riskyApprovals) codexEnv.KROT_CODEX_APPROVAL_MODE = 'risky'
     const modelCommand = proxy ? ['/usr/bin/sudo', '-n', '--', proxy] as const : undefined
     summarizeBrain = createBrainSummarizer({
@@ -786,6 +792,12 @@ async function main(): Promise<void> {
       statusConfig.status.interval_ms = active ? Math.max(5000, config.status.interval_ms) : config.status.interval_ms
     }
     setGoalActive(goalActive)
+    const command: readonly [string, ...string[]] = proxy ? ['/usr/bin/sudo', '-n', '--', proxy]
+      : await codexAppServerCommand(workspace, codexEnv, {
+        nativeEnabled: process.env.KROT_CODEX_MEMORIES_DEFAULT === '1',
+        brainEnabled: brain.enabled,
+      })
+    if (stopping) return
     const codex: CodexSession = session = new CodexSession({
       cwd: workspace,
       stateFile: threadStateFile,
@@ -820,21 +832,20 @@ async function main(): Promise<void> {
       onThread: id => {
         try { controls.remember(id) } catch (error) { warnError(error, 'Could not remember the Codex conversation') }
       },
-      onProgress: kind => {
+      onProgress: (kind, item) => {
         if (controls.mirror) {
           mirror ??= new CodexMirror(telegram, ownerChat, secrets, agentName)
-          mirror.event(kind)
+          mirror.event(kind, item)
         }
+      },
+      onTurnProgressEnd: status => {
+        finishMirror(status === 'interrupted' ? 'Задача остановлена' :
+          status === 'completed' ? 'Работа завершена' : 'Работа завершилась с ошибкой')
       },
       onActivity: (event, thread) => {
         brain.observe(event)
         work.receive(event, thread)
         if (!thread || event.params.threadId !== thread) return
-        if (controls.mirror && event.method === 'item/commandExecution/outputDelta' &&
-            typeof event.params.delta === 'string' && typeof event.params.itemId === 'string') {
-          mirror ??= new CodexMirror(telegram, ownerChat, secrets, agentName)
-          mirror.output(event.params.itemId, event.params.delta)
-        }
         if (event.method === 'thread/goal/updated' && controls.goalThread === thread) {
           const state = object(event.params.goal).status
           setGoalActive(state === 'active')
@@ -870,9 +881,6 @@ async function main(): Promise<void> {
         }
         if (hudReady && event.method === 'item/completed') {
           const item = object(event.params.item)
-          if (controls.mirror && item.type === 'commandExecution' && typeof item.id === 'string') {
-            mirror?.output(item.id, '', typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : '')
-          }
           // A turn answering another agent never asks the owner questions or acts in the Telegram chat.
           const untrusted = typeof event.params.turnId === 'string' && codex.isUntrustedTurn(thread, event.params.turnId)
           if (item.type === 'agentMessage' && item.delivery === 'async' &&
@@ -958,8 +966,9 @@ async function main(): Promise<void> {
           : agentChat.call(key, args, () => !stopping && epoch === stopEpoch && current(),
             id => downloadQuotedAttachment(telegram, quotedAttachments.get(id), ownerChat, paths.inbox))
       },
+      command,
       // 958 item 2: a fresh root relay learns every persisted guest thread before the first thread opens.
-      ...(proxy ? { command: ['/usr/bin/sudo', '-n', '--', proxy], relayGuestPins: () => inbox.guestThreads() } : {}),
+      ...(proxy ? { relayGuestPins: () => inbox.guestThreads() } : {}),
     }, () => {
       if (!stopping) process.exitCode = 1
       shutdown()
@@ -1530,14 +1539,15 @@ async function main(): Promise<void> {
           view.finish()
           return { messageId: result.message_id }
         }
-        const sent = singlePart
+        type InterimSend = { result: SentMessage; format: 'HTML' | 'plain' }
+        const sent: InterimSend = singlePart
           ? await telegram.sendMessage(ownerChat, html, { ...quote, parse_mode: 'HTML' })
-            .then(result => ({ result, format: 'HTML' as const }), error => {
+            .then<InterimSend, InterimSend>(result => ({ result, format: 'HTML' }), error => {
               if (!isTelegramHtmlParseError(error) && !(error instanceof MaskedOverflowError)) throw error
               view.brokenHtml()
-              return telegram.sendMessage(ownerChat, text, quote).then(result => ({ result, format: 'plain' as const }))
+              return telegram.sendMessage(ownerChat, text, quote).then<InterimSend>(result => ({ result, format: 'plain' }))
             })
-          : { result: await telegram.sendMessage(ownerChat, text, quote), format: 'plain' as const }
+          : { result: await telegram.sendMessage(ownerChat, text, quote), format: 'plain' }
         // The safe wrapper may have masked more or sent a refused HTML part as plain text: record what it sent.
         view.sent(sent.result, sent.format, sent.format === 'HTML' ? redactOutboundText(html, 'HTML', secrets) : text)
         view.finish()
@@ -1652,7 +1662,7 @@ async function main(): Promise<void> {
     }
 
     function finishMirror(text: string): void {
-      mirror?.update(text)
+      mirror?.finish(text)
       mirror = undefined
     }
 
@@ -2035,7 +2045,7 @@ async function main(): Promise<void> {
         }
         return report
       },
-      send, repo: bridgeRepo, selfRestart: selfRestartEnabled, secrets,
+      send, repo: bridgeRepo, selfRestart: selfRestartEnabled, unitName, secrets,
       // R38: /doctor tests. Each check names only what failed; secrets are masked in self-test.ts.
       selfTest: () => runSelfTests({
         config: () => {
@@ -2766,7 +2776,7 @@ async function main(): Promise<void> {
       if (result.status !== 'completed' || !result.text.trim()) {
         await recordBrainDelivery(brainTurn.ticket, result.status === 'interrupted' ? { status: 'cancelled' } :
           { status: 'failed', error: 'Codex did not produce an agent reply' })
-        await send(result.status === 'interrupted' ? 'Задача от агента ' + agent + ' остановлена.'
+        if (agentNoticesEnabled) await send(result.status === 'interrupted' ? 'Задача от агента ' + agent + ' остановлена.'
           : 'Codex не вернул ответ на сообщение агента ' + agent + '.')
         inbox.finish(id)
         return
@@ -2783,7 +2793,8 @@ async function main(): Promise<void> {
       const id = active.messages[0]!.message_id
       // Continuation and restart act for the owner: only for an owner turn origin with owner provenance,
       // never for an agent's, an isolated forward's or an unknown record.
-      const fromOwner = inbox.provenance(id).origin === 'owner'
+      const provenance = inbox.provenance(id)
+      const fromOwner = provenance.origin === 'owner'
       const origin = inbox.activeOrigin ?? parseTurnOrigin(undefined, id)
       const by = fromOwner ? ownerOrigin(origin) : undefined
       const { reply } = active.outcome
@@ -2792,6 +2803,11 @@ async function main(): Promise<void> {
       const restartVerification = by !== undefined && active.outcome.restartVerification === true
       const ticket = brainTurn ? brainTurn.ticket : (await brainRecovery(active.messages[0]!)) ?? undefined
       if (ticket) await brain.turnAnswered(ticket, reply.text)
+      if (provenance.origin === 'agent' && !agentNoticesEnabled) {
+        await recordBrainDelivery(ticket, { status: 'cancelled' })
+        inbox.finish(id)
+        return
+      }
       let delivered: boolean
       try {
         delivered = await deliverReply(reply, id, origin)
@@ -2853,6 +2869,8 @@ async function main(): Promise<void> {
       // The message waits for nothing now: its «В очереди» notice goes away.
       for (const taken of messages) void queueNotices.pickedUp(taken.message_id)
       const epoch = stopEpoch
+      const sender = inbox.provenance(first.message_id)
+      const notifyOwner = sender.origin !== 'agent' || agentNoticesEnabled
       work.begin(first.message_id > 0 ? first.message_id : undefined)
       task = (async () => {
         let progressResult = 'Работа завершена'
@@ -2868,7 +2886,6 @@ async function main(): Promise<void> {
             inbox.finish(first.message_id)
             return
           }
-          const sender = inbox.provenance(first.message_id)
           // Single session: a forwarded post runs on the one main thread inside its data envelope (media.ts),
           // as a foreign origin that every owner effect below refuses.
           const forwarded = messages.some(isTelegramForward)
@@ -2878,7 +2895,7 @@ async function main(): Promise<void> {
           cancelMedia = undefined
           if (stopping) return
           if (cancelled || epoch !== stopEpoch) {
-            if (cancelled) await send('Обработка вложения отменена.')
+            if (cancelled && notifyOwner) await send('Обработка вложения отменена.')
             inbox.finish(first.message_id)
             return
           }
@@ -2887,7 +2904,7 @@ async function main(): Promise<void> {
               { brain: brain.enabled, key: brainKey(first) }), undefined, input.text)
             const ticket = await brain.turnStarting({ ...failed, sessionId: codex.currentThread ?? 'unbound' })
             if (ticket) await brain.turnDelivered(ticket, { status: 'failed', error: input.text })
-            await send(input.text)
+            if (notifyOwner) await send(input.text)
             inbox.finish(first.message_id)
             return
           }
@@ -3087,8 +3104,8 @@ async function main(): Promise<void> {
           warnError(error, 'Codex turn failed', { area: 'codex-turn', messageId: first.message_id })
           progressResult = 'Работа завершилась с ошибкой'
           if (!stopping && inbox.active?.outcome.stage !== 'ready') {
-            await recordBrainDelivery(brainTurn?.ticket, { status: 'failed', error: 'Codex turn failed' }, brainTurn, true)
-            await send('Не удалось завершить задачу Codex.')
+            await recordBrainDelivery(brainTurn?.ticket, { status: 'failed', error: 'Codex turn failed' }, brainTurn, notifyOwner)
+            if (notifyOwner) await send('Не удалось завершить задачу Codex.')
           }
         } finally {
           if (!goalActive) approvals?.cancelAll()
@@ -3142,6 +3159,7 @@ async function main(): Promise<void> {
         // Never quotes a synthetic id; a refused notice does not block clearing the record.
         await recoverInterruptedWork(inbox, {
           liveFollowUpId: liveFollowUp?.id,
+          notifyAgent: agentNoticesEnabled,
           send: async notice => {
             await withoutDeletedQuote(id => telegram.sendMessage(ownerChat, notice.text,
               id === undefined ? {} : { reply_to_message_id: id }), notice.replyTo)
@@ -3159,14 +3177,16 @@ async function main(): Promise<void> {
         }
         if (await codex.previousTurnIdle()) {
           if (active?.outcome.stage === 'running') {
+            const original = active.messages[0]!
+            const provenance = inbox.provenance(original.message_id)
+            const notifyOwner = provenance.origin !== 'agent' || agentNoticesEnabled
             const turn = await recoveredTurn(active.outcome.turnId, active.outcome.thread, {
               main: async () => (await codex.recentTurns()).turns,
               side: thread => codex.sideTurns(thread),
             })
             const saved = savedTurnAnswer(turn)
-            const original = active.messages[0]!
             // A recovered subagent wake speaks only when its saved answer says something (no notice either).
-            const wake = isSubagentWake(original, inbox.provenance(original.message_id))
+            const wake = isSubagentWake(original, provenance)
             const answer = wake ? recoveredWakeReply(typeof saved === 'string' ? saved : undefined) : saved
             if (wake && answer === undefined) {
               log.info('A recovered subagent wake had nothing to send', { area: 'subagent-wake' })
@@ -3175,7 +3195,7 @@ async function main(): Promise<void> {
               const targetId = active.messages[0]?.reply_to_message?.message_id
               // Every saved owner capability below needs a saved owner provenance and an owner turn origin;
               // an agent's, an isolated forward's or an unknown record gets none of them.
-              const by = inbox.provenance(original.message_id).origin === 'owner'
+              const by = provenance.origin === 'owner'
                 ? ownerOrigin(inbox.activeOrigin) : undefined
               const fromOwner = by !== undefined
               const work = fromOwner ? active.work : undefined
@@ -3200,10 +3220,10 @@ async function main(): Promise<void> {
               inbox.complete(original.message_id, { ...reply, text: redactSecrets(reply.text, secrets) },
                 interim !== undefined, restart.requested && epoch === stopEpoch, restart.verify)
               await finishOrdinaryReply(epoch, true)
-              if (!context && hideContinuationMarker(answer) !== answer) {
+              if (notifyOwner && !context && hideContinuationMarker(answer) !== answer) {
                 await send('Сохранил промежуточный ответ. Автоматическое продолжение этой задачи не удалось восстановить.')
               }
-            } else {
+            } else if (notifyOwner) {
               await send('После перезапуска не удалось восстановить результат этой задачи. Проверь, какие действия уже выполнились, прежде чем запускать её снова.')
             }
             inbox.finish(active.messages[0]!.message_id)

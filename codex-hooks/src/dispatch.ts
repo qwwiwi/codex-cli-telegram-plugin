@@ -53,7 +53,7 @@ const PLAN: Record<HookEvent, Step[]> = {
 // bridge workflow guards (git gate, main-branch reminder, repo baseline) are not theirs.
 const SAFETY_ONLY: Step[] = [{ id: 'safety', hook: safetyHook, closed: true }]
 
-// Contexts that already logged the gbrain skip: one line per hook process, not one per hook.
+// Contexts that already logged the remote MCP skip: one line per hook process, not one per hook.
 const gbrainSkipLogged = new WeakSet<HookContext>()
 
 async function runSteps(ctx: HookContext, steps: Step[], brainCorrection?: boolean): Promise<HookResult[]> {
@@ -61,7 +61,7 @@ async function runSteps(ctx: HookContext, steps: Step[], brainCorrection?: boole
   for (const step of steps) {
     if (step.id && !ctx.config.enabled[step.id]) continue
     if (step.id && GBRAIN_HOOKS.includes(step.id) && !ctx.gbrain) {
-      if (!gbrainSkipLogged.has(ctx)) ctx.log(`gbrain hooks skipped: ${ctx.gbrainOff ?? 'gbrain is not configured'}`)
+      if (!gbrainSkipLogged.has(ctx)) ctx.log(`MCP hooks skipped: ${ctx.gbrainOff ?? 'remote MCP is not configured'}`)
       gbrainSkipLogged.add(ctx)
       continue
     }

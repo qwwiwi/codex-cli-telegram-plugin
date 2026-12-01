@@ -1,13 +1,13 @@
 // The pack's switchboard: one JSON file (default ~/.config/krotov-plugin/codex-hooks.json, override
-// with CODEX_HOOKS_CONFIG) turns each hook on or off, names the agent, the gbrain tools and the MCP
+// with CODEX_HOOKS_CONFIG) turns each hook on or off, names the agent, the remote MCP tools and the MCP
 // server each one lives on, and may map those servers to URLs. A missing or broken file means the
-// defaults: every hook on and no gbrain (the pack ships no endpoint and no agent id).
+// defaults: every hook on and no remote MCP (the pack ships no endpoint and no agent id).
 import { readFileSync } from 'node:fs'
 import { record, type Json } from './types.js'
 
 export const HOOK_IDS = [
   'gbrain-inbox', // 1  SessionStart: inbox + own tasks + heartbeat online
-  'recall', // 2  UserPromptSubmit: gbrain recall on the owner message
+  'recall', // 2  UserPromptSubmit: remote recall on the owner message
   'correction', // 3  UserPromptSubmit: correction phrase -> Brain or the legacy learning/ lesson
   'safety', // 4  PreToolUse: destructive commands and secret files (fails closed)
   'git-gate', // 5  PreToolUse: canonical push form only, never main (fails closed)
@@ -15,10 +15,10 @@ export const HOOK_IDS = [
   'activity-log', // 7  PostToolUse: one JSON line per tool call, rotated
   'hanging-prs', // 8  Stop: own open PRs older than prAgeHours
   'done-evidence', // 9  Stop: "готово" without a test or check this turn
-  'turn-summary', // 10 Stop: turn summary + heartbeat to gbrain
+  'turn-summary', // 10 Stop: turn summary + heartbeat to a task server
   'active-briefs', // 11 SessionStart + first prompt: brief/CHECKLIST.md progress
   'subagent-nudge', // 12 UserPromptSubmit: multi-part ask -> subagents
-  'session-sanity', // 13 SessionStart: model, approval, multi_agent, gbrain, AGENTS.md
+  'session-sanity', // 13 SessionStart: model, approval, multi_agent, MCP, AGENTS.md
   'main-branch-edit', // 14a PreToolUse: editing while on main
   'dirty-repo', // 14b Stop: uncommitted or unpushed work in a touched repo
 ] as const
@@ -28,7 +28,7 @@ export type HookId = typeof HOOK_IDS[number]
 // Guards the switchboard cannot turn off: the file is writable by the agent the guards protect.
 export const SAFETY_HOOKS: readonly HookId[] = ['safety', 'git-gate']
 
-// The hooks that talk to gbrain: they skip when gbrain is not configured (no agent id or no URL).
+// Remote MCP hooks skip when endpoints are not configured (no agent id or no URL).
 export const GBRAIN_HOOKS: readonly HookId[] = ['gbrain-inbox', 'recall', 'turn-summary']
 
 // Env names that may stand in for the switchboard; env wins over the file.
@@ -40,16 +40,16 @@ export function urlEnvName(server: string): string {
   return URL_ENV_PREFIX + server.toUpperCase().replace(/[^A-Z0-9]/g, '_')
 }
 
-// One gbrain tool call: the MCP server it lives on (a key of gbrain.urls, or an [mcp_servers.<server>]
+// One remote MCP tool call: the MCP server it lives on (a key of gbrain.urls, or an [mcp_servers.<server>]
 // entry of $CODEX_HOME/config.toml), the tool name and its fixed arguments.
 export interface ToolSpec { server: string; name: string; arguments: Json }
 
 export interface HooksConfig {
   enabled: Record<HookId, boolean>
-  // The gbrain agent id (task assignee, heartbeat sender). Unset: the gbrain hooks skip.
+  // The MCP agent id (task assignee, heartbeat sender). Optional.
   agent: string | undefined
   gbrain: {
-    // Explicit MCP endpoint of a gbrain server. A server missing here is looked up in config.toml.
+    // Explicit MCP endpoint. A server missing here is looked up in config.toml.
     urls: Record<string, string>
     // KEY=value file with GBRAIN_BEARER (or GBRAIN_API_KEY / GBRAIN_TOKEN); a leading ~ is the home dir.
     envFile: string
@@ -61,7 +61,7 @@ export interface HooksConfig {
   activityMaxBytes: number
 }
 
-// gbrain servers, tool names and arguments as gbrain MCP servers expose them. agent_heartbeat takes
+// Default MCP servers, tool names and arguments. agent_heartbeat takes
 // status "online" or "busy" and an optional note; the turn-summary hook puts the summary into the
 // note. The configured agent id goes into the task assignee and the heartbeat agent.
 function defaultTools(agent: string | undefined): HooksConfig['gbrain']['tools'] {

@@ -199,7 +199,7 @@ function savedCommon(entry: Record<string, unknown>): Pick<OutboxItem, 'id' | 'a
   return {
     id: typeof entry.id === 'string' ? entry.id : randomUUID(),
     attempts: typeof entry.attempts === 'number' ? entry.attempts : 0,
-    ...(entry.document === true ? { document: true as const } : {}),
+    ...(entry.document === true ? { document: entry.document } : {}),
     ...savedQuestion(entry.question),
     ...(typeof entry.brainKey === 'string' && entry.brainKey ? { brainKey: entry.brainKey } : {}),
     ...storedOriginField(entry.origin),
@@ -220,7 +220,7 @@ function readLegacyItem(entry: unknown): LegacyItem | undefined {
   if (!isRecord(entry) || entry.v === 3 || typeof entry.chatId !== 'string' || typeof entry.text !== 'string' ||
       typeof entry.notBefore !== 'number') return undefined
   return { chatId: entry.chatId, text: entry.text, opts: savedOpts(entry.opts), notBefore: entry.notBefore,
-    ...(entry.v === 2 ? { v: 2 as const } : {}), ...savedCommon(entry) }
+    ...(entry.v === 2 ? { v: entry.v } : {}), ...savedCommon(entry) }
 }
 
 const DEFAULT_MAX_ITEMS = 200
@@ -618,7 +618,7 @@ export class Outbox {
       run = [item]
       groups.push(run)
     }
-    return groups.map(group => {
+    return groups.map<OutboxItem>(group => {
       const head = group[0]!
       const last = group[group.length - 1]!
       let text = ''
@@ -632,7 +632,7 @@ export class Outbox {
       }
       const { parse_mode: _mode, entities: _entities, ...opts } = head.opts
       return {
-        v: 3 as const,
+        v: 3,
         id: head.id,
         chatId: head.chatId,
         ...this.planned(mask({ text, entities }, this.secrets), head.document === true),
@@ -745,7 +745,7 @@ export class Outbox {
   // the item, never its text.
   private withhold(item: OutboxItem): void {
     this.withheld.add(item)
-    item.plan ={ v: 3, text: '', entities: [], cuts: [] }
+    item.plan = { v: 3, text: '', entities: [], cuts: [] }
     item.sent = 0
     delete item.document
     delete item.question

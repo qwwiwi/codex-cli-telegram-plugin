@@ -216,7 +216,7 @@ export function rulesetCheck(run: Runner, dir: string): Check | undefined {
 // of a PreToolUse run: the bundle only reports it (scope.ts: exit 3 = deny, exit 0 with the ALLOW
 // line first = allow) and the launcher answers Codex itself. Every block is exit 2
 // with a stderr line that starts with BLOCK_PREFIX, so the reason Codex reads is never blank.
-export const BLOCK_PREFIX = 'Заблокировано защитой Тиранды: '
+export const BLOCK_PREFIX = 'Заблокировано защитой Codex: '
 // The reason when the bundle's deny carries no visible character.
 const NO_REASON = 'причина не указана'
 export const MANAGED_MARK = '# krotov-plugin codex-hooks: managed hooks'
@@ -739,7 +739,7 @@ export async function installHookPack(paths: PackPaths, listHooks: () => Promise
   } else {
     const result = installHooks(paths)
     report(`Хуки Codex записаны в ${result.hooksFile}.`)
-    if (result.configWritten) report(`Создан файл переключателей хуков ${paths.configFile} (все включены). Хуки gbrain заработают, когда вы впишете туда agent и адреса серверов gbrain.`)
+    if (result.configWritten) report(`Создан файл переключателей хуков ${paths.configFile} (все включены). Удалённые MCP-хуки заработают, когда вы впишете туда agent и адреса серверов gbrain.`)
   }
   const staging = join(paths.codexHome, 'managed-hooks')
   let pending = guards

@@ -1,4 +1,4 @@
-// Fix loop 2 for the slice-4 outbox (review-sol-s4): masking between the sends of one flush, a checkpoint per
+// Outbox regressions: masking between the sends of one flush, a checkpoint per
 // delivered piece, legacy v2 grouping, Brain receipts, question snippets at rest, collapsed sent cuts on reload and
 // items evicted while a flush is in flight.
 import { afterEach, expect, test } from 'bun:test'

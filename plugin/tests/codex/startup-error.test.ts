@@ -8,7 +8,7 @@ import { publishExclusive } from '../../src/codex/public-publish.js'
 import { startupErrorMessage } from '../../src/codex/startup-error.js'
 
 test('S4 R4: a public home error is printed as itself, not as the generic could-not-start line', () => {
-  const message = 'MCP server "gbrain" carries credentials; mark it public_safe'
+  const message = 'MCP server "kbase" carries credentials; mark it public_safe'
   expect(startupErrorMessage(new PublicHomeError(message))).toBe('Multi-user mode cannot start: ' + message)
 })
 

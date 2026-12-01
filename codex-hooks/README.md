@@ -1,7 +1,7 @@
 # Codex hooks pack
 
 Optional hooks for an autonomous Codex agent (approval mode `never`): safety guards in front of
-every shell command, a git gate, gbrain memory at session start and on each owner message, and
+every shell command, a git gate, optional remote MCP context, and
 checks at the end of a turn. Bun scripts, no dependencies beyond the bridge's own checkout.
 
 Install: `./install.sh --hooks` (on by default for a fresh install in mode `never`; `--no-hooks`
@@ -27,12 +27,12 @@ writable by group or others, in a root-owned directory (and parent) that is not 
 writable by group or others, and holds one positive uid (never 0: the installer refuses to record
 root). A hook run is the bridge user's when a trusted `bridge-uid` holds the real uid of the hook
 process. For the bridge user nothing changes: every hook below runs, with that user's switchboard,
-state and gbrain configuration (without gbrain configuration the gbrain hooks skip).
+state and optional remote MCP configuration.
 
 Every other user that a trusted `bridge-uid` proves is not the bridge user (for example
 `codex exec "Reply with OK"` as another Linux user) gets nothing from the pack: all six events,
 PreToolUse included, print nothing and exit 0. No context, no session check, no safety rule, no
-gbrain or Telegram call, no network, no log and no files in their home (no `~/.trash`). The pack
+remote MCP or Telegram call, no network, no log and no files in their home (no `~/.trash`). The pack
 is the bridge's guard; other users keep whatever Codex itself enforces for them.
 
 When `bridge-uid` is missing, unreadable, malformed, a symlink or FIFO, or writable by others, the
@@ -85,18 +85,18 @@ without it is no verdict and blocks:
 
 | Bundle | Launcher answers Codex |
 |---|---|
-| exit 3 (a code only the bundle's deny uses), the bare reason on stdout | exit 2, stdout empty, stderr `Заблокировано защитой Тиранды: <reason>` |
-| exit 3 with a reason that has no visible character (empty, line breaks, NBSP and other Unicode spaces, control characters) | exit 2, stderr `Заблокировано защитой Тиранды: причина не указана` |
+| exit 3 (a code only the bundle's deny uses), the bare reason on stdout | exit 2, stdout empty, stderr `Заблокировано защитой Codex: <reason>` |
+| exit 3 with a reason that has no visible character (empty, line breaks, NBSP and other Unicode spaces, control characters) | exit 2, stderr `Заблокировано защитой Codex: причина не указана` |
 | exit 0, stdout exactly the line `ALLOW` | exit 0, stdout empty |
 | exit 0, the line `ALLOW`, then exactly the line `{}` | exit 0, `{}` |
 | exit 0, the line `ALLOW`, then exactly one line `{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"<text>"}}` whose text has no `"`, no raw control character (a tab included), and a backslash only as `\uXXXX` with four lowercase hex digits | exit 0, that line |
-| exit 0 with anything else: an empty stdout, `{}` or the context line without `ALLOW` before it, deny JSON in any form, truncated JSON, trailing objects, a third line, a line without its line break or with two, a NUL or another control byte anywhere, more than 65536 bytes | exit 2, stderr `Заблокировано защитой Тиранды: хук защиты Codex не сработал (<cause>), …` |
+| exit 0 with anything else: an empty stdout, `{}` or the context line without `ALLOW` before it, deny JSON in any form, truncated JSON, trailing objects, a third line, a line without its line break or with two, a NUL or another control byte anywhere, more than 65536 bytes | exit 2, stderr `Заблокировано защитой Codex: хук защиты Codex не сработал (<cause>), …` |
 | any other exit code (1, 2, 124, 137, …), a signal, a missing bun, no temporary directory | the same exit 2 with the cause |
 | the judge (the drain of the envelope, bun, the read of its answer and the verdict together) not done in 25 seconds | the same exit 2 with the cause |
 | the envelope on stdin longer than 4194304 bytes (4 MiB), or not read to its end in 2 seconds | the same exit 2 with the cause; bun is not started |
 
 Every block is exit 2 with nothing on stdout and one stderr line that starts with the fixed
-prefix `Заблокировано защитой Тиранды: `, so the reason Codex reads is never blank. The reason is
+prefix `Заблокировано защитой Codex: `, so the reason Codex reads is never blank. The reason is
 the first 8192 bytes of the bundle's stdout as one line: line breaks and tabs become spaces and
 control characters are removed. It counts as visible when it has an ASCII graphic character or a
 Cyrillic letter; otherwise the fallback text is used.
@@ -205,16 +205,16 @@ trust step: open `codex` as the bridge user and trust them.
 ## The hooks
 
 Each hook can be switched off in `~/.config/krotov-plugin/codex-hooks.json` (`"enabled": {"recall": false}`).
-A broken or missing file means all hooks on. Network hooks have a short timeout (gbrain 3 s,
+A broken or missing file means all hooks on. Network hooks have a short timeout (MCP 3 s,
 `gh` 8 s) and fail open with a line in `~/.local/state/krotov-plugin/codex-hooks/hooks.log`. The two guards fail
 closed: if they crash, the tool call is denied.
 
 | # | id | Event | What it does |
 |---|---|---|---|
-| 1 | `gbrain-inbox` | SessionStart | gbrain inbox, own tasks and a heartbeat `online`, injected as context |
-| 13 | `session-sanity` | SessionStart | `model` set, `approval_policy` not other than `never`, `multi_agent(_v2) = true`, every gbrain server answers, `~/.codex/AGENTS.md` exists; problems + a request to the owner: «запусти /doctor» in the chat |
+| 1 | `gbrain-inbox` | SessionStart | Remote inbox, own tasks and a heartbeat `online`, injected as context |
+| 13 | `session-sanity` | SessionStart | `model` set, `approval_policy` not other than `never`, `multi_agent(_v2) = true`, every configured MCP server answers, `~/.codex/AGENTS.md` exists; problems + a request to the owner: «запусти /doctor» in the chat |
 | 11 | `active-briefs` | SessionStart, first prompt | repos under `~/workspace`, `~/projects` with `brief/BRIEF.md` + `brief/CHECKLIST.md`: «repo – N строк – следующая открытая: R..», cached by mtime |
-| 2 | `recall` | UserPromptSubmit | gbrain recall on the owner message, top 5 lines |
+| 2 | `recall` | UserPromptSubmit | Remote recall on the owner message, top 5 lines |
 | 3 | `correction` | UserPromptSubmit | asks a Brain session to save a correction or explicit memory request with `brain remember`. Uses the legacy workspace `learning/` lesson when Brain is unavailable for that session |
 | 12 | `subagent-nudge` | UserPromptSubmit | research or multi-part ask («параллельно», «изучи», «сравни», 3+ list items or questions): split into subagents |
 | 4 | `safety` | PreToolUse | denies writes to the invoking user's `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md` (`$CODEX_HOME` defaults to `~/.codex`), including patch changes, redirects and permission changes; denies `rm -r` on `/`, `~`, a top-level directory or a variable path; force push, remote branch delete, `filter-branch`/`filter-repo`, `reset --hard`/`rebase` on main; DROP/TRUNCATE against a non-local database; `sudo`; `curl \| sh`; printing `.env`, `*.key`, `*.pem`, `~/.secrets/*`, `gbrain.env`, bare `printenv` |
@@ -225,7 +225,7 @@ closed: if they crash, the tool call is denied.
 | 8 | `hanging-prs` | Stop | own open PRs (`gh search prs --author @me`) older than 2 h: finish or merge; at most once per 2 h |
 | 9 | `done-evidence` | Stop | «готово / сделано / done» while the turn ran tools but no test or check command: return for evidence |
 | 14b | `dirty-repo` | Stop | a repo touched this turn has uncommitted changes or unpushed commits: commit, push, open a PR |
-| 10 | `turn-summary` | Stop | heartbeat `online` to gbrain with the turn summary (redacted) as its note |
+| 10 | `turn-summary` | Stop | heartbeat `online` to a remote task server with the turn summary (redacted) as its note |
 
 Stop returns at most once per turn and never while `stop_hook_active` is set, so a hook cannot
 loop the agent.
@@ -290,34 +290,34 @@ interpreters are invisible to any hook. `bun codex-hooks/src/install.ts --uninst
 exactly the pack's handlers, `KROT_CODEX_HOOKS` and `KROT_CODEX_SANDBOX=danger-full-access` from
 `plugin/.env`.
 
-### gbrain
+### Optional remote MCP hooks
 
-The three gbrain hooks (`gbrain-inbox`, `recall`, `turn-summary`) and the gbrain part of
-`session-sanity` need two things the pack does not ship: your agent id and the address of your
-gbrain MCP servers. Without either, they skip and write one line to `hooks.log`
-(`gbrain hooks skipped: ...`); every other hook works as usual.
+The three remote MCP hooks (`gbrain-inbox`, `recall`, `turn-summary`) and the remote MCP part of
+`session-sanity` need two things the pack does not ship: your agent id and the addresses of your
+MCP servers. Without either, they skip and write one line to `hooks.log`
+(`MCP hooks skipped: ...`); every other hook works as usual.
 
 - **Agent id:** `"agent"` in the switchboard, or the env variable `CODEX_HOOKS_AGENT_ID` (env wins).
-- **Server addresses:** gbrain is several MCP servers; each tool in `gbrain.tools` names its
+- **Server addresses:** Each tool in the compatibility settings block `gbrain.tools` names its
   `server` (defaults `swarm`, `tasks`, `recall`). A server's URL is taken, in this order, from the
   env variable `CODEX_HOOKS_GBRAIN_URL_<SERVER>` (the name upper-cased, other characters as `_`),
   from `gbrain.urls` in the switchboard, or from the `url` of the `[mcp_servers.<server>]` entry in
-  `$CODEX_HOME/config.toml`. So if Codex already knows your gbrain servers under these names,
+  `$CODEX_HOME/config.toml`. So if Codex already knows your MCP servers under these names,
   nothing else is needed.
 - **Key:** `GBRAIN_BEARER` / `GBRAIN_API_KEY` from the environment, else read from the file named by
   `gbrain.envFile` (default `~/.secrets/gbrain.env`, a `GBRAIN_BEARER=...` line). The same key goes
   to every server, only as the `Authorization` header; it is never printed or logged.
 
-A switchboard with gbrain set up (example addresses):
+Example switchboard for remote MCP endpoints.
 
 ```json
 {
   "agent": "my-agent",
   "gbrain": {
     "urls": {
-      "swarm": "https://gbrain.example.com/swarm/mcp",
-      "tasks": "https://gbrain.example.com/task/mcp",
-      "recall": "https://gbrain.example.com/recall/mcp"
+      "swarm": "https://mcp.example.com/swarm/mcp",
+      "tasks": "https://mcp.example.com/task/mcp",
+      "recall": "https://mcp.example.com/recall/mcp"
     },
     "envFile": "~/.secrets/gbrain.env"
   }

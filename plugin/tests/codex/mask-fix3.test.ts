@@ -65,7 +65,11 @@ function tokens(count: number): string {
   return out
 }
 
-for (const [name, word] of [['a shorter marker', 'луна-река-звезда-ветер-лес'], ['a longer marker', 'Kot7']] as const) {
+const markerCases: readonly (readonly [name: string, word: string])[] = [
+  ['a shorter marker', 'луна-река-звезда-ветер-лес'],
+  ['a longer marker', 'Kot7'],
+]
+for (const [name, word] of markerCases) {
   test(`[1] a rescrub while piece 0 is on the wire (${name}) neither loses nor repeats the text after it`, async () => {
     const text = word + tokens(1200)
     const { wire, outbox } = await rescrubMidFlight(text, word, false)
@@ -77,7 +81,7 @@ for (const [name, word] of [['a shorter marker', 'луна-река-звезда
   })
 }
 
-test('[1] Astra cuts [4000,4010] -> [4000,4004]: the tail after the in-flight piece still goes whole', async () => {
+test('[1] mapped cuts [4000,4010] -> [4000,4004]: the tail after the in-flight piece still goes whole', async () => {
   const word = 'abcdefghijklmnop'
   const text = word + 'x '.repeat(1992) + 'ABCDEFtail'
   const { wire, outbox } = await rescrubMidFlight(text, word, false)

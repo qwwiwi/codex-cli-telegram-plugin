@@ -18,7 +18,7 @@
 - "≤4096 chars" and "~15 min" are our own conventions; `plugin/src/telegram/guest-queries.ts:55-58` says so itself ("Telegram does not document the guest-query lifetime").
 - The code comment "Bot API 10.0, 2026-07-04" is the date of our implementation; Telegram's date is 8 May 2026.
 
-**Reference implementation** (`/home/openclaw/.claude-lab/thrall/.claude/jarvis-channel/plugin`, read-only):
+**Reference implementation** (a private Telegram channel plugin outside this repository, read-only):
 - `src/telegram/guest-queries.ts` is a one-shot registry (pending → inflight → answered, 15 min TTL, cap 64, redelivery is a no-op, in memory only).
 - `handleGuestMessage` in `src/telegram/handlers.ts` gates on the caller ID before registering.
 - The answer is an `InlineQueryResultArticle` with `input_message_content.message_text`; one optional file is staged through the owner DM.
@@ -38,7 +38,7 @@
 - **A two-level trust model already exists.** `Provenance = owner | agent` (`codex/provenance.ts:19-20`), and a missing origin means "not the owner".
 - **Untrusted turns are already restricted.** `session.ts:378-389` sends `approvalPolicy: 'never'` and a `workspaceWrite` sandbox per turn; approvals, questions and chat actions are declined for them (`session.ts:778-882`); an agent side thread never forks the owner thread (`session.ts:464-466`).
 - **A read-only sandbox type exists but is unused.** `CodexSandboxPolicy` includes `{ type: 'readOnly'; networkAccess: boolean }` (`session.ts:31-41`).
-- **Codex inherits owner credentials.** The child gets `HOME`, `CODEX_HOME`, `GH_CONFIG_DIR` and `GBRAIN_BEARER` (`codex/environment.ts:3`), so every thread in that app-server shares the owner's GitHub and gbrain access and MCP servers.
+- **Codex inherits owner credentials.** The child gets `HOME`, `CODEX_HOME`, `GH_CONFIG_DIR` and `GBRAIN_BEARER` (`codex/environment.ts:3`), so every thread in that app-server shares the owner's GitHub access, MCP bearer token and MCP servers.
 - **The hook sees the thread ID.** `plugin/scripts/codex-permission-hook.ts` is a PreToolUse hook that receives `session_id` and fails closed on error. It is an optional install today.
 - **Unloaded legacy helpers that fit this work:** `telegram/gate.ts`, `telegram/addressing.ts` (mention / reply-to-bot), `router/route-key.ts` (`<chatId>` or `<chatId>__t<topicId>`), `state/thread-store.ts` (reply into the right topic).
 

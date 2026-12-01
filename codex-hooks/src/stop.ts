@@ -49,7 +49,7 @@ export function dirtyRepoHook(ctx: HookContext): HookResult {
 }
 
 export async function turnSummaryHook(ctx: HookContext): Promise<HookResult> {
-  if (!ctx.gbrain) throw new Error('turn-summary: gbrain is not configured')
+  if (!ctx.gbrain) throw new Error('turn-summary: remote MCP is not configured')
   const turn = readTurn(ctx)
   const message = scrub(ctx, text(ctx.input.last_assistant_message)).slice(0, 500)
   const spec = ctx.config.gbrain.tools.turnSummary

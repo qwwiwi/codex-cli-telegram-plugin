@@ -65,6 +65,13 @@ function fixture() {
 const healthy = async () => [{ status: 'ok' as const, message: 'Токен действителен и принадлежит указанному боту.' }]
 const codexVersion = async () => '0.130.0'
 
+test('/doctor shows widget availability and the restart hint after a refusal', () => {
+  expect(formatDoctorReport({ problems: [], widgetsAvailable: true })).toContain('Виджеты Telegram: доступны.')
+  const refused = formatDoctorReport({ problems: [], widgetsAvailable: false })
+  expect(refused).toContain('INPUT_MEDIA_WIDGET_NOT_ALLOWED')
+  expect(refused).toContain('перезапустите мост')
+})
+
 function gitSnapshot(dir: string, prefix = ''): string[] {
   return readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).flatMap(entry => {
     const path = join(dir, entry.name)
@@ -325,7 +332,7 @@ test('[R21] /doctor fix hands the report to Codex as an owner turn with safe-fix
 test('[R21] /doctor reports a failed check run instead of throwing', async () => {
   const sent: string[] = []
   const command = new DoctorCommand({
-    collect: async () => { throw new Error('/home/owner/.secrets/token') }, send: async text => { sent.push(text) },
+    collect: async () => { throw new Error('/srv/example/.secrets/token') }, send: async text => { sent.push(text) },
     repo: '/srv/bridge', selfRestart: false, secrets: [],
   })
   await command.handle('fix', async () => { throw new Error('must not start a turn') })

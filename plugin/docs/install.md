@@ -1,4 +1,4 @@
-# Krotov Plugin deployment guide
+# Codex Telegram bridge deployment guide
 
 For a first installation on Ubuntu or Debian, follow the [step-by-step guide](quickstart.md).
 Once configured, run `bun run doctor` from `plugin/` as the bridge user before starting polling.
@@ -10,6 +10,14 @@ The Telegram bridge runs as a dedicated non-root service user and serves one own
 
 ## Configure
 
+`./install.sh` uses the user service `krotov-telegram.service` by default. For
+another checkout under the same user, pass `--service-name NAME`, for example
+`--service-name krotov-test.service`, and give it its own bot, workspace, and
+state directory. The installer stops if the selected service points to a
+different checkout. It saves the chosen name in `plugin/.env` as
+`KROT_CODEX_SERVICE_NAME`. Later installs, `./update.sh`, `/doctor`, and the
+boot guard use that service.
+
 - Install Bun and the official Codex CLI. Run the normal ChatGPT sign-in as the pilot service user before starting Telegram polling. The pilot checks the account type at startup.
 - Set `TELEGRAM_BOT_TOKEN` to the test bot token and `TELEGRAM_EXPECTED_BOT_ID` to that bot's numeric ID. Keep the token in a private environment file.
 - Set both `TELEGRAM_ALLOWED_USER_IDS` and `TELEGRAM_ALLOWED_CHAT_IDS` to the owner’s numeric Telegram ID.
@@ -19,11 +27,11 @@ The Telegram bridge runs as a dedicated non-root service user and serves one own
   `on-request` with its workspace sandbox. The owner sees the exact command or
   file diff. Set `permission_gate.timeout_ms` in the Telegram config to change
   the two-minute timeout.
-- Set `KROT_CODEX_SANDBOX=danger-full-access` for a fully autonomous agent.
-  Codex then runs without its sandbox: it has network access and can write
-  anywhere the service user can. With `KROT_CODEX_APPROVALS` unset or `0`
-  Codex uses `never` and shows no approval cards. Use it only when the bridge
-  runs as a dedicated unprivileged OS user. The default is `workspace-write`.
+- For full access on Linux, use a dedicated unprivileged OS user in approval mode
+  `never`. Run `./install.sh --hooks`, have an administrator run the printed
+  `sudo install …` line, then rerun the installer and check `/doctor`.
+  The bridge uses `workspace-write` until the system-wide managed hooks are
+  verified. See the [hooks guide](../../codex-hooks/README.md).
 - For an existing host-managed Codex App Server, follow the [local relay setup](root-backend.md).
   The relay uses a root-owned configuration file and the Telegram process runs as its own non-root user.
 - Set `KROT_CODEX_AGENT_ID` to match the destination identifier used by an external service.
@@ -80,6 +88,26 @@ The Telegram bridge runs as a dedicated non-root service user and serves one own
   turn or a managed background job or subagent. Detached processes without
   Codex lifecycle events are outside the activity feed.
 - From `plugin/`, run `bun install --frozen-lockfile`, `bun run doctor` and `bun run start`. In a deployment using a bundle, use the same environment variables.
+
+## Native Codex memories
+
+A fresh `./install.sh` sets `KROT_CODEX_MEMORIES_DEFAULT=1` in `plugin/.env`.
+When Brain is off at startup, the bridge enables native memories for its local
+Codex App Server if the resolved configuration has no explicit
+`features.memories` setting and Codex reports that the feature is off.
+The bridge leaves Codex's configuration file intact and honors explicit values,
+including when Brain is on. Brain manages `/memory` and its own owner-memory
+boundary. Native memories use Codex's separate store and rules. If both are
+enabled, Brain reports the possible duplication in its status.
+
+To skip this default on a new installation, pass `./install.sh --no-memories`.
+For an existing installation, set `KROT_CODEX_MEMORIES_DEFAULT=0` in
+`plugin/.env` and restart the bridge while idle to use Codex's own setting.
+Set `memories = false` under `[features]` in your Codex configuration to
+explicitly disable native memories. Reinstall and update preserve the existing
+environment setting. Restart the bridge while idle after `/memory on` or
+`/memory off` if you want the native default reevaluated. A host-managed App
+Server uses its own configuration.
 
 ## Telegram controls
 
@@ -173,6 +201,10 @@ Each check fetches the tracked branch (or `KROT_UPDATE_BRANCH`). Only a new
 fast-forward commit goes further. The bridge copies that commit to
 `<state>/update-stage`, installs its locked dependencies there, runs its tests,
 bundles the bridge entry point and then runs `bun run doctor` with the saved `plugin/.env`, as `./update.sh` does.
+Both staged test runs give each Bun test 60,000 ms by default. Set
+`KROT_UPDATE_TEST_TIMEOUT_MS` in `plugin/.env` for `/cc update` and automatic
+updates, or in the shell environment for `./update.sh`. Use a positive integer
+in milliseconds.
 The checkout is touched only after this staged check passes, and only while no
 turn, goal or queued message is running: the update waits for an
 idle bridge, then fast-forwards, type-checks and restarts.
@@ -234,6 +266,7 @@ listener is off by default; nothing changes until you set
 | `KROT_AGENT_WEBHOOK_LISTEN` | `host:port` to listen on, for example `192.0.2.10:8097`. IPv6 as `[::1]:8097`. |
 | `KROT_AGENT_WEBHOOK_TOKEN` | Bearer token. When set, `Authorization: Bearer <token>` must match (constant-time compare), otherwise 401. |
 | `KROT_AGENT_WEBHOOK_ALLOW_IPS` | Comma-separated source IPs. When set, any other socket peer gets 403. `X-Forwarded-For` is ignored. |
+| `KROT_AGENT_WEBHOOK_OWNER_NOTICE` | `brief` (default), `full`, or `off`. Controls Telegram notices and whether webhook replies are echoed to the owner. |
 
 Set the token, the IP list or both. With neither, the bridge logs an error and
 does not start the listener: it never runs open. When both are set, both must
@@ -248,6 +281,7 @@ token shared only with those agents):
 KROT_AGENT_WEBHOOK_LISTEN=192.0.2.10:8097
 KROT_AGENT_WEBHOOK_TOKEN=<long random token>
 KROT_AGENT_WEBHOOK_ALLOW_IPS=192.0.2.21,192.0.2.22
+KROT_AGENT_WEBHOOK_OWNER_NOTICE=brief
 ```
 
 A sending agent then calls `POST http://192.0.2.10:8097/webhook` with
@@ -262,11 +296,12 @@ The only route is `POST /webhook` (`POST /` also works); everything else is
 
 The sender shown to the owner and to Codex is `fromAgent`, else the
 `X-From-Agent` header, else a leading `[Inter-agent от <sender> → <recipient>]`
-line at the very start of `message`, else `unknown`. `agentId` is accepted and
-ignored for display: the gbrain worker puts the recipient there. A worker
+or `[Inter-agent from <sender> -> <recipient>]` header at the start of `message`,
+else `unknown`. Senders inferred from the message text are marked unverified.
+The worker can supply the recipient in `agentId` when the header is missing. A worker
 `ПОРЯДОК ДЕЙСТВИЙ:` block after a `---` line, including the ack-only variant
 `ПОРЯДОК ДЕЙСТВИЙ (ack-only fast path, без dual-report):`, is labelled for Codex
-as gbrain delivery protocol, not as the sender's request.
+as delivery protocol.
 
 `chatId` is accepted and ignored: the message always goes to the owner's chat
 (the first `TELEGRAM_ALLOWED_CHAT_IDS` entry). `X-Delivery-Id` is the
@@ -286,10 +321,11 @@ Codex receives the message as data, not as an owner instruction:
 <message>
 ```
 
-The owner also gets a Telegram notice «Сообщение от агента <name>: <first 200
-characters>». An idle Codex starts a restricted turn on the main thread with the message. A
-busy Codex queues it until its own turn. An agent message never steers the
-running main turn and never opens a second thread.
+The bridge writes no receipt of its own: the sender's HTTP answer acknowledges
+the message. In `off` mode, Codex still processes the task with owner notices
+and reply echoes disabled. An idle Codex starts a restricted turn on the main
+thread with the message. A busy Codex queues it until its own turn. An agent
+message never steers the running main turn and never opens a second thread.
 Logs record the agent name and message length, never the token or the body.
 
 Every queued message keeps its origin (owner or agent) across restarts. A turn
@@ -297,9 +333,9 @@ for an agent message runs with sandbox `workspace-write` and no approvals; the
 owner's own turns keep the configured mode. Agent input never reaches the
 owner-task classifiers, the saved pending owner task, automatic continuation,
 leases, learning, memory, bridge restart, question cards, Telegram chat actions
-or attachments. The reply reaches the owner as «Ответ на сообщение агента
-<name>: …». If the bridge stops while an agent's turn runs, the owner gets
-a plain notice after the restart and the message body is kept in the
+or attachments. With notices enabled, Codex's reply reaches the owner. If the
+bridge stops while an agent's turn runs, the owner gets a plain notice after
+the restart when notices are enabled. The message body is kept in the
 `webhook` dead-letter bucket.
 
 ## MCP servers
@@ -322,15 +358,18 @@ bearer_token_env_var = "GBRAIN_BEARER"
 
 Codex starts with a filtered environment (`plugin/src/codex/environment.ts`):
 Telegram and other bridge credentials never reach it. The one credential the
-bridge passes through for MCP servers is `GBRAIN_BEARER`; despite the name it
-works for any HTTP MCP server that reads its token through
+bridge passes through for MCP servers is `GBRAIN_BEARER`. It works for any HTTP MCP server that reads its token through
 `bearer_token_env_var`. Put the value in `plugin/.env`; logs and replies redact
 it by exact value. A server that needs a different variable needs that name
 added to `codexEnvironment` in `environment.ts`.
 
-With `KROT_CODEX_APPROVALS=1`, an MCP tool call that Codex asks to approve
-shows up as an approval card in Telegram. Restart the service after you change the Codex
-configuration.
+With approval cards enabled (`standard` or `risky`), an MCP tool call that
+Codex asks to approve shows up as an approval card in Telegram. When approvals
+are off (`KROT_CODEX_APPROVAL_MODE=never`, or approvals left unset), add
+`default_tools_approval_mode = "approve"` under each enabled HTTP server's
+`[mcp_servers.<name>]` table. This lets Codex call that server's tools without
+waiting for an approval. `/doctor` warns about enabled HTTP servers missing
+this value. Restart the bridge service after changing the Codex configuration.
 
 ## Codex subagents
 

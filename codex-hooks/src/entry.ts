@@ -1,5 +1,5 @@
 // Everything main.ts does except owning the process runner: resolve paths and config, build the
-// gbrain client, parse stdin, dispatch, render. Separate so tests can drive it with a fake runner.
+// MCP client, parse stdin, dispatch, render. Separate so tests can drive it with a fake runner.
 import { appendFileSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,9 +21,9 @@ function readText(path: string): string | undefined {
 
 const expandHome = (path: string, home: string) => path === '~' ? home : path.startsWith('~/') ? join(home, path.slice(2)) : path
 
-// One MCP client per gbrain server, made on first use. The URL comes from the switchboard or env
+// One MCP client per configured server, made on first use. The URL comes from the switchboard or env
 // (gbrain.urls), else from the [mcp_servers.<server>] entry of config.toml; every server gets the
-// same key. gbrain is off (with the reason) without an agent id or without any server URL.
+// same key. Remote MCP is off (with the reason) without an agent id or without any server URL.
 function gbrainFrom(env: Record<string, string | undefined>, home: string, codexHome: string,
   config: HooksConfig, configFile: string): { gbrain: Gbrain } | { off: string } {
   const gbrain = config.gbrain
@@ -32,7 +32,7 @@ function gbrainFrom(env: Record<string, string | undefined>, home: string, codex
   const urlOf = (server: string) => Object.hasOwn(gbrain.urls, server) ? gbrain.urls[server] : mcpUrlFromToml(toml, server)
   const servers = [...new Set(Object.values(gbrain.tools).map(spec => spec.server))]
   if (!servers.some(urlOf)) {
-    return { off: `no gbrain server URL for ${servers.join(', ')} (set gbrain.urls in ${configFile}, ${URL_ENV_PREFIX}<SERVER> or [mcp_servers.<server>] url in ${join(codexHome, 'config.toml')})` }
+    return { off: `no MCP server URL for ${servers.join(', ')} (set gbrain.urls in ${configFile}, ${URL_ENV_PREFIX}<SERVER> or [mcp_servers.<server>] url in ${join(codexHome, 'config.toml')})` }
   }
   const token = env.GBRAIN_BEARER ?? env.GBRAIN_API_KEY ?? tokenFromEnvFile(readText(expandHome(gbrain.envFile, home)) ?? '')
   const clients = new Map<string, McpClient>()
@@ -40,7 +40,7 @@ function gbrainFrom(env: Record<string, string | undefined>, home: string, codex
     const known = clients.get(server)
     if (known) return known
     const url = urlOf(server)
-    if (!url) throw new Error(`gbrain server ${server} has no URL`)
+    if (!url) throw new Error(`MCP server ${server} has no URL`)
     const made = createGbrain(url, token, gbrain.timeoutMs)
     clients.set(server, made)
     return made
@@ -71,7 +71,7 @@ function readableToolCall(parsed: unknown): boolean {
 
 // scope 'other' (a user that is provably not the bridge): nothing at all.
 // scope 'safety' (bridge-uid missing or untrusted): only the PreToolUse safety guard, with
-// the default switchboard, no gbrain and no workspace; every other event answers nothing.
+// the default switchboard, no MCP and no workspace; every other event answers nothing.
 export async function runHook(eventName: string | undefined, stdin: string,
   env: Record<string, string | undefined>, home: string, run: Runner, scope: Scope = 'full'): Promise<string> {
   if (silentFor(eventName, scope)) return ''

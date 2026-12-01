@@ -18,7 +18,7 @@ export interface McpClient {
   ping: () => Promise<void>
 }
 
-// gbrain is several MCP servers (swarm, tasks, recall, ...): every call names its server.
+// Each MCP tool call names its server.
 // A server without a URL rejects, like an unreachable one.
 export interface Gbrain {
   call: (server: string, tool: string, args: Json) => Promise<string>
@@ -34,11 +34,11 @@ export interface HookContext {
   stateDir: string
   now: () => number
   run: Runner
-  // undefined when gbrain is not configured; gbrainOff then says what is missing.
+  // undefined when remote MCP is not configured; gbrainOff then says what is missing.
   gbrain: Gbrain | undefined
   gbrainOff?: string
   log: (message: string) => void
-  // Exact values of configured secrets (gbrain key, tokens from the environment): masked before
+  // Exact values of configured secrets (MCP key, tokens from the environment): masked before
   // anything is stored or sent.
   secrets?: string[]
   // The agent's own workspace root (learning/ lives there), when known.

@@ -1,6 +1,5 @@
-// Reliable outbound wrapper around TelegramApi — bounded retry + dead-letter
-// + last-outbound tracking (M4, 2026-07-10 communication audit; hardened in
-// fix-loop 1 after the Codex/Fable dual review).
+// Reliable outbound wrapper around TelegramApi with bounded retries, a dead-letter
+// queue and last-outbound tracking.
 //
 // The audit found ~12 delivery failures/week (transient network / 5xx / 429)
 // that silently dropped a reply and forced the owner to ping «Статус?». This
