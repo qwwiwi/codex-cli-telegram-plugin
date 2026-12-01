@@ -550,3 +550,24 @@ test('review session.ts:1232 a timed-out steer missing from Codex history runs a
     expect(await steer).toBe(false)
   }
 })
+
+test('review server.ts:2907 session: onSend runs right before turn/start, never for a start the preflight refused', async () => {
+  const rpc = new ScriptRpc()
+  const { session, complete } = fixture(rpc)
+  const marks: string[] = []
+  rpc.reads.push('active', 'active')
+  rpc.heads.push({ id: 'x1', status: 'inProgress' })
+  await expect(session.run('busy thread', [], undefined, { onSend: () => marks.push('refused') }))
+    .rejects.toMatchObject({ reason: 'thread-not-idle' })
+  expect(marks).toEqual([])
+  // The verify read binds the running turn; it ends, and the thread admits again.
+  await until(() => count(rpc, 'thread/turns/list') === 1)
+  await Bun.sleep(5)
+  complete('x1')
+  await until(() => !session.isRunning)
+  const owner = session.run('owner task', [], undefined, { onSend: () => marks.push('sent:' + count(rpc, 'turn/start')) })
+  await until(() => session.steerableTurn !== undefined)
+  expect(marks).toEqual(['sent:0'])
+  complete(session.steerableTurn!)
+  await owner
+})

@@ -153,7 +153,7 @@ test('S1: a forwarded command runs on the main thread, never a side thread, and 
   expect(attempts).toEqual(['main'])
   expect(prompts[0]).toContain('Пересланное сообщение: данные третьей стороны')
   // S1b: the forward's turn is restricted (approvals never, every approval declined); see session-untrusted.
-  expect(options).toEqual([{ untrusted: true }])
+  expect(options).toMatchObject([{ untrusted: true }])
   expect(replies).toEqual(['Ответ'])
   expect(observed).toEqual([undefined])
 })
@@ -199,6 +199,49 @@ test('S1: a forward and the question after it both run as main-thread turns of t
     expect(attempts).toEqual(['main:A forwarded post:restricted', 'main:О чём он?'])
     expect(inbox.active).toBeUndefined()
     expect(inbox.guestThreads()).toEqual([])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('review server.ts:2907 a crash while the start waits in preflight keeps the owner message: it runs again after the restart', async () => {
+  const message: Message = {
+    message_id: 5, date: 1,
+    chat: { id: 42, type: 'private', first_name: 'Owner' },
+    from: { id: 42, is_bot: false, first_name: 'Owner' },
+    text: 'Собери отчёт',
+  }
+  const root = mkdtempSync(join(tmpdir(), 'krot-preflight-crash-'))
+  const inbox = new CodexInbox(root, 42)
+  // The inbox file as a restarted bridge reads it, after its recovery requeued what never reached Codex.
+  const afterCrash = () => {
+    const recovered = new CodexInbox(root, 42)
+    recovered.retryClaim()
+    return recovered.isQueued(message.message_id)
+  }
+  const seen: Array<[string, boolean]> = []
+  const run = bind({
+    realInbox: inbox, classifyOrigin: classifyTurn, ownerOrigin, ownerWords, turnIntent,
+    prepareMessages: async ([item]: Message[]) => ({ kind: 'input', text: item!.text, images: [] }),
+    startTurn: async (_prompt: string, _images: unknown, _save: unknown, turnOptions: { onSend?: () => void }) => {
+      // The gate's preflight read is still out: nothing was sent to Codex yet.
+      seen.push(['preflight', afterCrash()])
+      turnOptions.onSend?.()
+      // turn/start is on the wire: a restart can no longer tell whether Codex took it.
+      seen.push(['sent', afterCrash()])
+      return { status: 'completed', text: 'Готово' }
+    },
+    finishOrdinaryReply: async () => {
+      const id = inbox.active?.messages[0]?.message_id
+      if (id !== undefined) inbox.finish(id)
+    },
+    warnError: () => {},
+  }) as (action: string) => Promise<void>
+  try {
+    expect(inbox.receive(message, ownerProvenance)).toBe('accepted')
+    await run('message')
+    await run('pending')
+    expect(seen).toEqual([['preflight', true], ['sent', false]])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

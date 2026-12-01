@@ -31,7 +31,9 @@ export type InboxReply = { text: string; files: string[]; replyTo?: number }
 type Work = { continuation?: ContinuationContext; lease?: LeaseTicket; mayRestartBridge?: true;
   verificationEligible?: true; voiceTaskText?: string }
 // `thread`: the side thread of an isolated turn (forward, another agent); its turn lives only there.
-type Outcome = { stage: 'claimed' } | { stage: 'running'; turnId?: string; thread?: string } |
+// `notSent`: the turn waits for the gate (preflight) and no turn/start went out yet: a restart re-queues it. A running
+// record without it (sent, or saved by an older release) is uncertain.
+type Outcome = { stage: 'claimed' } | { stage: 'running'; turnId?: string; thread?: string; notSent?: true } |
   { stage: 'ready'; reply: InboxReply; continueGoal?: true; restartBridge?: true; restartVerification?: true;
     delivery?: Record<string, PartStatus>;
     // The masked shown text the `text:N` receipts count pieces of, saved before the first text piece is sent.
@@ -376,9 +378,21 @@ export class CodexInbox {
     return group
   }
 
+  /** Startup: a record nothing was sent to Codex for (claimed, or started but still in preflight) runs again. */
   retryClaim(): void {
     const { active, ...pending } = this.state
-    if (active?.outcome.stage === 'claimed') this.save({ ...pending, ready: [active.messages, ...pending.ready] })
+    const outcome = active?.outcome
+    if (outcome?.stage === 'claimed' || (outcome?.stage === 'running' && outcome.notSent && outcome.turnId === undefined)) {
+      this.save({ ...pending, ready: [active!.messages, ...pending.ready] })
+    }
+  }
+
+  /** turn/start for the active record is about to be sent: from now on a restart cannot tell whether Codex took it. */
+  sendingTurn(id: number): void {
+    const active = this.state.active
+    if (active?.messages[0]?.message_id !== id || active.outcome.stage !== 'running' || !active.outcome.notSent) return
+    const { notSent: _notSent, ...outcome } = active.outcome
+    this.save({ ...this.state, active: { ...active, outcome } })
   }
 
   /**
@@ -399,7 +413,7 @@ export class CodexInbox {
     const active = this.state.active
     if (active?.messages[0]?.message_id !== id) return
     const { work: _previous, ...rest } = active
-    this.save({ ...this.state, active: { ...rest, outcome: { stage: 'running' }, origin: storedOrigin(origin),
+    this.save({ ...this.state, active: { ...rest, outcome: { stage: 'running', notSent: true }, origin: storedOrigin(origin),
       ...(work && ownerOrigin(origin) ? { work } : {}) } })
   }
 

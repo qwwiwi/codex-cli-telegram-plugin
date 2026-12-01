@@ -71,6 +71,8 @@ export interface TurnOptions {
   untrusted?: boolean
   /** Where the input came from; recorded with the turn (turn-roles.md 3.2). */
   source?: Source
+  /** Called right before turn/start goes out (after the preflight read): the caller's record is no longer unsent. */
+  onSend?: () => void
 }
 
 // A model from the App Server's model/list with the reasoning efforts it accepts.
@@ -186,6 +188,7 @@ type StartRequest = {
   text: string
   imagePaths: readonly string[]
   onStarted?: (turnId: string) => void
+  onSend?: () => void
   resolve: (result: Result) => void
   reject: (error: Error) => void
   persistFailed?: true
@@ -622,11 +625,12 @@ export class CodexSession {
     options: TurnOptions = {}): Promise<Result> {
     const untrusted = !!options.untrusted
     return this.startTurn('turn', text, imagePaths, onStarted, untrusted,
-      options.source ?? (untrusted ? 'forward' : 'owner'))
+      options.source ?? (untrusted ? 'forward' : 'owner'), options.onSend)
   }
 
   private async startTurn(kind: StartRequest['kind'], text: string, imagePaths: readonly string[],
-    onStarted: ((turnId: string) => void) | undefined, untrusted: boolean, source: Source): Promise<Result> {
+    onStarted: ((turnId: string) => void) | undefined, untrusted: boolean, source: Source,
+    onSend?: () => void): Promise<Result> {
     this.stopBeforeStart = false
     this.lastActivity = Date.now()
     const threadId = await this.ensureMain()
@@ -640,7 +644,8 @@ export class CodexSession {
         threadId, token, stop: false, toolItems: 0, lastText: '', fileChanges: new Map(), children: new Map(),
         approvedPolicy: new Map(), finish: () => {}, ...(untrusted ? { untrusted: true as const } : {}),
       }
-      this.starts.set(token, { kind, turn, text, imagePaths, ...(onStarted ? { onStarted } : {}), resolve, reject })
+      this.starts.set(token, { kind, turn, text, imagePaths, ...(onStarted ? { onStarted } : {}),
+        ...(onSend ? { onSend } : {}), resolve, reject })
       this.dispatch(kind === 'compact' ? { type: 'requestCompact', token }
         : { type: 'requestStart', role: untrusted ? 'untrusted' : 'owner', source, token })
     })
@@ -816,6 +821,10 @@ export class CodexSession {
       case 'sendTurnStart': {
         const start = this.starts.get(effect.token)
         if (!start) return
+        // The caller's record leaves "not sent" first (review server.ts:2907); a failure there never holds the start.
+        try { start.onSend?.() } catch (error) {
+          this.settings.onWarning?.('Could not mark a turn as sent: ' + (error instanceof Error ? error.message : String(error)))
+        }
         const model = this.settings.selectedModel?.() ?? this.settings.model
         const effort = this.settings.selectedEffort?.()
         void this.rpc.request('turn/start', {

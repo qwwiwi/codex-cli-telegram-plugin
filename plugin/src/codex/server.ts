@@ -2733,7 +2733,7 @@ async function main(): Promise<void> {
         try { inbox.assignTurn(id, turnId) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
       }
       // Single session S4: one thread per chat, with Brain on or off. The foreign-origin turn runs on the main thread.
-      const result = await brainTurn.run(() => codex.run(prompt, [], save, { untrusted: true }))
+      const result = await brainTurn.run(() => codex.run(prompt, [], save, { untrusted: true, onSend: () => inbox.sendingTurn(id) }))
       if (stopping) return
       if (wake) {
         if (result.status !== 'completed' || silentWakeReply(result.text)) {
@@ -2959,7 +2959,10 @@ async function main(): Promise<void> {
           ], foreignTurn ? '' : agentChatInstructions)
           // S1b: a forward or other foreign-origin turn runs in the owner's mode (turn-roles.md 0), its input delimited
           // as data; the bridge declines its approvals and gives it no owner questions or chat actions.
-          let result = await brainTurn.run(() => codex.run(prompt, input.images, saveTurn, foreignTurn ? { untrusted: true } : {}))
+          // Until turn/start goes out the record stays "not sent": a restart during the preflight runs it again.
+          const onSend = () => inbox.sendingTurn(first.message_id)
+          let result = await brainTurn.run(() => codex.run(prompt, input.images, saveTurn,
+            foreignTurn ? { untrusted: true, onSend } : { onSend }))
           await agentChat.flush()
           for (let count = 0; count < 4 && !stopping && epoch === stopEpoch && result.status === 'completed'; count++) {
             const requested = !forwarded && !editTarget && question.take(result.text)
@@ -2977,7 +2980,7 @@ async function main(): Promise<void> {
             }
             const followUp = questionFollowUpTurn(formatReminderOn, foreignTurn ? '' : leases.instructions(), answers)
             result = await brain.execution(turnOrigin.role).run(() =>
-              codex.run(followUp, [], saveTurn, foreignTurn ? { untrusted: true } : {}))
+              codex.run(followUp, [], saveTurn, foreignTurn ? { untrusted: true, onSend } : { onSend }))
           }
           await agentChat.flush()
           if (stopping) return
