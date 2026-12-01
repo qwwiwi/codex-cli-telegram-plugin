@@ -800,3 +800,30 @@ text above did not cover.
     the owner hears about it. The relay keeps the persisted-child read (8.2). The open edge of note 17 about
     a steered start stays open and is part of the accepted residual risk: such a turn runs in the owner's mode
     anyway, so only its answer delivery is affected.
+19. **Startup order: queue admission before child reconciliation** (sol R3 review, `server.ts:3328-3333`). At
+    startup the server calls `resumeRecoveredInbox()` (when there is recovered work), then `startNext()`, then
+    `codex.reconcileSubagents()`, in that order and without awaiting each other. Chosen on purpose:
+    - the owner's queued work is admitted first; `startNext` itself starts nothing while the recovery runs or
+      the gate is not verified idle (the gate's admissible signal drains the queue later);
+    - `reconcileSubagents` runs only on a verified idle main thread (turn-roles.md 7 step 4); otherwise it sets
+      `reconcileWhenIdle` and runs at the next `admissible`. Its wakes go through `inbox.receive` (one
+      deterministic id per child turn), so they queue behind whatever was already queued or recovered and run
+      in arrival order; a wake whose result an earlier turn already reported gets `NO_REPLY` and sends nothing;
+    - a pending wake leaves `codex-subagents.json` only after the inbox saved it (note 20), so neither order
+      can lose one.
+    Consequence: after a restart, an owner message queued before the crash runs before a wake for a child that
+    finished while the bridge was down.
+20. **Final review fixes (sol R3 + opus R3, 2026-12-01).**
+    - T25: Codex's own goal turn is the owner's only for a goal the bridge set (`goalByBridge`); a goal a
+      foreign turn created or re-set gets untrusted continuations.
+    - T13: a start without an id binds only a turn whose `turn/started` was seen after the send
+      (`earlyStarted`); a bare completion is never evidence.
+    - Steer timeout (section 6, `turn/steer`): reconciled by Codex history once the turn has ended (no re-run of
+      a taken steer, no loss of one that was not taken).
+    - Wakes: pending first, `markReported` second, removed only after the inbox accepted (`pendingOf` /
+      `removePending`).
+    - The inbox's running record stays `notSent` until `turn/start` goes out (`TurnOptions.onSend`); a restart
+      re-queues it (`retryClaim`).
+    - `/stop` interrupts every running child turn before the ledger forgets the children.
+    - No bot-made lines for a full queue (the owner's message is always kept) or for an inter-agent webhook.
+    - No single-message steer while the restart recovery runs (as for albums).
