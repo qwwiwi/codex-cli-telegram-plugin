@@ -61,7 +61,8 @@ test('S3: an AGENTS.md without the dispatcher rule (workspace or CODEX_HOME) get
 
 test('S3 pass 2: the Russian dispatcher heading of the owner\'s AGENTS.md counts as the rule too', () => withHomes((codexHome, workspace) => {
   writeFileSync(join(codexHome, 'config.toml'), table)
-  writeFileSync(join(workspace, 'AGENTS.md'), '# Тиранда\n\n' + DISPATCHER_HEADING_RU + '\n\nКороткий вопрос: отвечаю сама.\n')
+  writeFileSync(join(workspace, 'AGENTS.md'), '# Тиранда\n\n' + DISPATCHER_HEADING_RU +
+    '\n\nКороткий вопрос: отвечаю сама. Задача дольше минуты: поручаю субагенту (`spawn_agent`).\n')
   expect(DISPATCHER_HEADING_RU).toBe('## Основной диалог: диспетчер')
   expect(singleSessionProblems({ codexHome, workspace })).toEqual([])
 }))
@@ -107,4 +108,21 @@ test('S3 pass 2: the shipped example config passes the check and its hint stays 
   expect(hint).toMatch(/do not wait/iu)
   // The bare line must not be there next to the table.
   expect(example).not.toMatch(/^multi_agent_v2\s*=/mu)
+}))
+
+test('review doctor-command.ts:411 the dispatcher heading alone is no rule: its section must tell the agent to delegate', () => withHomes((codexHome, workspace) => {
+  writeFileSync(join(codexHome, 'config.toml'), table)
+  for (const agents of [
+    '# Agent\n\n' + DISPATCHER_HEADING + '\n',
+    '# Agent\n\n' + DISPATCHER_HEADING_RU + '\n\n## Другое\n\nСубагенты здесь ни при чём? Нет, это другой раздел.\n',
+    '# Agent\n\n' + DISPATCHER_HEADING + '\n\nTBD.\n',
+  ]) {
+    writeFileSync(join(workspace, 'AGENTS.md'), agents)
+    const problems = singleSessionProblems({ codexHome, workspace })
+    expect([agents, problems.map(problem => problem.text.includes('AGENTS.md'))]).toEqual([agents, [true]])
+  }
+  // The full templates count.
+  const english = readFileSync(join(import.meta.dir, '../../../examples/AGENTS.example.md'), 'utf8')
+  writeFileSync(join(workspace, 'AGENTS.md'), english)
+  expect(singleSessionProblems({ codexHome, workspace })).toEqual([])
 }))

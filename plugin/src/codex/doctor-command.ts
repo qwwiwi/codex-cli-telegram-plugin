@@ -314,10 +314,25 @@ export interface DoctorOptions {
   singleSession?: { codexHome: string; workspace: string }
 }
 
-/** The AGENTS.md heading of the dispatcher rule (examples/AGENTS.example.md); /doctor looks for this line. */
+/** The AGENTS.md heading of the dispatcher rule (examples/AGENTS.example.md); /doctor checks its section (hasDispatcherRule). */
 export const DISPATCHER_HEADING = '## Main thread: dispatcher'
 /** The same rule in a Russian AGENTS.md (docs/design/single-session.md, Rollout). */
 export const DISPATCHER_HEADING_RU = '## Основной диалог: диспетчер'
+
+/**
+ * The dispatcher rule is there when a dispatcher heading's own section (up to the next heading of level 1 or 2)
+ * tells the agent to delegate: it names subagents or spawn_agent. A bare heading is no rule (review
+ * doctor-command.ts:411).
+ */
+function hasDispatcherRule(text: string | undefined): boolean {
+  const lines = text?.split(/\r?\n/u) ?? []
+  return lines.some((line, index) => {
+    if (line.trim() !== DISPATCHER_HEADING && line.trim() !== DISPATCHER_HEADING_RU) return false
+    const end = lines.findIndex((next, at) => at > index && /^#{1,2}\s/u.test(next.trim()))
+    const body = lines.slice(index + 1, end < 0 ? undefined : end).join('\n')
+    return /spawn_agent|субагент|subagent/iu.test(body)
+  })
+}
 
 function readOptional(path: string): string | undefined {
   try { return readFileSync(path, 'utf8') } catch { return undefined }
@@ -409,8 +424,7 @@ export function singleSessionProblems(paths: { codexHome: string; workspace: str
     })
   }
   const rule = [join(paths.workspace, 'AGENTS.md'), join(paths.codexHome, 'AGENTS.md')]
-    .some(path => readOptional(path)?.split(/\r?\n/u)
-      .some(line => line.trim() === DISPATCHER_HEADING || line.trim() === DISPATCHER_HEADING_RU))
+    .some(path => hasDispatcherRule(readOptional(path)))
   if (!rule) {
     problems.push({
       text: 'В AGENTS.md нет правила диспетчера: агент может делать длинную задачу сам и не отвечать на новые сообщения.',
