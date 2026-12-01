@@ -349,6 +349,8 @@ export class CodexSession {
   private readonly subagents: SubagentLedger
   // The running turn of each known subagent (child thread -> turn id), seen from its turn/started; in memory only.
   private readonly childTurns = new Map<string, string>()
+  // Turns of threads being verified as children (verifySubagent), until the read answers or the turn ends.
+  private readonly verifyingTurns = new Map<string, string>()
   // Member and guest threads (public lane). They never fork, never become the
   // main thread, and every request from them is declined.
   private readonly publicThreads = new Set<string>()
@@ -1542,6 +1544,7 @@ export class CodexSession {
     }
     if (method !== 'turn/completed') return
     if (this.childTurns.get(threadId) === turnId) this.childTurns.delete(threadId)
+    if (this.verifyingTurns.get(threadId) === turnId) this.verifyingTurns.delete(threadId)
     const status = object(params.turn).status
     if (status !== 'completed' && status !== 'failed') return
     this.childFinished(main, threadId, typeof turnId === 'string' ? turnId : undefined, status)
@@ -1592,13 +1595,18 @@ export class CodexSession {
   // Codex's own record of a spawned child (the approvalExecution check): its parent is the main thread.
   private async verifySubagent(main: string, threadId: string, turnId?: string): Promise<void> {
     if (this.publicThreads.has(threadId) || this.proofThreads.has(threadId) || this.isForwardThread(threadId)) return
+    // A turn that ends while Codex is asked about its thread must not stay listed as running (a later /stop would
+    // interrupt a finished turn and report a stop): its turn/completed removes it from verifyingTurns meanwhile.
+    if (turnId) this.verifyingTurns.set(threadId, turnId)
     const read = await this.rpc.request('thread/read', { threadId, includeTurns: false }).catch(() => undefined)
+    const stillRunning = turnId !== undefined && this.verifyingTurns.get(threadId) === turnId
+    if (stillRunning) this.verifyingTurns.delete(threadId)
     const thread = object(read?.thread)
     const spawn = object(object(object(thread.source).subAgent).thread_spawn)
     if (thread.id !== threadId || thread.parentThreadId !== main || spawn.parent_thread_id !== main ||
         spawn.depth !== 1 || this.threadId !== main) return
     this.subagents.remember(main, threadId, undefined)
-    if (turnId) this.childTurns.set(threadId, turnId)
+    if (stillRunning) this.childTurns.set(threadId, turnId)
   }
 
   /**
@@ -1632,6 +1640,11 @@ export class CodexSession {
         return undefined
       })
       const last = object(turns?.at(-1))
+      // A child Codex still runs after a restart: /stop interrupts it like one this process saw start.
+      if (this.threadId === main && last.status === 'inProgress' && typeof last.id === 'string') {
+        this.childTurns.set(child, last.id)
+        continue
+      }
       if (this.threadId !== main || (last.status !== 'completed' && last.status !== 'failed') ||
           typeof last.id !== 'string') continue
       this.childFinished(main, child, last.id, last.status)

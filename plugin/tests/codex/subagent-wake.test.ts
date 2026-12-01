@@ -568,3 +568,76 @@ test('review server.ts:2117 /stop interrupts the subagent turns still running be
     expect(await session.stop()).toBe(false)
   } finally { close() }
 })
+
+test('review server.ts:2117 follow-up: /stop also interrupts a child still running across a restart, never a finished one', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krot-stop-children-'))
+  const stateFile = join(root, 'thread.json')
+  writeFileSync(stateFile, JSON.stringify('main'))
+  const interrupts: unknown[] = []
+  let releaseRead: (() => void) | undefined
+  const make = (childTurns: Record<string, unknown[]>, holdRead?: string) => {
+    const session = new CodexSession({
+      cwd: root, stateFile, env: process.env,
+      command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'], onSubagentFinished: () => true,
+    }, () => {})
+    const internals = session as unknown as { rpc: { close(): void; request: unknown }; receive(event: unknown): void }
+    internals.rpc.close()
+    internals.rpc = {
+      close: () => {},
+      request: async (method: string, params: { threadId?: string; turnId?: string }) => {
+        if (method === 'thread/resume') return { thread: { id: 'main' }, model: 'gpt-test' }
+        if (method === 'thread/read' && params.threadId === 'main') return { thread: { id: 'main', status: { type: 'idle' } } }
+        if (method === 'thread/read') {
+          if (params.threadId === holdRead) await new Promise<void>(resolve => { releaseRead = resolve })
+          return { thread: { id: params.threadId, parentThreadId: 'main',
+            source: { subAgent: { thread_spawn: { parent_thread_id: 'main', depth: 1 } } } } }
+        }
+        if (method === 'turn/start') return { turn: { id: 'main-turn-1' } }
+        if (method === 'thread/turns/list') return { data: [...(childTurns[params.threadId ?? ''] ?? [])].reverse() }
+        if (method === 'turn/interrupt') interrupts.push(params)
+        return {}
+      },
+    }
+    return { session, emit: (method: string, p: Record<string, unknown>) => internals.receive({ method, params: p }) }
+  }
+  try {
+    const first = make({})
+    const turn = first.session.run('Запусти субагента')
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    first.emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+    first.emit('item/started', spawned('main-turn-1', 'child-1'))
+    first.emit('turn/started', { threadId: 'child-1', turn: { id: 'c1-t1' } })
+    // A thread Codex has not confirmed as a child yet: its turn ends while the bridge still asks Codex about it.
+    first.emit('turn/started', { threadId: 'child-2', turn: { id: 'c2-t1' } })
+    first.emit('turn/completed', { threadId: 'child-2', turn: { id: 'c2-t1', status: 'interrupted' } })
+    await Bun.sleep(5)
+    first.emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'completed' } })
+    await turn
+    first.session.close()
+    // After a restart the ledger knows child-1, whose turn Codex still runs.
+    const second = make({ 'child-1': [{ id: 'c1-t1', status: 'inProgress' }] })
+    await second.session.reconcileSubagents()
+    expect(await second.session.stop()).toBe(true)
+    expect(interrupts).toEqual([{ threadId: 'child-1', turnId: 'c1-t1' }])
+    second.session.close()
+    // The race: child-3's turn ends during its verification read; /stop afterwards has nothing to interrupt.
+    interrupts.length = 0
+    const third = make({}, 'child-3')
+    const running = third.session.run('Ещё одна задача')
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    third.emit('turn/started', { threadId: 'main', turn: { id: 'main-turn-1' } })
+    releaseRead = undefined
+    third.emit('turn/started', { threadId: 'child-3', turn: { id: 'c3-t1' } })
+    for (let i = 0; i < 50 && !releaseRead; i++) await Bun.sleep(1)
+    third.emit('turn/completed', { threadId: 'child-3', turn: { id: 'c3-t1', status: 'completed' } })
+    releaseRead!()
+    await Bun.sleep(5)
+    third.emit('turn/completed', { threadId: 'main', turn: { id: 'main-turn-1', status: 'completed' } })
+    await running
+    expect(await third.session.stop()).toBe(false)
+    expect(interrupts).toEqual([])
+    third.session.close()
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
