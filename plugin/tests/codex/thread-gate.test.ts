@@ -574,3 +574,23 @@ test('invariants hold over 2000 random event sequences (seeded): read-before-sta
     if (state.phase !== 'closed') for (const id of requested) expect(resolved.get(id)).toBe(1)
   }
 })
+
+test('review thread-gate.ts:256 a goal continuation is the owner\'s only for a goal the bridge set for the owner', () => {
+  // A forward turn created the goal (its tools may) and ended: Codex's continuation is nobody's owner turn.
+  const foreign = step(running(), { type: 'goalUpdated', status: 'active' }, { type: 'turnCompleted', id: 'u1', status: 'completed' },
+    { type: 'turnStarted', id: 'g2' })
+  expect(foreign.state.turn).toMatchObject({ role: 'untrusted', source: 'unknown', id: 'g2' })
+  expect(hookRole(foreign.state)).toBe('agent')
+  expect(steerTarget(foreign.state)).toBeUndefined()
+  // An owner goal a foreign turn re-set (a new objective) loses its owner provenance too.
+  const owner: GateState = { ...running(), goal: 'active', goalByBridge: true }
+  const replaced = step(owner, { type: 'goalUpdated', status: 'active' }, { type: 'turnCompleted', id: 'u1', status: 'completed' },
+    { type: 'turnStarted', id: 'g3' })
+  expect(replaced.state.turn).toMatchObject({ role: 'untrusted', id: 'g3' })
+  // A verify read after a restart binds a running goal turn as the owner's only for a bridge-set goal.
+  const restarted = step(initialGate('main', 'unverified'), { type: 'goalUpdated', status: 'active' }, { type: 'connect' },
+    { type: 'readOk', status: 'active', head: { id: 'g4', status: 'inProgress' } })
+  expect(restarted.state.turn).toMatchObject({ role: 'untrusted', id: 'g4' })
+  // The owner's own /goal keeps its continuations the owner's (T25).
+  expect(step(goalOn(), { type: 'turnStarted', id: 'g1' }).state.turn).toMatchObject({ role: 'owner', source: 'goal' })
+})

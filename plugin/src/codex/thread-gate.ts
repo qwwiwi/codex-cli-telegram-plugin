@@ -253,7 +253,9 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
   const bindObserved = (id: string) => {
     let role: Role = 'untrusted'
     let source: Source = 'unknown'
-    if (s.goal === 'active' || s.phase === 'goal-setting') {
+    // Only a goal the bridge set for the owner (/goal) makes Codex's continuation the owner's: a goal a foreign
+    // turn's tools created or re-set has no owner provenance (goalByBridge).
+    if ((s.goal === 'active' && s.goalByBridge) || s.phase === 'goal-setting') {
       role = 'owner'
       source = 'goal'
     } else if (s.phase === 'idle' && s.lastOwnerTurnSteered) {
@@ -591,6 +593,11 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
       const before = s.goal
       s.goal = event.status
       if (event.status === 'off') s.goalByBridge = false
+      // A goal set or replaced while a foreign turn runs is that turn's work, not the owner's /goal.
+      const turn = s.turn
+      if (event.status === 'active' && s.goalInFlight === undefined && turn && (turn.role !== 'owner' || turn.collision)) {
+        s.goalByBridge = false
+      }
       if (before !== s.goal) fx.push({ type: 'goalChanged', active: s.goal === 'active' })
       if (before === 'active' && s.goal === 'off' && s.phase === 'idle') fx.push({ type: 'admissible' })
       return done()
