@@ -206,7 +206,7 @@ Both staged test runs give each Bun test 60,000 ms by default. Set
 updates, or in the shell environment for `./update.sh`. Use a positive integer
 in milliseconds.
 The checkout is touched only after this staged check passes, and only while no
-turn, goal, side thread or queued message is running: the update waits for an
+turn, goal or queued message is running: the update waits for an
 idle bridge, then fast-forwards, type-checks and restarts.
 
 The boot guard protects against restart loops:
@@ -266,7 +266,7 @@ listener is off by default; nothing changes until you set
 | `KROT_AGENT_WEBHOOK_LISTEN` | `host:port` to listen on, for example `192.0.2.10:8097`. IPv6 as `[::1]:8097`. |
 | `KROT_AGENT_WEBHOOK_TOKEN` | Bearer token. When set, `Authorization: Bearer <token>` must match (constant-time compare), otherwise 401. |
 | `KROT_AGENT_WEBHOOK_ALLOW_IPS` | Comma-separated source IPs. When set, any other socket peer gets 403. `X-Forwarded-For` is ignored. |
-| `KROT_AGENT_WEBHOOK_OWNER_NOTICE` | `brief` (default), `full`, or `off`. Controls Telegram notices and whether webhook replies are echoed to the owner. |
+| `KROT_AGENT_WEBHOOK_OWNER_NOTICE` | Only `off` has an effect: it mutes the echo of agent replies and the failure notices to the owner. Any other value (`brief`, the default, or `full`) keeps them. |
 
 Set the token, the IP list or both. With neither, the bridge logs an error and
 does not start the listener: it never runs open. When both are set, both must
@@ -321,13 +321,11 @@ Codex receives the message as data, not as an owner instruction:
 <message>
 ```
 
-In `brief` mode, the owner gets one line in the form `<from> → <to>: <first sentence>`.
-If the sentence exceeds 200 characters, it ends at a word boundary with an ellipsis.
-In `full` mode, the owner gets the whole message body after the sender and recipient.
-Both modes omit the worker header. In `off` mode, Codex still processes the task
-with owner notices and reply echoes disabled. An idle Codex starts a turn. A busy Codex queues
-it like an owner message, or, with `KROT_CODEX_PARALLEL=1`, opens a side thread
-when a slot is free. An agent message never steers the running main turn.
+The bridge writes no receipt of its own: the sender's HTTP answer acknowledges
+the message. In `off` mode, Codex still processes the task with owner notices
+and reply echoes disabled. An idle Codex starts a restricted turn on the main
+thread with the message. A busy Codex queues it until its own turn. An agent
+message never steers the running main turn and never opens a second thread.
 Logs record the agent name and message length, never the token or the body.
 
 Every queued message keeps its origin (owner or agent) across restarts. A turn
@@ -335,9 +333,9 @@ for an agent message runs with sandbox `workspace-write` and no approvals; the
 owner's own turns keep the configured mode. Agent input never reaches the
 owner-task classifiers, the saved pending owner task, automatic continuation,
 leases, learning, memory, bridge restart, question cards, Telegram chat actions
-or attachments. With notices enabled, the main turn's reply reaches the owner as «Ответ на сообщение агента
-<name>: …». If the bridge stops while an agent's side turn runs, the owner gets
-a plain notice after the restart when notices are enabled. The message body is kept in the
+or attachments. With notices enabled, Codex's reply reaches the owner. If the
+bridge stops while an agent's turn runs, the owner gets a plain notice after
+the restart when notices are enabled. The message body is kept in the
 `webhook` dead-letter bucket.
 
 ## MCP servers
@@ -375,31 +373,51 @@ this value. Restart the bridge service after changing the Codex configuration.
 
 ## Codex subagents
 
-Codex can split a task between subagents: inside one turn it spawns child
-threads, waits for their results and closes them. This is a Codex feature
+Codex can hand work to subagents: child threads that run next to the main
+conversation and report back into it. This is a Codex feature
 (`multi_agent_v2`); the bridge does not start subagents itself. Turn it on in
 the Codex configuration of the user that runs the bridge (`config.toml` in
-`CODEX_HOME`, by default `~/.codex/config.toml`) and cap how many agent threads
-may run at once:
+`CODEX_HOME`, by default `~/.codex/config.toml`) with the
+`[features.multi_agent_v2]` table. Its `multi_agent_mode_hint_text` replaces
+Codex's default "spawn only when asked" with the dispatcher rule (Codex cuts it
+at 400 tokens; the key is read from the 0.172.0 source and is not in the
+official config reference). The full text is in
+[examples/codex-config.example.toml](../../examples/codex-config.example.toml):
 
 ```toml
-[features]
-multi_agent_v2 = true
-
-[agents]
-max_concurrent_threads_per_session = 6
+[features.multi_agent_v2]
+enabled = true
+max_concurrent_threads_per_session = 4
+multi_agent_mode_hint_text = """
+You are the owner's single chat session and must stay free for the owner's next message.
+… (the rest from examples/codex-config.example.toml)
+"""
 ```
+
+A config can hold `multi_agent_v2` only once: remove an older
+`multi_agent_v2 = true` line from `[features]` when you add the table, or Codex
+cannot read the file. `max_concurrent_threads_per_session` counts the main
+thread too: 4 means 3 subagents at once.
 
 Restart the service after the change. How subagents and the bridge fit
 together:
 
-- **Two kinds of parallel work.** A *subagent* is started by Codex inside a
-  turn for an independent part of the same task;
-  `max_concurrent_threads_per_session` caps them. A
-  *side thread* is started by the bridge (`KROT_CODEX_PARALLEL=1`) when the
-  owner sends a new message while a task runs; `KROT_CODEX_MAX_PARALLEL` caps
-  those (main thread included, 1 to 8, default 2). The two caps are separate
-  settings: subagents do not take bridge side-thread slots.
+- **One conversation per chat.** The owner's chat has exactly one Codex thread.
+  A new owner message while a task runs is steered into the running turn; the
+  agent (the main thread) answers short questions itself and hands work longer
+  than about a minute to a *subagent*, so it stays free.
+  `max_concurrent_threads_per_session` caps the subagents. The bridge opens no
+  second thread (no *side thread*) for the owner's chat: `KROT_CODEX_PARALLEL`
+  is ignored, and `KROT_CODEX_MAX_PARALLEL` only sizes the public (multi-user)
+  lane. Anything that cannot be steered waits in the queue and runs as the next
+  turn on the same thread.
+- **Results after the turn.** When a subagent finishes while the main thread is
+  idle, the bridge starts one turn on the main thread with a marked service
+  input (not the owner's words, no owner permissions), so the agent itself
+  reports the result in the chat.
+- **Check.** `/doctor` warns when `multi_agent_v2` is off, when it is defined
+  twice, when the table has no `multi_agent_mode_hint_text`, or when the live
+  `AGENTS.md` has no `## Main thread: dispatcher` section.
 - **Approvals.** An approval request from a subagent of a running turn shows up
   as the same Telegram approval card as one from the turn itself
   (`KROT_CODEX_APPROVALS=1`). The bridge accepts it only when the child thread
@@ -407,6 +425,6 @@ together:
 - **Status.** While subagents run, the status bubble keeps the task shown as
   busy.
 - **Agent profile.** The starter `AGENTS.md` written by `install.sh` has a short
-  section on when to use subagents and how to behave in a side thread. Add your
+  section on the dispatcher rule and subagents. Add your
   own rules there; an example profile is in
   [examples/AGENTS.example.md](../../examples/AGENTS.example.md).

@@ -543,6 +543,132 @@ asyncio.run(check())
   expect(check.exitCode).toBe(0)
 })
 
+// The relay loop with an in-memory backend socket (the harness of the N3 test above), for the child-read tests.
+const relayLoop = (body: string) => `
+import asyncio
+from contextlib import ExitStack
+import json
+import runpy
+import sys
+from unittest.mock import patch
+${localConfig}
+
+source = runpy.run_path(sys.argv[1])
+
+class Socket:
+    def __init__(self):
+        self.from_server = asyncio.Queue()
+        self.to_server = asyncio.Queue()
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, *_):
+        pass
+    async def send(self, value):
+        self.to_server.put_nowait(json.loads(value))
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        return json.dumps(await self.from_server.get())
+
+async def check():
+    socket = Socket()
+    reader = asyncio.StreamReader()
+    to_client = asyncio.Queue()
+    def client(message):
+        reader.feed_data((json.dumps(message) + chr(10)).encode())
+    async def take(queue):
+        return await asyncio.wait_for(queue.get(), 1)
+    async def denied(message):
+        client(message)
+        response = await take(to_client)
+        assert response['id'] == message['id'] and 'error' in response, 'admitted: ' + json.dumps(message)
+        assert socket.to_server.empty()
+    async def forwarded(message, result):
+        client(message)
+        assert await take(socket.to_server) == message
+        socket.from_server.put_nowait({'id':message['id'], 'result':result})
+        response = await take(to_client)
+        assert response['id'] == message['id']
+        return response['result']
+    async def connect_read_pipe(*_):
+        pass
+    def connect(path, **_):
+        return socket
+    with ExitStack() as stack:
+        stack.enter_context(patch.dict(sys.modules, {'websockets': SimpleNamespace(unix_connect=connect)}))
+        stack.enter_context(patch.object(asyncio, 'StreamReader', lambda **_: reader))
+        stack.enter_context(patch.object(asyncio.get_running_loop(), 'connect_read_pipe', connect_read_pipe))
+        stack.enter_context(patch.dict(source['relay'].__globals__, {'write': to_client.put_nowait}))
+        task = asyncio.create_task(source['relay'](config))
+        try:
+${body}
+        finally:
+            reader.feed_eof()
+            await asyncio.wait_for(task, 1)
+
+asyncio.run(check())
+`
+
+test('R-sol-3 a fresh relay answers thread/read and thread/turns/list for a persisted child of the resumed main thread, and nothing for any other thread', () => {
+  const body = `
+            main = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+            child = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+            foreign = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+            guest_child = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+            pinned = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
+            read = lambda thread, ident: {'id':ident, 'method':'thread/read', 'params':{'threadId':thread, 'includeTurns':False}}
+            turns = lambda thread, ident: {'id':ident, 'method':'thread/turns/list', 'params':{
+                'threadId':thread, 'limit':10, 'itemsView':'full', 'sortDirection':'desc'}}
+            spawn = lambda parent: {'subAgent':{'thread_spawn':{'parent_thread_id':parent, 'depth':1}}}
+            stored = lambda thread, session: {'thread':{'id':thread, 'cwd':config.workspace, 'sessionId':session,
+                'parentThreadId':session, 'source':spawn(session), 'status':{'type':'notLoaded'},
+                'preview':'secret child text', 'turns':[]}}
+            # Before any owner thread is open nothing is probed.
+            await denied(read(child, 1))
+            client({'id':2, 'method':'krot/guests/pin', 'params':{'threads':[pinned]}})
+            assert (await take(to_client))['id'] == 2
+            # The bridge restarted: it resumes its main thread; the relay's sets are otherwise empty.
+            resumed = await forwarded({'id':3, 'method':'thread/resume', 'params':{'threadId':main, 'cwd':config.workspace,
+                'excludeTurns':True, 'approvalPolicy':'on-request', 'sandbox':'workspace-write'}},
+                {'thread':{'id':main, 'cwd':config.workspace}})
+            assert resumed['thread']['id'] == main
+            # A persisted child: Codex's own record names the main thread as its parent. Filtered metadata only.
+            visible = await forwarded(read(child, 4), stored(child, main))
+            assert visible == {'thread':{'id':child, 'cwd':config.workspace, 'parentThreadId':main, 'sessionId':main,
+                'source':spawn(main), 'status':{'type':'notLoaded'}}}, visible
+            history = await forwarded(turns(child, 5), {'data':[{'id':'c-t2', 'status':'completed',
+                'items':[{'type':'agentMessage', 'text':'secret child answer'}]}, {'id':'c-t1', 'status':'failed', 'items':[]}],
+                'nextCursor':'more'})
+            assert history == {'data':[{'id':'c-t2', 'status':'completed', 'items':[]},
+                {'id':'c-t1', 'status':'failed', 'items':[]}], 'nextCursor':None}, history
+            # A thread of another session learns nothing and gets no history.
+            assert await forwarded(read(foreign, 6), stored(foreign, 'other-session')) == {'thread':{}}
+            await denied(turns(foreign, 7))
+            # A child of a guest (forward) thread: never verified.
+            guest = await forwarded({'id':8, 'method':'thread/start', 'params':{'cwd':config.workspace,
+                'approvalPolicy':'never', 'sandbox':'read-only', 'config':source['GUEST_THREAD_CONFIG']}},
+                {'thread':{'id':'guest-thread', 'cwd':config.workspace}})
+            assert guest['thread']['id'] == 'guest-thread'
+            assert await forwarded(read(guest_child, 9), stored(guest_child, 'guest-thread')) == {'thread':{}}
+            await denied(turns(guest_child, 10))
+            # A pinned guest thread and a malformed id are never probed.
+            await denied(read(pinned, 11))
+            await denied(read('not-a-thread-id', 12))
+            # A cursor (more history) is never admitted for a child.
+            await denied(dict(turns(child, 13), params=dict(turns(child, 13)['params'], cursor='more')))
+            # Probes are bounded per connection: 256, then denied.
+            for index in range(253):
+                probe = '%08x-0000-4000-8000-000000000000' % index
+                assert await forwarded(read(probe, 100 + index), {'thread':{}}) == {'thread':{}}
+            await denied(read('99999999-0000-4000-8000-000000000000', 999))
+            # The verified child stays readable.
+            await forwarded(read(child, 1000), stored(child, main))
+`
+  const check = Bun.spawnSync(['python3', '-B', '-c', relayLoop(body), relay], { stderr: 'pipe' })
+  expect(check.stderr.toString()).toBe('')
+  expect(check.exitCode).toBe(0)
+})
+
 test('root relay limits status reads to server-observed workers in its open session', () => {
   const check = Bun.spawnSync(['python3', '-B', '-c', `
 import runpy
@@ -613,7 +739,7 @@ assert allowed({'method':'thread/goal/set', 'params':{'threadId':'thread','statu
   expect(check.exitCode).toBe(0)
 })
 
-test('root relay admits an agent turn and the owner restore only in the restricted workspace shape', () => {
+test('root relay admits an agent turn and an owner turn only in the restricted workspace shape', () => {
   const check = Bun.spawnSync(['python3', '-B', '-c', `
 import runpy
 import sys
@@ -637,7 +763,7 @@ assert not turn(approvalPolicy='never', sandboxPolicy={'type': 'readOnly', 'netw
 assert not turn(approvalPolicy='on-request', sandboxPolicy={'type': 'readOnly', 'networkAccess': False}), 'forward approval'
 assert turn(approvalPolicy='never', sandboxPolicy=policy()), 'agent turn'
 assert turn(approvalPolicy='never', sandboxPolicy=policy(writableRoots=[config.workspace + '/sub'])), 'sub root'
-assert turn(approvalPolicy='on-request', sandboxPolicy=policy()), 'owner restore'
+assert turn(approvalPolicy='on-request', sandboxPolicy=policy()), 'owner turn'
 assert not turn(approvalPolicy='never'), 'policy alone'
 assert not turn(sandboxPolicy=policy()), 'sandbox alone'
 assert not turn(approvalPolicy='never', sandboxPolicy={'type': 'dangerFullAccess'}), 'full access'
@@ -662,23 +788,32 @@ assert not allowed({'method': 'thread/fork', 'params': dict(fork, lastTurnId=7)}
   expect(check.exitCode).toBe(0)
 })
 
-test('root relay admits the turn/start the bridge sends for an agent turn and the owner turn after it', async () => {
+test('root relay admits the turn/start the bridge sends for a foreign turn and the owner turn after it; it refuses thread/settings/update', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'krot-relay-turns-'))
   const log = join(workspace, 'requests.jsonl')
   const session = new CodexSession({
     cwd: workspace, stateFile: join(workspace, 'thread.json'), env: { ...process.env, KROT_FAKE_LOG: log },
     command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
-    // The relay opens every thread with approvals on; the owner restore must match it.
+    // The relay opens every thread with approvals on; every turn's mode must match it.
     approve: async () => 'decline',
   }, () => {})
   try {
     await session.initialize()
+    const idle = async () => { for (let i = 0; i < 200 && session.isRunning; i++) await Bun.sleep(2) }
     expect((await session.run('agent', [], undefined, { untrusted: true })).status).toBe('completed')
+    await idle()
     expect((await session.run('owner')).status).toBe('completed')
-    const turns = (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [])
+    const thread = session.currentThread
+    if (!thread) throw new Error('No main thread')
+    // Forward, then /goal: one mode for every turn, so nothing but the turns themselves states it.
+    await session.run('forward', [], undefined, { untrusted: true })
+    await idle()
+    await session.setGoal(thread, 'active', 'Ship the release')
+    const requests = (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [])
       .map(line => JSON.parse(line) as { method: string; params: Record<string, unknown> })
-      .filter(entry => entry.method === 'turn/start').map(entry => entry.params)
-    expect(turns.map(turn => turn.approvalPolicy)).toEqual(['never', 'on-request'])
+    const turns = requests.filter(entry => entry.method === 'turn/start').map(entry => entry.params)
+    expect(turns.map(turn => turn.approvalPolicy)).toEqual(['on-request', 'on-request', 'on-request'])
+    expect(requests.map(entry => entry.method)).not.toContain('thread/settings/update')
     const check = Bun.spawnSync(['python3', '-B', '-c', `
 import json
 import runpy
@@ -691,6 +826,9 @@ turns = json.load(sys.stdin)
 opened = {turn['threadId'] for turn in turns}
 for turn in turns:
     assert allowed({'method': 'turn/start', 'params': turn}, opened, config), turn
+    # The bridge no longer switches modes: the relay admits no settings update at all.
+    update = {'threadId': turn['threadId'], 'approvalPolicy': turn['approvalPolicy'], 'sandboxPolicy': turn['sandboxPolicy']}
+    assert not allowed({'method': 'thread/settings/update', 'params': update}, opened, config), update
 `, relay, workspace], { stdin: Buffer.from(JSON.stringify(turns)), stderr: 'pipe' })
     expect(check.stderr.toString()).toBe('')
     expect(check.exitCode).toBe(0)

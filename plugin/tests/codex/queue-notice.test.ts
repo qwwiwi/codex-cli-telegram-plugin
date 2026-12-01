@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 
 import { CodexInbox } from '../../src/codex/inbox.js'
-import { queuedNotice } from '../../src/codex/parallel.js'
+
+const queuedNotice = (title: string) => 'В очереди: возьму после «' + title + '».'
 import { ownerProvenance } from '../../src/codex/provenance.js'
 import { QueueNotices } from '../../src/codex/queue-notice.js'
 import { createLogger } from '../../src/log.js'

@@ -2,7 +2,6 @@ import { expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { sideQuestion, sideReply } from '../../src/codex/side-reply.js'
 import { legacyCommand } from '../../src/codex/legacy-command.js'
 import { assessPolicy, policyHookOutput } from '../../src/codex/legacy-policy.js'
 
@@ -126,14 +125,6 @@ test('protects both the configured bridge unit and the default unit', () => {
     if (previous === undefined) delete process.env.KROT_CODEX_SERVICE_NAME
     else process.env.KROT_CODEX_SERVICE_NAME = previous
   }
-})
-
-test('only eligible standalone questions can get a tool-free side reply', async () => {
-  expect(sideQuestion('Отдельный вопрос: что такое JSON?')).toBe('что такое JSON?')
-  expect(sideQuestion('Что такое JSON?')).toBe('Что такое JSON?')
-  expect(sideQuestion('Поправь код. Что такое JSON?')).toBeUndefined()
-  expect(await sideReply('что такое JSON?', [], async () => '{"answer":"Формат обмена данными."}')).toBe('Формат обмена данными.')
-  expect(await sideReply('что мы остановили?', [], async () => '{"answer":""}')).toBeUndefined()
 })
 
 test('a configured legacy command expands arguments as text and rejects paths', () => {

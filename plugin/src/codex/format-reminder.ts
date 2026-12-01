@@ -23,9 +23,8 @@ export function formatReminderEnabled(value: string | undefined): boolean {
  * carries state, times, counters or IDs, so it is byte-identical from turn to turn and the prompt-cache prefix
  * never breaks inside it; mandates, message IDs and the running task come after it.
  */
-export function stableTurnPrefix(reminder: boolean, rules: string, kind: 'owner' | 'side' = 'owner'): string {
-  return [...(kind === 'owner' ? [attachmentInstructions] : []), ...(reminder ? [formatReminder] : []), rules]
-    .filter(Boolean).join('\n\n')
+export function stableTurnPrefix(reminder: boolean, rules: string): string {
+  return [attachmentInstructions, ...(reminder ? [formatReminder] : []), rules].filter(Boolean).join('\n\n')
 }
 
 /** Builds an owner turn: the stable prefix first, then the turn's own parts. */
@@ -37,9 +36,4 @@ export function ownerTurn(reminder: boolean, parts: readonly string[], rules = '
 export function questionFollowUpTurn(reminder: boolean, instructions: string, answers: unknown): string {
   return ownerTurn(reminder, [instructions, 'Ответы владельца на твой вопрос из карточки Telegram:\n' + JSON.stringify(answers)]
     .filter(Boolean))
-}
-
-/** A parallel (side) owner turn. Its reply is delivered without files, so it carries no attachment rule. */
-export function sideOwnerTurn(reminder: boolean, parts: readonly string[], rules = ''): string {
-  return [stableTurnPrefix(reminder, rules, 'side'), ...parts].filter(Boolean).join('\n\n')
 }

@@ -5,10 +5,14 @@ import { isTelegramForward } from '../telegram/forward.js'
 const continuationMarker = /(?:^|\r?\n)KROT_CONTINUE_[a-f0-9-]{36}\s*$/u
 export type ContinuationContext = { marker: string; objective: string; statusQuestion?: string }
 
+// Single session: the owner's message is steered into the running turn; the main thread stays a dispatcher
+// (docs/design/single-session.md). Tool names are Codex 0.172.0 multi_agent_v2 (`collaboration` namespace).
 export const followUpInstructions = 'Новая реплика владельца из Telegram во время текущей задачи. ' +
   'Если он задаёт вопрос или просит статус, ответь сразу отдельной публичной репликой «Ответ в чате: …» ' +
-  'и продолжай текущую задачу с того же места. Уточнения и изменения задачи примени по смыслу. ' +
-  'Отдельное действие, не относящееся к текущей задаче, выполни после её завершения.'
+  'и продолжай текущую задачу с того же места. Уточнения и изменения задачи примени по смыслу; ' +
+  'если реплика касается работы запущенного субагента, передай её ему (send_message или followup_task). ' +
+  'Отдельную новую задачу дольше минуты поручи субагенту (spawn_agent), подтверди владельцу одной репликой ' +
+  'и продолжай, не дожидаясь субагента.'
 
 export function normalizeChatReply(text: string): string {
   return text.replace(/^\s*(?:Ответ\s+в\s+чате\s*:|\*\*Ответ\s+в\s+чате(?:\s*:\*\*|\*\*\s*:))\s*/iu, '')

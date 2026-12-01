@@ -52,7 +52,7 @@ interface BridgeInput extends TurnStartInput {
   tsIn?: string
 }
 
-type RpcRequest = (method: string, params: Json, timeout?: number) => Promise<Json>
+type RpcRequest = CodexRpc['request']
 type BridgeRole = SessionIntent['role']
 interface ExecutionState {
   role: BridgeRole
@@ -122,6 +122,12 @@ export function createBrainBridge(options: BrainOptions) {
   const ticketState = new WeakMap<TurnTicket, { cue: boolean; mayWrite: boolean; unavailable: boolean; turnId?: string }>()
   const compacting = new Map<string, 'started' | 'completed'>()
   const foreignTurns = new Set<ExecutionState>()
+  /** Codex turn ids of non-owner executions (forward, webhook, agent, wake): their plans are never the owner's. */
+  const foreignTurnIds = new Set<string>()
+  const rememberForeignTurn = (turnId: string) => {
+    if (foreignTurnIds.size >= 256) foreignTurnIds.delete(foreignTurnIds.values().next().value!)
+    foreignTurnIds.add(turnId)
+  }
   const livePermits = new Set<string>()
   const lastDeliveryPath = join(paths.stateDir, 'handoff-delivered.json')
   let hookState: Pick<BrainStatus, 'hooks' | 'precompact'> = { hooks: 'none', precompact: 'not-installed' }
@@ -448,6 +454,10 @@ export function createBrainBridge(options: BrainOptions) {
     async planUpdated(update) {
       if (!config().enabled) return
       try {
+        // A foreign turn on the owner's main thread (single session) runs there too: its plan is not the owner's.
+        // While a non-owner execution has not learnt its turn id yet, every plan event is dropped (fail closed).
+        if (foreignTurnIds.has(update.turnId) ||
+            [...foreignTurns].some(state => state.role !== 'owner' && state.turnId === undefined)) return
         if (!await isOwner(update.sessionId)) return
         const plan = PlanStateSchema.parse({
           session_id: update.sessionId, turn_id: update.turnId,
@@ -544,7 +554,7 @@ export function createBrainBridge(options: BrainOptions) {
     migrate: migrateIfPossible, lastHandoff: () => readJson(lastDeliveryPath, HandoffSchema),
   })
 
-  async function request(send: RpcRequest, method: string, params: Json, timeout?: number): Promise<Json> {
+  async function request(send: RpcRequest, method: string, params: Json, timeout?: Parameters<RpcRequest>[2]): Promise<Json> {
     if (!['thread/start', 'thread/resume', 'thread/fork', 'thread/compact/start', 'turn/start'].includes(method)
       || !config().enabled) {
       return send(method, params, timeout)
@@ -657,6 +667,7 @@ export function createBrainBridge(options: BrainOptions) {
         try { rmSync(deltaFile(sessionId), { force: true }) } catch { reportFailure('Brain could not record the delivered memory changes') }
       }
       const turnId = object(response.turn).id
+      if (typeof turnId === 'string' && execution.role !== 'owner') rememberForeignTurn(turnId)
       if (typeof turnId === 'string' && execution.ticket && !execution.turnId) {
         execution.turnId = turnId
         await port.turnStarted(execution.ticket, turnId)

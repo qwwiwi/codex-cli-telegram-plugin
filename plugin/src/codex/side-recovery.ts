@@ -13,8 +13,14 @@ import type { Message } from 'grammy/types'
 
 import type { Logger } from '../log.js'
 import type { CodexInbox } from './inbox.js'
-import { taskTitle } from './parallel.js'
 import { agentBody, agentLabel } from './provenance.js'
+
+// One line of a lost message for the recovery notice (side turns are gone since the single session; this
+// recovery settles side records an older release saved).
+function taskTitle(text: string | undefined): string {
+  const line = (text ?? '').replace(/\s+/gu, ' ').trim()
+  return (line.length > 80 ? line.slice(0, 79) + '…' : line) || 'сообщение с вложением'
+}
 
 export interface RecoveryNotice {
   text: string
@@ -22,6 +28,7 @@ export interface RecoveryNotice {
 }
 
 export interface RecoveryDeps {
+  liveFollowUpId?: number | undefined
   send: (notice: RecoveryNotice) => Promise<void>
   notifyAgent?: boolean
   /** Keeps the body of an agent message whose turn was lost. */
@@ -33,8 +40,13 @@ export interface RecoveryDeps {
 export async function recoverInterruptedWork(inbox: CodexInbox, deps: RecoveryDeps): Promise<void> {
   // Snapshot first: a follow-up held below becomes a side job and waits for the next recovery.
   const jobs = inbox.sideJobs
-  const followUp = inbox.uncertainFollowUp
-  if (followUp) {
+  const savedFollowUp = inbox.uncertainFollowUp
+  const followUp = savedFollowUp?.message_id === deps.liveFollowUpId ? undefined : savedFollowUp
+  if (followUp && inbox.followUpNotSent && inbox.provenance(followUp.message_id).origin === 'owner') {
+    // Its turn/steer never went out (the bridge stopped while transcribing or preparing it): nothing reached
+    // Codex, so it waits in arrival order and runs as a turn of its own. No notice: it is not lost.
+    inbox.finishFollowUp(followUp.message_id, true)
+  } else if (followUp) {
     if (await settle(inbox, followUp, 'unconfirmed', deps)) inbox.finishFollowUp(followUp.message_id)
     else inbox.holdFollowUp(followUp.message_id)
   }

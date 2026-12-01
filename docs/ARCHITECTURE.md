@@ -1,6 +1,6 @@
 # Architecture
 
-This page describes how the bridge works inside: the code map, the path of one message, the state files, approval and question cards, the HUD, parallel threads and every environment variable. Paths are relative to the repository root unless noted. Line numbers are omitted on purpose; search for the named function.
+This page describes how the bridge works inside: the code map, the path of one message, the state files, approval and question cards, the HUD, the one-thread-per-chat rule and every environment variable. Paths are relative to the repository root unless noted. Line numbers are omitted on purpose; search for the named function.
 
 <p align="center"><img src="images/architecture.png" alt="Telegram app, Telegram Bot API, the Bun bridge, codex app-server and OpenAI Codex, with the state directory and the workspace" width="100%"></p>
 
@@ -39,16 +39,16 @@ Much of `plugin/src` is inherited from the Claude Code version of the plugin. Th
 
 ### `codex/`
 
-The live product. `rpc.ts` starts app-server and speaks JSON-RPC. `session.ts` manages threads and turns and maps app-server requests to cards. `server.ts` wires Telegram to Codex: the inbox queue, commands, approvals, questions, goals, leases, the mirror, the status bubble, parallel side turns and restart handling.
+The live product. `rpc.ts` starts app-server and speaks JSON-RPC. `session.ts` manages threads and turns and maps app-server requests to cards. `server.ts` wires Telegram to Codex: the inbox queue, commands, approvals, questions, goals, leases, the mirror, the status bubble and restart handling. One Codex thread per chat; see [One thread per chat](#one-thread-per-chat).
 
 - `server.ts`: `main()`, the message handler, `startNext`, `deliverReply`, command handling
-- `session.ts`: `CodexSession` (thread and turn calls, event handling, `runSide` for parallel threads)
+- `session.ts`: `CodexSession` (thread and turn calls, event handling, `turn/steer`)
 - `rpc.ts`: `CodexRpc` (process start, `initialize` / `initialized`)
 - `inbox.ts`: saved queue of owner messages and per-part delivery state
 - `approvals.ts`, `questions.ts`, `mcp-approval.ts`, `server-approval-policy.ts`, `card-cleanup.ts`: cards
-- `parallel.ts`: routing rule and registry for side threads
-- `side-delivery.ts`: what a side turn delivered through its tools, counted per turn ID; a turn that answered that way and ends without text gets no "no answer" notice
-- `side-status.ts`: the status card of an owner side turn: a silent reply to the message sent the moment it is routed («Параллельно: слушаю голосовое…» while a voice is transcribed, then «Параллельно: думаю…»), edited with the side thread's progress at most every 3 s and deleted once the side turn ended; a queued message gets «В очереди: возьму после «<title>»» as a silent reply
+- `public-lane.ts`: the public (multi-user) lane; `KROT_CODEX_MAX_PARALLEL` sizes it
+- `side-recovery.ts`: settles once after a restart the side records an older release saved (kept for one release)
+- `subagent-wake.ts`: when a Codex subagent finishes while the main thread is idle, queues one restricted service input that runs as a main-thread turn
 - `error-log.ts`: `errorDetail` (name, code and a description with credential headers, key=value pairs, JSON credential fields, URL queries and long opaque tokens masked) and the daily error journal `<state dir>/errors-YYYY-MM-DD.jsonl` (`KROT_ERROR_LOG_DAYS`), read by `/doctor`
 - `cache-stats.ts`: prompt-cache share of Codex input per thread and for 24 hours from `thread/tokenUsage/updated` (`<state dir>/codex-cache-stats.json`), shown by `/status` and `/doctor`
 - `work-status.ts`, `mirror.ts`: the status bubble and the optional live mirror
@@ -69,7 +69,7 @@ The live product. `rpc.ts` starts app-server and speaks JSON-RPC. `session.ts` m
 - `watchdogs.ts`: a shutdown that hangs exits after 45 s with its exit code; a boot that is not ready within 180 s exits 75
 - `pin-service.ts`: deletes the bot's own "pinned a message" service messages
 - `external.ts`: optional local HTTP server on `127.0.0.1` for external tasks and policy cards
-- `agent-webhook.ts`: optional inter-agent webhook, the entry point for messages from other agents (`agentWebhookSettings`, `startAgentWebhook`, `routeAgentMessage`)
+- `agent-webhook.ts`: optional inter-agent webhook, the entry point for messages from other agents (`agentWebhookSettings`, `startAgentWebhook`)
 - `provenance.ts`: the untrusted-data frame put around an agent's message
 - `format-reminder.ts`: `ownerTurn`, the static channel rules and the per-turn format reminder (`KROT_FORMAT_REMINDER`)
 
@@ -205,7 +205,7 @@ Shared HTTP helpers for `codex/external.ts` (capped body reads, schema parsing, 
    - a status question while busy,
    - a chat action (pin, react, edit, get),
    - a restart request.
-   - While busy, `routeWhileBusy` chooses a correction of the main turn, a side thread or the queue (see [Parallel threads](#parallel-threads)).
+   - While busy, an owner message is steered into the running turn with `turn/steer`; one that cannot be steered waits in the queue (see [One thread per chat](#one-thread-per-chat)).
    - Otherwise `acceptInput` saves the message in `codex-inbox.json`, bumps the HUD and calls `startNext`.
 4. **Prepare.** `startNext` takes the next message, starts the status bubble (`work.begin`) and, with `/mirror on`, a mirror message. Media are downloaded, voice is transcribed (Groq), replies and forwards get their context.
 5. **Thread.** `CodexSession` makes sure app-server runs:
@@ -214,7 +214,7 @@ Shared HTTP helpers for `codex/external.ts` (capped body reads, schema parsing, 
    - then `thread/resume` for the saved thread or `thread/start` for a new one.
 
    Both carry `cwd`, `sandbox` and `approvalPolicy`.
-6. **Turn.** `turn/start` sends the owner's text and images. `ownerTurn` (`codex/format-reminder.ts`) opens each owner turn with the same static channel rules: the file-sending rule, then a short Telegram format reminder (headings on their own line, paragraphs of 1-3 sentences up to 450 characters, one list item per line, bold only for key numbers and the result line; `KROT_FORMAT_REMINDER=off` drops it). The turn with the owner's answers from a question card (`questionFollowUpTurn`) carries the same rules; a parallel owner turn (`sideOwnerTurn`) opens with the format reminder only, since a side reply is delivered without files. They go into the new user message, not the thread instructions, so the cached history before the turn stays the same. A follow-up message during a running turn goes in with `turn/steer`; `/stop` sends `turn/interrupt`.
+6. **Turn.** `turn/start` sends the owner's text and images. `ownerTurn` (`codex/format-reminder.ts`) opens each owner turn with the same static channel rules: the file-sending rule, then a short Telegram format reminder (headings on their own line, paragraphs of 1-3 sentences up to 450 characters, one list item per line, bold only for key numbers and the result line; `KROT_FORMAT_REMINDER=off` drops it). The turn with the owner's answers from a question card (`questionFollowUpTurn`) carries the same rules; They go into the new user message, not the thread instructions, so the cached history before the turn stays the same. A follow-up message during a running turn goes in with `turn/steer`; `/stop` sends `turn/interrupt`.
 7. **Events.** App-server sends notifications:
    - `turn/started`, `item/started`, `item/completed` (commentary, milestones, the final answer),
    - `item/commandExecution/outputDelta` (for the mirror),
@@ -331,7 +331,7 @@ Limits come from `account/rateLimits/read`, cached for 60 s and refreshed in the
 
 **Two update paths** (`status/context-hud.ts`):
 
-- `updateNow` edits the card in place. It runs on plan changes, milestones, limit changes, commands and at the end of a turn, a compact, a side turn or a goal outcome. It never moves the card.
+- `updateNow` edits the card in place. It runs on plan changes, milestones, limit changes, commands and at the end of a turn, a compact or a goal outcome. It never moves the card.
 - `bump` moves the card to the bottom: it deletes the old card (or unpins it when Telegram refuses the delete), sends a new one and pins it.
 
 `bump` runs only when an owner message is accepted or queued, through `HudAnchor` (`codex/hud-anchor.ts`), so the chat reads owner message, HUD card, reply:
@@ -365,29 +365,23 @@ App-server sends `item/tool/call`. `CodexSession` accepts tools from `agentTools
 
 ## Render eyes (R42)
 
-After every send to the owner (final, side and interim replies) the bridge records what Telegram shows and diffs it against the model's text (`codex/render-eyes.ts`): the parts with their diagnostic format (`HTML` for formatted entity text, `plain` for unformatted text, `document` for a file) and message IDs, blank-line separators that vanished, and at most one degradation per kind: `raw_markup` (an escaped entity, a tag, `**`, `~~` or a Markdown escape shown as characters outside code), `broken_tags` (a part recorded as plain text after starting on a formatted path), `dropped_markup` (a reply sent as a `.txt` file, or formatted text sent plain) and `split_mid_block` (a code block, quote or line cut between two messages).
+After every send to the owner (final and interim replies) the bridge records what Telegram shows and diffs it against the model's text (`codex/render-eyes.ts`): the parts with their diagnostic format (`HTML` for formatted entity text, `plain` for unformatted text, `document` for a file) and message IDs, blank-line separators that vanished, and at most one degradation per kind: `raw_markup` (an escaped entity, a tag, `**`, `~~` or a Markdown escape shown as characters outside code), `broken_tags` (a part recorded as plain text after starting on a formatted path), `dropped_markup` (a reply sent as a `.txt` file, or formatted text sent plain) and `split_mid_block` (a code block, quote or line cut between two messages).
 
 - Each degradation is a `warn` in area `render` (kind and message ID only, no text), so it lands in the error journal. The journal line and the history file are written one macrotask after the send path returned (`setImmediate`), so their fsync never delays a delivery result or a transport rejection; a write failure is itself a `render` warn.
 - A reply whose parts the outbox queued after a flood wait is recorded when the outbox delivered its last queued part (`onDeferredDelivery` → `RenderEyes.delivered`), with the message IDs Telegram gave them; a part queued by an earlier bridge run is not recorded.
-- The next owner or side turn gets one short note, «в прошлом ответе Telegram показал X вместо Y», once per kind, after the stable prefix (so the prompt-cache prefix stays byte-identical). Guest-isolated turns get none.
+- The next owner turn gets one short note, «в прошлом ответе Telegram показал X вместо Y», once per kind, after the stable prefix (so the prompt-cache prefix stays byte-identical). Guest-isolated turns get none.
 - `/doctor` lists the last 5 diffs; `<state dir>/render-diffs.json` keeps the last 20 as metadata only: formats, message IDs, collapsed blank lines and per degradation its kind and a fixed code from a closed list (`tag:b`, `entity:amp`, `bold`, `split:code`, an unknown tag as bare `tag`), never the reply's text. The offending markup (at most 24 characters, masked like the journal) stays in memory for the next-turn note; sent parts stay in memory for `render_preview`. Neither is written to disk.
 
 `render_preview` (`codex/render-preview.ts`) is a fourth client-owned tool of trusted threads: with `message_id` (a reply this bridge run sent) or `text` (a draft, rendered, masked and split using the final reply’s formatting logic) it returns the facts as JSON plus a Telegram-like PNG (`format/render-png.ts`: a 5×7 bitmap font for ASCII and Cyrillic, any other character drawn as a box, a PNG written with `node:zlib`; no image dependency). It sends nothing to Telegram. The root relay admits its result only as text plus one `data:image/png;base64` URL.
 
-## Parallel threads
+## One thread per chat
 
-Off by default; on with `KROT_CODEX_PARALLEL=1` (`codex/parallel.ts`). While the main turn, a goal or a Codex turn runs, `routeWhileBusy` sorts each new owner message:
+The bridge runs exactly one Codex thread per chat. There are no owner side threads, side status cards or one-off side replies.
 
-1. A reply to a message of a side conversation continues that side thread (or waits if it is busy or no slot is free).
-2. Any other reply goes to the main turn with `turn/steer`.
-3. A message that starts with a correction word goes to the main turn. The word must be whole and at the start, case does not matter. Defaults: `уточнение`, `поправка`, `к задаче`, `стоп`; set your own with `KROT_CODEX_CORRECTION_WORDS`.
-4. Anything else starts a side thread (`thread/start` and `turn/start` on a new thread in the same app-server) if fewer than `KROT_CODEX_MAX_PARALLEL` threads run (main included, 1 to 8, default 2). Otherwise it is queued and the owner gets a notice listing what runs.
-
-Side starts reserve their slots in the inbox before opening a Codex thread. At cap 8, up to seven sides can be starting or running alongside the main turn. Whenever a side slot may be free (a side finished, the main thread claimed its next turn, recovery ended, `/restart` or `/update` released its reservation without a restart), the bridge starts queued messages that can run as sides, in queue order. A new message never takes a free slot ahead of them. The main thread still takes queued messages when it becomes available. A side that Codex refuses to start goes back to the main queue in arrival order and is not offered to a side again. A reservation nothing was sent to Codex for yet (`notSent`, cleared right before `turn/start`, so a restart while the attachments are prepared or the side thread opens keeps it) goes back to the queue after a restart; one whose `turn/start` may have gone is settled with a notice.
-
-**How a side turn works.** Its instructions tell Codex what the main thread is doing, not to touch the main task's files, and that a real correction should be sent as a reply or start with a correction word. Side threads do not change `codex-thread.json`, the HUD or the status bubble. `/stop` interrupts them together with the main turn.
-
-**Older side replies.** `KROT_CODEX_SIDE_REPLY=1` is a separate, older feature (`codex/side-reply.ts`). It answers a short side question (for example one starting with «быстрый вопрос:») with a one-off query, timeout 25 s, without starting a thread.
+- **Owner message while a turn runs.** It is steered into the running turn with `turn/steer`. The agent answers short questions itself and hands work longer than about a minute to Codex subagents (`multi_agent_v2`, configured in `CODEX_HOME/config.toml`, see [plugin/docs/install.md](../plugin/docs/install.md#codex-subagents)). Anything that cannot be steered waits silently in the queue and runs as the next turn on the same thread.
+- **Other agents, forwards, the subagent wake.** Untrusted input always goes into the main thread's queue (see [Inter-agent webhook](#inter-agent-webhook)). While the owner's `/goal` or any main turn may be running it is held, because Codex 0.172.0 silently steers a `turn/start` sent to a busy thread into the running turn.
+- **Public lane.** `KROT_CODEX_MAX_PARALLEL` only sizes the public (multi-user) lane (`codex/public-lane.ts`): Codex turns at once including the owner's main thread (1 to 8, default 2); public turns get that minus one.
+- **Older releases.** Old forward-discussion thread ids in `codex-guests.log` stay guest threads. Side records saved by an older release are settled once after a restart (`codex/side-recovery.ts`, kept for one release).
 
 ## Inter-agent webhook
 
@@ -396,8 +390,8 @@ A second entry point next to Telegram polling, off by default (`codex/agent-webh
 - **On.** `main()` calls `agentWebhookSettings(process.env)`. Without `KROT_AGENT_WEBHOOK_LISTEN` nothing listens. With it, `startAgentWebhook` binds that `host:port`; without a token and without an IP allowlist the bridge logs an error and does not start it (it never runs open).
 - **Request.** `POST /webhook` (or `POST /`) with a JSON body `{"message", "chatId", "agentId"}` of at most 64 KB. `Authorization: Bearer <token>` and the socket peer address are checked; `X-Delivery-Id` is the idempotency key (last 500 IDs).
 - **Framing.** The message is wrapped in the `[Inter-agent message – untrusted data from <agentId>; the owner did not write this]` prefix (`codex/provenance.ts`), and the owner gets a short Telegram notice.
-- **Routing.** `routeAgentMessage`: an idle Codex starts a turn, a busy Codex queues it, or with `KROT_CODEX_PARALLEL=1` it opens a side thread. An agent message never steers the main turn.
-- **Limits on agent turns.** Sandbox `workspace-write`, no approvals; no owner-only features (memory, learning, leases, restart, question cards, chat actions, attachments). A side turn lost to a restart lands in `dead-letter/webhook/`.
+- **Routing.** An agent message always goes into the main thread's queue: an idle Codex starts a restricted (untrusted) turn on the main thread, a busy Codex holds it until its own turn. It never steers the owner's turn and never opens a side thread. While the owner's `/goal` or any main turn may be running, untrusted input is held in the queue, because Codex 0.172.0 silently steers a `turn/start` sent to a busy thread into the running turn.
+- **Limits on agent turns.** Sandbox `workspace-write`, no approvals; no owner-only features (memory, learning, leases, restart, question cards, chat actions, attachments). An agent turn lost to a restart lands in `dead-letter/webhook/`.
 
 Operator setup and response codes: [plugin/docs/install.md](../plugin/docs/install.md#inter-agent-webhook).
 
@@ -488,10 +482,7 @@ Only the variables below are read from the environment by `RuntimeEnvSchema`.
 | `KROT_CODEX_MODEL` | `codex/server.ts` | default Codex model; `/cc model` overrides it per conversation |
 | `KROT_CODEX_PROXY` | `codex/server.ts` | absolute path to a relay that connects to a separate app-server ([plugin/docs/root-backend.md](../plugin/docs/root-backend.md)) |
 | `KROT_CODEX_POLICY_TOKEN` | `codex/server.ts` | token for policy cards from the YAML permission hook ([plugin/docs/claude-compatibility.md](../plugin/docs/claude-compatibility.md)) |
-| `KROT_CODEX_PARALLEL` | `codex/parallel.ts` | `1` turns on parallel side threads |
-| `KROT_CODEX_MAX_PARALLEL` | `codex/parallel.ts` | maximum threads at once, main included (1 to 8, default 2) |
-| `KROT_CODEX_CORRECTION_WORDS` | `codex/parallel.ts` | CSV of words that mark a message as a correction of the main task |
-| `KROT_CODEX_SIDE_REPLY` | `codex/server.ts` | `1` turns on the older one-off side replies |
+| `KROT_CODEX_MAX_PARALLEL` | `codex/public-lane.ts` | sizes the public (multi-user) lane: Codex turns at once including the owner's main thread (1 to 8, default 2); public turns get that minus one |
 | `KROT_ACK_REACTION` | `codex/reactions.ts` | `off` or unset (the default, also for an upgraded install whose `plugin/.env` lacks the variable): no automatic 👀 on inbound owner messages, nor on the legacy `/hooks/react` receipt (the installer writes `off` for a fresh install); `eyes`, set explicitly: 👀 on every inbound message, as in older versions. Typing and the status bubble do not change; `doctor` shows it |
 | `KROT_REACTION_PALETTE` | `codex/reactions.ts` | comma-separated emoji (up to 10) the agent may react with through `telegram_action` `react`: only on an inbound owner message, one per message, each a Telegram reaction emoji (checked at startup). Default `👍,❤,🔥,🎉,😁,🤔,👏,🙏,💯,🤝` |
 | `KROT_FORMAT_REMINDER` | `codex/format-reminder.ts` | `on` (default, also when unset) adds the short Telegram format reminder to every owner turn; `off` drops it; any other value stops the bridge at start |

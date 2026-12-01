@@ -305,9 +305,8 @@ interface InternalEntry {
   // sendMessage (both eager and lazy creation) so the "Печатает…/🔧 tool"
   // status lands in the same topic the inbound message came from, not General.
   threadId: number | undefined
-  // True when sendMessage has not been called yet because state is still
-  // typing and suppress_typing_bubble is on. Lazy-create path flips this on
-  // first non-typing transition.
+  // True while the bubble is disabled or has no Telegram message yet.
+  // When enabled, lazy creation clears this after a successful send.
   bubbleSuppressed: boolean
   // Idempotency guard for ensureBubble — multiple concurrent non-typing
   // events used to each fire their own sendMessage, leaking message_ids.
@@ -859,8 +858,8 @@ export class StatusManager {
       this.orphanStore?.clear(chatId)
     }
 
-    const suppressBubble =
-      this.config.status.suppress_typing_bubble && initialState.kind === 'typing'
+    const suppressBubble = !this.config.status.bubble_enabled ||
+      (this.config.status.suppress_typing_bubble && initialState.kind === 'typing')
 
     const text = renderState(initialState, 0, this.now())
     let messageId = 0
@@ -998,8 +997,8 @@ export class StatusManager {
     // A live entry means the chat is no longer "closed" — a fresh status
     // surface exists, so future events should update it, not be gated.
     this.closedChats.delete(chatId)
-    // Persist the live bubble for restart recovery. Skip when messageId is 0
-    // (suppressed typing bubble) — createBubble records it on lazy creation.
+    // Persist only sent bubbles for restart recovery. createBubble records
+    // the ID when a bubble is created lazily.
     if (messageId) this.orphanStore?.record(chatId, messageId)
     const generation = entry.generation
 
@@ -1105,7 +1104,7 @@ export class StatusManager {
   // promise is cleared on resolve/reject so a failed create can retry on
   // the next event (codex HIGH #4).
   private async ensureBubble(entry: InternalEntry, state: StatusState): Promise<void> {
-    if (entry.disabled) return
+    if (!this.config.status.bubble_enabled || entry.disabled) return
     if (!entry.bubbleSuppressed) return
     if (state.kind === 'typing') return
     if (entry.bubbleCreationPromise !== null) {

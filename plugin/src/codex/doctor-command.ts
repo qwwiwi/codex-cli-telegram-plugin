@@ -313,6 +313,129 @@ export interface DoctorOptions {
   stateDir?: string
   /** R29: the update facts; reading them must not throw. */
   updates?: () => UpdateStatus | Promise<UpdateStatus>
+  /** Single session: the owner's CODEX_HOME and workspace, checked for subagents and the dispatcher rule. */
+  singleSession?: { codexHome: string; workspace: string }
+}
+
+/** The AGENTS.md heading of the dispatcher rule (examples/AGENTS.example.md); /doctor checks its section (hasDispatcherRule). */
+export const DISPATCHER_HEADING = '## Main thread: dispatcher'
+/** The same rule in a Russian AGENTS.md (docs/design/single-session.md, Rollout). */
+export const DISPATCHER_HEADING_RU = '## Основной диалог: диспетчер'
+
+/**
+ * The dispatcher rule is there when a dispatcher heading's own section (up to the next heading of level 1 or 2)
+ * tells the agent to delegate: it names subagents or spawn_agent. A bare heading is no rule (review
+ * doctor-command.ts:411).
+ */
+function hasDispatcherRule(text: string | undefined): boolean {
+  const lines = text?.split(/\r?\n/u) ?? []
+  return lines.some((line, index) => {
+    if (line.trim() !== DISPATCHER_HEADING && line.trim() !== DISPATCHER_HEADING_RU) return false
+    const end = lines.findIndex((next, at) => at > index && /^#{1,2}\s/u.test(next.trim()))
+    const body = lines.slice(index + 1, end < 0 ? undefined : end).join('\n')
+    return /spawn_agent|субагент|subagent/iu.test(body)
+  })
+}
+
+function readOptional(path: string): string | undefined {
+  try { return readFileSync(path, 'utf8') } catch { return undefined }
+}
+
+/** What config.toml says about v2 subagents (docs/research/codex-steer-subagents.md 5.1). */
+interface MultiAgentV2Config {
+  /** `[features] multi_agent_v2 = true|false` or the dotted top-level form; undefined when absent. */
+  bare: boolean | undefined
+  /** A `[features.multi_agent_v2]` table or any `features.multi_agent_v2.*` key. */
+  table: boolean
+  /** The table's `enabled` value; undefined when absent. */
+  enabled: boolean | undefined
+  /** A non-empty `multi_agent_mode_hint_text` in the table. */
+  hint: boolean
+}
+
+const V2_KEY = 'features.multi_agent_v2'
+
+// A line reader, not a TOML parser: comments, `[table]` headers, `key = true|false` and string values (one-line,
+// or multi-line in """ or '''). Anything it cannot read counts as absent, which only adds a warning.
+function readMultiAgentV2(config: string | undefined): MultiAgentV2Config {
+  const found: MultiAgentV2Config = { bare: undefined, table: false, enabled: undefined, hint: false }
+  let table = ''
+  const lines = (config ?? '').split(/\r?\n/u)
+  for (let index = 0; index < lines.length; index++) {
+    const raw = lines[index]!
+    const multi = /^\s*([A-Za-z0-9_.]+)\s*=\s*("""|''')(.*)$/u.exec(raw)
+    if (multi) {
+      const [, name, quote, rest] = multi
+      let body = rest!
+      while (!body.includes(quote!) && index + 1 < lines.length) body += '\n' + lines[++index]!
+      const value = body.slice(0, body.includes(quote!) ? body.indexOf(quote!) : body.length)
+      const key = table ? table + '.' + name : name!
+      if (key.startsWith(V2_KEY + '.')) found.table = true
+      if (key === V2_KEY + '.multi_agent_mode_hint_text') found.hint = value.trim() !== ''
+      continue
+    }
+    const line = raw.replace(/#.*$/u, '').trim()
+    const header = /^\[\s*([^\]]+?)\s*\]$/u.exec(line)
+    if (header) {
+      table = header[1]!
+      if (table === V2_KEY) found.table = true
+      continue
+    }
+    const entry = /^([A-Za-z0-9_.]+)\s*=\s*(.+)$/u.exec(raw.trim())
+    if (!entry) continue
+    const key = table ? table + '.' + entry[1] : entry[1]!
+    const value = entry[2]!.replace(/\s+#.*$/u, '').trim()
+    const flag = value === 'true' ? true : value === 'false' ? false : undefined
+    if (key === V2_KEY) found.bare = flag
+    else if (key.startsWith(V2_KEY + '.')) {
+      found.table = true
+      if (key === V2_KEY + '.enabled') found.enabled = flag
+      if (key === V2_KEY + '.multi_agent_mode_hint_text') {
+        const quoted = /^(["'])(.*)\1$/u.exec(value)
+        found.hint = !!quoted && quoted[2]!.trim() !== ''
+      }
+    }
+  }
+  return found
+}
+
+const V2_FIX = 'образец таблицы [features.multi_agent_v2] с enabled = true и multi_agent_mode_hint_text – ' +
+  'examples/codex-config.example.toml и docs/design/single-session.md, раздел Rollout; затем /restart.'
+
+/**
+ * Single session (docs/design/single-session.md, S3): the main thread stays free only when Codex has v2
+ * subagents, the multi-agent hint makes delegation the default and the agent's AGENTS.md tells it to delegate.
+ * All are warnings: the bridge works without them.
+ */
+export function singleSessionProblems(paths: { codexHome: string; workspace: string }): DoctorProblem[] {
+  const problems: DoctorProblem[] = []
+  const v2 = readMultiAgentV2(readOptional(join(paths.codexHome, 'config.toml')))
+  if (v2.bare !== undefined && v2.table) {
+    problems.push({
+      text: 'В CODEX_HOME/config.toml ключ multi_agent_v2 задан дважды (строкой и таблицей): Codex не прочитает такой файл.',
+      fix: 'Удалите строку multi_agent_v2 = true из раздела [features]: таблица [features.multi_agent_v2] её заменяет.',
+    })
+  } else if (!(v2.table ? v2.enabled === true : v2.bare === true)) {
+    problems.push({
+      text: 'Субагенты multi_agent_v2 выключены: длинную задачу некому поручить, и основной диалог будет занят до её конца.',
+      fix: 'В CODEX_HOME/config.toml добавьте ' + V2_FIX,
+    })
+  } else if (!v2.hint) {
+    problems.push({
+      text: 'В CODEX_HOME/config.toml нет multi_agent_mode_hint_text: Codex по умолчанию запускает субагентов только по прямой просьбе.',
+      fix: (v2.table ? 'Добавьте в таблицу ' : 'Замените строку multi_agent_v2 = true в [features] на ') + V2_FIX,
+    })
+  }
+  const rule = [join(paths.workspace, 'AGENTS.md'), join(paths.codexHome, 'AGENTS.md')]
+    .some(path => hasDispatcherRule(readOptional(path)))
+  if (!rule) {
+    problems.push({
+      text: 'В AGENTS.md нет правила диспетчера: агент может делать длинную задачу сам и не отвечать на новые сообщения.',
+      fix: 'Добавьте в AGENTS.md рабочей папки раздел «' + DISPATCHER_HEADING + '» из examples/AGENTS.example.md ' +
+        'или «' + DISPATCHER_HEADING_RU + '» из docs/design/single-session.md (раздел Rollout).',
+    })
+  }
+  return problems
 }
 
 /** The /update codex record as a /doctor fact (finished) or problem (cut off and not repaired). */
@@ -486,6 +609,7 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   const lowCache = cacheDoctorProblem(cache?.day)
   if (lowCache) report.problems.push(lowCache)
   if (options.renders) report.renders = renderDiffLines(options.renders().slice(0, 5))
+  if (options.singleSession) report.problems.push(...singleSessionProblems(options.singleSession))
   if (options.widgetsAvailable) report.widgetsAvailable = options.widgetsAvailable()
   return report
 }

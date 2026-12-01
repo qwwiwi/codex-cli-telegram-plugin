@@ -62,7 +62,6 @@ export interface ClassifyOptions {
   side?: boolean
   confirmedVoice?: string | undefined
   continuation?: boolean
-  forwardFollowUp?: boolean
   /** Side only: the reply target is the bot's answer from the verified owner side thread the reply reuses. */
   trustedReply?: boolean
   /** Main only: the receiving bot, whose own replies preserve direct origin. */
@@ -122,12 +121,20 @@ export function classifyTurn(messages: readonly Message[], ownerId: number, send
   }))
   const chosen = leastTrusted(items)
   const fields: Fields = { key: options.key, messageId: first.message_id, origin: chosen.origin, inputKind: chosen.inputKind }
-  if (!agent && (options.forwardFollowUp || messages.some(isTelegramForward))) {
-    return foreign({ ...fields, origin: 'owner-forward' }, 'guest', true)
-  }
   const isolate = options.brain && chosen.isolate
-  if (agent || isolate) return foreign(fields, 'guest', isolate)
-  if (options.side) return foreign(fields, 'side', isolate)
+  const forward = messages.some(isTelegramForward)
+  // Single session S4: another agent's message runs on the one main thread as a guest origin (server.ts
+  // runAgentTurn), never isolated on a thread of its own; every owner effect refuses it.
+  if (agent) return foreign(fields, 'guest', false)
+  // A side turn (server.ts launchSide) keeps its own thread rule: foreign text isolates it.
+  if (options.side) {
+    if (forward) return foreign({ ...fields, origin: 'owner-forward' }, 'guest', true)
+    return foreign(fields, isolate ? 'guest' : 'side', isolate)
+  }
+  // Single session: a forward or other foreign text from the owner runs on the one main thread as a foreign
+  // origin (never isolated on a thread of its own); every owner effect still refuses it.
+  if (forward) return foreign({ ...fields, origin: 'owner-forward' }, 'guest', false)
+  if (isolate) return foreign(fields, 'guest', false)
   return owner(fields)
 }
 

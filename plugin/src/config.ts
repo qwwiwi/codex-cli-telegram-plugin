@@ -84,6 +84,8 @@ export const AppConfigSchema = z.object({
   }).default({}),
   status: z.object({
     enabled: z.boolean().default(true),
+    // The working message is opt-in. The native chat action remains available.
+    bubble_enabled: z.boolean().default(false),
     // Min spacing between status-bubble edits. Telegram counts edits toward
     // the same ~1 msg/sec per-chat flood limit as sends, so a sub-second
     // default (the old 700) reliably tripped 429 flood bans on busy sessions.
@@ -517,6 +519,7 @@ export const RuntimeEnvSchema = z.object({
   // chat_not_allowed silently drops every inbound DM.
   TELEGRAM_ALLOWED_CHAT_IDS: z.string().optional(),
   TELEGRAM_WORKSPACE_ROOT: z.string().optional(),
+  KROT_STATUS_BUBBLE: z.enum(['on', 'off']).optional(),
   TELEGRAM_STATUS_INTERVAL_MS: z.coerce.number().int().positive().optional(),
   // Streaming thoughts in the working bubble (status.thoughts.enabled). Same
   // shape as TELEGRAM_HUD_ENABLED: 0/false/no/off forces it off, any other
@@ -747,8 +750,11 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     merged.workspace_root = parsedEnv.TELEGRAM_WORKSPACE_ROOT
   }
 
-  // Nested overrides: status.interval_ms, album.flush_ms, webhook.{host,port}
+  // Nested status, album and webhook overrides.
   const status = (merged.status && typeof merged.status === 'object' ? merged.status : {}) as Record<string, unknown>
+  if (parsedEnv.KROT_STATUS_BUBBLE !== undefined) {
+    status.bubble_enabled = parsedEnv.KROT_STATUS_BUBBLE === 'on'
+  }
   if (parsedEnv.TELEGRAM_STATUS_INTERVAL_MS !== undefined) {
     status.interval_ms = parsedEnv.TELEGRAM_STATUS_INTERVAL_MS
   }

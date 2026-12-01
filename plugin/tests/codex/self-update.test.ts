@@ -88,6 +88,21 @@ test('[S9] the configured branch KROT_UPDATE_BRANCH is fetched instead of the up
   expect(plan).toMatchObject({ kind: 'plan', from: base, to: beta, total: 1 })
 })
 
+test('[S9] KROT_UPDATE_BRANCH naming an older branch never moves the deployed copy back', async () => {
+  // Live case: plugin/.env still names an old release branch while the copy runs a newer deploy branch.
+  const { author, repo, base } = repos()
+  git(author, 'branch', 'release/old', base)
+  git(author, 'push', '-q', 'origin', 'release/old')
+  const deployed = commit(author, 'deploy.txt', 'd\n', 'Deployed version')
+  git(author, 'push', '-q', 'origin', 'main')
+  git(repo, 'pull', '-q', '--ff-only')
+  const { run, calls } = runner()
+  const plan = await updater(repo, run, { branch: 'release/old' }).check()
+  expect(plan).toMatchObject({ kind: 'refused', reason: 'diverged' })
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(deployed)
+  expect(calls).toEqual([])
+})
+
 test('[S9] /update refuses a dirty tree and names the files, touching nothing', async () => {
   const { author, repo, base } = repos()
   commit(author, 'b.txt', '2\n', 'Second version')

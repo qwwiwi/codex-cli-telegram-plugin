@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { AppConfigSchema } from '../../src/config.js'
+import { AppConfigSchema, loadConfig } from '../../src/config.js'
 import { CodexWorkStatus } from '../../src/codex/work-status.js'
 import { createLogger } from '../../src/log.js'
 import { renderActivityBlock } from '../../src/status/activity-renderer.js'
@@ -43,12 +43,85 @@ test('busy acknowledgement uses recent activity from the owner turn', async () =
   await status.close()
 })
 
+function statusBubbleFixture(switchValue?: string) {
+  const chat = '123'
+  const config = loadConfig({
+    TELEGRAM_BOT_TOKEN: 'test-bot',
+    TELEGRAM_STATE_DIR: import.meta.dir,
+    KROT_STATUS_BUBBLE: switchValue,
+  })
+  const sent: string[] = []
+  const edited: number[] = []
+  const deleted: number[] = []
+  const actions: string[] = []
+  const manager = new StatusManager({
+    config,
+    log: createLogger('work-status-test'),
+    now: () => 1000,
+    telegramApi: {
+      async sendMessage(_chat, text) { sent.push(text); return { message_id: sent.length } },
+      async editMessageText(_chat, id) { edited.push(id) },
+      async deleteMessage(_chat, id) { deleted.push(id) },
+      async sendChatAction(_chat, action) { actions.push(action) },
+    },
+  })
+  const status = new CodexWorkStatus(manager, chat, config.status, [], () => 1000)
+  return { chat, manager, status, sent, edited, deleted, actions }
+}
+
+test('default owner turns send no status message through Codex phases or hook and error paths', async () => {
+  const { chat, manager, status, sent, edited, deleted, actions } = statusBubbleFixture()
+  try {
+    status.begin(7)
+    await Bun.sleep(0)
+    status.receive({ method: 'item/started', params: { threadId: 'root', item: {
+      type: 'commandExecution', id: 'tool', command: 'pwd',
+    } } }, 'root')
+    await Bun.sleep(0)
+    status.finish()
+    await Bun.sleep(0)
+
+    await manager.recordActivityByChatId(chat, { kind: 'reasoning' })
+    await manager.recordActivityByChatId(chat, { kind: 'session_stop' })
+    const handle = await manager.start(chat, undefined, { kind: 'thinking' })
+    await manager.update(handle, { kind: 'error', reason: 'turn failed' })
+    await manager.cancel(chat, 'turn failed')
+    await manager.complete(chat)
+
+    expect(sent).toEqual([])
+    expect(edited).toEqual([])
+    expect(deleted).toEqual([])
+    expect(actions).toContain('typing')
+    expect(manager.isActive(chat)).toBe(false)
+  } finally {
+    await status.close()
+    await manager.complete(chat)
+  }
+})
+
+test('KROT_STATUS_BUBBLE=on restores the owner working bubble and completion deletes it', async () => {
+  const { chat, manager, status, sent, deleted } = statusBubbleFixture('on')
+  try {
+    status.begin(7)
+    await Bun.sleep(0)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain('working -- 0s')
+    expect(sent[0]).toContain('reasoning...')
+    status.finish()
+    await Bun.sleep(0)
+    expect(deleted).toEqual([1])
+  } finally {
+    await status.close()
+    await manager.complete(chat)
+  }
+})
+
 test('moves the lazy working card below a burst of public messages with its original timer', async () => {
   const chatId = '123'
   let now = 1000
   let nextMessageId = 9
   const messages = new Map<number, string>()
-  const config = AppConfigSchema.parse({ status: { delete_on_complete: false } })
+  const config = AppConfigSchema.parse({ status: { bubble_enabled: true, delete_on_complete: false } })
   const manager = new StatusManager({
     config,
     log: createLogger('work-status-test'),
@@ -97,7 +170,7 @@ test('moves the lazy working card below a burst of public messages with its orig
 test('status teardown makes no Telegram edit for a zero message ID', async () => {
   const edits: number[] = []
   const manager = new StatusManager({
-    config: AppConfigSchema.parse({ status: { delete_on_complete: false } }),
+    config: AppConfigSchema.parse({ status: { bubble_enabled: true, delete_on_complete: false } }),
     log: createLogger('work-status-test'),
     telegramApi: {
       async sendMessage() { return { message_id: 0 } },
@@ -117,7 +190,7 @@ test('a late missing-status edit cannot retire a replacement bubble', async () =
   const missing = { error_code: 400, description: 'Bad Request: message to edit not found' }
   let nextMessageId = 16
   const manager = new StatusManager({
-    config: AppConfigSchema.parse({ status: { delete_on_complete: false } }),
+    config: AppConfigSchema.parse({ status: { bubble_enabled: true, delete_on_complete: false } }),
     log: createLogger('work-status-test'),
     telegramApi: {
       async sendMessage() { return { message_id: ++nextMessageId } },
@@ -425,7 +498,7 @@ test('[R02] an oversized thought keeps its latest tail and the bubble stays with
 test('[R02] a Bearer credential folded onto its own line never reaches Telegram once the header scrolls out of the tail', async () => {
   const chatId = '123'
   const sent: string[] = []
-  const config = AppConfigSchema.parse({ status: { thoughts: { enabled: true, read_throttle_ms: 0 } } })
+  const config = AppConfigSchema.parse({ status: { bubble_enabled: true, thoughts: { enabled: true, read_throttle_ms: 0 } } })
   const manager = new StatusManager({
     config,
     log: createLogger('work-status-test'),

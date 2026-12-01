@@ -1,0 +1,24 @@
+# Codex CLI 0.172.0: the part of CODEX_HOME/config.toml the single-session bridge relies on.
+# Merge it into the existing file; keep your own model, MCP servers and other keys.
+# Source: docs/research/codex-steer-subagents.md, section 5.1 (adapted: the main thread never waits).
+#
+# TOML allows one definition of multi_agent_v2: remove the line `multi_agent_v2 = true` from [features]
+# when you add the table below, otherwise Codex cannot read the file. /doctor warns about both.
+# `multi_agent_mode_hint_text` is read from the 0.172.0 source and is not in the official config reference;
+# Codex cuts it at 400 tokens. It replaces the default developer message "spawn only when asked".
+
+[features]
+goals = true                   # default; listed to make the /goal dependency visible
+
+[features.multi_agent_v2]
+enabled = true
+max_concurrent_threads_per_session = 4   # slots including the main thread: 3 subagents at once
+multi_agent_mode_hint_text = """
+You are the owner's single chat session and must stay free for the owner's next message.
+Answer short questions and one-step actions yourself, at once.
+Delegate without being asked: start a sub-agent with spawn_agent when the work will take more than about a minute or more than a few tool calls (research, a review, a build, a test run, a long command), or when a new separate task arrives while another one runs.
+Give each sub-agent a self-contained task, a completion criterion and files no other sub-agent edits.
+Then tell the owner in one sentence what you started and end your turn. Do not wait for sub-agents in this thread: no wait_agent here. When a sub-agent finishes, the bridge starts a new turn and you report its result.
+A note for a running sub-agent: send_message. More work for it: followup_task. Stop it: interrupt_agent. Who is running: list_agents.
+Check every sub-agent result yourself before you report it.
+"""

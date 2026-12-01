@@ -1,16 +1,15 @@
 import { afterEach, expect, test } from 'bun:test'
-import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from 'grammy/types'
 
-import { agentOwnerNoticeMode, frameAgentMessage, routeAgentMessage, type AgentDelivery } from '../../src/codex/agent-webhook.js'
+import { frameAgentMessage } from '../../src/codex/agent-webhook.js'
 import { CodexInbox } from '../../src/codex/inbox.js'
 import {
-  agentProvenance, agentReplyText, agentTurnInstructions, ownerProvenance, turnIntent, type Provenance,
+  agentProvenance, agentTurnInstructions, ownerProvenance, turnIntent, type Provenance,
 } from '../../src/codex/provenance.js'
-import { parallelSettings, queuedNotice, sideInstructions } from '../../src/codex/parallel.js'
+import { isSubagentWake } from '../../src/codex/subagent-wake.js'
 import { classifyTurn, ownerOrigin, parseTurnOrigin } from '../../src/codex/turn-origin.js'
 
 const OWNER = 42
@@ -92,13 +91,11 @@ test('a saved inbox from before provenance treats framed agent messages as agent
   expect(inbox.provenance(3)).toEqual(ownerProvenance)
 })
 
-test('the side prompt never calls an agent message an owner message', () => {
-  const main = { title: 'задача', elapsedMs: 60_000 }
-  const forAgent = sideInstructions(main, agentProvenance('swarm'))
+test('the agent turn prompt never calls an agent message an owner message', () => {
+  const forAgent = agentTurnInstructions({ agent: 'swarm' })
   expect(forAgent).not.toContain('сообщение владельца')
   expect(forAgent).toContain('swarm')
   expect(forAgent).toContain('не от владельца')
-  expect(sideInstructions(main, ownerProvenance)).toContain('сообщение владельца')
 })
 
 // Owner-only metadata a saved active record may carry.
@@ -192,47 +189,9 @@ function asAgent(provenance: Provenance): { agent: string; verified?: boolean } 
   return provenance
 }
 
-test.each(['off', 'brief'])('webhook owner notice mode %s queues behind an owner turn with parallel off', mode => {
-  const inbox = new CodexInbox(room(), OWNER)
-  inbox.receive(ownerMessage('Owner task'), ownerProvenance)
-  inbox.take()
-  const source = readFileSync(join(import.meta.dir, '../../src/codex/server.ts'), 'utf8')
-  const section = (from: string, to: string) => {
-    const start = source.indexOf(from)
-    const end = source.indexOf(to, start)
-    if (start < 0 || end < 0) throw new Error('Could not locate inbox callbacks')
-    return source.slice(start, end)
-  }
-  const sent: string[] = []
-  let startCalls = 0
-  // Bind the server callbacks without starting a webhook listener or Telegram poller.
-  const deliver: unknown = new Function('dependencies', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
-    const { inbox, ownerChat, parallel, agentNoticesEnabled, startNext, send,
-      createHash, agentProvenance, routeAgentMessage, queuedNotice } = dependencies
-    const stopping = false, task = Promise.resolve(), goalActive = false, externalQuestion = false
-    const hudReady = false, sides = undefined
-    const mainSummary = () => ({ title: 'Owner task' })
-    ${section('    function resumeInbox(', '    function bufferAlbum(')}
-    ${section('    function deliverAgentMessage(', '    const agentWebhookConfig =')}
-    return deliverAgentMessage
-  `))({ inbox, ownerChat: String(OWNER), parallel: parallelSettings({ KROT_CODEX_PARALLEL: '0' }),
-    agentNoticesEnabled: agentOwnerNoticeMode(mode) !== 'off',
-    startNext: () => { startCalls += 1 }, send: async (text: string) => { sent.push(text) },
-    createHash, agentProvenance, routeAgentMessage, queuedNotice })
-  if (typeof deliver !== 'function') throw new Error('Could not bind agent delivery')
-  const delivery: AgentDelivery = { input: frameAgentMessage('Agent task', 'swarm'),
-    deliveryId: 'agent-queue-fixture', agentId: 'swarm', senderVerified: true }
-  expect(deliver(delivery)).toBe('accepted')
-  expect(startCalls).toBe(1)
-  expect(inbox.active?.messages[0]?.message_id).toBe(7)
-  inbox.finish(7)
-  expect(inbox.take()?.[0]?.text).toBe(delivery.input)
-  expect(sent).toEqual(mode === 'off' ? [] : [queuedNotice('Owner task')])
-})
-
 test('off mode settles an agent reply recovered from the inbox without echoing it', async () => {
   const provenance = agentProvenance('swarm')
-  const text = agentReplyText(asAgent(provenance), 'Готово.')
+  const text = 'Готово.'
   const inbox = savedActive(room(), {
     messages: [agentMessage('Verify the summary.')], outcome: { stage: 'ready', reply: { text, files: [] } },
   }, { '-7': provenance })
@@ -241,21 +200,21 @@ test('off mode settles an agent reply recovered from the inbox without echoing i
   const end = source.indexOf('    function startNext()', start)
   if (start < 0 || end < 0) throw new Error('Could not locate the reply callback')
   const echoed: string[] = []
-  const finish: unknown = new Function('inbox', 'parseTurnOrigin', 'ownerOrigin', 'deliverReply',
+  const finish: unknown = new Function('inbox', 'parseTurnOrigin', 'ownerOrigin', 'isSubagentWake', 'deliverReply',
     new Bun.Transpiler({ loader: 'ts' }).transformSync(`
       const agentNoticesEnabled = false, selfRestartEnabled = false, stopping = false
       let deliveryRetryAt = 0
       const brainRecovery = async () => undefined, recordBrainDelivery = async () => {}
       ${source.slice(start, end)}
       return finishOrdinaryReply
-    `))(inbox, parseTurnOrigin, ownerOrigin, async (reply: { text: string }) => { echoed.push(reply.text); return true })
+    `))(inbox, parseTurnOrigin, ownerOrigin, isSubagentWake, async (reply: { text: string }) => { echoed.push(reply.text); return true })
   if (typeof finish !== 'function') throw new Error('Could not bind the reply callback')
   await finish(0, true)
   expect(echoed).toEqual([])
   expect(inbox.active).toBeUndefined()
 })
 
-test('a sender only the message text claims stays marked unverified in the turn, side prompt and final reply', () => {
+test('a sender only the message text claims stays marked unverified in the Codex prompt', () => {
   const dir = room()
   const inbox = new CodexInbox(dir, OWNER)
   expect(inbox.receive(agentMessage('Verify the summary.', -2), agentProvenance('swarm', false))).toBe('accepted')
@@ -266,11 +225,8 @@ test('a sender only the message text claims stays marked unverified in the turn,
   const named = asAgent(reopened.provenance(-4))
   const mark = '(не подтверждён)'
   expect(agentTurnInstructions(claimed)).toContain('swarm ' + mark)
-  expect(agentReplyText(claimed, 'Готово.')).toBe('Ответ на сообщение агента swarm ' + mark + ':\n\nГотово.')
-  expect(sideInstructions({ title: 'задача', elapsedMs: 60_000 }, reopened.provenance(-2))).toContain('swarm ' + mark)
   expect(agentTurnInstructions(named)).toContain('(orchestrator)')
   expect(agentTurnInstructions(named)).not.toContain(mark)
-  expect(agentReplyText(named, 'Готово.')).toBe('Ответ на сообщение агента orchestrator:\n\nГотово.')
   // A record saved before verification was persisted is shown as unverified: fail closed.
   writeFileSync(join(dir, 'codex-inbox.json'), JSON.stringify({
     ready: [[agentMessage('x', -5)]], albums: {}, accepted: [-5], origins: { '-5': { origin: 'agent', agent: 'swarm' } },

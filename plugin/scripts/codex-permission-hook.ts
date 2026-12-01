@@ -34,6 +34,8 @@ async function main(): Promise<ReturnType<typeof policyHookOutput>> {
     // A port or token file given but unusable is a bridge configured wrong, not "no bridge".
     const bridgeConfigured = Boolean(portText || tokenFile)
     if ((bridgeConfigured || roleCheck) && role?.allow !== true) return policyHookOutput(false, bridgeDenied)
+    // Owner and agent turns (a forward, an agent webhook, the subagent wake on the main thread) get the same rules
+    // (owner decision, turn-roles.md 0): the policy's hard denials (secrets, keys, .env) hold for both.
     const verdict = assessPolicy(readFileSync(policyFile, 'utf8'), input, scope,
       process.env.KROT_CODEX_APPROVAL_MODE === 'risky')
     if (verdict.tier !== 'confirm') return policyHookOutput(verdict.tier === 'allow', verdict.reason)

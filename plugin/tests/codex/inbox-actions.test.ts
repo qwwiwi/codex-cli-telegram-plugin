@@ -114,10 +114,11 @@ test('reserves the follow-up queue slot and retains its order after fallback or 
     let inbox = new CodexInbox(root, owner.id)
     inbox.beginFollowUp(message(5), ownerProvenance)
     for (let id = 6; id < 21; id++) expect(inbox.receive(message(id), ownerProvenance)).toBe('accepted')
-    expect(inbox.receive(message(21), ownerProvenance)).toBe('full')
+    // Past the limit the owner's message is still kept (review server.ts:2437), in order after the follow-up slot.
+    expect(inbox.receive(message(21), ownerProvenance)).toBe('accepted')
     inbox = new CodexInbox(root, owner.id)
     inbox.finishFollowUp(5, true)
-    expect(inbox.size).toBe(16)
+    expect(inbox.size).toBe(17)
     expect(inbox.take()?.[0]?.message_id).toBe(5)
   } finally { rmSync(root, { force: true, recursive: true }) }
 })

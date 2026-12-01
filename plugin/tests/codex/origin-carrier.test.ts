@@ -22,13 +22,13 @@ function message(id: number, extra: Partial<Message> = {}): Message {
 const photo = [{ file_id: 'p', file_unique_id: 'p', width: 1, height: 1 }]
 const quoted = (text: string): Partial<Message> => ({ text, entities: [{ type: 'blockquote', offset: 0, length: text.length }] })
 
-test('O1-11 an album with a pasted quote in a later item is isolated as owner-forward', () => {
+test('O1-11 an album with a pasted quote in a later item is a foreign owner-forward turn on main', () => {
   const album = [
     message(10, { media_group_id: 'g', photo, caption: 'Логотип слева' }),
     message(11, { media_group_id: 'g', photo, caption: 'Цитата', caption_entities: [{ type: 'blockquote', offset: 0, length: 6 }] }),
   ]
   const origin = classifyTurn(album, OWNER, ownerProvenance, { brain: true, key: 'test:10' })
-  expect(origin).toMatchObject({ origin: 'owner-forward', inputKind: 'forward', isolate: true, role: 'guest', messageId: 10 })
+  expect(origin).toMatchObject({ origin: 'owner-forward', inputKind: 'forward', isolate: false, role: 'guest', messageId: 10 })
   expect(ownerOrigin(origin)).toBeUndefined()
 })
 
@@ -52,10 +52,10 @@ test('the role is derived from the input: agent is guest, side is side, an isola
   expect(classifyTurn([text], OWNER, ownerProvenance, { brain: true, key: 'k' }).role).toBe('owner')
 })
 
-test('with Brain off a Telegram forward still runs in an isolated thread', () => {
+test('S1: with Brain off a Telegram forward is a foreign turn on the main thread, never isolated', () => {
   const forward = message(6, { text: 'Пересланное', forward_origin: { type: 'hidden_user', sender_user_name: 'X', date: 1 } })
   const origin = classifyTurn([forward], OWNER, ownerProvenance, { brain: false, key: 'test:6' })
-  expect(origin).toMatchObject({ role: 'guest', isolate: true, origin: 'owner-forward' })
+  expect(origin).toMatchObject({ role: 'guest', isolate: false, origin: 'owner-forward' })
   expect(ownerOrigin(origin)).toBeUndefined()
 })
 
@@ -73,7 +73,7 @@ test('O1-10 a stored origin reads back with its role; a missing or damaged one r
   const guest = classifyTurn([message(5, quoted('чужое'))], OWNER, ownerProvenance, { brain: true, key: 'k:5' })
   const owner = classifyTurn([message(6, { text: 'моё' })], OWNER, ownerProvenance, { brain: true, key: 'k:6' })
   const roundTrip = (value: unknown, id: number) => parseTurnOrigin(JSON.parse(JSON.stringify(value)), id)
-  expect(roundTrip(storedOrigin(guest), 5)).toMatchObject({ role: 'guest', isolate: true, key: 'k:5' })
+  expect(roundTrip(storedOrigin(guest), 5)).toMatchObject({ role: 'guest', isolate: false, key: 'k:5' })
   expect(ownerOrigin(roundTrip(storedOrigin(owner), 6))).toMatchObject({ role: 'owner', key: 'k:6' })
   for (const damaged of [undefined, null, 'owner', { role: 'owner' }, { ...storedOrigin(owner), isolate: true }]) {
     const read = parseTurnOrigin(damaged, 9)

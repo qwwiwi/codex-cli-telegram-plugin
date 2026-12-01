@@ -32,6 +32,9 @@ MCP_GITHUB_WRITES = {
 MCP_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,100}")
 GITHUB_REPOSITORY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}")
 SENSITIVE_ARG = re.compile(r"token|authorization|password|credential|secret|api[_-]?key", re.IGNORECASE)
+# Reads of thread ids the relay does not know yet, per connection; verified children kept (turn-roles.md 8.2).
+MAX_CHILD_PROBES = 256
+MAX_VERIFIED_CHILDREN = 128
 WORKER_ID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 # Only this client-owned catalog may cross the root relay. Match chat-actions.ts.
 CHAT_TOOL = {
@@ -445,7 +448,18 @@ def valid_turn_policy(params, workspace):
             and all(inside_workspace(root, workspace) for root in roots))
 
 
-def allowed_request(message, opened, config, approval_threads=(), observed_workers=(), guest_opened=()):
+def child_probe(params, opened, guest_opened, probes_left):
+    """thread/read of an id the relay does not know yet (turn-roles.md 8.2): admitted as a question only.
+
+    The answer is verified against Codex's own record (worker_metadata) before anything reaches the bridge.
+    """
+    thread = params.get("threadId")
+    return (isinstance(thread, str) and WORKER_ID.fullmatch(thread) is not None and thread not in guest_opened
+            and params.get("includeTurns") is False and bool(set(opened) - set(guest_opened)) and probes_left > 0)
+
+
+def allowed_request(message, opened, config, approval_threads=(), observed_workers=(), guest_opened=(),
+                    verified_children=(), probes_left=0):
     method = message.get("method")
     params = message.get("params", {})
     if method not in ALLOWED or not isinstance(params, dict) or not params.keys() <= ALLOWED[method]:
@@ -483,8 +497,10 @@ def allowed_request(message, opened, config, approval_threads=(), observed_worke
         return params == {"limit": 100, "includeHidden": False}
     if method == "thread/read":
         thread = params.get("threadId")
-        return (isinstance(thread, str) and (thread in opened or thread in approval_threads or thread in observed_workers)
-                and params.get("includeTurns") is False)
+        return ((isinstance(thread, str) and (thread in opened or thread in approval_threads or thread in observed_workers
+                                             or thread in verified_children)
+                 and params.get("includeTurns") is False)
+                or child_probe(params, opened, guest_opened, probes_left))
     if method in {"thread/goal/get", "thread/goal/set", "thread/goal/clear"}:
         thread = params.get("threadId")
         if not isinstance(thread, str) or thread not in opened:
@@ -505,7 +521,7 @@ def allowed_request(message, opened, config, approval_threads=(), observed_worke
         thread = params.get("threadId")
         cursor = params.get("cursor", "")
         return (
-            isinstance(thread, str) and thread in opened
+            isinstance(thread, str) and (thread in opened or (thread in verified_children and "cursor" not in params))
             and params.get("limit") == 10 and params.get("itemsView") == "full"
             and params.get("sortDirection") == "desc" and isinstance(cursor, str)
             and len(cursor) <= 2048
@@ -562,6 +578,10 @@ async def relay(config):
     opened = set()
     guest_opened = set()
     observed_workers = {}
+    # Children of an owner thread Codex's own record vouched for (child-metadata), bounded, oldest out; and the
+    # number of reads of unknown ids this connection made (turn-roles.md 8.2).
+    verified_children = {}
+    probes = 0
     restart_task = None
     spool = MediaSpool(config.telegram_inbox)
     reader = asyncio.StreamReader(limit=MAX_MESSAGE)
@@ -579,7 +599,7 @@ async def relay(config):
             await child.wait()
 
         async def to_server():
-            nonlocal restart_task
+            nonlocal restart_task, probes
             while line := await reader.readline():
                 message = json.loads(line)
                 message_id = message.get("id")
@@ -608,7 +628,8 @@ async def relay(config):
                     approval_threads = {
                         thread for method, thread, _ in pending.values() if method in APPROVALS
                     }
-                    accepted = allowed_request(message, opened, config, approval_threads, observed_workers, guest_opened)
+                    accepted = allowed_request(message, opened, config, approval_threads, observed_workers, guest_opened,
+                                               verified_children, MAX_CHILD_PROBES - probes)
                     if accepted and method in ("turn/start", "turn/steer"):
                         try:
                             message["params"]["input"] = spool.stage(message["params"]["input"])
@@ -623,11 +644,18 @@ async def relay(config):
                         if "id" in message:
                             requests[message_id] = (method, (thread, guest))
                     if accepted and "id" in message and method == "thread/turns/list":
-                        requests[message_id] = (method, message["params"]["threadId"])
+                        thread = message["params"]["threadId"]
+                        requests[message_id] = (method if thread in opened else "child-turns", thread)
                     if accepted and "id" in message and method == "thread/read":
                         thread = message["params"]["threadId"]
                         if thread not in opened:
+                            if (thread not in approval_threads and thread not in observed_workers
+                                    and thread not in verified_children):
+                                probes += 1
                             requests[message_id] = ("child-metadata", (thread, observed_workers.get(thread)))
+                    elif accepted and "id" not in message and method == "thread/read":
+                        # A read whose answer the relay cannot route through the metadata filter is not sent.
+                        accepted = message["params"]["threadId"] in opened
                 elif type(message_id) in (str, int) and message_id in pending:
                     method, _, _ = pending.pop(message_id)
                     result = message.get("result")
@@ -700,9 +728,26 @@ async def relay(config):
                     elif isinstance(result, dict):
                         if method == "child-metadata":
                             thread, expected_session = scope
-                            message["result"] = {"thread": worker_metadata(
+                            visible = worker_metadata(
                                 result.get("thread"), thread, opened, expected_session, config.workspace,
-                            )}
+                            )
+                            # Never a child of a forward (guest) discussion thread.
+                            if visible and visible["sessionId"] in guest_opened:
+                                visible = {}
+                            if visible:
+                                if len(verified_children) >= MAX_VERIFIED_CHILDREN and thread not in verified_children:
+                                    del verified_children[next(iter(verified_children))]
+                                verified_children[thread] = visible["sessionId"]
+                            message["result"] = {"thread": visible}
+                        elif method == "child-turns":
+                            # Only the id and status of each child turn: the wake turn reads the answer itself.
+                            message["result"] = {
+                                "data": [
+                                    {"id": as_dict(turn).get("id"), "status": as_dict(turn).get("status"), "items": []}
+                                    for turn in result.get("data", []) if isinstance(turn, dict)
+                                ] if isinstance(result.get("data"), list) else [],
+                                "nextCursor": None,
+                            }
                         elif method == "thread/turns/list":
                             for turn in result.get("data", []):
                                 turn["items"] = [

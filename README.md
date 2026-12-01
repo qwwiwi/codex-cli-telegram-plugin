@@ -91,7 +91,7 @@ Manual setup on Ubuntu or Debian: [plugin/docs/quickstart.md](plugin/docs/quicks
 - Approval cards for commands, file changes and MCP tool calls; question cards when Codex asks you to choose.
 - `/goal` for long tasks with a completion criterion; unfinished tasks continue in the next turn.
 - Optional pinned HUD: context window use, model, plan, autonomy mandate, Codex limits; moves to the bottom after each turn.
-- Optional parallel answers: a new question while a long task runs gets its own side conversation.
+- A new message while a long task runs is steered into the running turn; longer work goes to Codex subagents.
 - Component answers show numbers, charts, steps, plans and comparisons as text in Telegram. [Component tools](docs/ARCHITECTURE.md#widget-components)
 - Saved conversations: `/cc resume`, export to a file, model choice.
 - Codex Brain is on by default. Manage facts, tasks, suggestions, and handoffs from `/memory` in the owner’s private chat. [Memory guide](plugin/docs/learning.md)
@@ -112,7 +112,7 @@ Codex writes Markdown. The bridge renders it locally into visible `text` and Tel
 |---|---|
 | `/help` | list of commands |
 | `/status` | session state, current step, model, context use, prompt-cache share of input (`Кеш: 93% входа`, this thread and the last 24 hours), queue, mirror and approval state |
-| `/stop` | interrupt the current turn (and parallel side turns) |
+| `/stop` | interrupt the current turn |
 | `/new` | start a new Codex conversation; stops a running task first |
 | `/reset force` | start a new conversation when nothing runs (`/reset` alone asks for `force`) |
 | `/compact` | compress the Codex conversation context |
@@ -162,20 +162,15 @@ Brain is on by default. It keeps facts and open tasks from your private chat so 
 
 On a new installation with Brain off at startup, the local backend defaults to native Codex memory when you have left the setting unset. See the [Brain guide](plugin/docs/learning.md) and [native memory settings](plugin/docs/install.md#native-codex-memories).
 
-## Parallel answers
+## One thread per chat
 
-Off by default. With `KROT_CODEX_PARALLEL=1`, a new message that arrives while the main task runs is routed like this:
+The bridge runs exactly one Codex thread per chat. A message you send while a task runs is steered into the running turn: the agent answers short questions itself and hands work longer than about a minute to Codex subagents (see [Codex subagents](plugin/docs/install.md#codex-subagents)). A message that cannot be steered waits silently in the queue and runs as the next turn on the same thread.
 
-1. A reply to a message of a side conversation continues that side conversation.
-2. Any other reply goes into the running main task as a correction.
-3. A message that starts with a correction word goes into the main task. Default words: `уточнение`, `поправка`, `к задаче`, `стоп`; override with `KROT_CODEX_CORRECTION_WORDS` (comma-separated).
-4. Anything else starts a side conversation in the same app-server, if fewer than `KROT_CODEX_MAX_PARALLEL` conversations run (main included, default 2, max 8). Otherwise the message waits in the queue and the bot tells you what is running.
-
-Side conversations do not touch the main conversation, the HUD or the status message. `/stop` stops them too.
+Messages from other agents (the inter-agent webhook) always go into the same queue and run as restricted turns (workspace-write, no approvals); they are never steered into your turn.
 
 ## Configuration
 
-Settings live in `plugin/.env` (environment) and an optional `config.json` in the state directory; the environment wins. The installer writes the required ones: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_EXPECTED_BOT_ID`, `TELEGRAM_ALLOWED_USER_IDS`, `TELEGRAM_ALLOWED_CHAT_IDS`, `TELEGRAM_STATE_DIR`, `TELEGRAM_WORKSPACE_ROOT`, `KROT_CODEX_AGENT_NAME`, `KROT_CODEX_APPROVALS`, `KROT_CODEX_APPROVAL_MODE`, `TELEGRAM_STATUS_THOUGHTS`, `KROT_ACK_REACTION=off`. `doctor` prints the active approval mode, whether thoughts are shown and the reaction settings. `KROT_REACTION_PALETTE` sets the emoji the agent may react with (up to 10, default `👍,❤,🔥,🎉,😁,🤔,👏,🙏,💯,🤝`). Commonly added: `TELEGRAM_HUD_ENABLED=1`, `GROQ_API_KEY`, `KROT_CODEX_MODEL`, `KROT_CODEX_SANDBOX`, `KROT_CODEX_PARALLEL=1`. Every owner turn carries a short Telegram format reminder (paragraphs of 1-3 sentences, headings and list items on their own lines); `KROT_FORMAT_REMINDER=off` turns it off. A final answer that still arrives as one long block without blank lines is split into paragraphs at sentence ends before sending, and short lines separated by single line breaks are grouped into paragraphs of 1-3 sentences (a bold first line becomes a heading); code blocks, lists and links stay as written. `KROT_ERROR_LOG_DAYS` sets how long the [error journal](#error-journal) is kept. Every variable is listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#configuration-and-environment). Restart the service after a change.
+Settings live in `plugin/.env` (environment) and an optional `config.json` in the state directory; the environment wins. The installer writes the required ones: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_EXPECTED_BOT_ID`, `TELEGRAM_ALLOWED_USER_IDS`, `TELEGRAM_ALLOWED_CHAT_IDS`, `TELEGRAM_STATE_DIR`, `TELEGRAM_WORKSPACE_ROOT`, `KROT_CODEX_AGENT_NAME`, `KROT_CODEX_APPROVALS`, `KROT_CODEX_APPROVAL_MODE`, `TELEGRAM_STATUS_THOUGHTS`, `KROT_ACK_REACTION=off`. `doctor` prints the active approval mode, whether thoughts are shown and the reaction settings. `KROT_REACTION_PALETTE` sets the emoji the agent may react with (up to 10, default `👍,❤,🔥,🎉,😁,🤔,👏,🙏,💯,🤝`). Commonly added: `TELEGRAM_HUD_ENABLED=1`, `GROQ_API_KEY`, `KROT_CODEX_MODEL`, `KROT_CODEX_SANDBOX`. Every owner turn carries a short Telegram format reminder (paragraphs of 1-3 sentences, headings and list items on their own lines); `KROT_FORMAT_REMINDER=off` turns it off. A final answer that still arrives as one long block without blank lines is split into paragraphs at sentence ends before sending, and short lines separated by single line breaks are grouped into paragraphs of 1-3 sentences (a bold first line becomes a heading); code blocks, lists and links stay as written. `KROT_ERROR_LOG_DAYS` sets how long the [error journal](#error-journal) is kept. Every variable is listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#configuration-and-environment). Restart the service after a change.
 
 ## Update and uninstall
 
@@ -238,7 +233,7 @@ Based on Krotov-plugin by Pavel Krotov ([github.com/PashaKrot](https://github.co
 - HUD moves to the bottom of the chat after each turn
 - autonomous sandbox mode without approval cards (`KROT_CODEX_SANDBOX`)
 - deletion of the bot's own pin service messages
-- parallel answers while a task runs (`KROT_CODEX_PARALLEL`)
+- steering a message into the running turn, with Codex subagents for longer work
 
 Details and dates: [CHANGES.md](CHANGES.md). License: [Apache-2.0](LICENSE), notices: [NOTICE](NOTICE). Modifications by Dashi Eshiev (qwwiwi) and contributors. Issues and PRs welcome.
 

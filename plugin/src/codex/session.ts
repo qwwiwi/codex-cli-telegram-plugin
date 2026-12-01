@@ -1,15 +1,24 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { resolve as resolvePath } from 'node:path'
-import { CodexRpc, object, type CodexEvent, type CodexServerRequest } from './rpc.js'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { CodexRpc, CodexRpcError, object, type CodexEvent, type CodexServerRequest, type Json } from './rpc.js'
+import {
+  canReplace, hookRole, initialGate, isBusy, reduce, steerTarget,
+  type GateEffect, type GateEvent, type GateRecord, type GateState, type RefuseReason, type Source,
+  type ThreadStatusType, type TurnStatus,
+} from './thread-gate.js'
+import { ThreadGateStore, threadGatePath } from './thread-gate-store.js'
 import { sameFilePatch, type NativeFileChange } from './file-approval.js'
 import { agentTools, type AgentChatActions } from './chat-actions.js'
 import type { PreviewToolResult } from './render-preview.js'
 import { isRoutineServerCommand } from './server-approval-policy.js'
 import { parseMcpApproval } from './mcp-approval.js'
 import { parseRateLimits, type CodexLimitWindow } from '../status/codex-limits.js'
-import { GUEST_THREAD_CONFIG, publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
+import { publicThreadParams, publicTurnParams, type PublicWebSearch } from './public-profile.js'
 import { publicSkillsProblem, type PublicAllow } from './multiuser-readiness.js'
+import type { SubagentFinished } from './subagent-wake.js'
+import { SubagentLedger, subagentLedgerPath } from './subagent-ledger.js'
 
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel'
 
@@ -43,18 +52,28 @@ export type CodexSandboxPolicy =
     excludeSlashTmp: boolean
   }
 
-// Per-turn options. An untrusted turn answers input the owner did not write
-// (another agent): it runs in workspace-write without approvals and never
-// reaches owner approval cards, owner questions or Telegram chat actions.
-export interface TurnOptions {
-  untrusted?: boolean
-  /** A saved forward discussion may resume on another connection. Its turns are read-only. */
-  forwardDiscussion?: boolean
+/**
+ * The turn gate (thread-gate.ts) refused a start, compaction or /goal before anything was sent to Codex: the
+ * thread is busy, holds a goal, sets a goal or is not verified. A refused turn was never sent as turn/start, so
+ * its message goes back to the queue head.
+ */
+export class TurnRefusedError extends Error {
+  constructor(readonly reason: RefuseReason | 'refused') {
+    super('The Codex main thread cannot take this now: ' + reason)
+    this.name = 'TurnRefusedError'
+  }
 }
 
-export interface SideTurnOptions extends TurnOptions {
-  /** Runs synchronously right before turn/start is sent; a throw stops the turn before it reaches Codex. */
-  beforeTurnStart?: () => void
+// Per-turn options. An untrusted turn answers input the owner did not write (a forward, another agent, the
+// subagent wake). It runs in the same thread with the owner's configured mode (owner decision, turn-roles.md 0:
+// no per-turn sandbox switch), its input delimited as data; the bridge never lets it reach owner approval
+// cards, owner questions or Telegram chat actions.
+export interface TurnOptions {
+  untrusted?: boolean
+  /** Where the input came from; recorded with the turn (turn-roles.md 3.2). */
+  source?: Source
+  /** Called right before turn/start goes out (after the preflight read): the caller's record is no longer unsent. */
+  onSend?: () => void
 }
 
 // A model from the App Server's model/list with the reasoning efforts it accepts.
@@ -146,14 +165,36 @@ type Settings = {
   // Public app-server only: the role's allowlist; every newly opened public thread must see exactly
   // these skills (from `home`) in its own folder before its first turn.
   publicAllow?: PublicAllow
-  // A thread the bridge persisted as a guest discussion (a forwarded post). It is classified as a guest
-  // before this session opens it again, so a late request from it never reaches owner approvals.
+  // A thread an older release persisted as a guest discussion (a forwarded post, codex-guests.log). It stays a
+  // guest, so a late request from it never reaches owner approvals.
   guestThread?: (threadId: string) => boolean
-  // Persist a forward thread as soon as Codex returns its ID, before any turn can start.
-  onForwardThread?: (threadId: string) => void
   // Root relay only (958 item 2): every persisted guest thread, pinned on the relay when it connects, so a
   // fresh relay still refuses an owner-shaped reopen of a former forward thread.
   relayGuestPins?: () => readonly string[]
+  // Single session S3b: a subagent of the main thread finished (completed or failed) while the main thread was
+  // idle. Codex put its result into the main thread's mailbox and starts no turn for it (subagent-wake.ts).
+  /** Returns false when the wake was not taken (it stays pending in the ledger); anything else means taken. */
+  onSubagentFinished?: (event: SubagentFinished) => boolean | void
+  /** The main thread's turn gate is idle again: queued turns may start (turn-roles.md 4.1). */
+  onAdmissible?: () => void
+  /** Something the owner must hear about the main thread's turn gate (a collision, an unverifiable thread). */
+  onGateAlert?: (code: string) => void
+  /** The gate's goal hold changed (thread/goal/updated, thread/goal/set, thread/goal/get). */
+  onGoalChange?: (active: boolean) => void
+  /** The answer of an owner turn Codex started by itself from a late steer (source pending-input). */
+  onObservedResult?: (threadId: string, result: Result, source: Source) => void
+}
+
+type StartRequest = {
+  kind: 'turn' | 'compact'
+  turn: Turn
+  text: string
+  imagePaths: readonly string[]
+  onStarted?: (turnId: string) => void
+  onSend?: () => void
+  resolve: (result: Result) => void
+  reject: (error: Error) => void
+  persistFailed?: true
 }
 
 /** A public thread whose folder or skills are outside its role's allowlist; it never gets a turn. */
@@ -182,6 +223,8 @@ type Execution = {
 }
 
 type Turn = Execution & {
+  // Main thread only: the start request this turn belongs to (absent for a turn Codex started).
+  token?: number
   stop: boolean
   untrusted?: true
   // Tool items (commands, patches, MCP calls...) a public turn started; it should have none.
@@ -193,6 +236,19 @@ type Turn = Execution & {
   finish: (result: Result) => void
   // Hook proof turns: called for every command item Codex may have executed (not declined before it ran).
   onCommandRan?: () => void
+}
+
+// What kind of failure an RPC ended with; a plain Error (an in-memory test double) counts as Codex's refusal.
+function rpcFailure(error: unknown): CodexRpcError['kind'] {
+  return error instanceof CodexRpcError ? error.kind : 'rejected'
+}
+
+function isThreadStatus(value: unknown): value is ThreadStatusType {
+  return value === 'idle' || value === 'notLoaded' || value === 'active' || value === 'systemError'
+}
+
+function isTurnStatus(value: unknown): value is TurnStatus {
+  return value === 'completed' || value === 'interrupted' || value === 'failed' || value === 'inProgress'
 }
 
 // A command item that may have executed: any numeric exit code (0 or not, a process ran), and any
@@ -259,30 +315,45 @@ export class CodexSession {
   private needsResume: boolean
   // The main thread onMain last accepted; a mismatch is retried by getThread.
   private mainRegistered: string | null = null
-  private busy = false
-  private stopRequested = false
+  // Opening, resuming or reading the main thread outside a turn (not a turn: the gate owns those).
+  private opening = false
+  // A /stop that came while the main thread was being opened for a turn: that turn never starts.
+  private stopBeforeStart = false
   private model: string | undefined
   private usage: SessionStatus['usage']
   private lastActivity = Date.now()
-  private active: Turn | undefined
-  private goalTurn: Turn | undefined
-  // Parallel side turns, keyed by their own thread. Side threads never become
-  // the main conversation and are never treated as children of a main turn.
-  private readonly sides = new Map<string, Turn>()
-  // Known side threads and the model each one runs on (undefined: not known).
-  private readonly sideThreads = new Map<string, string | undefined>()
-  // Side threads opened for untrusted input (an agent turn or a forward discussion). They stay guest after
-  // their turn ends: a late approval or a hook role lookup never treats them as the owner's.
-  private readonly agentSideThreads = new Set<string>()
-  private readonly forwardThreads = new Set<string>()
-  // Owner sides fork the main thread until the App Server refuses a fork once.
-  private forkSides = true
-  // Last main-thread turn that finished; a fork during a running turn stops there.
-  private lastMainTurn: { threadId: string; id: string } | undefined
-  // Side turns whose thread is still opening; stopSide() reaches them too.
-  private readonly startingSides = new Set<{ stop: boolean }>()
-  // Threads whose last turn ran restricted; Codex keeps turn overrides for later turns.
-  private readonly restrictedThreads = new Set<string>()
+  // The main thread's turn gate (thread-gate.ts) and the per-turn data of its current turn.
+  private gate: GateState | undefined
+  private gateEpoch = 0
+  private readonly gateStore: ThreadGateStore
+  private mainTurn: Turn | undefined
+  private readonly starts = new Map<number, StartRequest>()
+  private readonly goalRequests = new Map<number, { resolve: () => void; reject: (error: Error) => void;
+    objective?: string; origin: 'user' | 'automatic' }>()
+  private nextToken = 1
+  private dispatching = false
+  private readonly gateQueue: GateEvent[] = []
+  private readonly gateWaiters: Array<() => void> = []
+  private readonly startWaiters: Array<() => void> = []
+  // Steer history checks wait for the target turn to leave the gate.
+  private readonly turnWaiters = new Set<() => void>()
+  // The gate's thread reads: only the answer of the latest one is a gate event (a superseded verify read's late
+  // "idle" must never answer a later preflight or verification).
+  private readSeq = 0
+  // reconcileSubagents was asked for while the main thread was not idle: it runs at the next admissible.
+  private reconcileWhenIdle = false
+  // Item events of a turn id the gate has not bound yet (preflight/starting/verifying), replayed on binding.
+  private readonly earlyEvents = new Map<string, Array<{ method: string; params: Json }>>()
+  private verifyTimer: ReturnType<typeof setTimeout> | undefined
+  private verifyDelayMs = 2000
+  // Single session S3b: subagent threads of the main thread, kept past the turn that started them, with the task
+  // path Codex gave them and their completions not yet woken; persisted (subagent-ledger.ts). Cleared by /stop
+  // and by any change of the main thread.
+  private readonly subagents: SubagentLedger
+  // The running turn of each known subagent (child thread -> turn id), seen from its turn/started; in memory only.
+  private readonly childTurns = new Map<string, string>()
+  // Turns of threads being verified as children (verifySubagent), until the read answers or the turn ends.
+  private readonly verifyingTurns = new Map<string, string>()
   // Member and guest threads (public lane). They never fork, never become the
   // main thread, and every request from them is declined.
   private readonly publicThreads = new Set<string>()
@@ -293,13 +364,22 @@ export class CodexSession {
   constructor(private readonly settings: Settings, onClose: () => void) {
     this.threadId = readSavedMainThread(settings.stateFile)
     this.needsResume = this.threadId !== null
+    this.subagents = new SubagentLedger(subagentLedgerPath(settings.stateFile), message => settings.onWarning?.(message))
+    this.gateStore = new ThreadGateStore(threadGatePath(settings.stateFile))
+    this.onSessionClose = onClose
+    this.rpc = new CodexRpc(settings.cwd, settings.env, event => this.receive(event), () => this.rpcClosed(),
+      settings.command, request => this.requestApproval(request))
+  }
 
-    this.rpc = new CodexRpc(settings.cwd, settings.env, event => this.receive(event), () => {
-      this.active?.finish({ status: 'failed', text: '' })
-      for (const side of this.sides.values()) side.finish({ status: 'failed', text: '' })
-      for (const turn of this.publicTurns.values()) turn.finish({ status: 'failed', text: '' })
-      onClose()
-    }, settings.command, request => this.requestApproval(request))
+  private readonly onSessionClose: () => void
+
+  // The connection is gone. A main-thread turn is not "over" (behind the root relay it keeps running, D4): the gate
+  // closes and admits nothing; the process exits and the next one verifies the thread. Public turns end here.
+  private rpcClosed(): void {
+    for (const turn of this.publicTurns.values()) turn.finish({ status: 'failed', text: '' })
+    if (this.verifyTimer) clearTimeout(this.verifyTimer)
+    this.dispatch({ type: 'fatal', reason: 'closed' })
+    this.onSessionClose()
   }
 
   async initialize(): Promise<void> {
@@ -325,8 +405,14 @@ export class CodexSession {
     }
   }
 
+  /** True while the main thread's gate is not idle (a turn, a mode transition, a check) or the thread is opening. */
   get isRunning(): boolean {
-    return this.busy || this.goalTurn !== undefined
+    return this.opening || (this.gate !== undefined && isBusy(this.gate))
+  }
+
+  /** The goal hold of the main thread as the gate knows it (turn-roles.md 4.2). */
+  get goalActive(): boolean {
+    return this.gate?.goal === 'active'
   }
 
   get quietForMs(): number {
@@ -337,11 +423,30 @@ export class CodexSession {
     return (await this.rpc.request('krot/background/stop', {})).scheduled === true
   }
 
+  /** True when the main thread's gate is verified idle: no turn runs there, none is starting or settling. */
   async previousTurnIdle(): Promise<boolean> {
+    if (!this.threadId) return true
+    await this.connectMain()
+    return this.gate?.phase === 'idle' && !this.gate.turn
+  }
+
+  /**
+   * Startup (turn-roles.md 7): resumes the saved main thread and checks it with Codex before anything is admitted.
+   * A turn Codex still runs is bound with the role the persisted record gives it.
+   */
+  async connectMain(): Promise<void> {
     const id = this.threadId
-    if (!id) return true
-    if (this.needsResume) await this.resume(id)
-    return this.threadIsIdle(id)
+    if (!id) return
+    if (this.gate?.thread !== id || this.needsResume) {
+      if (this.opening) throw new TurnRefusedError('busy')
+      this.opening = true
+      try {
+        await this.openThread(id)
+      } finally {
+        this.opening = false
+      }
+    }
+    await this.settledGate()
   }
 
   async threadIsIdle(threadId: string): Promise<boolean> {
@@ -353,7 +458,7 @@ export class CodexSession {
   }
 
   async attachGoalThread(): Promise<string> {
-    if (this.busy) throw new Error('Current turn is busy')
+    if (this.opening || !canReplace(this.gate)) throw new Error('Current turn is busy')
     return this.getThread()
   }
 
@@ -365,13 +470,14 @@ export class CodexSession {
     const id = object(response.thread).id
     if (typeof id !== 'string' || !id || id === source) throw new Error('Codex did not return a forked thread')
     this.saveThread(id)
+    this.connectGate(id, false)
     await this.registerMain(id)
     return id
   }
 
   async openArchive(context: string): Promise<void> {
-    if (this.isRunning) throw new Error('A Codex turn is running')
-    this.busy = true
+    if (this.opening || !canReplace(this.gate)) throw new Error('A Codex turn is running')
+    this.opening = true
     const previous = this.threadId
     try {
       const threadId = await this.openThread(null)
@@ -381,7 +487,7 @@ export class CodexSession {
       this.needsResume = previous !== null
       throw error
     } finally {
-      this.busy = false
+      this.opening = false
     }
   }
 
@@ -396,15 +502,33 @@ export class CodexSession {
     if (!this.threadId) return null
     const threadId = this.needsResume ? await this.attachGoalThread() : this.threadId
     const response = await this.rpc.request('thread/goal/get', { threadId })
-    return response.goal ? object(response.goal) : null
+    const goal = response.goal ? object(response.goal) : null
+    // Codex's own statement of the goal feeds the gate's goal hold (turn-roles.md 4.2).
+    if (this.gate?.thread === threadId) this.dispatch({ type: 'goalUpdated', status: goal?.status === 'active' ? 'active' : 'off' })
+    return goal
   }
 
+  /**
+   * /goal (active) goes through the gate: refused while a turn is bound or another goal set is in flight (T35),
+   * else sent at once (T21); its turns run with the thread's settings, which are always the owner's. A pause is
+   * never held (T24).
+   */
   async setGoal(threadId: string, status: 'active' | 'paused', objective?: string,
     origin: 'user' | 'automatic' = 'user'): Promise<void> {
     if (threadId !== this.threadId) throw new Error('Wrong goal thread')
-    await this.rpc.request('thread/goal/set', {
-      threadId, status, origin,
-      ...(objective ? { objective, tokenBudget: null } : {}),
+    if (this.gate?.thread !== threadId) {
+      if (status === 'paused') {
+        await this.rpc.request('thread/goal/set', { threadId, status, origin })
+        return
+      }
+      await this.ensureMain()
+    }
+    const token = this.nextToken++
+    await new Promise<void>((resolve, reject) => {
+      this.goalRequests.set(token, { resolve, reject, origin, ...(objective ? { objective } : {}) })
+      this.dispatch({ type: 'requestGoal', status, token })
+      // A gate that is gone (closed meanwhile) answers nothing: refuse rather than wait forever.
+      if (!this.gate && this.goalRequests.delete(token)) reject(new TurnRefusedError('closed'))
     })
   }
 
@@ -427,12 +551,12 @@ export class CodexSession {
   }
 
   async resume(id: string): Promise<void> {
-    if (this.busy) throw new Error('A Codex turn is running')
-    this.busy = true
+    if (this.opening || !canReplace(this.gate)) throw new Error('A Codex turn is running')
+    this.opening = true
     try {
       if (id !== this.threadId || this.needsResume) await this.openThread(id)
     } finally {
-      this.busy = false
+      this.opening = false
     }
   }
 
@@ -459,8 +583,8 @@ export class CodexSession {
 
   async recentTurns(): Promise<{ turns: unknown[]; partial: boolean }> {
     const threadId = this.threadId
-    if (!threadId || this.busy) throw new Error('A conversation must be available and idle')
-    this.busy = true
+    if (!threadId || this.isRunning) throw new Error('A conversation must be available and idle')
+    this.opening = true
     try {
       if (this.needsResume) await this.openThread(threadId)
       const turns: unknown[] = []
@@ -476,7 +600,7 @@ export class CodexSession {
       }
       return { turns: turns.reverse(), partial: !!cursor }
     } finally {
-      this.busy = false
+      this.opening = false
     }
   }
 
@@ -492,41 +616,374 @@ export class CodexSession {
   }
 
   reset(): void {
-    if (this.busy) throw new Error('A Codex turn is running')
+    if (this.opening || !canReplace(this.gate)) throw new Error('A Codex turn is running')
     this.saveThread(null)
     this.usage = undefined
     this.model = undefined
   }
 
+  /**
+   * Runs one main-thread turn through the turn gate: the gate reads the thread first (Codex steers a turn/start on
+   * a busy thread into the running turn, turn_processor.rs:722-763), records the turn, sends turn/start with the
+   * owner's mode and settles only on the turn's own turn/completed. Throws TurnRefusedError when the gate says
+   * "not now"; nothing was sent then.
+   */
   async run(text: string, imagePaths: readonly string[] = [], onStarted?: (turnId: string) => void,
     options: TurnOptions = {}): Promise<Result> {
-    return this.withTurn(async (threadId, turn) => {
-      if (options.untrusted) turn.untrusted = true
-      const model = this.settings.selectedModel?.() ?? this.settings.model
-      const effort = this.settings.selectedEffort?.()
-      const response = await this.rpc.request('turn/start', {
-        threadId,
-        // A turn override stays for later turns; resending an unchanged model is noise.
-        ...(model && model !== this.model ? { model } : {}),
-        // The effort is sent with every turn: a fresh or resumed thread would otherwise fall back to the model default.
-        ...(effort ? { effort } : {}),
-        ...(this.settings.reasoningSummary ? { summary: 'auto' } : {}),
-        ...this.turnPermissions(threadId, !!options.untrusted),
-        input: [
-          { type: 'text', text, text_elements: [] },
-          ...imagePaths.map(path => ({ type: 'localImage', path })),
-        ],
-      })
-      const id = object(response.turn).id
-      if (typeof id !== 'string') throw new Error('Codex did not return a turn ID')
-      onStarted?.(id)
-      if (model) this.model = model
-      if (!turn.id) this.setTurnId(turn, id)
+    const untrusted = !!options.untrusted
+    return this.startTurn('turn', text, imagePaths, onStarted, untrusted,
+      options.source ?? (untrusted ? 'forward' : 'owner'), options.onSend)
+  }
+
+  private async startTurn(kind: StartRequest['kind'], text: string, imagePaths: readonly string[],
+    onStarted: ((turnId: string) => void) | undefined, untrusted: boolean, source: Source,
+    onSend?: () => void): Promise<Result> {
+    this.stopBeforeStart = false
+    this.lastActivity = Date.now()
+    const threadId = await this.ensureMain()
+    if (this.stopBeforeStart) {
+      this.stopBeforeStart = false
+      return { status: 'interrupted', text: '' }
+    }
+    const token = this.nextToken++
+    return new Promise<Result>((resolve, reject) => {
+      const turn: Turn = {
+        threadId, token, stop: false, toolItems: 0, lastText: '', fileChanges: new Map(), children: new Map(),
+        approvedPolicy: new Map(), finish: () => {}, ...(untrusted ? { untrusted: true as const } : {}),
+      }
+      this.starts.set(token, { kind, turn, text, imagePaths, ...(onStarted ? { onStarted } : {}),
+        ...(onSend ? { onSend } : {}), resolve, reject })
+      this.dispatch(kind === 'compact' ? { type: 'requestCompact', token }
+        : { type: 'requestStart', role: untrusted ? 'untrusted' : 'owner', source, token })
     })
   }
 
-  get sideRunning(): number {
-    return this.sides.size + this.startingSides.size
+  // Opens (or resumes) the main thread when needed; its gate then exists. The open itself is not a turn.
+  private async ensureMain(): Promise<string> {
+    if (this.opening) throw new TurnRefusedError('busy')
+    if (this.threadId && this.gate?.thread === this.threadId && !this.needsResume) {
+      if (this.mainRegistered !== this.threadId) await this.registerMain(this.threadId)
+      await this.settledGate()
+      return this.threadId
+    }
+    if (this.gate && !canReplace(this.gate)) throw new TurnRefusedError('busy')
+    this.opening = true
+    let threadId: string
+    try {
+      threadId = await this.getThread()
+    } finally {
+      this.opening = false
+    }
+    await this.settledGate()
+    return threadId
+  }
+
+  // Resolves once the gate is not in the middle of a check of the thread.
+  private settledGate(): Promise<void> {
+    if (this.gate?.phase !== 'verifying') return Promise.resolve()
+    return new Promise(resolve => this.gateWaiters.push(resolve))
+  }
+
+  // Resolves once no turn/start of the main thread waits for its response.
+  private startSettled(): Promise<void> {
+    const phase = this.gate?.phase
+    if (phase !== 'preflight' && phase !== 'starting') return Promise.resolve()
+    return new Promise(resolve => this.startWaiters.push(resolve))
+  }
+
+  // The gate of a thread that was just opened: a fresh (started or forked) thread is idle (T40); a resumed one
+  // starts unverified with the persisted record and is checked first (T01).
+  private connectGate(threadId: string, resumed: boolean): void {
+    if (this.verifyTimer) clearTimeout(this.verifyTimer)
+    this.verifyTimer = undefined
+    this.verifyDelayMs = 2000
+    this.gateEpoch += 1
+    this.earlyEvents.clear()
+    this.mainTurn = undefined
+    if (resumed) {
+      this.gate = initialGate(threadId, 'unverified', this.gateStore.read(threadId).turn)
+      this.dispatch({ type: 'connect' })
+      return
+    }
+    try {
+      this.gateStore.delete()
+    } catch {
+      // A stale record of another thread reads as no turn anyway.
+    }
+    this.gate = initialGate(threadId, 'idle')
+    for (const check of this.turnWaiters) check()
+  }
+
+  /** Feeds one event to the gate and runs its effects; events raised meanwhile are queued, in order. */
+  private dispatch(event: GateEvent): GateEffect[] {
+    if (!this.gate) return []
+    if (this.dispatching) {
+      this.gateQueue.push(event)
+      return []
+    }
+    this.dispatching = true
+    let first: GateEffect[] | undefined
+    try {
+      let next: GateEvent | undefined = event
+      while (next && this.gate) {
+        const { state, effects } = reduce(this.gate, next)
+        const before = this.gate
+        this.gate = state
+        first ??= effects
+        this.runEffects(effects, before)
+        this.syncMainTurn()
+        next = this.gateQueue.shift()
+      }
+    } finally {
+      this.dispatching = false
+      this.gateQueue.length = 0
+    }
+    const phase = this.gate?.phase
+    if (phase !== 'verifying') {
+      for (const wake of this.gateWaiters.splice(0)) wake()
+    }
+    if (phase !== 'preflight' && phase !== 'starting') {
+      for (const wake of this.startWaiters.splice(0)) wake()
+    }
+    for (const check of this.turnWaiters) check()
+    return first ?? []
+  }
+
+  // The per-turn data (text, items, approvals, children) follows the gate's current turn.
+  private syncMainTurn(): void {
+    const turn = this.gate?.turn
+    if (!turn) {
+      this.mainTurn = undefined
+      return
+    }
+    const started = turn.token !== undefined ? this.starts.get(turn.token)?.turn : undefined
+    if (started) this.mainTurn = started
+    else if (!this.mainTurn || this.mainTurn.token !== undefined || this.mainTurn.id !== turn.id) {
+      this.mainTurn = {
+        threadId: this.gate!.thread, stop: false, toolItems: 0, lastText: '', fileChanges: new Map(),
+        children: new Map(), approvedPolicy: new Map(), finish: () => {},
+      }
+    }
+    const data = this.mainTurn
+    if (turn.id) data.id = turn.id
+    data.stop = turn.stop
+    if (turn.role === 'untrusted' || turn.collision) data.untrusted = true
+    else delete data.untrusted
+  }
+
+  private runEffects(effects: GateEffect[], before: GateState): void {
+    let skipSend: number | undefined
+    for (const effect of effects) {
+      try {
+        if (effect.type === 'persist') {
+          if (!this.persistGate(effect.record) && before.phase === 'preflight') {
+            // Write-ahead: without the record nothing is sent (turn-roles.md 3.2).
+            const token = before.turn?.token
+            if (token !== undefined) {
+              skipSend = token
+              const start = this.starts.get(token)
+              if (start) start.persistFailed = true
+            }
+          }
+          continue
+        }
+        if ((effect.type === 'sendTurnStart' || effect.type === 'sendCompact') && effect.token === skipSend) {
+          this.gateQueue.push({ type: 'startRefused', token: effect.token })
+          continue
+        }
+        this.runEffect(effect)
+      } catch (error) {
+        // A throwing callback (onStarted, inbox persistence, Telegram) is logged; it is never a gate event.
+        this.settings.onWarning?.('Turn gate effect ' + effect.type + ' failed: ' +
+          (error instanceof Error ? error.message : String(error)))
+      }
+    }
+  }
+
+  private persistGate(record: GateRecord): boolean {
+    try {
+      this.gateStore.write(record)
+      return true
+    } catch (error) {
+      this.settings.onWarning?.('Could not write the turn gate record: ' + (error instanceof Error ? error.message : String(error)))
+      return false
+    }
+  }
+
+  private runEffect(effect: GateEffect): void {
+    const gate = this.gate
+    if (!gate) return
+    const epoch = this.gateEpoch
+    const threadId = gate.thread
+    const back = (event: GateEvent) => { if (this.gateEpoch === epoch) this.dispatch(event) }
+    switch (effect.type) {
+      case 'sendRead': {
+        // The gate waits for one read at a time: a newer read supersedes every older one still on the wire.
+        const seq = ++this.readSeq
+        void this.readGateThread(threadId, effect.purpose === 'verify').then(event => {
+          if (seq === this.readSeq) back(event)
+        })
+        return
+      }
+      case 'sendTurnStart': {
+        const start = this.starts.get(effect.token)
+        if (!start) return
+        // The inbox must record the send before Codex can accept the start.
+        try { start.onSend?.() } catch (error) {
+          start.persistFailed = true
+          back({ type: 'startRefused', token: effect.token })
+          this.settings.onWarning?.('Could not mark a turn as sent: ' + (error instanceof Error ? error.message : String(error)))
+          return
+        }
+        const model = this.settings.selectedModel?.() ?? this.settings.model
+        const effort = this.settings.selectedEffort?.()
+        void this.rpc.request('turn/start', {
+          threadId,
+          // A turn override stays for later turns; resending an unchanged model is noise.
+          ...(model && model !== this.model ? { model } : {}),
+          // The effort is sent with every turn: a fresh or resumed thread would otherwise fall back to the model default.
+          ...(effort ? { effort } : {}),
+          ...(this.settings.reasoningSummary ? { summary: 'auto' } : {}),
+          // Every turn, the owner's and a foreign one alike, states the owner's configured mode (turn-roles.md 0).
+          ...this.ownerMode(),
+          input: [
+            { type: 'text', text: start.text, text_elements: [] },
+            ...start.imagePaths.map(path => ({ type: 'localImage', path })),
+          ],
+        }).then(response => {
+          if (model) this.model = model
+          const id = object(response.turn).id
+          back(typeof id === 'string' && id ? { type: 'startOk', token: effect.token, turnId: id }
+            : { type: 'startMalformed', token: effect.token })
+        }, (error: unknown) => {
+          // A timeout closed the connection (fatal); only Codex's own refusal is an outcome here.
+          if (rpcFailure(error) === 'rejected') back({ type: 'startRefused', token: effect.token })
+        })
+        return
+      }
+      case 'sendCompact':
+        void this.rpc.request('thread/compact/start', { threadId }).then(
+          () => back({ type: 'compactOk', token: effect.token }),
+          (error: unknown) => { if (rpcFailure(error) === 'rejected') back({ type: 'startRefused', token: effect.token }) })
+        return
+      case 'sendGoalSet': {
+        const request = this.goalRequests.get(effect.token)
+        void this.rpc.request('thread/goal/set', {
+          threadId, status: effect.status, origin: request?.origin ?? 'user',
+          ...(request?.objective ? { objective: request.objective, tokenBudget: null } : {}),
+        }).then(() => back({ type: 'goalSetOk', token: effect.token }),
+          (error: unknown) => { if (rpcFailure(error) === 'rejected') back({ type: 'goalSetRefused', token: effect.token }) })
+        return
+      }
+      case 'sendInterrupt':
+        // Codex answers turn/interrupt only once the turn has ended (F12): nobody waits for it, and its answer is not
+        // a release; only the turn's own turn/completed is.
+        void this.rpc.request('turn/interrupt', { threadId, turnId: effect.turnId }, 600_000).catch((error: unknown) => {
+          if (rpcFailure(error) === 'rejected') back({ type: 'interruptRefused', turnId: effect.turnId })
+        })
+        return
+      case 'bound': {
+        const start = this.starts.get(effect.token)
+        if (!start) return
+        start.turn.id = effect.turnId
+        for (const event of this.earlyEvents.get(effect.turnId) ?? []) this.receiveTurnEvent(start.turn, event.method, event.params, true)
+        this.earlyEvents.clear()
+        start.onStarted?.(effect.turnId)
+        return
+      }
+      case 'settle': {
+        const start = this.starts.get(effect.token)
+        if (!start) return
+        this.starts.delete(effect.token)
+        this.earlyEvents.clear()
+        if (start.persistFailed) start.reject(new TurnRefusedError('persist'))
+        else start.resolve({ status: effect.status, text: start.turn.finalText ?? start.turn.lastText })
+        return
+      }
+      case 'refuse': {
+        const start = this.starts.get(effect.token)
+        if (!start) return
+        this.starts.delete(effect.token)
+        // Stopped by the owner before anything was sent: an interrupted turn, not one to queue again.
+        if (effect.reason === 'stopped') start.resolve({ status: 'interrupted', text: '' })
+        else start.reject(new TurnRefusedError(effect.reason))
+        return
+      }
+      case 'observedResult': {
+        const data = this.mainTurn?.id === effect.turnId ? this.mainTurn : undefined
+        const result: Result = { status: effect.status, text: data?.finalText ?? data?.lastText ?? '' }
+        if (effect.source === 'goal') this.settings.onGoalResult?.(threadId, result)
+        // A turn Codex started from the owner's late steer is the owner's: its answer goes to him (orchestrator
+        // decision on turn-roles.md 12). An unexplained turn's answer is nobody's to deliver.
+        else if (effect.source === 'pending-input') this.settings.onObservedResult?.(threadId, result, effect.source)
+        return
+      }
+      case 'goalResult': {
+        const request = this.goalRequests.get(effect.token)
+        if (!request) return
+        this.goalRequests.delete(effect.token)
+        if (effect.ok) request.resolve()
+        else request.reject(new TurnRefusedError(effect.reason ?? 'refused'))
+        return
+      }
+      case 'steer':
+        return
+      case 'goalChanged':
+        this.settings.onGoalChange?.(effect.active)
+        return
+      case 'admissible': {
+        // A child that finished while the main thread was busy was kept pending: wake it now.
+        if (!this.mainRunning()) this.flushSubagents(threadId)
+        if (this.reconcileWhenIdle) {
+          this.reconcileWhenIdle = false
+          void this.reconcileSubagents().catch(() => this.settings.onWarning?.('Could not reconcile subagents'))
+        }
+        this.settings.onAdmissible?.()
+        return
+      }
+      case 'scheduleVerify': {
+        if (this.verifyTimer) clearTimeout(this.verifyTimer)
+        const delay = effect.now ? 0 : this.verifyDelayMs
+        if (!effect.now) this.verifyDelayMs = Math.min(this.verifyDelayMs * 2, 60_000)
+        this.verifyTimer = setTimeout(() => {
+          this.verifyTimer = undefined
+          back({ type: 'retryVerify' })
+        }, delay)
+        this.verifyTimer.unref?.()
+        return
+      }
+      case 'warn':
+        this.settings.onWarning?.('Turn gate: ' + effect.code)
+        return
+      case 'alertOwner':
+        this.settings.onWarning?.('Turn gate alert: ' + effect.code)
+        this.settings.onGateAlert?.(effect.code)
+        return
+      case 'closeConnection':
+        this.rpc.close()
+        return
+    }
+  }
+
+  // thread/read (and, for the startup check of an active thread, the newest turn) as a gate outcome.
+  private async readGateThread(threadId: string, withHead: boolean): Promise<GateEvent> {
+    try {
+      const read = await this.rpc.request('thread/read', { threadId, includeTurns: false }, 5000)
+      const thread = object(read.thread)
+      const status = object(thread.status).type
+      if (thread.id !== threadId || !isThreadStatus(status)) return { type: 'readFailed' }
+      if (status !== 'active' || !withHead) return { type: 'readOk', status }
+      // The exact shape the root relay admits for thread/turns/list.
+      const list = await this.rpc.request('thread/turns/list', {
+        threadId, limit: 10, itemsView: 'full', sortDirection: 'desc',
+      }, 5000)
+      const head = object(Array.isArray(list.data) ? list.data[0] : undefined)
+      if (typeof head.id !== 'string' || !isTurnStatus(head.status)) return { type: 'readOk', status }
+      this.verifyDelayMs = 2000
+      return { type: 'readOk', status, head: { id: head.id, status: head.status } }
+    } catch {
+      return { type: 'readFailed' }
+    }
   }
 
   /** True when the running turn with this id answers untrusted (agent) input. */
@@ -534,15 +991,10 @@ export class CodexSession {
     return this.runningTurns().some(turn => turn.threadId === threadId && turn.id === turnId && turn.untrusted === true)
   }
 
-  // Turn overrides: an untrusted turn is restricted; the next trusted turn on
-  // that thread restores the configured mode. Other turns send nothing extra.
-  private turnPermissions(threadId: string, untrusted: boolean):
-    { approvalPolicy?: 'on-request' | 'never'; sandboxPolicy?: CodexSandboxPolicy } {
-    if (untrusted) {
-      this.restrictedThreads.add(threadId)
-      return { approvalPolicy: 'never', sandboxPolicy: this.workspaceWritePolicy() }
-    }
-    if (!this.restrictedThreads.delete(threadId)) return {}
+  // The owner's configured mode (KROT_CODEX_SANDBOX, approvals as configured). Codex 0.172.0 stores turn/start
+  // overrides in the thread settings for every later turn (turn_processor.rs turn_start_inner ->
+  // Op::ThreadSettings), so every turn states it and the goal turns Codex starts by itself inherit it.
+  private ownerMode(): { approvalPolicy: 'on-request' | 'never'; sandboxPolicy: CodexSandboxPolicy } {
     const { approvalPolicy, sandbox } = this.permissions()
     return {
       approvalPolicy,
@@ -559,76 +1011,6 @@ export class CodexSession {
       networkAccess: true,
       excludeTmpdirEnvVar: false,
       excludeSlashTmp: false,
-    }
-  }
-
-  // Runs one turn on a side thread next to the main conversation. `reuse`
-  // continues an earlier side thread; otherwise an owner side forks the main
-  // thread and an untrusted (agent) side starts a fresh one.
-  // `onStarted` fires once Codex accepted the turn.
-  async runSide(text: string, imagePaths: readonly string[] = [], reuse?: string,
-    onStarted?: (threadId: string, turnId: string) => void, options: SideTurnOptions = {}): Promise<Result & { threadId: string; turnId?: string }> {
-    const forward = options.forwardDiscussion === true
-    const untrusted = options.untrusted || forward
-    if (reuse !== undefined) {
-      const known = this.sideThreads.has(reuse)
-      const guest = this.isForwardThread(reuse)
-      const permitted = forward ? !known || guest : known && !guest && this.agentSideThreads.has(reuse) === !!untrusted
-      if (!permitted || reuse === this.threadId || this.sides.has(reuse)) throw new Error('This side thread is not available')
-    }
-    // Model and effort are read together before the thread opens: a switch meanwhile never pairs one model with
-    // another model's effort; it applies from the next turn.
-    const model = this.settings.selectedModel?.() ?? this.settings.model
-    const effort = this.settings.selectedEffort?.()
-    // Registered before thread/start so a stop during start-up is never missed.
-    const starting = { stop: false }
-    this.startingSides.add(starting)
-    let threadId: string
-    try {
-      if (reuse && !this.sideThreads.has(reuse)) {
-        // Marked guest before the RPC: a request Codex sends while the thread loads is already declined.
-        this.markForwardThread(reuse)
-        const resumed = await this.rpc.request('thread/resume', {
-          threadId: reuse, excludeTurns: true, ...this.guestThreadParams(),
-        })
-        if (object(resumed.thread).id !== reuse) throw new Error('Codex did not return the saved side thread')
-        this.rememberSideThread(reuse, typeof resumed.model === 'string' ? resumed.model : undefined)
-      }
-      threadId = reuse ?? await this.openSideThread(model, !!untrusted, forward)
-    } finally {
-      this.startingSides.delete(starting)
-    }
-    if (starting.stop) return { status: 'interrupted', text: '', threadId }
-    let finish!: Turn['finish']
-    const completed = new Promise<Result>(resolve => { finish = resolve })
-    const turn: Turn = {
-      threadId, stop: false, toolItems: 0, lastText: '', fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
-      ...(untrusted ? { untrusted: true as const } : {}),
-    }
-    this.sides.set(threadId, turn)
-    try {
-      const sendModel = !!model && model !== this.sideThreads.get(threadId)
-      options.beforeTurnStart?.()
-      const response = await this.rpc.request('turn/start', {
-        threadId,
-        ...(sendModel ? { model } : {}),
-        ...(effort ? { effort } : {}),
-        ...(forward
-          ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
-          : this.turnPermissions(threadId, !!untrusted)),
-        input: [
-          { type: 'text', text, text_elements: [] },
-          ...imagePaths.map(path => ({ type: 'localImage', path })),
-        ],
-      })
-      const id = object(response.turn).id
-      if (typeof id !== 'string') throw new Error('Codex did not return a side turn ID')
-      if (sendModel && this.sideThreads.has(threadId)) this.sideThreads.set(threadId, model)
-      if (!turn.id) this.setTurnId(turn, id)
-      onStarted?.(threadId, id)
-      return { ...await completed, threadId, turnId: id }
-    } finally {
-      if (this.sides.get(threadId) === turn) this.sides.delete(threadId)
     }
   }
 
@@ -656,7 +1038,7 @@ export class CodexSession {
       ...params, config: { ...object(params.config), 'features.shell_tool': true }, ephemeral: true,
     })
     const id = object(reply.thread).id
-    if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id) || this.publicThreads.has(id)) {
+    if (typeof id !== 'string' || !id || id === this.threadId || this.publicThreads.has(id)) {
       throw new Error('Codex did not return a hook proof thread ID')
     }
     this.proofThreads.add(id)
@@ -707,11 +1089,12 @@ export class CodexSession {
   threadRole(threadId: string): ThreadRole {
     if (this.publicThreads.has(threadId)) return 'public'
     if (this.isForwardThread(threadId)) return 'guest'
-    if (this.agentSideThreads.has(threadId)) return 'agent'
-    if (threadId === this.threadId) return 'owner'
-    const side = this.sides.get(threadId)
-    if (side) return side.untrusted ? 'agent' : 'owner'
-    if (this.sideThreads.has(threadId)) return 'owner'
+    // The main thread runs owner and untrusted turns one after another: while an untrusted turn runs there it is
+    // an agent's. Both roles may use tools (the permission hook's secret hard-deny holds for each); the role tells
+    // who the turn answers. The gate answers owner only for a verified thread with no untrusted turn.
+    if (threadId === this.threadId) {
+      return this.gate?.thread === threadId && hookRole(this.gate) === 'owner' ? 'owner' : 'agent'
+    }
     for (const turn of this.runningTurns()) {
       if (turn.children.has(threadId)) return this.roleOfTurn(turn)
     }
@@ -793,7 +1176,7 @@ export class CodexSession {
   private async openPublicThread(profile: PublicTurnProfile): Promise<string> {
     const params = publicThreadParams(profile.cwd, profile.instructions, this.settings.publicWebSearch)
     const saved = profile.threadId
-    if (saved && saved !== this.threadId && !this.sideThreads.has(saved) && !this.proofThreads.has(saved)) {
+    if (saved && saved !== this.threadId && !this.isForwardThread(saved) && !this.proofThreads.has(saved)) {
       if (this.publicThreads.has(saved)) return saved
       try {
         const reply = await this.rpc.request('thread/resume', { ...params, threadId: saved, excludeTurns: true })
@@ -809,7 +1192,7 @@ export class CodexSession {
     }
     const reply = await this.rpc.request('thread/start', params)
     const id = object(reply.thread).id
-    if (typeof id !== 'string' || !id || id === this.threadId || this.sideThreads.has(id)) {
+    if (typeof id !== 'string' || !id || id === this.threadId || this.isForwardThread(id)) {
       throw new Error('Codex did not return a public thread ID')
     }
     if (typeof reply.cwd === 'string' && reply.cwd !== profile.cwd) throw new PublicThreadRefused('Codex opened a public thread in another folder')
@@ -831,159 +1214,143 @@ export class CodexSession {
     }
   }
 
-  // Interrupts every running side turn; true when there was one.
-  async stopSide(): Promise<boolean> {
-    const starting = [...this.startingSides].filter(side => !side.stop)
-    for (const side of starting) side.stop = true
-    const turns = [...this.sides.values()].filter(turn => !turn.stop)
-    for (const turn of turns) turn.stop = true
-    await Promise.all(turns.filter(turn => turn.id).map(turn =>
-      this.rpc.request('turn/interrupt', { threadId: turn.threadId, turnId: turn.id })))
-    return turns.length + starting.length > 0
-  }
-
-  private async openSideThread(model: string | undefined, untrusted: boolean, forward = false): Promise<string> {
-    // Deliberately not openThread: the main thread, its model and usage stay as they are.
-    // A fork inherits its parent's tool catalog, which may still advertise send_component.
-    const fork = untrusted || this.settings.widgetsAvailable?.() === false ? undefined : await this.forkMainThread()
-    const reply = fork ?? await this.rpc.request('thread/start', {
-      // A forward discussion never inherits the owner's sandbox or approval mode, not even before its first turn.
-      ...(forward ? this.guestThreadParams() : { cwd: this.settings.cwd, ...this.permissions() }),
-      ...(model ? { model } : {}),
-      // A guest (untrusted) thread gets no client tool catalog: it could never call them (requestApproval refuses
-      // untrusted turns), and a tool it is not offered is a tool it cannot even try.
-      ...(this.settings.chatAction && !untrusted ? { dynamicTools: this.advertisedTools() } : {}),
-    })
-    const id = object(reply.thread).id
-    if (typeof id !== 'string' || !id || id === this.threadId) throw new Error('Codex did not return a side thread ID')
-    if (forward) this.markForwardThread(id)
-    else if (untrusted) this.markAgentSideThread(id)
-    this.rememberSideThread(id, typeof reply.model === 'string' ? reply.model : fork ? undefined : model)
-    return id
-  }
-
-  // thread/start and thread/resume parameters of a forward discussion: read-only, no approvals, no client tools,
-  // and the owner's shell, patch, subagent, image and web tools switched off (GUEST_THREAD_CONFIG).
-  private guestThreadParams(): { cwd: string; approvalPolicy: 'never'; sandbox: 'read-only'; config: Record<string, unknown> } {
-    return { cwd: this.settings.cwd, approvalPolicy: 'never', sandbox: 'read-only', config: { ...GUEST_THREAD_CONFIG } }
-  }
-
+  // A forward discussion an older release opened (codex-guests.log): a guest for good.
   private isForwardThread(threadId: string): boolean {
-    return this.forwardThreads.has(threadId) || this.settings.guestThread?.(threadId) === true
-  }
-
-  private markForwardThread(threadId: string): void {
-    this.forwardThreads.add(threadId)
-    this.settings.onForwardThread?.(threadId)
-  }
-
-  private markAgentSideThread(threadId: string): void {
-    this.agentSideThreads.delete(threadId)
-    this.agentSideThreads.add(threadId)
-    const oldest = this.agentSideThreads.values().next()
-    if (this.agentSideThreads.size > 1024 && !oldest.done) this.agentSideThreads.delete(oldest.value)
-  }
-
-  private rememberSideThread(id: string, model: string | undefined): void {
-    this.sideThreads.set(id, model)
-    if (this.sideThreads.size > 64) {
-      for (const old of this.sideThreads.keys()) {
-        if (old !== id && !this.sides.has(old)) { this.sideThreads.delete(old); break }
-      }
-    }
-  }
-
-  // An ephemeral fork of the main thread shares its prompt prefix and, per the
-  // Codex source, its prompt-cache key. Undefined: start a fresh thread instead.
-  private async forkMainThread(): Promise<Record<string, unknown> | undefined> {
-    const main = this.threadId
-    if (!this.forkSides || !main || this.needsResume) return
-    // A running main turn is half-finished: fork up to the last finished turn
-    // (ThreadForkParams.lastTurnId) or, with none known, start a fresh thread.
-    const running = this.isRunning
-    const lastTurnId = this.lastMainTurn?.threadId === main ? this.lastMainTurn.id : undefined
-    if (running && !lastTurnId) return
-    try {
-      const reply = await this.rpc.request('thread/fork', {
-        threadId: main, cwd: this.settings.cwd, excludeTurns: true, ephemeral: true, ...this.permissions(),
-        ...(running ? { lastTurnId } : {}),
-      })
-      const id = object(reply.thread).id
-      if (typeof id === 'string' && id && id !== main) return reply
-    } catch {
-      // Refused (older App Server, root relay): handled below like a bad reply.
-    }
-    this.forkSides = false
-    this.settings.onWarning?.('Codex refused thread/fork for a side thread; side threads use thread/start from now on')
-    return undefined
+    return this.settings.guestThread?.(threadId) === true
   }
 
   async compact(): Promise<Result['status']> {
     if (this.threadId === null) throw new Error('There is no Codex conversation to compact')
-    return (await this.withTurn(async threadId => {
-      await this.rpc.request('thread/compact/start', { threadId })
-    })).status
+    // T29: an owner-only turn the gate binds from the first turn/started after the `{}` response.
+    return (await this.startTurn('compact', '', [], undefined, false, 'compact')).status
   }
 
+  /** The only turn a steer may target (T33): a running owner turn the owner did not stop, never a compaction. */
   get steerableTurn(): string | undefined {
-    const turn = this.active ?? this.goalTurn
-    return turn?.stop ? undefined : turn?.id
+    return this.gate ? steerTarget(this.gate) : undefined
   }
 
-  async steer(text: string, messageId: number, imagePaths: readonly string[] = [], expected = this.steerableTurn): Promise<boolean> {
-    const turn = this.active ?? this.goalTurn
-    if (!turn?.id || turn.id !== expected || turn.stop) return false
-    await this.rpc.request('turn/steer', {
-      threadId: turn.threadId,
-      expectedTurnId: turn.id,
-      clientUserMessageId: String(messageId),
-      input: [{ type: 'text', text, text_elements: [] }, ...imagePaths.map(path => ({ type: 'localImage', path }))],
-    })
-    return true
-  }
-
-  private async withTurn(start: (threadId: string, turn: Turn) => Promise<void>): Promise<Result> {
-    if (this.busy) throw new Error('A Codex turn is running')
-    this.busy = true
-    this.stopRequested = false
-    this.lastActivity = Date.now()
+  /**
+   * Steers the owner's running turn. A gate refusal returns false and a Codex refusal throws.
+   * After the response deadline, a late answer or history can still confirm delivery. If reconciliation
+   * runs out of attempts or is cancelled, return false so the owner input can run as its own turn.
+   */
+  async steer(text: string, messageId: number, imagePaths: readonly string[] = [], expected = this.steerableTurn,
+    options: { retryHistory?: false; signal?: AbortSignal } = {}): Promise<boolean> {
+    const gate = this.gate
+    if (!gate || expected === undefined || options.signal?.aborted) return false
+    const admitted = this.dispatch({ type: 'requestSteer', expected }).some(effect => effect.type === 'steer' && effect.admitted)
+    if (!admitted) return false
+    const epoch = this.gateEpoch
+    const settled = (ok: boolean) => { if (this.gateEpoch === epoch) this.dispatch({ type: 'steerSettled', turnId: expected, ok }) }
+    const controller = new AbortController()
+    const signal = controller.signal
+    const { promise: deadline, resolve: onTimeout } = Promise.withResolvers<void>()
+    const history = deadline.then(() => this.reconcileSteer(gate.thread, expected, text, signal, options.retryHistory !== false))
+    const { promise: cancelled, resolve: cancel } = Promise.withResolvers<false>()
+    const onAbort = () => cancel(false)
+    options.signal?.addEventListener('abort', onAbort, { once: true })
     try {
-      const threadId = await this.getThread()
-      if (this.stopRequested) return { status: 'interrupted', text: '' }
-      let finish!: Turn['finish']
-      const completed = new Promise<Result>(resolve => { finish = resolve })
-      const turn: Turn = {
-        threadId, stop: false, toolItems: 0, lastText: '', fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(), finish,
-      }
-      this.active = turn
-      await start(threadId, turn)
-      return await completed
+      const ack = this.rpc.request('turn/steer', {
+        threadId: gate.thread,
+        expectedTurnId: expected,
+        clientUserMessageId: String(messageId),
+        input: [{ type: 'text', text, text_elements: [] }, ...imagePaths.map(path => ({ type: 'localImage', path }))],
+      }, { timeoutMs: 10_000, onTimeout, signal }).then(reply => {
+        if (reply.turnId === expected) return true
+        onTimeout()
+        return history
+      })
+      const delivered = await Promise.race([ack, history, cancelled])
+      // An uncertain steer may have reached Codex, so it still counts for T26.
+      settled(true)
+      return delivered
+    } catch (error) {
+      // A steer Codex may still have taken keeps counting for T26; one it refused does not.
+      settled(rpcFailure(error) !== 'rejected')
+      throw error
     } finally {
-      this.active = undefined
-      this.busy = false
+      options.signal?.removeEventListener('abort', onAbort)
+      controller.abort()
     }
   }
 
+  // Pending input may appear in a later turn, even after the first history read.
+  private async reconcileSteer(threadId: string, turnId: string, text: string, signal: AbortSignal, retry: boolean): Promise<boolean> {
+    await this.turnEnded(turnId, signal)
+    for (let remaining = retry ? 4 : 1, delay = 250; remaining > 0; remaining--, delay *= 2) {
+      signal.throwIfAborted()
+      // The exact shape the root relay admits for thread/turns/list.
+      const list = await this.rpc.request('thread/turns/list', {
+        threadId, limit: 10, itemsView: 'full', sortDirection: 'desc',
+      }, 5000).catch((error: unknown) => {
+        if (rpcFailure(error) === 'closed') throw error
+        return undefined
+      })
+      const turns = Array.isArray(list?.data) ? list.data.map(object) : []
+      const at = turns.findIndex(turn => turn.id === turnId)
+      if (at >= 0 && turns.slice(0, at + 1).some(turn => Array.isArray(turn.items) && turn.items.map(object).some(item =>
+        item.type === 'userMessage' && Array.isArray(item.content) &&
+        item.content.map(object).some(part => part.type === 'text' && part.text === text)))) return true
+      if (remaining > 1) await sleep(delay, undefined, { signal })
+    }
+    return false
+  }
+
+  /** Waits until the target leaves the gate or the steer is settled. */
+  private turnEnded(turnId: string, signal: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      const check = () => {
+        if (!signal.aborted && this.gate?.turn?.id === turnId && this.gate.phase !== 'closed') return
+        this.turnWaiters.delete(check)
+        signal.removeEventListener('abort', check)
+        resolve()
+      }
+      this.turnWaiters.add(check)
+      signal.addEventListener('abort', check)
+      check()
+    })
+  }
+
+  /**
+   * Single session S3b: the owner stopped the work. Every subagent turn still running is interrupted first (review
+   * server.ts:2117: forgetting alone left it working), then the ledger forgets the children, so one that ends later
+   * starts no turn of its own. Returns how many child turns were asked to stop.
+   */
+  forgetSubagents(): number {
+    const running = [...this.childTurns]
+    this.childTurns.clear()
+    for (const [threadId, turnId] of running) {
+      // Codex answers turn/interrupt once the turn has ended (F12): nobody waits for it.
+      void this.rpc.request('turn/interrupt', { threadId, turnId }, 600_000).catch(() =>
+        this.settings.onWarning?.('Could not interrupt the subagent ' + threadId))
+    }
+    this.subagents.clear()
+    return running.length
+  }
+
+  /**
+   * Interrupts the main thread's turn (T30/T32). The phase changes only on that turn's own turn/completed; the
+   * interrupt's answer is not awaited (Codex holds it until the turn has ended, F12).
+   */
   async stop(): Promise<boolean> {
-    if (!this.isRunning) return false
-    const turn = this.active ?? this.goalTurn
-    if (!turn) {
-      this.stopRequested = true
+    const children = this.forgetSubagents()
+    if (this.opening) {
+      this.stopBeforeStart = true
       return true
     }
-    turn.stop = true
-    if (turn.id) {
-      await this.rpc.request('turn/interrupt', { threadId: turn.threadId, turnId: turn.id })
-    }
+    if (!this.gate?.turn) return children > 0
+    this.dispatch({ type: 'requestStop' })
     return true
   }
 
   close(): void {
+    if (this.verifyTimer) clearTimeout(this.verifyTimer)
     this.rpc.close()
   }
 
   private async getThread(): Promise<string> {
-    if (this.threadId && !this.needsResume) {
+    if (this.threadId && !this.needsResume && this.gate?.thread === this.threadId) {
       // Retry after an earlier failure: a thread adopted without registration stays a guest's otherwise.
       if (this.mainRegistered !== this.threadId) await this.registerMain(this.threadId)
       return this.threadId
@@ -1043,28 +1410,9 @@ export class CodexSession {
     this.model = typeof reply.model === 'string' ? reply.model : undefined
     if (id !== this.threadId) this.usage = undefined
     this.saveThread(id)
+    this.connectGate(id, expected !== null)
     if (this.mainRegistered !== id) await this.registerMain(id)
-    if (expected) await this.seedForkAnchor(id)
     return id
-  }
-
-  // A resumed thread finished its turns before this process saw any event, so
-  // the fork anchor comes from its history: the latest terminal turn. Best
-  // effort: with no answer an owner side starts a fresh thread, as before.
-  private async seedForkAnchor(threadId: string): Promise<void> {
-    if (!this.forkSides) return
-    try {
-      // The exact shape the root relay admits for thread/turns/list.
-      const result = await this.rpc.request('thread/turns/list', {
-        threadId, limit: 10, itemsView: 'full', sortDirection: 'desc',
-      }, 5000)
-      const turns = Array.isArray(result.data) ? result.data.map(object) : []
-      const last = turns.find(turn => typeof turn.id === 'string' && turn.id !== '' &&
-        (turn.status === 'completed' || turn.status === 'interrupted' || turn.status === 'failed'))
-      if (last && this.threadId === threadId) this.lastMainTurn = { threadId, id: last.id as string }
-    } catch {
-      this.settings.onWarning?.('Could not read the resumed Codex history; a side thread may start fresh')
-    }
   }
 
   private saveThread(id: string | null): void {
@@ -1072,6 +1420,19 @@ export class CodexSession {
     const tempPath = path + '.' + randomUUID() + '.tmp'
     writeFileSync(tempPath, JSON.stringify(id) + '\n', { mode: 0o600, flag: 'wx' })
     renameSync(tempPath, path)
+    if (id !== this.threadId) {
+      this.subagents.clear()
+      this.childTurns.clear()
+    }
+    // T40: another main thread drops the old thread's gate; the new one gets its own when it is opened.
+    if (this.gate && this.gate.thread !== id) {
+      this.gate = undefined
+      this.gateEpoch += 1
+      this.mainTurn = undefined
+      this.earlyEvents.clear()
+      if (this.verifyTimer) clearTimeout(this.verifyTimer)
+      this.verifyTimer = undefined
+    }
     this.threadId = id
     this.needsResume = false
     if (id) this.settings.onThread?.(id)
@@ -1096,9 +1457,8 @@ export class CodexSession {
     }
     this.settings.onActivity?.(event, this.threadId)
     const { method, params } = event
-    if (typeof params.threadId === 'string' && method !== 'thread/status/changed' &&
-        (params.threadId === this.active?.threadId || params.threadId === this.goalTurn?.threadId ||
-         method === 'turn/started' && params.threadId === this.threadId && this.settings.mayRunGoal?.(params.threadId))) {
+    if (typeof params.threadId === 'string' && method !== 'thread/status/changed' && params.threadId === this.threadId &&
+        (this.gate?.turn !== undefined || method === 'turn/started')) {
       this.lastActivity = Date.now()
     }
     if (method === 'thread/tokenUsage/updated' && typeof params.threadId === 'string') {
@@ -1120,33 +1480,17 @@ export class CodexSession {
       }
     }
     const observedId = typeof params.turnId === 'string' ? params.turnId : object(params.turn).id
-    if (method === 'turn/completed' && typeof observedId === 'string' && typeof params.threadId === 'string' &&
-        params.threadId === this.threadId) {
-      this.lastMainTurn = { threadId: params.threadId, id: observedId }
+    const main = typeof params.threadId === 'string' && params.threadId === this.threadId &&
+      this.gate?.thread === params.threadId
+    if (main && method === 'thread/goal/updated') {
+      this.dispatch({ type: 'goalUpdated', status: object(params.goal).status === 'active' ? 'active' : 'off' })
     }
-    if (typeof params.threadId === 'string' && this.sideThreads.has(params.threadId)) {
-      const side = this.sides.get(params.threadId)
-      if (side) this.receiveTurnEvent(side, method, params, false)
-      return
-    }
-    if (method === 'turn/started' && typeof observedId === 'string' && typeof params.threadId === 'string' &&
-        params.threadId === this.threadId && this.settings.mayRunGoal?.(params.threadId) &&
-        (!this.active || !!this.active.id && this.active.id !== observedId)) {
-      const threadId = params.threadId
-      if (this.goalTurn?.id !== observedId) {
-        this.goalTurn = {
-          threadId, id: observedId, lastText: '', stop: false, toolItems: 0,
-          fileChanges: new Map(), children: new Map(), approvedPolicy: new Map(),
-          finish: result => {
-            if (this.goalTurn?.id === observedId) this.goalTurn = undefined
-            this.settings.onGoalResult?.(threadId, result)
-          },
-        }
-      }
-    }
-    const active = this.goalTurn?.id === observedId ? this.goalTurn : this.active
+    if (main && typeof observedId === 'string') this.receiveMainTurn(method, params, observedId)
+    this.trackSubagent(method, params)
     if (typeof params.threadId === 'string' && params.threadId !== this.threadId && typeof observedId === 'string') {
-      for (const owner of this.runningTurns()) {
+      // A child can start before the turn/start response bound its parent (the thread was verified idle just before).
+      const starting = this.gate?.phase === 'starting' && this.mainTurn && !this.mainTurn.id ? [this.mainTurn] : []
+      for (const owner of [...this.runningTurns(), ...starting]) {
         const child = owner.children.get(params.threadId)
         if (method === 'turn/started' && !child && owner.children.size < 128) {
           owner.children.set(params.threadId, { id: observedId, threadId: params.threadId, fileChanges: new Map() })
@@ -1156,8 +1500,182 @@ export class CodexSession {
         }
       }
     }
-    if (!active || params.threadId !== active.threadId) return
-    this.receiveTurnEvent(active, method, params, true)
+  }
+
+  // Main-thread turn events: turn/started and turn/completed are gate events; items go to the bound turn only, or
+  // wait (bounded) for the turn/start response that binds their id.
+  private receiveMainTurn(method: string, params: Json, turnId: string): void {
+    if (method === 'turn/started') {
+      this.dispatch({ type: 'turnStarted', id: turnId })
+      if (this.mainTurn?.id === turnId) this.receiveTurnEvent(this.mainTurn, method, params, true)
+      return
+    }
+    if (method === 'turn/completed') {
+      const turn = object(params.turn)
+      this.dispatch({ type: 'turnCompleted', id: turnId, status: isTurnStatus(turn.status) ? turn.status : 'failed' })
+      return
+    }
+    if (this.mainTurn?.id === turnId) {
+      this.receiveTurnEvent(this.mainTurn, method, params, true)
+      return
+    }
+    const phase = this.gate?.phase
+    // A start without an id waits through a failed verify read (unverified) for the turn that may be its own.
+    if (phase !== 'preflight' && phase !== 'starting' && phase !== 'verifying' &&
+        !(phase === 'unverified' && this.gate?.turn?.noId)) return
+    const events = this.earlyEvents.get(turnId) ?? []
+    if (events.length >= 200 || (!this.earlyEvents.has(turnId) && this.earlyEvents.size >= 8)) return
+    events.push({ method, params })
+    this.earlyEvents.set(turnId, events)
+  }
+
+  /**
+   * Single session S3b. A subagent of the main thread is known from Codex's `subAgentActivity` item on the main
+   * thread (kind `started`/`interacted`, `agentThreadId`, `agentPath`), or from a turn of another thread that
+   * starts while a main-thread turn runs (the bridge's existing child rule). When such a subagent's turn completes
+   * or fails while no main-thread turn runs, Codex holds its result in the main thread's mailbox and starts no
+   * turn; the bridge is told once. A running main turn reads the mailbox itself; an interrupted child sends none.
+   */
+  private trackSubagent(method: string, params: Record<string, unknown>): void {
+    const threadId = params.threadId
+    const main = this.threadId
+    if (typeof threadId !== 'string' || !main) return
+    if (threadId === main) {
+      // The parent turn ended: every child that finished while it ran is woken now (R3: one that ended during the
+      // parent's final model request was never read). The wake waits in the inbox behind the turn's own record.
+      if (method === 'turn/completed') {
+        this.flushSubagents(main)
+        return
+      }
+      if (method !== 'item/started' && method !== 'item/completed') return
+      const item = object(params.item)
+      if (item.type !== 'subAgentActivity' || typeof item.agentThreadId !== 'string' || item.agentThreadId === main ||
+          (item.kind !== 'started' && item.kind !== 'interacted')) return
+      this.subagents.remember(main, item.agentThreadId, typeof item.agentPath === 'string' ? item.agentPath : undefined)
+      return
+    }
+    if (method === 'thread/closed') {
+      this.subagents.forget(main, threadId)
+      return
+    }
+    const turnId = object(params.turn).id
+    // Another thread starting a turn while the main turn runs is a child only when Codex says it spawned it.
+    if (method === 'turn/started' && this.mainRunning() && !this.subagents.has(main, threadId)) {
+      void this.verifySubagent(main, threadId, typeof turnId === 'string' ? turnId : undefined)
+      return
+    }
+    // A known child's running turn: /stop interrupts it before the ledger forgets the child (review server.ts:2117).
+    if (method === 'turn/started' && this.subagents.has(main, threadId) && typeof turnId === 'string') {
+      this.childTurns.set(threadId, turnId)
+      return
+    }
+    if (method !== 'turn/completed') return
+    if (this.childTurns.get(threadId) === turnId) this.childTurns.delete(threadId)
+    if (this.verifyingTurns.get(threadId) === turnId) this.verifyingTurns.delete(threadId)
+    const status = object(params.turn).status
+    if (status !== 'completed' && status !== 'failed') return
+    this.childFinished(main, threadId, typeof turnId === 'string' ? turnId : undefined, status)
+  }
+
+  private mainRunning(): boolean {
+    return this.gate?.thread === this.threadId && this.gate?.turn !== undefined
+  }
+
+  /** A known child's turn finished: one wake per child turn, now when the parent is idle, else when it ends. */
+  private childFinished(main: string, threadId: string, turnId: string | undefined, status: 'completed' | 'failed'): void {
+    const child = this.subagents.children(main).get(threadId)
+    if (!child || (turnId !== undefined && child.reported === turnId)) return
+    const event: SubagentFinished = { threadId, ...(turnId ? { turnId } : {}), ...(child.path ? { path: child.path } : {}), status }
+    // Durable first (review session.ts:1483): the completion is pending on disk before it counts as reported, and it
+    // leaves the ledger only once the inbox took the wake (flushSubagents).
+    const kept = this.subagents.addPending(main, event)
+    this.subagents.markReported(main, threadId, turnId)
+    // Without a turn id a duplicate notification cannot be told apart: the child is dropped after one wake.
+    if (!turnId) this.subagents.forget(main, threadId)
+    if (this.mainRunning()) {
+      if (!kept) this.settings.onWarning?.('The subagent ledger is full; the completion of ' + threadId + ' wakes nothing')
+      return
+    }
+    if (!kept && !this.emitSubagent(event)) {
+      this.settings.onWarning?.('The subagent ledger is full; the completion of ' + threadId + ' wakes nothing')
+    }
+    this.flushSubagents(main)
+  }
+
+  /** False when the bridge did not take the wake (stopping, inbox full): the caller keeps it pending. */
+  private emitSubagent(event: SubagentFinished): boolean {
+    try {
+      return this.settings.onSubagentFinished?.(event) !== false
+    } catch {
+      // The bridge's handler logs its own failures; an event never breaks the session.
+      return false
+    }
+  }
+
+  /** Wakes every pending completion of the main thread; each leaves the ledger only once the bridge took it. */
+  private flushSubagents(main: string): void {
+    for (const event of this.subagents.pendingOf(main)) {
+      if (this.emitSubagent(event)) this.subagents.removePending(main, event)
+    }
+  }
+
+  // Codex's own record of a spawned child (the approvalExecution check): its parent is the main thread.
+  private async verifySubagent(main: string, threadId: string, turnId?: string): Promise<void> {
+    if (this.publicThreads.has(threadId) || this.proofThreads.has(threadId) || this.isForwardThread(threadId)) return
+    // A turn that ends while Codex is asked about its thread must not stay listed as running (a later /stop would
+    // interrupt a finished turn and report a stop): its turn/completed removes it from verifyingTurns meanwhile.
+    if (turnId) this.verifyingTurns.set(threadId, turnId)
+    const read = await this.rpc.request('thread/read', { threadId, includeTurns: false }).catch(() => undefined)
+    const stillRunning = turnId !== undefined && this.verifyingTurns.get(threadId) === turnId
+    if (stillRunning) this.verifyingTurns.delete(threadId)
+    const thread = object(read?.thread)
+    const spawn = object(object(object(thread.source).subAgent).thread_spawn)
+    if (thread.id !== threadId || thread.parentThreadId !== main || spawn.parent_thread_id !== main ||
+        spawn.depth !== 1 || this.threadId !== main) return
+    this.subagents.remember(main, threadId, undefined)
+    if (stillRunning) this.childTurns.set(threadId, turnId)
+  }
+
+  /**
+   * Startup (R3): wakes the completions the last process kept pending, then asks Codex about every known child
+   * and wakes each whose latest turn finished and was never reported (it ended while the bridge was down).
+   */
+  async reconcileSubagents(): Promise<void> {
+    const main = this.threadId
+    if (!main) return
+    // Only on an idle main thread (turn-roles.md 7, step 4): a wake it queues is then admitted the normal way.
+    if (this.gate?.thread === main && this.gate.phase !== 'idle') {
+      this.reconcileWhenIdle = true
+      return
+    }
+    if (!this.mainRunning()) this.flushSubagents(main)
+    // Per child (turn-roles.md 8.3), the same two calls with and without the root relay: thread/read first (Codex's
+    // own record must name the main thread as its parent; through the relay this read is what admits the second),
+    // then thread/turns/list. A refused or foreign read is reported with the child id; the child stays in the ledger.
+    for (const [child] of this.subagents.children(main)) {
+      const read = await this.rpc.request('thread/read', { threadId: child, includeTurns: false }, 5000)
+        .catch(() => undefined)
+      const thread = object(read?.thread)
+      const spawn = object(object(object(thread.source).subAgent).thread_spawn)
+      if (thread.id !== child || thread.parentThreadId !== main || spawn.parent_thread_id !== main || spawn.depth !== 1) {
+        this.settings.onWarning?.('Could not verify the subagent ' + child + ' after the start; it is checked again next time')
+        continue
+      }
+      const turns = await this.sideTurns(child).catch((error: unknown) => {
+        this.settings.onWarning?.('Could not read the turns of the subagent ' + child + ': ' +
+          (error instanceof Error ? error.message : String(error)))
+        return undefined
+      })
+      const last = object(turns?.at(-1))
+      // A child Codex still runs after a restart: /stop interrupts it like one this process saw start.
+      if (this.threadId === main && last.status === 'inProgress' && typeof last.id === 'string') {
+        this.childTurns.set(child, last.id)
+        continue
+      }
+      if (this.threadId !== main || (last.status !== 'completed' && last.status !== 'failed') ||
+          typeof last.id !== 'string') continue
+      this.childFinished(main, child, last.id, last.status)
+    }
   }
 
   private receiveTurnEvent(active: Turn, method: string, params: Record<string, unknown>, progress: boolean): void {
@@ -1195,7 +1713,7 @@ export class CodexSession {
   }
 
   private runningTurns(): Turn[] {
-    return [this.active, this.goalTurn, ...this.sides.values(), ...this.publicTurns.values()].filter((turn): turn is Turn => !!turn?.id && !turn.stop)
+    return [this.mainTurn, ...this.publicTurns.values()].filter((turn): turn is Turn => !!turn?.id && !turn.stop)
   }
 
   private async approveInTurn(
@@ -1225,6 +1743,7 @@ export class CodexSession {
   }
 
   async requestPolicyApproval({ sessionId, operation, ...request }: PolicyApprovalRequest): Promise<ApprovalDecision> {
+    await this.startSettled()
     const approve = this.settings.approve
     if (!approve) return 'decline'
     // The hook can identify the session even when it has no turn or tool-use ID.
@@ -1232,16 +1751,13 @@ export class CodexSession {
     const threadId = sessionId ?? operation?.threadId
     // Unidentified (no session, no turn): nothing shows it is not a guest thread, so no owner card.
     if (threadId === undefined) return 'decline'
-    if (this.publicThreads.has(threadId) || this.agentSideThreads.has(threadId) || this.isForwardThread(threadId)) return 'decline'
-    if (!operation || !request.cwd) return approve(request)
+    if (this.publicThreads.has(threadId) || this.isForwardThread(threadId)) return 'decline'
+    if (!operation || !request.cwd) return this.trustedFallback(threadId) ? approve(request) : 'decline'
     const matches = this.runningTurns().filter(turn => turn.threadId === operation.threadId)
       .flatMap(owner => [owner, ...owner.children.values()].filter(execution => execution.id === operation.turnId)
         .map(execution => ({ owner, execution })))
     const scope = matches.length === 1 ? matches[0] : await this.approvalExecution(operation.threadId, operation.turnId)
-    if (!scope) {
-      const untrusted = this.runningTurns().some(turn => turn.untrusted && turn.threadId === operation.threadId)
-      return untrusted ? 'decline' : approve(request)
-    }
+    if (!scope) return this.trustedFallback(operation.threadId) ? approve(request) : 'decline'
     if (scope.owner.untrusted) return 'decline'
     const { owner, execution } = scope
     const canRecordReceipt = owner.threadId === operation.threadId
@@ -1259,6 +1775,16 @@ export class CodexSession {
       })
     }
     return decision
+  }
+
+  /**
+   * An approval request the bridge cannot tie to one execution reaches the owner only when a trusted turn
+   * provably runs on that thread (or is its subagent's parent) and no untrusted turn does: a forward's or
+   * another agent's turn never gets an owner card, and neither does a request while no turn runs.
+   */
+  private trustedFallback(threadId: string): boolean {
+    const owners = this.runningTurns().filter(turn => turn.threadId === threadId || turn.children.has(threadId))
+    return owners.length > 0 && owners.every(turn => !turn.untrusted)
   }
 
   private async approvalExecution(threadId: string, turnId: string): Promise<{ owner: Turn; execution: Execution } | undefined> {
@@ -1281,6 +1807,8 @@ export class CodexSession {
   }
 
   private async requestApproval({ id, method, params }: CodexServerRequest) {
+    // A request that arrives before the turn/start response bound its turn waits for that binding (never binds it).
+    await this.startSettled()
     if (method === 'item/tool/call') {
       const { threadId, turnId, callId, namespace, tool, arguments: args } = params
       const run = this.settings.chatAction
@@ -1292,7 +1820,7 @@ export class CodexSession {
         run(JSON.stringify([threadId, turnId, callId]), args, () => !signal.aborted && this.runningTurns().includes(turn), tool))
     }
     if (method === 'item/tool/requestUserInput') {
-      const current = this.goalTurn?.id === params.turnId ? this.goalTurn : this.active
+      const current = this.mainTurn
       if (!current || current.stop || current.untrusted || current.threadId !== params.threadId ||
           current.id !== params.turnId) return { answers: {} }
       const ask = this.settings.ask

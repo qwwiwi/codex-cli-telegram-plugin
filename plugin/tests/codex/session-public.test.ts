@@ -32,6 +32,8 @@ class FakeRpc {
     if (method === 'thread/start') return Promise.resolve({ thread: { id: 'thread-' + this.calls.length }, model: 'gpt-test' })
     if (method === 'thread/resume') return Promise.resolve({ thread: { id: (params as { threadId: string }).threadId } })
     if (method === 'turn/start') return Promise.resolve({ turn: { id: 'turn-' + ++this.turns } })
+    // The turn gate reads the main thread before every start (turn-roles.md T07).
+    if (method === 'thread/read') return Promise.resolve({ thread: { id: params.threadId, status: { type: 'idle' } } })
     if (method === 'mcpServerStatus/list') {
       const cursor = (params as { cursor?: string }).cursor
       const page = this.mcpPages[cursor ? Number(cursor) : 0]

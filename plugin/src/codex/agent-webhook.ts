@@ -14,7 +14,6 @@ import { z } from 'zod'
 
 import type { Logger } from '../log.js'
 import { bearerEquals } from '../webhook/http.js'
-import { routeWhileBusy, type ParallelSettings, type SideRegistry } from './parallel.js'
 import { agentFramePrefix, unverifiedSenderMark } from './provenance.js'
 
 export const AGENT_WEBHOOK_BODY_LIMIT = 64 * 1024
@@ -55,8 +54,6 @@ export interface AgentDelivery {
 }
 
 export type DeliverOutcome = 'accepted' | 'duplicate' | 'full' | 'stopping'
-
-export type AgentRoute = { route: 'start' } | { route: 'queue' } | { route: 'side'; thread?: string }
 
 const payloadSchema = z.object({
   message: z.string().refine(text => text.trim().length > 0, 'empty message'),
@@ -190,20 +187,6 @@ export function agentOwnerNotice(message: string, sender: AgentSender,
   const prefix = chars.slice(0, noticeChars - 1).join('')
   const excerpt = /\s/u.test(chars[noticeChars - 1] ?? '') ? prefix : prefix.replace(/\S+$/u, '')
   return label + ' ' + excerpt.trimEnd() + '…'
-}
-
-/**
- * Where an agent message goes. Idle Codex starts a turn; a busy one queues it,
- * or opens a side thread when the parallel mode allows. Never the main turn:
- * an agent message must not steer the owner's running task.
- */
-export function routeAgentMessage(text: string,
-  state: { busy: boolean; parallel: ParallelSettings; sides: SideRegistry }): AgentRoute {
-  if (!state.busy) return { route: 'start' }
-  if (!state.parallel.enabled) return { route: 'queue' }
-  const decision = routeWhileBusy({ text },
-    { keywords: state.parallel.keywords, maxParallel: state.parallel.maxParallel, sides: state.sides })
-  return decision.route === 'side' ? decision : { route: 'queue' }
 }
 
 function json(status: number, body: Record<string, unknown>): Response {

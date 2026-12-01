@@ -75,11 +75,11 @@ const runMainInput = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).t
   const ownerId = 42, brainScope = 'test', verification = false, stopping = false, epoch = 0, stopEpoch = 0
   const bot = { botInfo: { id: 7 } }
   const messages = [first], sender = ownerProvenance
-  const forward = first.forward_origin ? { kind: 'forward' } : undefined
+  const forwarded = !!first.forward_origin
   ${section('    const brainKey =', '    function brainRecovery(')}
   return (async () => {
     let brainTurn
-    ${section('          const confirmedVoice =', '          const isolate = turnOrigin.isolate')}
+    ${section('          const confirmedVoice =', '          const ownerTurnOrigin = ownerOrigin(turnOrigin)')}
     ${section('          const voiceError = first.voice', '          const prompt =')}
     return onTurn(turnOrigin, brainTurn)
   })()
@@ -228,9 +228,10 @@ test.each(['forwarded', 'foreign reply', 'failed transcription'])('%s voice keep
     const forwarded = scenario === 'forwarded'
     expect(origin).toMatchObject({
       origin: 'owner-forward', inputKind: forwarded ? 'forward' : 'voice',
-      role: forwarded ? 'guest' : 'owner', isolate: forwarded,
+      role: forwarded ? 'guest' : 'owner', isolate: false,
     })
-    await bridge.sessionStarted('main', forwarded ? 'guest' : 'owner')
+    // Single session: a forward runs on the owner's registered main thread, still without a write permit.
+    await bridge.sessionStarted('main', 'owner')
     await turn.run(async () => {
       expect(await sendTurn(bridge, 'turn-1')).toBe('')
       expect(await bridge.permits.get('turn-1')).toBeNull()
@@ -765,6 +766,28 @@ test('the latest completed compaction exports a fresh handoff for the next owner
   expect(text).not.toContain('First question')
   expect(await bridge.firstTurnContext('main')).toBe('')
   expect((await bridge.memoryCommand(cmd('handoff'))).text).toContain('Replacement question')
+})
+
+test('R3-A3: a foreign turn\'s plan never replaces the owner\'s plan or supplies the next handoff step', async () => {
+  const { bridge } = await fixture()
+  await bridge.sessionStarted('main', 'owner')
+  await bridge.firstTurnContext('main')
+  await bridge.planUpdated({ sessionId: 'main', turnId: 'owner-1', steps: [{ step: 'Owner step', status: 'pending' }] })
+  const forward = bridge.execution('guest', { ...direct(2), origin: 'owner-forward' })
+  await forward.run(async () => {
+    // A plan event that arrives before the foreign turn id is known is dropped too.
+    await bridge.planUpdated({ sessionId: 'main', turnId: 'foreign-1', steps: [{ step: 'Early injected', status: 'pending' }] })
+    await bridge.request(async () => ({ turn: { id: 'foreign-1' } }), 'turn/start',
+      { threadId: 'main', input: [{ type: 'text', text: 'post' }] })
+    await bridge.planUpdated({ sessionId: 'main', turnId: 'foreign-1', steps: [{ step: 'Injected step', status: 'pending' }] })
+  })
+  await bridge.planUpdated({ sessionId: 'main', turnId: 'foreign-1', steps: [{ step: 'Late injected', status: 'pending' }] })
+  await bridge.compactionSeen({ sessionId: 'main', phase: 'started' })
+  await bridge.compactionSeen({ sessionId: 'main', phase: 'completed' })
+  const text = await bridge.firstTurnContext('main')
+  expect(text).toContain('Owner step')
+  expect(text).not.toContain('injected')
+  expect(text).not.toContain('Injected')
 })
 
 test('a rejected first turn/start keeps the degraded handoff and the retry delivers the same payload', async () => {
