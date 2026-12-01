@@ -84,7 +84,7 @@ function harness(options: { steerable?: string; recoveringInbox?: boolean; steer
   const calls: string[] = []
   const codex = {
     steerableTurn: options.steerable,
-    steer: async (text: string) => { calls.push('steer'); return options.steer ? options.steer() : true },
+    steer: async () => { calls.push('steer'); return options.steer ? options.steer() : true },
   }
   const handler = rawBind({
     inbox, codex, calls, flags: { recoveringInbox: options.recoveringInbox ?? false },
