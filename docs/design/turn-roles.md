@@ -31,9 +31,13 @@ What the bridge does now:
   `settingsUpdated` (T37), the goal taint and its automatic pause (T41), the restore before `/goal` (T18-T22:
   `/goal` now sends `thread/goal/set` at once, T21).
 - **The role still matters to the bridge.** A foreign turn never reaches owner approval cards (every approval
-  is declined), owner questions or Telegram chat actions, and its text never triggers owner-only bridge actions
-  (restart, memory, files, leases; `turn-origin.ts` `turnIntent`, tests `forward-followups.test.ts` S1,
-  `origin-carrier.test.ts` O1-6..O1-8, `server-voice-stop.test.ts` S1).
+  is declined), owner questions or Telegram chat actions, and its text never triggers owner-only bridge actions.
+  Two layers, each with its own tests:
+  - in the Telegram handler (`server.ts` `bot.on('message')`): a forwarded slash command, «остановись» / «отмени»
+    and «обнови кодекс» run nothing (`forwarded ? undefined :`, `!forwarded &&`); pinned by
+    `server-message-handler.test.ts` "opus B1 M5a/M5c/M5d", which drives the production handler;
+  - in the turn (restart, memory, files, leases; `turn-origin.ts` `turnIntent`): `forward-followups.test.ts` S1,
+    `origin-carrier.test.ts` O1-6..O1-8, `server-voice-stop.test.ts` S1 (the memory writer only).
 - **The permission hook** treats owner and foreign turns alike: the read-only rule for foreign turns
   (`untrusted-tools.ts`) is deleted. Its hard denials for secrets (`.secrets`, `.env`, `*.pem`, `*.key`, SSH
   keys; `security/permission-policy.ts`) apply to every turn.
