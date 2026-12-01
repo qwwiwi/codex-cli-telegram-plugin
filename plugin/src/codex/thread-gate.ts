@@ -293,8 +293,15 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
       const idle = event.type === 'readOk' && (event.status === 'idle' || event.status === 'notLoaded')
       if (s.phase === 'verifying') {
         if (idle) {
-          // T02 / T03: Codex reports no running turn; a turn the gate still knew is over.
           s.verifyFailures = 0
+          // A start without an id whose one fresh turn already ended (seen during the read): that turn was its own.
+          const fresh = s.turn?.noId ? newSinceSend() : []
+          const ended = fresh.length === 1 ? s.early[fresh[0]!] : undefined
+          if (ended && ended !== 'started') {
+            bindStarted(fresh[0]!)
+            return done()
+          }
+          // T02 / T03: Codex reports no running turn; a turn the gate still knew is over.
           dropTurn()
           s.early = {}
           persist()
@@ -311,12 +318,13 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
         if (current?.noId) {
           // A start accepted without an id (T13): the head is its turn only when it is the one turn seen starting
           // after the send. Any other head is tracked on its own; the request ends as failed (never re-sent).
+          // bindStarted reads (and then clears) `early`: a completion seen during the read settles the start at once.
           const fresh = newSinceSend()
-          s.early = {}
           if (fresh.length === 1 && fresh[0] === head.id) {
             bindStarted(head.id)
             return done()
           }
+          s.early = {}
           dropTurn()
           fx.push({ type: 'warn', code: 'unbound-start' })
         }
@@ -531,8 +539,8 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
         s.early[id] ??= 'started'
         return done()
       }
-      if (s.phase === 'verifying' && s.turn?.noId) {
-        // Kept for the verify read: it may name this turn as the head.
+      if ((s.phase === 'verifying' || s.phase === 'unverified') && s.turn?.noId) {
+        // Kept for the verify read (also one retried after a failed read): it may name this turn as the head.
         s.early[id] ??= 'started'
         return done()
       }
@@ -549,7 +557,8 @@ export function reduce(previous: GateState, event: GateEvent): { state: GateStat
         return done()
       }
       // T17: another turn's completion changes nothing; while starting it is kept for T11.
-      if ((s.phase === 'preflight' || s.phase === 'starting' || (s.phase === 'verifying' && s.turn?.noId)) &&
+      if ((s.phase === 'preflight' || s.phase === 'starting' ||
+           ((s.phase === 'verifying' || s.phase === 'unverified') && s.turn?.noId)) &&
           s.turn?.id !== event.id) {
         s.early[event.id] = resultStatus(event.status)
         if (s.phase === 'starting' && s.turn?.compactAcked && !s.seenAtSend.includes(event.id)) bindStarted(event.id)

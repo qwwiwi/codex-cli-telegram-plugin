@@ -156,6 +156,20 @@ test('review queued-turn.ts:18 a gate record write failure keeps the owner messa
   expect(backoff.next()).toBe(60_000)
   backoff.reset()
   expect(backoff.next()).toBe(1000)
+  // While a delay runs nothing else may start the queue (the gate's admissible, the end of the task): only the
+  // retry timer, which releases the hold first.
+  const hold = new PersistBackoff(1000, 60_000)
+  expect(hold.holding(0)).toBe(false)
+  expect(hold.next(0)).toBe(1000)
+  expect(hold.holding(0)).toBe(true)
+  expect(hold.holding(999)).toBe(true)
+  expect(hold.holding(1000)).toBe(false)
+  hold.next(5000)
+  hold.release()
+  expect(hold.holding(5000)).toBe(false)
+  hold.next(6000)
+  hold.reset()
+  expect(hold.holding(6000)).toBe(false)
   // An ordinary "not now" waits for the gate's admissible signal: no timer.
   inbox.take()
   claim()

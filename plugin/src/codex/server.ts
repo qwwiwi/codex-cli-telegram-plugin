@@ -2821,6 +2821,9 @@ async function main(): Promise<void> {
     function startNext(): void {
       // A restart or an update holds the maintenance reservation: messages wait in the inbox.
       if (admission.blocker()) return
+      // A start whose gate record could not be written waits for its retry timer (PersistBackoff), not for the
+      // gate's admissible signal or the end of the task: those come at once and would retry in a tight loop.
+      if (persistBackoff.holding()) return
       try { restartHandoff?.recover(inbox) } catch (error) { warnError(error, 'Could not restore a saved restart verification') }
       let messages: Message[] | undefined
       // Nothing starts while the main thread's gate is busy or holds a goal (admission above); a start the gate
@@ -3056,7 +3059,12 @@ async function main(): Promise<void> {
           const held = stopping ? undefined : requeueRefused(inbox, first.message_id, error)
           if (held) {
             log.info('Turn held until the main-thread gate admits it', { messageId: first.message_id, reason: held.reason })
-            if (held.reason === 'persist') setTimeout(() => { if (!stopping) startNext() }, persistBackoff.next()).unref?.()
+            if (held.reason === 'persist') {
+              setTimeout(() => {
+                persistBackoff.release()
+                if (!stopping) startNext()
+              }, persistBackoff.next()).unref?.()
+            }
             progressResult = 'Работа отложена'
             return
           }
@@ -3087,7 +3095,7 @@ async function main(): Promise<void> {
       if (messages[0]) bufferAlbum(id, messages[0])
     }
     // Turn roles (turn-roles.md 7): the saved main thread is resumed and checked with Codex before anything is
-    // admitted; a turn Codex still runs keeps its recorded role and the restriction until it ends.
+    // admitted; a turn Codex still runs keeps its recorded role until it ends.
     await codex.connectMain().catch((error: unknown) => warnError(error, 'Could not verify the Codex main thread at startup'))
     if (controls.goalThread && controls.goalThread === codex.currentThread) {
       try {

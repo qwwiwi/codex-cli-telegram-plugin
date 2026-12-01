@@ -50,11 +50,13 @@ an agent message reaches a model that can write the workspace, use the network a
 Review findings of `02935a8` that still apply without modes, closed here:
 
 - `queued-turn.ts:18`: a start refused because the gate record could not be written goes back to the queue
-  head (never dropped) and is retried on a timer with backoff (`PersistBackoff`, 1 s doubling to 60 s), since
-  no admissible signal follows it.
+  head (never dropped) and is retried on a timer with backoff (`PersistBackoff`, 1 s doubling to 60 s). The
+  gate is idle again at once, so its admissible signal and the end of the task would retry it in a tight loop:
+  while the delay runs `startNext` is held, and only the retry timer releases it.
 - `thread-gate.ts:360`: a `turn/start` answered without a turn id binds a turn only when exactly one turn was
-  seen starting after the send and the verify read names it; any other head is tracked as an observed turn of
-  unknown (foreign) role and the request settles `failed` (`noId`, T13).
+  seen starting after the send and the verify read names it (or, on an idle read, the one such turn already
+  ended; its result settles the start); any other head is tracked as an observed turn of unknown (foreign) role
+  and the request settles `failed` (`noId`, T13). Turns seen while a failed verify read is retried count too.
 - `session.ts:835`: only the answer of the latest gate read is a gate event (`readSeq`); a superseded verify
   read's late "idle" never answers a later preflight or verification.
 

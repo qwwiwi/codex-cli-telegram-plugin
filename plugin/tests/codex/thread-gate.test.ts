@@ -199,6 +199,27 @@ test('T13 a response without a turn id binds only a turn seen starting after the
   expect(none.state.phase).toBe('idle')
 })
 
+test('review: a start without an id whose own turn ends during the verify read settles with that result, never stuck', () => {
+  const unseen = () => step(idle(), { type: 'requestStart', role: 'owner', source: 'owner', token: 1 }, readIdle,
+    { type: 'startMalformed', token: 1 }).state
+  // The read was answered with the turn still running, but its completion arrived before the answer.
+  const active = step(unseen(), { type: 'turnStarted', id: 'mine' }, { type: 'turnCompleted', id: 'mine', status: 'completed' },
+    { type: 'readOk', status: 'active', head: { id: 'mine', status: 'inProgress' } })
+  expect(active.effects).toContainEqual({ type: 'bound', token: 1, turnId: 'mine' })
+  expect(active.effects).toContainEqual({ type: 'settle', token: 1, status: 'completed' })
+  expect(active.state.phase).toBe('idle')
+  expect(active.state.turn).toBeUndefined()
+  // The read says idle: the one fresh turn that completed is the start's own, with its result.
+  const idleRead = step(unseen(), { type: 'turnStarted', id: 'mine' }, { type: 'turnCompleted', id: 'mine', status: 'completed' }, readIdle)
+  expect(idleRead.effects).toContainEqual({ type: 'settle', token: 1, status: 'completed' })
+  expect(idleRead.state.phase).toBe('idle')
+  // A failed read leaves the thread unverified; a turn that starts meanwhile is still the start's candidate.
+  const retried = step(unseen(), { type: 'readFailed' }, { type: 'turnStarted', id: 'mine' }, { type: 'retryVerify' },
+    { type: 'readOk', status: 'active', head: { id: 'mine', status: 'inProgress' } })
+  expect(retried.effects).toContainEqual({ type: 'bound', token: 1, turnId: 'mine' })
+  expect(retried.state.turn).toMatchObject({ id: 'mine', role: 'owner', token: 1 })
+})
+
 test('T14 a refused start fails and goes idle at once, the owner\'s and a foreign one alike', () => {
   for (const role of ['untrusted', 'owner'] as const) {
     const { state, effects } = step(idle(), { type: 'requestStart', role, source: role === 'owner' ? 'owner' : 'forward', token: 1 },

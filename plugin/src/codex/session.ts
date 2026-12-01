@@ -1424,7 +1424,9 @@ export class CodexSession {
       return
     }
     const phase = this.gate?.phase
-    if (phase !== 'preflight' && phase !== 'starting' && phase !== 'verifying') return
+    // A start without an id waits through a failed verify read (unverified) for the turn that may be its own.
+    if (phase !== 'preflight' && phase !== 'starting' && phase !== 'verifying' &&
+        !(phase === 'unverified' && this.gate?.turn?.noId)) return
     const events = this.earlyEvents.get(turnId) ?? []
     if (events.length >= 200 || (!this.earlyEvents.has(turnId) && this.earlyEvents.size >= 8)) return
     events.push({ method, params })

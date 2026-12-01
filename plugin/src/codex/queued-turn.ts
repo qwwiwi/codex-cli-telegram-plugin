@@ -1,6 +1,6 @@
 // The queue side of the main thread's turn gate (docs/design/turn-roles.md 4.1): one admission rule fed by the
 // gate, one requeue of a start the gate refused, one drain signal (the gate's admissible -> startNext), and a
-// retry timer for the one refusal no admissible signal will follow (a gate record that could not be written).
+// held retry timer for the one refusal that "now" would only repeat (a gate record that could not be written).
 
 import type { CodexInbox } from './inbox.js'
 import { TurnRefusedError } from './session.js'
@@ -11,24 +11,39 @@ export function mainThreadBusy(codex: { readonly isRunning: boolean; readonly go
 }
 
 /**
- * Retry delays for a start refused because its gate record could not be written (a full or read-only disk):
- * nothing was sent to Codex, the gate stays idle and sends no admissible signal, so the queue tries again on a timer.
+ * Retry delays for a start refused because its gate record could not be written (a full or read-only disk).
+ * Nothing was sent to Codex and the gate is idle again at once, so its admissible signal and the end of the task
+ * would start the same message right away: while a delay runs the queue is held (`holding`), and only the retry
+ * timer, which releases the hold first, starts it again.
  */
 export class PersistBackoff {
   private failures = 0
+  private heldUntil = 0
 
   constructor(private readonly baseMs = 1000, private readonly maxMs = 60_000) {}
 
-  /** The next delay: baseMs, doubling up to maxMs. */
-  next(): number {
+  /** The next delay (baseMs, doubling up to maxMs); the queue is held until it has passed. */
+  next(now = Date.now()): number {
     const delay = Math.min(this.maxMs, this.baseMs * 2 ** Math.min(this.failures, 30))
     this.failures += 1
+    this.heldUntil = now + delay
     return delay
   }
 
-  /** A start went through: the next failure waits baseMs again. */
+  /** True while a retry delay runs: nothing but the retry timer may start the queue. */
+  holding(now = Date.now()): boolean {
+    return now < this.heldUntil
+  }
+
+  /** The retry timer fired: the queue may start. */
+  release(): void {
+    this.heldUntil = 0
+  }
+
+  /** A start went through: no hold, and the next failure waits baseMs again. */
   reset(): void {
     this.failures = 0
+    this.heldUntil = 0
   }
 }
 
