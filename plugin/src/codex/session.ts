@@ -4,7 +4,7 @@ import { resolve as resolvePath } from 'node:path'
 import { CodexRpc, CodexRpcError, object, type CodexEvent, type CodexServerRequest, type Json } from './rpc.js'
 import {
   canReplace, hookRole, initialGate, isBusy, reduce, steerTarget,
-  type GateEffect, type GateEvent, type GateRecord, type GateState, type Mode, type RefuseReason, type Source,
+  type GateEffect, type GateEvent, type GateRecord, type GateState, type RefuseReason, type Source,
   type ThreadStatusType, type TurnStatus,
 } from './thread-gate.js'
 import { ThreadGateStore, threadGatePath } from './thread-gate-store.js'
@@ -53,19 +53,20 @@ export type CodexSandboxPolicy =
 
 /**
  * The turn gate (thread-gate.ts) refused a start, compaction or /goal before anything was sent to Codex: the
- * thread is busy, holds a goal, is in a mode transition or is not verified. A refused turn was never sent as
- * turn/start, so its message goes back to the queue head.
+ * thread is busy, holds a goal, sets a goal or is not verified. A refused turn was never sent as turn/start, so
+ * its message goes back to the queue head.
  */
 export class TurnRefusedError extends Error {
-  constructor(readonly reason: RefuseReason | 'restore-refused' | 'refused') {
+  constructor(readonly reason: RefuseReason | 'refused') {
     super('The Codex main thread cannot take this now: ' + reason)
     this.name = 'TurnRefusedError'
   }
 }
 
-// Per-turn options. An untrusted turn answers input the owner did not write
-// (a forward, another agent, the subagent wake): it runs read-only without network
-// or approvals and never reaches owner approval cards, owner questions or Telegram chat actions.
+// Per-turn options. An untrusted turn answers input the owner did not write (a forward, another agent, the
+// subagent wake). It runs in the same thread with the owner's configured mode (owner decision, turn-roles.md 0:
+// no per-turn sandbox switch), its input delimited as data; the bridge never lets it reach owner approval
+// cards, owner questions or Telegram chat actions.
 export interface TurnOptions {
   untrusted?: boolean
   /** Where the input came from; recorded with the turn (turn-roles.md 3.2). */
@@ -171,7 +172,7 @@ type Settings = {
   onSubagentFinished?: (event: SubagentFinished) => boolean | void
   /** The main thread's turn gate is idle again: queued turns may start (turn-roles.md 4.1). */
   onAdmissible?: () => void
-  /** Something the owner must hear about the main thread's turn gate (a collision, a refused restore, ...). */
+  /** Something the owner must hear about the main thread's turn gate (a collision, an unverifiable thread). */
   onGateAlert?: (code: string) => void
   /** The gate's goal hold changed (thread/goal/updated, thread/goal/set, thread/goal/get). */
   onGoalChange?: (active: boolean) => void
@@ -189,8 +190,6 @@ type StartRequest = {
   reject: (error: Error) => void
   persistFailed?: true
 }
-
-const restrictedPolicy = { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } } as const
 
 /** A public thread whose folder or skills are outside its role's allowlist; it never gets a turn. */
 class PublicThreadRefused extends Error {
@@ -330,8 +329,9 @@ export class CodexSession {
   private readonly gateQueue: GateEvent[] = []
   private readonly gateWaiters: Array<() => void> = []
   private readonly startWaiters: Array<() => void> = []
-  // The restore the opening of the thread started (T20/T03): a turn asked for right after the open waits for it.
-  private connectRestore = false
+  // The gate's thread reads: only the answer of the latest one is a gate event (a superseded verify read's late
+  // "idle" must never answer a later preflight or verification).
+  private readSeq = 0
   // reconcileSubagents was asked for while the main thread was not idle: it runs at the next admissible.
   private reconcileWhenIdle = false
   // Item events of a turn id the gate has not bound yet (preflight/starting/verifying), replayed on binding.
@@ -420,7 +420,7 @@ export class CodexSession {
 
   /**
    * Startup (turn-roles.md 7): resumes the saved main thread and checks it with Codex before anything is admitted.
-   * The resume reply's mode and the persisted record decide; a turn Codex still runs is bound with its recorded role.
+   * A turn Codex still runs is bound with the role the persisted record gives it.
    */
   async connectMain(): Promise<void> {
     const id = this.threadId
@@ -458,7 +458,7 @@ export class CodexSession {
     const id = object(response.thread).id
     if (typeof id !== 'string' || !id || id === source) throw new Error('Codex did not return a forked thread')
     this.saveThread(id)
-    this.connectGate(id, response, false)
+    this.connectGate(id, false)
     await this.registerMain(id)
     return id
   }
@@ -497,10 +497,9 @@ export class CodexSession {
   }
 
   /**
-   * thread/goal/set takes no sandbox or approval fields (ThreadGoalSetParams): an active goal starts its turns with
-   * the thread settings, which an untrusted turn may have left restricted. So /goal (active) goes through the gate:
-   * refused while a turn is bound or a transition runs (T35), the owner mode restored first (T22/T18), refused with
-   * a clear error when that restore is refused (T19). A pause is never held (T24).
+   * /goal (active) goes through the gate: refused while a turn is bound or another goal set is in flight (T35),
+   * else sent at once (T21); its turns run with the thread's settings, which are always the owner's. A pause is
+   * never held (T24).
    */
   async setGoal(threadId: string, status: 'active' | 'paused', objective?: string,
     origin: 'user' | 'automatic' = 'user'): Promise<void> {
@@ -614,7 +613,7 @@ export class CodexSession {
   /**
    * Runs one main-thread turn through the turn gate: the gate reads the thread first (Codex steers a turn/start on
    * a busy thread into the running turn, turn_processor.rs:722-763), records the turn, sends turn/start with the
-   * role's mode and settles only on the turn's own turn/completed. Throws TurnRefusedError when the gate says
+   * owner's mode and settles only on the turn's own turn/completed. Throws TurnRefusedError when the gate says
    * "not now"; nothing was sent then.
    */
   async run(text: string, imagePaths: readonly string[] = [], onStarted?: (turnId: string) => void,
@@ -665,10 +664,9 @@ export class CodexSession {
     return threadId
   }
 
-  // Resolves once the gate is not in the middle of its startup check (nor of the restore that check started).
+  // Resolves once the gate is not in the middle of a check of the thread.
   private settledGate(): Promise<void> {
-    const phase = this.gate?.phase
-    if (phase !== 'verifying' && !(phase === 'restoring' && this.connectRestore)) return Promise.resolve()
+    if (this.gate?.phase !== 'verifying') return Promise.resolve()
     return new Promise(resolve => this.gateWaiters.push(resolve))
   }
 
@@ -679,56 +677,26 @@ export class CodexSession {
     return new Promise(resolve => this.startWaiters.push(resolve))
   }
 
-  // The gate of a thread that was just opened: a fresh (started or forked) thread is idle with the mode Codex
-  // reported (T40); a resumed one starts unverified with the persisted record and is checked first (T01).
-  private connectGate(threadId: string, reply: Json, resumed: boolean): void {
+  // The gate of a thread that was just opened: a fresh (started or forked) thread is idle (T40); a resumed one
+  // starts unverified with the persisted record and is checked first (T01).
+  private connectGate(threadId: string, resumed: boolean): void {
     if (this.verifyTimer) clearTimeout(this.verifyTimer)
     this.verifyTimer = undefined
     this.verifyDelayMs = 2000
     this.gateEpoch += 1
     this.earlyEvents.clear()
     this.mainTurn = undefined
-    const reported = reply.approvalPolicy !== undefined && reply.sandbox !== undefined
     if (resumed) {
-      const record = this.gateStore.read(threadId)
-      // The resume reply is Codex's own statement and wins; the record's mode only fills a reply without one.
-      const mode = reported ? this.classifyMode(reply.approvalPolicy, reply.sandbox) : record.mode
-      this.gate = initialGate(threadId, 'unverified', 'unknown', record.turn)
-      this.connectRestore = true
-      this.dispatch({ type: 'connect', mode })
+      this.gate = initialGate(threadId, 'unverified', this.gateStore.read(threadId).turn)
+      this.dispatch({ type: 'connect' })
       return
     }
     try {
       this.gateStore.delete()
     } catch {
-      // A stale record of another thread reads as unknown anyway.
+      // A stale record of another thread reads as no turn anyway.
     }
-    const mode = this.classifyMode(reply.approvalPolicy, reply.sandbox)
-    this.gate = initialGate(threadId, 'idle', mode)
-    // An idle thread that does not hold the owner mode restores at once (T20).
-    if (mode !== 'owner') {
-      this.connectRestore = true
-      this.dispatch({ type: 'settingsUpdated', mode })
-    }
-  }
-
-  /** Owner, restricted or unknown: what an approvalPolicy/sandbox pair Codex reported means (turn-roles.md 5.2). */
-  private classifyMode(approvalPolicy: unknown, sandbox: unknown): Mode {
-    const policy = object(sandbox)
-    if (approvalPolicy === restrictedPolicy.approvalPolicy && policy.type === 'readOnly' && policy.networkAccess === false) {
-      return 'restricted'
-    }
-    const owner = this.ownerMode()
-    if (approvalPolicy !== owner.approvalPolicy || policy.type !== owner.sandboxPolicy.type) return 'unknown'
-    if (owner.sandboxPolicy.type !== 'workspaceWrite') return 'owner'
-    const roots = Array.isArray(policy.writableRoots) ? policy.writableRoots : undefined
-    const expected = owner.sandboxPolicy.writableRoots
-    const same = roots !== undefined && roots.length === expected.length &&
-      roots.every(root => typeof root === 'string' && expected.includes(resolvePath(root))) &&
-      policy.networkAccess === owner.sandboxPolicy.networkAccess &&
-      policy.excludeTmpdirEnvVar === owner.sandboxPolicy.excludeTmpdirEnvVar &&
-      policy.excludeSlashTmp === owner.sandboxPolicy.excludeSlashTmp
-    return same ? 'owner' : 'unknown'
+    this.gate = initialGate(threadId, 'idle')
   }
 
   /** Feeds one event to the gate and runs its effects; events raised meanwhile are queued, in order. */
@@ -756,8 +724,7 @@ export class CodexSession {
       this.gateQueue.length = 0
     }
     const phase = this.gate?.phase
-    if (phase !== 'restoring' && phase !== 'verifying') this.connectRestore = false
-    if (phase !== 'verifying' && !(phase === 'restoring' && this.connectRestore)) {
+    if (phase !== 'verifying') {
       for (const wake of this.gateWaiters.splice(0)) wake()
     }
     if (phase !== 'preflight' && phase !== 'starting') {
@@ -834,9 +801,14 @@ export class CodexSession {
     const threadId = gate.thread
     const back = (event: GateEvent) => { if (this.gateEpoch === epoch) this.dispatch(event) }
     switch (effect.type) {
-      case 'sendRead':
-        void this.readGateThread(threadId, effect.purpose === 'verify').then(back)
+      case 'sendRead': {
+        // The gate waits for one read at a time: a newer read supersedes every older one still on the wire.
+        const seq = ++this.readSeq
+        void this.readGateThread(threadId, effect.purpose === 'verify').then(event => {
+          if (seq === this.readSeq) back(event)
+        })
         return
+      }
       case 'sendTurnStart': {
         const start = this.starts.get(effect.token)
         if (!start) return
@@ -849,7 +821,8 @@ export class CodexSession {
           // The effort is sent with every turn: a fresh or resumed thread would otherwise fall back to the model default.
           ...(effort ? { effort } : {}),
           ...(this.settings.reasoningSummary ? { summary: 'auto' } : {}),
-          ...this.turnPermissions(effect.role === 'untrusted'),
+          // Every turn, the owner's and a foreign one alike, states the owner's configured mode (turn-roles.md 0).
+          ...this.ownerMode(),
           input: [
             { type: 'text', text: start.text, text_elements: [] },
             ...start.imagePaths.map(path => ({ type: 'localImage', path })),
@@ -870,30 +843,13 @@ export class CodexSession {
           () => back({ type: 'compactOk', token: effect.token }),
           (error: unknown) => { if (rpcFailure(error) === 'rejected') back({ type: 'startRefused', token: effect.token }) })
         return
-      case 'sendRestore':
-        // thread/settings/update (experimental in 0.172.0; the bridge opts into experimentalApi) puts the owner's
-        // mode back into the thread settings without starting a turn. A success means "applied" (F4). It has no
-        // private timeout: an unanswered restore closes the connection (T38), it never lets the next turn in (D2).
-        void this.rpc.request('thread/settings/update', { threadId, ...this.ownerMode() }).then(
-          () => back({ type: 'restoreOk' }),
-          (error: unknown) => {
-            if (rpcFailure(error) !== 'rejected') return
-            this.settings.onWarning?.('Could not restore the owner mode: ' + (error instanceof Error ? error.message : String(error)))
-            back({ type: 'restoreRefused' })
-          })
-        return
       case 'sendGoalSet': {
-        const request = effect.token !== undefined ? this.goalRequests.get(effect.token) : undefined
+        const request = this.goalRequests.get(effect.token)
         void this.rpc.request('thread/goal/set', {
-          // The gate's own pause (T41) is sent as the owner's: the root relay admits origin automatic only for an
-          // active goal with an objective.
           threadId, status: effect.status, origin: request?.origin ?? 'user',
           ...(request?.objective ? { objective: request.objective, tokenBudget: null } : {}),
-        }).then(() => { if (effect.token !== undefined) back({ type: 'goalSetOk', token: effect.token }) },
-          (error: unknown) => {
-            if (effect.token !== undefined && rpcFailure(error) === 'rejected') back({ type: 'goalSetRefused', token: effect.token })
-            else if (effect.token === undefined) this.settings.onWarning?.('Could not pause a goal the bridge did not set')
-          })
+        }).then(() => back({ type: 'goalSetOk', token: effect.token }),
+          (error: unknown) => { if (rpcFailure(error) === 'rejected') back({ type: 'goalSetRefused', token: effect.token }) })
         return
       }
       case 'sendInterrupt':
@@ -944,8 +900,7 @@ export class CodexSession {
         if (!request) return
         this.goalRequests.delete(effect.token)
         if (effect.ok) request.resolve()
-        else request.reject(new TurnRefusedError(effect.reason === 'restore-refused' ? 'restore-refused'
-          : (effect.reason as RefuseReason | undefined) ?? 'refused'))
+        else request.reject(new TurnRefusedError(effect.reason ?? 'refused'))
         return
       }
       case 'steer':
@@ -1013,17 +968,9 @@ export class CodexSession {
     return this.runningTurns().some(turn => turn.threadId === threadId && turn.id === turnId && turn.untrusted === true)
   }
 
-  // Turn overrides. Codex 0.172.0 stores turn/start overrides in the thread settings for every later turn
-  // (turn_processor.rs turn_start_inner -> Op::ThreadSettings), including the goal turns it starts by itself.
-  // So every turn states its mode: an untrusted turn the restricted one, an owner turn the owner's.
-  private turnPermissions(untrusted: boolean):
-    { approvalPolicy: 'on-request' | 'never'; sandboxPolicy: CodexSandboxPolicy } {
-    // A forward's, webhook's or other agent's turn reads the workspace only: no writes, no network, no
-    // approvals (the public lane sends the same readOnly policy, public-profile.ts publicTurnParams).
-    if (untrusted) return { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }
-    return this.ownerMode()
-  }
-
+  // The owner's configured mode (KROT_CODEX_SANDBOX, approvals as configured). Codex 0.172.0 stores turn/start
+  // overrides in the thread settings for every later turn (turn_processor.rs turn_start_inner ->
+  // Op::ThreadSettings), so every turn states it and the goal turns Codex starts by itself inherit it.
   private ownerMode(): { approvalPolicy: 'on-request' | 'never'; sandboxPolicy: CodexSandboxPolicy } {
     const { approvalPolicy, sandbox } = this.permissions()
     return {
@@ -1119,9 +1066,9 @@ export class CodexSession {
   threadRole(threadId: string): ThreadRole {
     if (this.publicThreads.has(threadId)) return 'public'
     if (this.isForwardThread(threadId)) return 'guest'
-    // The main thread runs owner and untrusted turns one after another: while an untrusted turn runs there its
-    // tool calls are an agent's (R4-2), so the permission hook holds them to reading files. The gate answers owner
-    // only for a verified thread that holds the owner mode with no untrusted turn and no restore in flight.
+    // The main thread runs owner and untrusted turns one after another: while an untrusted turn runs there it is
+    // an agent's. Both roles may use tools (the permission hook's secret hard-deny holds for each); the role tells
+    // who the turn answers. The gate answers owner only for a verified thread with no untrusted turn.
     if (threadId === this.threadId) {
       return this.gate?.thread === threadId && hookRole(this.gate) === 'owner' ? 'owner' : 'agent'
     }
@@ -1370,7 +1317,7 @@ export class CodexSession {
     this.model = typeof reply.model === 'string' ? reply.model : undefined
     if (id !== this.threadId) this.usage = undefined
     this.saveThread(id)
-    this.connectGate(id, reply, expected !== null)
+    this.connectGate(id, expected !== null)
     if (this.mainRegistered !== id) await this.registerMain(id)
     return id
   }
@@ -1441,10 +1388,6 @@ export class CodexSession {
       this.gate?.thread === params.threadId
     if (main && method === 'thread/goal/updated') {
       this.dispatch({ type: 'goalUpdated', status: object(params.goal).status === 'active' ? 'active' : 'off' })
-    }
-    if (main && method === 'thread/settings/updated') {
-      const settings = object(params.threadSettings)
-      this.dispatch({ type: 'settingsUpdated', mode: this.classifyMode(settings.approvalPolicy, settings.sandboxPolicy) })
     }
     if (main && typeof observedId === 'string') this.receiveMainTurn(method, params, observedId)
     this.trackSubagent(method, params)

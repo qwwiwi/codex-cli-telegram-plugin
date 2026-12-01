@@ -737,7 +737,7 @@ assert allowed({'method':'thread/goal/set', 'params':{'threadId':'thread','statu
   expect(check.exitCode).toBe(0)
 })
 
-test('root relay admits an agent turn and the owner restore only in the restricted workspace shape', () => {
+test('root relay admits an agent turn and an owner turn only in the restricted workspace shape', () => {
   const check = Bun.spawnSync(['python3', '-B', '-c', `
 import runpy
 import sys
@@ -761,7 +761,7 @@ assert not turn(approvalPolicy='never', sandboxPolicy={'type': 'readOnly', 'netw
 assert not turn(approvalPolicy='on-request', sandboxPolicy={'type': 'readOnly', 'networkAccess': False}), 'forward approval'
 assert turn(approvalPolicy='never', sandboxPolicy=policy()), 'agent turn'
 assert turn(approvalPolicy='never', sandboxPolicy=policy(writableRoots=[config.workspace + '/sub'])), 'sub root'
-assert turn(approvalPolicy='on-request', sandboxPolicy=policy()), 'owner restore'
+assert turn(approvalPolicy='on-request', sandboxPolicy=policy()), 'owner turn'
 assert not turn(approvalPolicy='never'), 'policy alone'
 assert not turn(sandboxPolicy=policy()), 'sandbox alone'
 assert not turn(approvalPolicy='never', sandboxPolicy={'type': 'dangerFullAccess'}), 'full access'
@@ -786,34 +786,32 @@ assert not allowed({'method': 'thread/fork', 'params': dict(fork, lastTurnId=7)}
   expect(check.exitCode).toBe(0)
 })
 
-test('root relay admits the turn/start the bridge sends for an agent turn and the owner turn after it', async () => {
+test('root relay admits the turn/start the bridge sends for a foreign turn and the owner turn after it; it refuses thread/settings/update', async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'krot-relay-turns-'))
   const log = join(workspace, 'requests.jsonl')
   const session = new CodexSession({
     cwd: workspace, stateFile: join(workspace, 'thread.json'), env: { ...process.env, KROT_FAKE_LOG: log },
     command: [process.execPath, join(import.meta.dir, 'fake-app-server.ts'), 'chatgpt'],
-    // The relay opens every thread with approvals on; the owner restore must match it.
+    // The relay opens every thread with approvals on; every turn's mode must match it.
     approve: async () => 'decline',
   }, () => {})
   try {
     await session.initialize()
-    // The turn gate admits the next start only once the restore after an untrusted turn has answered.
     const idle = async () => { for (let i = 0; i < 200 && session.isRunning; i++) await Bun.sleep(2) }
     expect((await session.run('agent', [], undefined, { untrusted: true })).status).toBe('completed')
     await idle()
     expect((await session.run('owner')).status).toBe('completed')
     const thread = session.currentThread
     if (!thread) throw new Error('No main thread')
-    // R4-1: forward, then /goal: the owner-mode restore the bridge sends must pass the relay too.
+    // Forward, then /goal: one mode for every turn, so nothing but the turns themselves states it.
     await session.run('forward', [], undefined, { untrusted: true })
     await idle()
     await session.setGoal(thread, 'active', 'Ship the release')
     const requests = (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [])
       .map(line => JSON.parse(line) as { method: string; params: Record<string, unknown> })
     const turns = requests.filter(entry => entry.method === 'turn/start').map(entry => entry.params)
-    expect(turns.map(turn => turn.approvalPolicy)).toEqual(['never', 'on-request', 'never'])
-    const restores = requests.filter(entry => entry.method === 'thread/settings/update').map(entry => entry.params)
-    expect(restores.length).toBeGreaterThanOrEqual(2)
+    expect(turns.map(turn => turn.approvalPolicy)).toEqual(['on-request', 'on-request', 'on-request'])
+    expect(requests.map(entry => entry.method)).not.toContain('thread/settings/update')
     const check = Bun.spawnSync(['python3', '-B', '-c', `
 import json
 import runpy
@@ -822,20 +820,14 @@ ${localConfig}
 
 allowed = runpy.run_path(sys.argv[1])['allowed_request']
 config.workspace = sys.argv[2]
-turns, restores = json.load(sys.stdin)
+turns = json.load(sys.stdin)
 opened = {turn['threadId'] for turn in turns}
 for turn in turns:
     assert allowed({'method': 'turn/start', 'params': turn}, opened, config), turn
-for restore in restores:
-    assert allowed({'method': 'thread/settings/update', 'params': restore}, opened, config), restore
-    # Only the owner shape on an opened thread, never more than a turn/start may carry.
-    assert not allowed({'method': 'thread/settings/update', 'params': dict(restore, threadId='other')}, opened, config)
-    assert not allowed({'method': 'thread/settings/update', 'params': dict(restore, sandboxPolicy={'type': 'dangerFullAccess'})}, opened, config)
-    assert not allowed({'method': 'thread/settings/update', 'params': dict(restore, model='other')}, opened, config)
-    assert not allowed({'method': 'thread/settings/update', 'params': {'threadId': restore['threadId']}}, opened, config)
-    assert not allowed({'method': 'thread/settings/update', 'params': dict(restore, approvalPolicy='never', sandboxPolicy={'type': 'readOnly', 'networkAccess': False})}, opened, config)
-    assert not allowed({'method': 'thread/settings/update', 'params': restore}, opened, config, guest_opened={restore['threadId']})
-`, relay, workspace], { stdin: Buffer.from(JSON.stringify([turns, restores])), stderr: 'pipe' })
+    # The bridge no longer switches modes: the relay admits no settings update at all.
+    update = {'threadId': turn['threadId'], 'approvalPolicy': turn['approvalPolicy'], 'sandboxPolicy': turn['sandboxPolicy']}
+    assert not allowed({'method': 'thread/settings/update', 'params': update}, opened, config), update
+`, relay, workspace], { stdin: Buffer.from(JSON.stringify(turns)), stderr: 'pipe' })
     expect(check.stderr.toString()).toBe('')
     expect(check.exitCode).toBe(0)
   } finally {

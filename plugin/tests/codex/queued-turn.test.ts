@@ -6,7 +6,7 @@ import type { Message } from 'grammy/types'
 
 import { CodexInbox } from '../../src/codex/inbox.js'
 import { ownerProvenance } from '../../src/codex/provenance.js'
-import { mainThreadBusy, runQueuedTurn } from '../../src/codex/queued-turn.js'
+import { mainThreadBusy, PersistBackoff, runQueuedTurn } from '../../src/codex/queued-turn.js'
 import type { CodexEvent, Json } from '../../src/codex/rpc.js'
 import { CodexSession, TurnRefusedError } from '../../src/codex/session.js'
 import { TurnAdmission } from '../../src/codex/turn-admission.js'
@@ -96,11 +96,13 @@ test('R-opus-1 with Brain on, an owner message quoting foreign text during an ac
   expect(calls.map(call => call.method)).not.toContain('turn/start')
   expect(inbox.isQueued(4)).toBe(true)
   expect(notices).toEqual([])
-  // The goal ends: the gate's admissible signal drains the queue; the quote runs restricted.
+  // The goal ends: the gate's admissible signal drains the queue; the quote runs as foreign input in the owner's mode.
   emit('thread/goal/updated', { threadId: 'main', goal: { status: 'complete' } })
   await until(() => calls.some(call => call.method === 'turn/start'))
   expect(calls.find(call => call.method === 'turn/start')!.params)
-    .toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+    .toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } })
+  await until(() => session.isRunning)
+  expect(session.threadRole('main')).toBe('agent')
   expect(runs).toBe(1)
   expect(notices).toEqual([])
 })
@@ -121,10 +123,8 @@ test('R-opus-2 a start refused by the gate goes back to the queue head without a
   expect(inbox.active).toBeUndefined()
   expect(inbox.isQueued(8)).toBe(true)
   expect(inbox.take()!.map(item => item.message_id)).toEqual([8])
-  // A gate record that cannot be written is no "not now": requeueing it would loop at once (review finding).
+  inbox.take()
   inbox.start(8, classifyTurn(group, 42, ownerProvenance, { brain: false, key: 'k' }))
-  await expect(runQueuedTurn(inbox, 8, () => Promise.reject(new TurnRefusedError('persist')))).rejects.toBeInstanceOf(TurnRefusedError)
-  expect(inbox.isQueued(8)).toBe(false)
   // Any other failure is the caller's: no requeue, the error goes on.
   await expect(runQueuedTurn(inbox, 8, () => Promise.reject(new Error('Codex turn failed')))).rejects.toThrow('Codex turn failed')
   expect(inbox.isQueued(8)).toBe(false)
@@ -132,4 +132,33 @@ test('R-opus-2 a start refused by the gate goes back to the queue head without a
   inbox.assignTurn(8, 'turn-1')
   await expect(runQueuedTurn(inbox, 8, () => Promise.reject(new TurnRefusedError('busy')))).rejects.toBeInstanceOf(TurnRefusedError)
   expect(inbox.isQueued(8)).toBe(false)
+})
+
+test('review queued-turn.ts:18 a gate record write failure keeps the owner message queued and retries it with backoff', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krot-queued-persist-'))
+  dirs.push(root)
+  const inbox = new CodexInbox(root, 42)
+  expect(inbox.receive(message(8), ownerProvenance)).toBe('accepted')
+  const group = inbox.take()!
+  const claim = () => inbox.start(8, classifyTurn(group, 42, ownerProvenance, { brain: false, key: 'k' }))
+  claim()
+  const backoff = new PersistBackoff(1000, 60_000)
+  const refused = () => Promise.reject(new TurnRefusedError('persist'))
+  // Nothing was sent to Codex: the message goes back to the queue head with a retry delay (no admissible will come).
+  expect(await runQueuedTurn(inbox, 8, refused, backoff)).toEqual({ kind: 'held', reason: 'persist', retryInMs: 1000 })
+  expect(inbox.isQueued(8)).toBe(true)
+  expect(inbox.active).toBeUndefined()
+  expect(inbox.take()!.map(item => item.message_id)).toEqual([8])
+  claim()
+  expect(await runQueuedTurn(inbox, 8, refused, backoff)).toEqual({ kind: 'held', reason: 'persist', retryInMs: 2000 })
+  // The delay grows to its cap and starts over after a start that went through.
+  for (let i = 0; i < 10; i++) backoff.next()
+  expect(backoff.next()).toBe(60_000)
+  backoff.reset()
+  expect(backoff.next()).toBe(1000)
+  // An ordinary "not now" waits for the gate's admissible signal: no timer.
+  inbox.take()
+  claim()
+  expect(await runQueuedTurn(inbox, 8, () => Promise.reject(new TurnRefusedError('busy')), backoff))
+    .toEqual({ kind: 'held', reason: 'busy' })
 })

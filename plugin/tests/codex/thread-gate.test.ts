@@ -9,6 +9,8 @@ import {
 } from '../../src/codex/thread-gate.js'
 import { ThreadGateStore, threadGatePath } from '../../src/codex/thread-gate-store.js'
 
+// The turn gate without mode switching (owner decision, turn-roles.md 0): admission, turn binding, roles, /goal.
+
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
@@ -23,8 +25,9 @@ function step(state: GateState, ...events: GateEvent[]): { state: GateState; eff
 }
 
 const types = (effects: GateEffect[]) => effects.map(effect => effect.type)
-const idle = (mode: 'owner' | 'restricted' | 'unknown' = 'owner') => initialGate('main', 'idle', mode)
+const idle = () => initialGate('main', 'idle')
 const readIdle: GateEvent = { type: 'readOk', status: 'idle' }
+const goalOn = (): GateState => step(idle(), { type: 'requestGoal', status: 'active', token: 3 }, { type: 'goalSetOk', token: 3 }).state
 
 /** An untrusted (or owner) turn started and bound with id `u1` (or the given id). */
 function running(role: 'owner' | 'untrusted' = 'untrusted', id = 'u1', state = idle()): GateState {
@@ -32,60 +35,45 @@ function running(role: 'owner' | 'untrusted' = 'untrusted', id = 'u1', state = i
     { type: 'startOk', token: 1, turnId: id }).state
 }
 
-test('T01 connect takes the mode from the resume reply and reads the thread', () => {
-  const { state, effects } = step(initialGate('main', 'unverified', 'unknown'), { type: 'connect', mode: 'restricted' })
+test('T01 connect reads the thread; the unverified thread is nobody\'s owner thread yet', () => {
+  const { state, effects } = step(initialGate('main', 'unverified'), { type: 'connect' })
   expect(state.phase).toBe('verifying')
-  expect(state.mode).toBe('restricted')
   expect(effects).toEqual([{ type: 'sendRead', purpose: 'verify' }])
   expect(hookRole(state)).toBe('agent')
 })
 
-test('T02 a verified idle thread in owner mode becomes idle and drains the queue', () => {
-  const { state, effects } = step(initialGate('main', 'unverified', 'unknown'), { type: 'connect', mode: 'owner' }, readIdle)
+test('T02/T03 a verified idle thread becomes idle and drains the queue, whatever turn the record named', () => {
+  const { state, effects } = step(initialGate('main', 'unverified'), { type: 'connect' }, readIdle)
   expect(state.phase).toBe('idle')
   expect(types(effects)).toEqual(['sendRead', 'persist', 'admissible'])
   expect(hookRole(state)).toBe('owner')
-  // A record turn of an earlier process is over: dropped, nothing restores in owner mode.
-  const recorded = step(initialGate('main', 'unverified', 'unknown', { role: 'owner', source: 'owner', id: 'o1' }),
-    { type: 'connect', mode: 'owner' }, { type: 'readOk', status: 'notLoaded' })
-  expect(recorded.state.turn).toBeUndefined()
-  expect(recorded.effects).toContainEqual({ type: 'persist', record: { v: 1, thread: 'main', mode: 'owner' } })
-})
-
-test('T03 a verified idle thread in restricted or unknown mode restores before it admits anything', () => {
-  for (const mode of ['restricted', 'unknown'] as const) {
-    const { state, effects } = step(initialGate('main', 'unverified', 'unknown', { role: 'untrusted', source: 'forward' }),
-      { type: 'connect', mode }, readIdle)
-    expect(state.phase).toBe('restoring')
-    expect(types(effects)).toContain('sendRestore')
-    expect(types(effects)).not.toContain('admissible')
-    expect(hookRole(state)).toBe('agent')
-    expect(state.turn).toBeUndefined()
+  for (const turn of [{ role: 'owner', source: 'owner', id: 'o1' }, { role: 'untrusted', source: 'forward' }] as const) {
+    const recorded = step(initialGate('main', 'unverified', turn), { type: 'connect' }, { type: 'readOk', status: 'notLoaded' })
+    expect(recorded.state.turn).toBeUndefined()
+    expect(recorded.state.phase).toBe('idle')
+    expect(recorded.effects).toContainEqual({ type: 'persist', record: { v: 1, thread: 'main' } })
+    expect(types(recorded.effects)).toContain('admissible')
   }
 })
 
 test('T04 an active thread binds the in-progress turn with the recorded role; without a record it is untrusted', () => {
   const active: GateEvent = { type: 'readOk', status: 'active', head: { id: 'u1', status: 'inProgress' } }
-  const recorded = step(initialGate('main', 'unverified', 'unknown', { role: 'untrusted', source: 'forward' }),
-    { type: 'connect', mode: 'restricted' }, active)
+  const recorded = step(initialGate('main', 'unverified', { role: 'untrusted', source: 'forward' }), { type: 'connect' }, active)
   expect(recorded.state.phase).toBe('running')
   expect(recorded.state.turn).toMatchObject({ role: 'untrusted', source: 'forward', id: 'u1' })
-  expect(types(recorded.effects)).not.toContain('sendRestore')
-  const owner = step(initialGate('main', 'unverified', 'unknown', { role: 'owner', source: 'owner', id: 'u1' }),
-    { type: 'connect', mode: 'owner' }, active)
+  const owner = step(initialGate('main', 'unverified', { role: 'owner', source: 'owner', id: 'u1' }), { type: 'connect' }, active)
   expect(owner.state.turn).toMatchObject({ role: 'owner', id: 'u1' })
   expect(hookRole(owner.state)).toBe('owner')
-  const none = step(initialGate('main', 'unverified', 'unknown'), { type: 'connect', mode: 'owner' }, active)
+  const none = step(initialGate('main', 'unverified'), { type: 'connect' }, active)
   expect(none.state.turn).toMatchObject({ role: 'untrusted', source: 'unknown', id: 'u1' })
   expect(hookRole(none.state)).toBe('agent')
   // A record naming another turn does not lend its role.
-  const other = step(initialGate('main', 'unverified', 'unknown', { role: 'owner', source: 'owner', id: 'o0' }),
-    { type: 'connect', mode: 'owner' }, active)
+  const other = step(initialGate('main', 'unverified', { role: 'owner', source: 'owner', id: 'o0' }), { type: 'connect' }, active)
   expect(other.state.turn).toMatchObject({ role: 'untrusted', id: 'u1' })
 })
 
 test('T05 an unreadable or inconsistent thread stays unverified and admits nothing', () => {
-  const start = step(initialGate('main', 'unverified', 'unknown'), { type: 'connect', mode: 'owner' }).state
+  const start = step(initialGate('main', 'unverified'), { type: 'connect' }).state
   for (const event of [{ type: 'readFailed' }, { type: 'readOk', status: 'systemError' },
     { type: 'readOk', status: 'active', head: { id: 'x', status: 'completed' } },
     { type: 'readOk', status: 'active' }] as GateEvent[]) {
@@ -115,16 +103,14 @@ test('T07 a start in idle reads the thread before turn/start', () => {
   expect(hookRole(state)).toBe('agent')
 })
 
-test('T08 an idle preflight persists the record, then sends turn/start with the role\'s mode', () => {
+test('T08 an idle preflight persists the record, then sends turn/start', () => {
   const { state, effects } = step(idle(), { type: 'requestStart', role: 'untrusted', source: 'forward', token: 1 }, readIdle)
   expect(state.phase).toBe('starting')
-  expect(state.mode).toBe('restricted')
   expect(effects.slice(1)).toEqual([
-    { type: 'persist', record: { v: 1, thread: 'main', mode: 'restricted', turn: { role: 'untrusted', source: 'forward' } } },
+    { type: 'persist', record: { v: 1, thread: 'main', turn: { role: 'untrusted', source: 'forward' } } },
     { type: 'sendTurnStart', token: 1, role: 'untrusted' },
   ])
   const owner = step(idle(), { type: 'requestStart', role: 'owner', source: 'owner', token: 2 }, readIdle)
-  expect(owner.state.mode).toBe('owner')
   expect(owner.effects.at(-1)).toEqual({ type: 'sendTurnStart', token: 2, role: 'owner' })
 })
 
@@ -158,8 +144,8 @@ test('T11 a turn that completed before its response is settled once the response
     { type: 'startOk', token: 1, turnId: 'u1' })
   expect(effects).toContainEqual({ type: 'bound', token: 1, turnId: 'u1' })
   expect(effects).toContainEqual({ type: 'settle', token: 1, status: 'completed' })
-  expect(state.phase).toBe('restoring')
-  expect(types(effects).filter(type => type === 'sendRestore')).toHaveLength(1)
+  expect(state.phase).toBe('idle')
+  expect(types(effects)).toContain('admissible')
 })
 
 test('T12 a response carrying an id seen before the send is a collision: interrupt, alert, untrusted', () => {
@@ -169,38 +155,58 @@ test('T12 a response carrying an id seen before the send is a collision: interru
   const { state, effects } = step(base, { type: 'requestStart', role: 'owner', source: 'owner', token: 2 }, readIdle,
     { type: 'startOk', token: 2, turnId: 'o1' })
   expect(state.turn).toMatchObject({ id: 'o1', role: 'untrusted', collision: true })
-  expect(state.mode).toBe('unknown')
   expect(effects).toContainEqual({ type: 'sendInterrupt', turnId: 'o1' })
   expect(effects).toContainEqual({ type: 'alertOwner', code: 'turn-collision' })
   expect(hookRole(state)).toBe('agent')
   expect(steerTarget(state)).toBeUndefined()
   const done = step(state, { type: 'turnCompleted', id: 'o1', status: 'completed' })
   expect(done.effects).toContainEqual({ type: 'settle', token: 2, status: 'interrupted' })
-  expect(done.state.phase).toBe('restoring')
+  expect(done.state.phase).toBe('idle')
 })
 
-test('T13 a response without a turn id goes to verifying and sends no restore', () => {
-  const { state, effects } = step(idle(), { type: 'requestStart', role: 'untrusted', source: 'forward', token: 1 }, readIdle,
-    { type: 'startMalformed', token: 1 })
-  expect(state.phase).toBe('verifying')
-  expect(state.turn).toMatchObject({ role: 'untrusted', token: 1 })
-  expect(types(effects)).not.toContain('sendRestore')
-  expect(effects.at(-1)).toEqual({ type: 'sendRead', purpose: 'verify' })
-  expect(hookRole(state)).toBe('agent')
+test('T13 a response without a turn id binds only a turn seen starting after the send', () => {
+  const sent = () => step(idle(), { type: 'requestStart', role: 'owner', source: 'owner', token: 1 }, readIdle).state
+  // The one new turn seen before the response is the start's own.
+  const seen = step(sent(), { type: 'turnStarted', id: 'mine' }, { type: 'startMalformed', token: 1 })
+  expect(seen.state.turn).toMatchObject({ id: 'mine', role: 'owner', token: 1 })
+  expect(seen.effects).toContainEqual({ type: 'bound', token: 1, turnId: 'mine' })
+  // Nothing seen: Codex's read decides.
+  const unseen = step(sent(), { type: 'startMalformed', token: 1 })
+  expect(unseen.state.phase).toBe('verifying')
+  expect(unseen.effects.at(-1)).toEqual({ type: 'sendRead', purpose: 'verify' })
+  expect(hookRole(unseen.state)).toBe('agent')
+  // Review (thread-gate.ts:360): a head the start never saw starting is not its turn: the request fails, the head
+  // is tracked on its own as nobody's owner turn.
+  const other = step(unseen.state, { type: 'readOk', status: 'active', head: { id: 'x9', status: 'inProgress' } })
+  expect(other.effects).toContainEqual({ type: 'settle', token: 1, status: 'failed' })
+  expect(other.effects).toContainEqual({ type: 'warn', code: 'unbound-start' })
+  expect(types(other.effects)).not.toContain('bound')
+  expect(other.state.turn).toMatchObject({ id: 'x9', role: 'untrusted', source: 'unknown' })
+  expect(other.state.turn?.token).toBeUndefined()
+  expect(steerTarget(other.state)).toBeUndefined()
+  // A turn that started during the read and is the head is the start's own.
+  const late = step(unseen.state, { type: 'turnStarted', id: 'mine' },
+    { type: 'readOk', status: 'active', head: { id: 'mine', status: 'inProgress' } })
+  expect(late.effects).toContainEqual({ type: 'bound', token: 1, turnId: 'mine' })
+  expect(late.state.turn).toMatchObject({ id: 'mine', role: 'owner', token: 1 })
+  // Two new turns: no guessing, the head is not the request's.
+  const two = step(unseen.state, { type: 'turnStarted', id: 'a' }, { type: 'turnStarted', id: 'b' },
+    { type: 'readOk', status: 'active', head: { id: 'a', status: 'inProgress' } })
+  expect(two.effects).toContainEqual({ type: 'settle', token: 1, status: 'failed' })
+  // An idle thread: the start ran nothing the gate can deliver.
+  const none = step(unseen.state, readIdle)
+  expect(none.effects).toContainEqual({ type: 'settle', token: 1, status: 'failed' })
+  expect(none.state.phase).toBe('idle')
 })
 
-test('T14 a refused untrusted start restores; a refused owner start in owner mode goes idle', () => {
-  const untrusted = step(idle(), { type: 'requestStart', role: 'untrusted', source: 'forward', token: 1 }, readIdle,
-    { type: 'startRefused', token: 1 })
-  expect(untrusted.effects).toContainEqual({ type: 'settle', token: 1, status: 'failed' })
-  expect(untrusted.state.phase).toBe('restoring')
-  expect(untrusted.state.mode).toBe('unknown')
-  expect(types(untrusted.effects)).toContain('sendRestore')
-  const owner = step(idle(), { type: 'requestStart', role: 'owner', source: 'owner', token: 1 }, readIdle,
-    { type: 'startRefused', token: 1 })
-  expect(owner.state.phase).toBe('idle')
-  expect(types(owner.effects)).toContain('admissible')
-  expect(types(owner.effects)).not.toContain('sendRestore')
+test('T14 a refused start fails and goes idle at once, the owner\'s and a foreign one alike', () => {
+  for (const role of ['untrusted', 'owner'] as const) {
+    const { state, effects } = step(idle(), { type: 'requestStart', role, source: role === 'owner' ? 'owner' : 'forward', token: 1 },
+      readIdle, { type: 'startRefused', token: 1 })
+    expect(effects).toContainEqual({ type: 'settle', token: 1, status: 'failed' })
+    expect(state.phase).toBe('idle')
+    expect(types(effects)).toContain('admissible')
+  }
 })
 
 test('T15 an owner turn ends only on its own turn/completed', () => {
@@ -212,15 +218,14 @@ test('T15 an owner turn ends only on its own turn/completed', () => {
   expect(types(effects)).toContain('admissible')
 })
 
-test('T16 an untrusted turn\'s completion sends exactly one restore and admits nothing until it answers', () => {
+test('T16 a foreign turn\'s completion admits the queue at once: no transition follows it', () => {
   const { state, effects } = step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' })
-  expect(state.phase).toBe('restoring')
-  expect(types(effects).filter(type => type === 'sendRestore')).toHaveLength(1)
-  expect(types(effects)).not.toContain('admissible')
-  expect(gateRecord(state)).toEqual({ v: 1, thread: 'main', mode: 'restricted' })
+  expect(state.phase).toBe('idle')
+  expect(types(effects)).toEqual(['settle', 'persist', 'admissible'])
+  expect(gateRecord(state)).toEqual({ v: 1, thread: 'main' })
+  expect(hookRole(state)).toBe('owner')
   expect(step(state, { type: 'requestStart', role: 'owner', source: 'owner', token: 5 }).effects)
-    .toEqual([{ type: 'refuse', token: 5, reason: 'transition' }])
-  expect(hookRole(state)).toBe('agent')
+    .toEqual([{ type: 'sendRead', purpose: 'preflight' }])
 })
 
 test('T17 another turn\'s turn/completed changes nothing', () => {
@@ -230,63 +235,14 @@ test('T17 another turn\'s turn/completed changes nothing', () => {
   expect(effects).toEqual([])
 })
 
-test('T18 a successful restore sets owner mode and drains the queue', () => {
-  const restoring = step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' }).state
-  const { state, effects } = step(restoring, { type: 'restoreOk' })
-  expect(state.phase).toBe('idle')
-  expect(state.mode).toBe('owner')
-  expect(types(effects)).toEqual(['persist', 'admissible'])
-  expect(hookRole(state)).toBe('owner')
-})
-
-test('T19 a refused restore stays restricted, refuses /goal and still admits turns that carry their mode', () => {
-  const restoring = step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' }).state
-  const { state, effects } = step(restoring, { type: 'restoreRefused' })
-  expect(state.phase).toBe('idle')
-  expect(state.mode).toBe('restricted')
-  expect(types(effects)).toEqual(['warn', 'alertOwner', 'admissible'])
-  expect(hookRole(state)).toBe('agent')
-  // /goal restores first; refused again, the goal is refused.
-  const goal = step(state, { type: 'requestGoal', status: 'active', token: 7 }, { type: 'restoreRefused' })
-  expect(goal.effects).toContainEqual({ type: 'goalResult', token: 7, ok: false, reason: 'restore-refused' })
-  expect(types(goal.effects)).not.toContain('sendGoalSet')
-  // An owner turn carries the owner mode itself.
-  const owner = step(goal.state, { type: 'requestStart', role: 'owner', source: 'owner', token: 8 }, readIdle,
-    { type: 'startOk', token: 8, turnId: 'o2' })
-  expect(owner.state.mode).toBe('owner')
-  expect(hookRole(owner.state)).toBe('owner')
-})
-
-test('T20 an idle thread that is not in owner mode restores by itself, once', () => {
-  const { state, effects } = step(idle('owner'), { type: 'settingsUpdated', mode: 'restricted' })
-  expect(state.phase).toBe('restoring')
-  expect(types(effects).filter(type => type === 'sendRestore')).toHaveLength(1)
-  const again = step(state, { type: 'settingsUpdated', mode: 'unknown' })
-  expect(types(again.effects)).not.toContain('sendRestore')
-  // A refused restore stops the loop.
-  const refused = step(state, { type: 'restoreRefused' }, { type: 'settingsUpdated', mode: 'restricted' })
-  expect(types(refused.effects).filter(type => type === 'sendRestore')).toHaveLength(0)
-})
-
-test('T21 /goal in owner mode restores the owner mode, then sends thread/goal/set', () => {
-  const { state, effects } = step(idle(), { type: 'requestGoal', status: 'active', token: 3 })
-  expect(state.phase).toBe('restoring')
-  expect(effects).toEqual([{ type: 'sendRestore' }])
-  const set = step(state, { type: 'restoreOk' })
-  expect(set.state.phase).toBe('goal-setting')
-  expect(set.effects.at(-1)).toEqual({ type: 'sendGoalSet', status: 'active', token: 3 })
-})
-
-test('T22 /goal on a restricted thread restores first, then sets the goal', () => {
-  const restricted = step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' }, { type: 'restoreRefused' }).state
-  const { state, effects } = step(restricted, { type: 'requestGoal', status: 'active', token: 3 }, { type: 'restoreOk' })
-  expect(types(effects)).toEqual(['sendRestore', 'persist', 'sendGoalSet'])
-  expect(state.mode).toBe('owner')
-  expect(state.phase).toBe('goal-setting')
-})
-
-test('T23 goal set outcome: active on success, unchanged on refusal', () => {
-  const setting = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }, { type: 'restoreOk' }).state
+test('T21/T23 /goal sends thread/goal/set at once; active on success, unchanged on refusal', () => {
+  const { state: setting, effects } = step(idle(), { type: 'requestGoal', status: 'active', token: 3 })
+  expect(setting.phase).toBe('goal-setting')
+  expect(effects).toEqual([{ type: 'sendGoalSet', status: 'active', token: 3 }])
+  // Also right after a foreign turn: nothing waits for a mode.
+  const afterForward = step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' },
+    { type: 'requestGoal', status: 'active', token: 4 })
+  expect(afterForward.effects.at(-1)).toEqual({ type: 'sendGoalSet', status: 'active', token: 4 })
   const ok = step(setting, { type: 'goalSetOk', token: 3 })
   expect(ok.state.goal).toBe('active')
   expect(ok.state.phase).toBe('idle')
@@ -298,17 +254,19 @@ test('T23 goal set outcome: active on success, unchanged on refusal', () => {
 })
 
 test('T24 pausing a goal is admitted in every connected phase', () => {
-  for (const state of [idle(), running(), step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' }).state,
-    initialGate('main', 'unverified', 'unknown')]) {
+  for (const state of [idle(), running(), goalOn(), initialGate('main', 'unverified'),
+    step(idle(), { type: 'requestGoal', status: 'active', token: 3 }).state]) {
     expect(step(state, { type: 'requestGoal', status: 'paused', token: 4 }).effects)
       .toEqual([{ type: 'sendGoalSet', status: 'paused', token: 4 }])
   }
+  // A successful pause turns the hold off at once and drains the queue.
+  const paused = step(goalOn(), { type: 'requestGoal', status: 'paused', token: 4 }, { type: 'goalSetOk', token: 4 })
+  expect(paused.state.goal).toBe('off')
+  expect(types(paused.effects)).toEqual(['sendGoalSet', 'goalResult', 'goalChanged', 'admissible'])
 })
 
 test('T25 a turn Codex starts while the goal is active is the owner\'s goal turn', () => {
-  const active = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }, { type: 'restoreOk' },
-    { type: 'goalSetOk', token: 3 }).state
-  const { state } = step(active, { type: 'turnStarted', id: 'g1' })
+  const { state } = step(goalOn(), { type: 'turnStarted', id: 'g1' })
   expect(state.turn).toMatchObject({ role: 'owner', source: 'goal', id: 'g1' })
   expect(hookRole(state)).toBe('owner')
   expect(steerTarget(state)).toBe('g1')
@@ -317,7 +275,7 @@ test('T25 a turn Codex starts while the goal is active is the owner\'s goal turn
 })
 
 test('T25b the first goal turn\'s turn/started before the thread/goal/set response is the owner\'s goal turn', () => {
-  const setting = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }, { type: 'restoreOk' }).state
+  const setting = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }).state
   const { state } = step(setting, { type: 'turnStarted', id: 'g1' }, { type: 'goalSetOk', token: 3 })
   expect(state.phase).toBe('running')
   expect(state.goal).toBe('active')
@@ -340,21 +298,16 @@ test('T26 a turn Codex starts after an owner turn with steers is the owner\'s', 
   expect(plain.state.turn).toMatchObject({ role: 'untrusted', source: 'unknown' })
 })
 
-test('T27 an unexplained turn is untrusted and is followed by a restore', () => {
+test('T27 an unexplained turn is untrusted; its end admits the queue', () => {
   const { state, effects } = step(idle(), { type: 'turnStarted', id: 'x1' })
   expect(state.turn).toMatchObject({ role: 'untrusted', source: 'unknown', id: 'x1' })
   expect(effects).toContainEqual({ type: 'warn', code: 'unexpected-turn' })
   expect(hookRole(state)).toBe('agent')
   const done = step(state, { type: 'turnCompleted', id: 'x1', status: 'completed' })
-  expect(done.state.phase).toBe('restoring')
-  expect(types(done.effects)).toContain('sendRestore')
-  // During a restore the turn keeps its role and the late restoreOk does not make it owner.
-  const restoring = step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' }).state
-  const during = step(restoring, { type: 'turnStarted', id: 'x2' }, { type: 'restoreOk' })
-  expect(during.state.turn).toMatchObject({ role: 'untrusted', id: 'x2' })
-  expect(during.state.mode).not.toBe('owner')
-  const after = step(during.state, { type: 'turnCompleted', id: 'x2', status: 'completed' })
-  expect(types(after.effects)).toContain('sendRestore')
+  expect(done.state.phase).toBe('idle')
+  expect(types(done.effects)).toContain('admissible')
+  // Its answer is nobody's to deliver: the session delivers only goal and pending-input results.
+  expect(done.effects).toContainEqual({ type: 'observedResult', turnId: 'x1', source: 'unknown', status: 'completed' })
 })
 
 test('T28 turn/started during preflight or starting never binds the turn', () => {
@@ -382,25 +335,29 @@ test('T29 a compaction binds the first turn/started after its response and is no
   // Its turn/started before the `{}` response binds once the response arrives.
   const early = step(idle(), { type: 'requestCompact', token: 1 }, readIdle, { type: 'turnStarted', id: 'c1' }, { type: 'compactOk', token: 1 })
   expect(early.state.turn).toMatchObject({ id: 'c1', source: 'compact' })
-  // Not in restricted mode.
-  expect(step(idle('restricted'), { type: 'requestCompact', token: 2 }).effects).toEqual([{ type: 'refuse', token: 2, reason: 'transition' }])
+  // Two new turns before the response: no guessing; Codex's read decides and binds neither to the compaction.
+  const two = step(idle(), { type: 'requestCompact', token: 1 }, readIdle, { type: 'turnStarted', id: 'c1' },
+    { type: 'turnStarted', id: 'x1' }, { type: 'compactOk', token: 1 })
+  expect(two.state.phase).toBe('verifying')
+  expect(two.effects.at(-1)).toEqual({ type: 'sendRead', purpose: 'verify' })
+  const read = step(two.state, { type: 'readOk', status: 'active', head: { id: 'x1', status: 'inProgress' } })
+  expect(read.effects).toContainEqual({ type: 'settle', token: 1, status: 'failed' })
+  expect(read.state.turn).toMatchObject({ id: 'x1', role: 'untrusted' })
 })
 
 test('T30 stop interrupts the bound turn and keeps the phase until its completion', () => {
   const { state, effects } = step(running(), { type: 'requestStop' })
   expect(effects).toEqual([{ type: 'sendInterrupt', turnId: 'u1' }])
   expect(state.phase).toBe('running')
-  expect(hookRole(state)).toBe('agent')
 })
 
 test('T31 an interrupt refused by Codex verifies the thread instead of releasing it', () => {
   const { state, effects } = step(running(), { type: 'requestStop' }, { type: 'interruptRefused', turnId: 'u1' })
   expect(state.phase).toBe('verifying')
   expect(effects.at(-1)).toEqual({ type: 'sendRead', purpose: 'verify' })
-  expect(types(effects)).not.toContain('sendRestore')
   const released = step(state, { type: 'readOk', status: 'idle' })
   expect(released.effects).toContainEqual({ type: 'settle', token: 1, status: 'interrupted' })
-  expect(released.state.phase).toBe('restoring')
+  expect(released.state.phase).toBe('idle')
 })
 
 test('T32 a stop before the id is known interrupts as soon as it is bound', () => {
@@ -429,7 +386,7 @@ test('T33 a steer is admitted only into a running owner turn with the expected i
 })
 
 test('T35 starts, compaction and /goal are refused outside idle and while a goal is active', () => {
-  const goal = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }, { type: 'restoreOk' }, { type: 'goalSetOk', token: 3 }).state
+  const goal = goalOn()
   expect(step(goal, { type: 'requestStart', role: 'owner', source: 'owner', token: 1 }).effects)
     .toEqual([{ type: 'refuse', token: 1, reason: 'goal' }])
   expect(step(goal, { type: 'requestStart', role: 'untrusted', source: 'forward', token: 1 }).effects)
@@ -440,119 +397,64 @@ test('T35 starts, compaction and /goal are refused outside idle and while a goal
     .toEqual([{ type: 'refuse', token: 2, reason: 'busy' }])
   expect(step(running(), { type: 'requestGoal', status: 'active', token: 2 }).effects)
     .toEqual([{ type: 'goalResult', token: 2, ok: false, reason: 'busy' }])
+  const setting = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }).state
+  expect(step(setting, { type: 'requestStart', role: 'owner', source: 'owner', token: 4 }).effects)
+    .toEqual([{ type: 'refuse', token: 4, reason: 'transition' }])
   expect(isBusy(running())).toBe(true)
+  expect(isBusy(setting)).toBe(true)
   expect(isBusy(idle())).toBe(false)
 })
 
-test('T36 a goal that turns off in idle drains the queue', () => {
-  const goal = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }, { type: 'restoreOk' }, { type: 'goalSetOk', token: 3 }).state
-  const { state, effects } = step(goal, { type: 'goalUpdated', status: 'off' })
+test('T36 the goal hold follows Codex; a goal that turns off in idle drains the queue', () => {
+  const { state, effects } = step(goalOn(), { type: 'goalUpdated', status: 'off' })
   expect(state.goal).toBe('off')
   expect(effects).toEqual([{ type: 'goalChanged', active: false }, { type: 'admissible' }])
+  // A goal the model creates is held like any other; it is never paused by the bridge.
+  const created = step(running(), { type: 'goalUpdated', status: 'active' })
+  expect(created.state.goal).toBe('active')
+  expect(types(created.effects)).toEqual(['goalChanged'])
 })
 
-test('T41 a goal that turns active during or right after an untrusted turn is paused and reported', () => {
-  const during = step(running(), { type: 'goalUpdated', status: 'active' })
-  expect(during.state.goal).toBe('active')
-  expect(during.effects).toContainEqual({ type: 'sendGoalSet', status: 'paused' })
-  expect(during.effects).toContainEqual({ type: 'alertOwner', code: 'goal-from-untrusted-turn' })
-  const after = step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' }, { type: 'restoreOk' },
-    { type: 'goalUpdated', status: 'active' })
-  expect(after.effects).toContainEqual({ type: 'sendGoalSet', status: 'paused' })
-  expect(step(after.state, { type: 'requestStart', role: 'untrusted', source: 'forward', token: 9 }).effects)
-    .toEqual([{ type: 'refuse', token: 9, reason: 'goal' }])
-  // The owner's own goal is not paused.
-  const own = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }, { type: 'goalUpdated', status: 'active' })
-  expect(types(own.effects)).not.toContain('alertOwner')
-})
-
-test('review: a goal tainted by an untrusted turn never gets an owner goal turn, even after a restore', () => {
-  // The pause T41 sent was refused or is still in flight; the forward ends and the mode is restored.
-  const tainted = step(running(), { type: 'goalUpdated', status: 'active' },
-    { type: 'turnCompleted', id: 'u1', status: 'completed' }, { type: 'restoreOk' }).state
-  expect(tainted.mode).toBe('owner')
-  const { state, effects } = step(tainted, { type: 'turnStarted', id: 'g1' })
-  expect(state.turn).toMatchObject({ role: 'untrusted', id: 'g1' })
-  expect(effects).toContainEqual({ type: 'sendInterrupt', turnId: 'g1' })
-  expect(hookRole(state)).toBe('agent')
-  // The owner's own goal later is trusted again.
-  const own = step(step(state, { type: 'turnCompleted', id: 'g1', status: 'interrupted' }, { type: 'restoreOk' },
-    { type: 'goalUpdated', status: 'off' }).state, { type: 'requestGoal', status: 'active', token: 5 }, { type: 'restoreOk' },
-    { type: 'goalSetOk', token: 5 }, { type: 'turnStarted', id: 'g2' })
-  expect(own.state.turn).toMatchObject({ role: 'owner', source: 'goal' })
-})
-
-test('review: a goal the model creates in the owner turn after a forward is the owner\'s (no T41)', () => {
-  const afterForward = step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' }, { type: 'restoreOk' }).state
-  const owner = step(afterForward, { type: 'requestStart', role: 'owner', source: 'owner', token: 2 }, readIdle,
-    { type: 'startOk', token: 2, turnId: 'o1' }).state
-  const { effects } = step(owner, { type: 'goalUpdated', status: 'active' })
-  expect(types(effects)).not.toContain('alertOwner')
-  expect(types(effects)).not.toContain('sendGoalSet')
-})
-
-test('review: a pause while /goal waits for its restore cancels that goal', () => {
-  const waiting = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }).state
-  const { state, effects } = step(waiting, { type: 'requestGoal', status: 'paused', token: 4 }, { type: 'restoreOk' })
-  expect(effects).toContainEqual({ type: 'goalResult', token: 3, ok: false, reason: 'stopped' })
-  expect(effects.filter(effect => effect.type === 'sendGoalSet')).toEqual([{ type: 'sendGoalSet', status: 'paused', token: 4 }])
-  expect(state.phase).toBe('idle')
-})
-
-test('review: a compaction that sees two new turns before its response verifies the thread instead of guessing', () => {
-  const { state, effects } = step(idle(), { type: 'requestCompact', token: 1 }, readIdle, { type: 'turnStarted', id: 'c1' },
-    { type: 'turnStarted', id: 'x1' }, { type: 'compactOk', token: 1 })
-  expect(state.phase).toBe('verifying')
-  expect(effects.at(-1)).toEqual({ type: 'sendRead', purpose: 'verify' })
-})
-
-test('T37 owner settings observed during an untrusted turn interrupt it and alert the owner', () => {
-  const { state, effects } = step(running(), { type: 'settingsUpdated', mode: 'owner' })
-  expect(effects).toContainEqual({ type: 'sendInterrupt', turnId: 'u1' })
-  expect(effects).toContainEqual({ type: 'alertOwner', code: 'mode-drift' })
-  expect(state.mode).not.toBe('owner')
-  expect(hookRole(state)).toBe('agent')
-  expect(step(running(), { type: 'settingsUpdated', mode: 'restricted' }).effects).toEqual([])
-})
-
-test('T38 a timeout of turn/start, restore or goal set closes the connection', () => {
+test('T38 a timeout closes the connection; the closed gate refuses everything', () => {
   const starting = step(idle(), { type: 'requestStart', role: 'untrusted', source: 'forward', token: 1 }, readIdle).state
-  const restoring = step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' }).state
-  const setting = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }, { type: 'restoreOk' }).state
-  for (const state of [starting, restoring, setting, running(), idle()]) {
+  const setting = step(idle(), { type: 'requestGoal', status: 'active', token: 3 }).state
+  for (const state of [starting, setting, running(), idle()]) {
     const closed = step(state, { type: 'fatal', reason: 'timeout' })
     expect(closed.state.phase).toBe('closed')
     expect(closed.effects).toEqual([{ type: 'closeConnection' }])
     expect(hookRole(closed.state)).toBe('agent')
     expect(step(closed.state, { type: 'requestStart', role: 'owner', source: 'owner', token: 5 }).effects)
       .toEqual([{ type: 'refuse', token: 5, reason: 'closed' }])
-    // The record keeps the restriction across the restart.
-    expect(gateRecord(closed.state).mode).toBe(state.mode)
+    expect(step(closed.state, { type: 'requestGoal', status: 'active', token: 6 }).effects)
+      .toEqual([{ type: 'goalResult', token: 6, ok: false, reason: 'closed' }])
   }
 })
 
 test('T40 a new main thread gets a new gate; replacing is refused while a turn is bound', () => {
   expect(canReplace(undefined)).toBe(true)
   expect(canReplace(idle())).toBe(true)
-  expect(canReplace(initialGate('main', 'unverified', 'unknown'))).toBe(true)
+  expect(canReplace(initialGate('main', 'unverified'))).toBe(true)
   expect(canReplace(running())).toBe(false)
-  expect(canReplace(step(running(), { type: 'turnCompleted', id: 'u1', status: 'completed' }).state)).toBe(false)
+  expect(canReplace(step(idle(), { type: 'requestGoal', status: 'active', token: 3 }).state)).toBe(false)
   expect(canReplace(step(idle(), { type: 'requestStart', role: 'owner', source: 'owner', token: 1 }).state)).toBe(false)
 })
 
-test('record store: write-ahead record round trip, 0600, and a damaged or foreign record reads as unknown', () => {
+test('record store: write-ahead record round trip, 0600; a damaged or foreign record reads as no turn; an old record still reads', () => {
   const dir = mkdtempSync(join(tmpdir(), 'krot-gate-store-'))
   dirs.push(dir)
   const file = threadGatePath(join(dir, 'thread.json'))
   expect(file).toBe(join(dir, 'codex-turn-gate.json'))
   const store = new ThreadGateStore(file)
-  expect(store.read('main')).toEqual({ v: 1, thread: 'main', mode: 'unknown' })
-  store.write({ v: 1, thread: 'main', mode: 'restricted', turn: { role: 'untrusted', source: 'forward' } })
+  expect(store.read('main')).toEqual({ v: 1, thread: 'main' })
+  store.write({ v: 1, thread: 'main', turn: { role: 'untrusted', source: 'forward' } })
   expect(statSync(file).mode & 0o777).toBe(0o600)
-  expect(store.read('main')).toEqual({ v: 1, thread: 'main', mode: 'restricted', turn: { role: 'untrusted', source: 'forward' } })
-  expect(store.read('other')).toEqual({ v: 1, thread: 'other', mode: 'unknown' })
-  writeFileSync(file, '{"v":1,"thread":"main","mode":"owner","turn":{"role":"root"}}')
-  expect(store.read('main')).toEqual({ v: 1, thread: 'main', mode: 'unknown' })
+  expect(store.read('main')).toEqual({ v: 1, thread: 'main', turn: { role: 'untrusted', source: 'forward' } })
+  expect(store.read('other')).toEqual({ v: 1, thread: 'other' })
+  // A record of the build that switched modes: its turn still counts, its mode is ignored.
+  writeFileSync(file, '{"v":1,"thread":"main","mode":"restricted","turn":{"role":"untrusted","source":"forward","id":"u1"}}')
+  expect(store.read('main')).toEqual({ v: 1, thread: 'main', turn: { role: 'untrusted', source: 'forward', id: 'u1' } })
+  writeFileSync(file, '{"v":1,"thread":"main","turn":{"role":"root"}}')
+  expect(store.read('main')).toEqual({ v: 1, thread: 'main' })
   store.delete()
   expect(() => readFileSync(file)).toThrow()
 })
@@ -568,22 +470,21 @@ function prng(seed: number): () => number {
   }
 }
 
-test('invariants I1-I6 hold over 2000 random event sequences (seeded)', () => {
-  const random = prng(20261130)
+test('invariants hold over 2000 random event sequences (seeded): read-before-start, binding sources, one answer per start', () => {
+  const random = prng(20261201)
   const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)]!
   const ids = ['a', 'b', 'c', 'd']
   const statuses = ['completed', 'interrupted', 'failed'] as const
   for (let run = 0; run < 2000; run++) {
-    let state = pick([idle(), idle('restricted'), initialGate('main', 'unverified', 'unknown'),
-      initialGate('main', 'unverified', 'unknown', { role: 'untrusted', source: 'forward' })])
+    let state = pick([idle(), initialGate('main', 'unverified'),
+      initialGate('main', 'unverified', { role: 'untrusted', source: 'forward' })])
     let token = 0
     const resolved = new Map<number, number>()
     const requested = new Set<number>()
-    let untrustedSent = false
     const random_event = (): GateEvent => {
       const turnToken = state.turn?.token ?? token
       const options: GateEvent[] = [
-        { type: 'connect', mode: pick(['owner', 'restricted', 'unknown'] as const) },
+        { type: 'connect' },
         { type: 'retryVerify' },
         { type: 'requestStart', role: pick(['owner', 'untrusted'] as const), source: 'forward', token: ++token },
         { type: 'requestCompact', token: ++token },
@@ -598,12 +499,10 @@ test('invariants I1-I6 hold over 2000 random event sequences (seeded)', () => {
         { type: 'compactOk', token: turnToken },
         { type: 'startMalformed', token: turnToken },
         { type: 'startRefused', token: turnToken },
-        { type: 'restoreOk' }, { type: 'restoreRefused' },
         { type: 'goalSetOk', token: 1000 + run }, { type: 'goalSetRefused', token: 1000 + run },
         { type: 'interruptRefused', turnId: pick(ids) },
         { type: 'turnStarted', id: pick(ids) },
         { type: 'turnCompleted', id: pick([...ids, state.turn?.id ?? 'a']), status: pick(statuses) },
-        { type: 'settingsUpdated', mode: pick(['owner', 'restricted', 'unknown'] as const) },
         { type: 'goalUpdated', status: pick(['active', 'off'] as const) },
       ]
       if (random() < 0.01) options.push({ type: 'fatal', reason: 'closed' })
@@ -614,38 +513,27 @@ test('invariants I1-I6 hold over 2000 random event sequences (seeded)', () => {
       const before = state
       const { state: after, effects } = reduce(state, event)
       for (const effect of effects) {
-        // I1: a restore is never sent while a turn is bound or starting.
-        if (effect.type === 'sendRestore') expect(after.turn).toBeUndefined()
         // I2: a start goes out only right after a preflight read that saw an idle thread.
         if (effect.type === 'sendTurnStart' || effect.type === 'sendCompact') {
           expect(before.phase).toBe('preflight')
           expect(event.type === 'readOk' && (event.status === 'idle' || event.status === 'notLoaded')).toBe(true)
-          if (effect.type === 'sendTurnStart' && effect.role === 'untrusted') untrustedSent = true
         }
         // I6: one answer per start.
         if (effect.type === 'settle' || effect.type === 'refuse') {
           resolved.set(effect.token, (resolved.get(effect.token) ?? 0) + 1)
           expect(resolved.get(effect.token)).toBe(1)
         }
+        // I7: a start without an id is bound only to a turn seen starting after its send.
+        if (effect.type === 'bound' && before.turn?.noId) {
+          expect(before.seenAtSend).not.toContain(effect.turnId)
+          expect(before.early[effect.turnId] !== undefined || event.type === 'turnStarted').toBe(true)
+        }
       }
       // I4: an id is bound only by a response, a verify read or an observed start.
       if (after.turn?.id && after.turn.id !== before.turn?.id) {
-        expect(['readOk', 'startOk', 'compactOk', 'turnStarted', 'turnCompleted']).toContain(event.type)
-      }
-      // I5: a bound untrusted turn never reaches owner mode.
-      const bound = before.turn?.id && (before.turn.role === 'untrusted' || before.turn.collision)
-      // (connect is Codex's own statement in the resume reply and happens once per process, before any of these.)
-      if (bound && event.type !== 'connect' && after.turn?.id === before.turn!.id && after.mode === 'owner' &&
-          before.mode !== 'owner') {
-        throw new Error('I5 broken by ' + JSON.stringify({ event, before }))
+        expect(['readOk', 'startOk', 'compactOk', 'startMalformed', 'turnStarted', 'turnCompleted']).toContain(event.type)
       }
       if (after.turn && (after.turn.role === 'untrusted' || after.turn.collision)) expect(hookRole(after)).toBe('agent')
-      // I3: from an untrusted turn/start until a restore (or an owner turn carrying its mode) the hook says agent.
-      if (event.type === 'restoreOk' || (event.type === 'startOk' && after.turn?.role === 'owner' && !after.turn.collision) ||
-          event.type === 'connect') untrustedSent = false
-      if (event.type === 'readOk' && before.phase === 'verifying' && after.mode === 'owner') untrustedSent = false
-      if (untrustedSent) expect(hookRole(after)).toBe('agent')
-      if (after.restoreInFlight || after.mode !== 'owner') expect(hookRole(after)).toBe('agent')
       state = after
     }
     const length = 5 + Math.floor(random() * 40)
@@ -659,7 +547,6 @@ test('invariants I1-I6 hold over 2000 random event sequences (seeded)', () => {
       else if (state.phase === 'running') apply({ type: 'turnCompleted', id: turn!.id!, status: 'completed' })
       else if (state.phase === 'verifying') apply(readIdle)
       else if (state.phase === 'unverified') apply({ type: 'retryVerify' })
-      else if (state.restoreInFlight) apply({ type: 'restoreOk' })
       else if (state.goalInFlight !== undefined) apply({ type: 'goalSetOk', token: state.goalInFlight })
       else break
     }

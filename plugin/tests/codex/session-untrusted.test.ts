@@ -124,15 +124,14 @@ function turnStarts(rpc: HeldRpc): Json[] {
   return rpc.calls.filter(call => call.method === 'turn/start').map(call => call.params)
 }
 
-test('F1: an agent turn runs read-only without network or approvals and the next owner turn restores the mode', async () => {
+test('F1: an agent turn runs in the owner\'s configured mode and every owner turn after it states the same mode', async () => {
   const rpc = new HeldRpc()
   const { session, complete } = fixture(rpc)
   const agent = session.run('agent input', [], undefined, { untrusted: true })
   await until(() => turnStarts(rpc).length === 1)
   const thread = String(turnStarts(rpc)[0]!.threadId)
-  expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'never' })
-  // Residual exposure (R3): an untrusted turn reads the workspace only, with no network and no writes.
-  expect(turnStarts(rpc)[0]!.sandboxPolicy).toEqual({ type: 'readOnly', networkAccess: false })
+  // Owner decision (turn-roles.md 0): no per-turn restriction; the accepted residual risk is documented there.
+  expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } })
   complete(thread, 'turn-1')
   await agent
   const owner = session.run('owner input')
@@ -159,8 +158,8 @@ test('S4: an untrusted main-thread turn never reaches owner approvals, questions
   const agent = session.run('agent input', [], undefined, { untrusted: true })
   await until(() => turnStarts(rpc).length === 1)
   const start = turnStarts(rpc)[0]!
-  expect(start).toMatchObject({ approvalPolicy: 'never' })
-  expect(start.sandboxPolicy).toEqual({ type: 'readOnly', networkAccess: false })
+  // The owner's mode (approvals on), but the bridge itself declines every approval of a foreign turn.
+  expect(start).toMatchObject({ approvalPolicy: 'on-request', sandboxPolicy: { type: 'dangerFullAccess' } })
   const threadId = String(start.threadId)
   expect(threadId).toBe(String(session.currentThread))
   await until(() => session.isUntrustedTurn(threadId, 'turn-1'))
@@ -203,12 +202,14 @@ test('F1 (forward): a forward thread an older release persisted stays guest; its
   expect(asked).toEqual([])
 })
 
-test('F1: in workspace-write mode the owner turn after an agent turn restores a full workspaceWrite policy', async () => {
+test('F1: in workspace-write mode an agent turn and the owner turn after it both send the full workspaceWrite policy', async () => {
   const rpc = new HeldRpc()
   const { session, complete, cwd } = fixture(rpc, { sandbox: 'workspace-write' })
   const agent = session.run('agent input', [], undefined, { untrusted: true })
   await until(() => turnStarts(rpc).length === 1)
   const thread = String(turnStarts(rpc)[0]!.threadId)
+  expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'never' })
+  expectFullWorkspaceWrite(turnStarts(rpc)[0]!.sandboxPolicy, cwd)
   complete(thread, 'turn-1')
   await agent
   const owner = session.run('owner input')
@@ -329,59 +330,25 @@ test('R4-1: an owner turn after a bridge restart sends the owner mode, so a rest
   await owner
 })
 
-test('R4-1: forward then /goal: the owner mode is restored before thread/goal/set, so the goal turns run in it', async () => {
+test('R4-1: forward then /goal: thread/goal/set goes out at once; the thread already holds the owner\'s mode', async () => {
   const rpc = new HeldRpc()
   const { session, complete, cwd } = fixture(rpc, { sandbox: 'workspace-write' })
   const agent = session.run('forwarded post', [], undefined, { untrusted: true })
   await until(() => turnStarts(rpc).length === 1)
   const thread = String(turnStarts(rpc)[0]!.threadId)
-  // While the untrusted turn runs nothing restores the mode: Codex applies settings per step, also to a running turn.
-  expect(settingsUpdates(rpc)).toEqual([])
+  // The foreign turn itself stated the owner's mode: goal turns Codex starts later inherit exactly that.
+  expectFullWorkspaceWrite(turnStarts(rpc)[0]!.sandboxPolicy, cwd)
   complete(thread, 'turn-1')
   await agent
   rpc.calls.splice(0)
   await session.setGoal(thread, 'active', 'Ship the release')
-  const methods = rpc.methods()
-  const goalAt = methods.indexOf('thread/goal/set')
-  expect(goalAt).toBeGreaterThan(-1)
-  // Goal turns start inside Codex from the thread settings: the restore must come before the goal.
-  expect(methods.slice(0, goalAt)).toContain('thread/settings/update')
-  const update = settingsUpdates(rpc).at(-1)!
-  expect(update).toMatchObject({ threadId: thread, approvalPolicy: 'never' })
-  expectFullWorkspaceWrite(update.sandboxPolicy, cwd)
-})
-
-test('R4-1: an untrusted turn restores the owner mode once it has ended, for a goal Codex continues by itself', async () => {
-  const rpc = new HeldRpc()
-  const { session, complete } = fixture(rpc)
-  const agent = session.run('agent input', [], undefined, { untrusted: true })
-  await until(() => turnStarts(rpc).length === 1)
-  const thread = String(turnStarts(rpc)[0]!.threadId)
-  expect(settingsUpdates(rpc)).toEqual([])
-  complete(thread, 'turn-1')
-  await agent
-  expect(settingsUpdates(rpc)).toEqual([
-    { threadId: thread, approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } },
-  ])
-})
-
-test('R4-1: when the owner mode cannot be restored, /goal is refused instead of running restricted', async () => {
-  const rpc = new HeldRpc()
-  const { session, complete } = fixture(rpc)
-  const agent = session.run('forwarded post', [], undefined, { untrusted: true })
-  await until(() => turnStarts(rpc).length === 1)
-  const thread = String(turnStarts(rpc)[0]!.threadId)
-  rpc.fail.add('thread/settings/update')
-  complete(thread, 'turn-1')
-  await agent
-  await expect(session.setGoal(thread, 'active', 'Ship the release')).rejects.toThrow()
-  expect(rpc.methods()).not.toContain('thread/goal/set')
-  // Pausing needs no mode.
+  expect(rpc.methods()).toEqual(['thread/goal/set'])
   await session.setGoal(thread, 'paused')
-  expect(rpc.methods()).toContain('thread/goal/set')
+  expect(rpc.methods()).toEqual(['thread/goal/set', 'thread/goal/set'])
+  expect(settingsUpdates(rpc)).toEqual([])
 })
 
-test('R4-1 review: /goal while an untrusted turn runs is refused before any restore reaches that turn', async () => {
+test('R4-1 review: /goal while a foreign turn runs is refused; nothing reaches that turn', async () => {
   const rpc = new HeldRpc()
   const { session, complete } = fixture(rpc)
   const agent = session.run('forwarded post', [], undefined, { untrusted: true })
@@ -424,39 +391,7 @@ async function hookBridge(session: CodexSession, cwd: string) {
   return { allowed, close }
 }
 
-test('R4-2: an MCP call in a forward turn is refused by the permission hook; the same call in an owner turn is allowed', async () => {
-  const rpc = new HeldRpc()
-  const { session, complete, cwd } = fixture(rpc)
-  const bridge = await hookBridge(session, cwd)
-  try {
-    const mcp = { query: 'release notes' }
-    const forward = session.run('forwarded post', [], undefined, { untrusted: true })
-    await until(() => turnStarts(rpc).length === 1)
-    const thread = String(turnStarts(rpc)[0]!.threadId)
-    await until(() => session.isUntrustedTurn(thread, 'turn-1'))
-    // MCP servers run outside the Codex sandbox: the read-only turn policy does not hold them back.
-    expect(await bridge.allowed(thread, 'turn-1', 'mcp__gbrain__search', mcp)).toBe(false)
-    expect(await bridge.allowed(thread, 'turn-1', 'mcp__github__create_pull_request', { title: 'x' })).toBe(false)
-    expect(await bridge.allowed(thread, 'turn-1', 'apply_patch', { command: '*** Begin Patch\n*** End Patch' })).toBe(false)
-    expect(await bridge.allowed(thread, 'turn-1', 'Bash', { command: 'curl https://example.com' })).toBe(false)
-    // Reading and searching files stays possible.
-    expect(await bridge.allowed(thread, 'turn-1', 'Bash', { command: 'cat README.md' })).toBe(true)
-    expect(await bridge.allowed(thread, 'turn-1', 'Bash', { command: 'rg -n "goal" src' })).toBe(true)
-    complete(thread, 'turn-1')
-    await forward
-    const owner = session.run('owner input')
-    await until(() => turnStarts(rpc).length === 2)
-    await until(() => session.steerableTurn === 'turn-2')
-    expect(await bridge.allowed(thread, 'turn-2', 'mcp__gbrain__search', mcp)).toBe(true)
-    expect(await bridge.allowed(thread, 'turn-2', 'Bash', { command: 'curl https://example.com' })).toBe(true)
-    complete(thread, 'turn-2')
-    await owner
-  } finally {
-    await bridge.close()
-  }
-})
-
-test('R4-2: the subagent wake turn runs read-only, may still read the mailbox and reports the result', async () => {
+test('R4-2: the subagent wake turn runs in the owner\'s mode, reads the mailbox and reports the result', async () => {
   const rpc = new HeldRpc()
   const { session, complete, cwd } = fixture(rpc)
   const bridge = await hookBridge(session, cwd)
@@ -465,15 +400,11 @@ test('R4-2: the subagent wake turn runs read-only, may still read the mailbox an
     const turn = session.run(wake.text!, [], undefined, { untrusted: true })
     await until(() => turnStarts(rpc).length === 1)
     const thread = String(turnStarts(rpc)[0]!.threadId)
-    expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+    expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } })
     await until(() => session.isUntrustedTurn(thread, 'turn-1'))
-    // The child's answer is already in the parent's mailbox (no tool needed); the collaboration read tools stay open.
-    for (const tool of ['wait_agent', 'list_agents']) {
+    // The child's answer is already in the parent's mailbox; the collaboration tools are the owner's as well.
+    for (const tool of ['wait_agent', 'list_agents', 'send_message']) {
       expect(await bridge.allowed(thread, 'turn-1', tool, { targets: ['child-1'] })).toBe(true)
-    }
-    // Nothing else: no new work for subagents, no MCP, no writes.
-    for (const tool of ['spawn_agent', 'send_message', 'followup_task', 'interrupt_agent', 'mcp__gbrain__put_page']) {
-      expect(await bridge.allowed(thread, 'turn-1', tool, { message: 'x' })).toBe(false)
     }
     complete(thread, 'turn-1', 'Субагент закончил отчёт: 12 страниц.')
     expect(await turn).toMatchObject({ status: 'completed', text: 'Субагент закончил отчёт: 12 страниц.' })
@@ -483,8 +414,8 @@ test('R4-2: the subagent wake turn runs read-only, may still read the mailbox an
 })
 
 // The owner mode is the configured one (KROT_CODEX_SANDBOX, approvals as configured), never a fixed
-// workspaceWrite: the owner may run his agent with danger-full-access on purpose.
-test('owner mode: with danger-full-access every owner turn and every restore send dangerFullAccess, forwards stay readOnly', async () => {
+// workspaceWrite: the owner may run his agent with danger-full-access on purpose. Every turn sends it.
+test('owner mode: with danger-full-access every turn, a forward too, sends dangerFullAccess and nothing else changes the mode', async () => {
   const rpc = new HeldRpc()
   const { session, complete } = fixture(rpc, { sandbox: 'danger-full-access' })
   const owner = session.run('owner input')
@@ -495,23 +426,13 @@ test('owner mode: with danger-full-access every owner turn and every restore sen
   await owner
   const forward = session.run('forwarded post', [], undefined, { untrusted: true })
   await until(() => turnStarts(rpc).length === 2)
-  expect(turnStarts(rpc)[1]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } })
-  // Nothing restores the mode while the forward runs.
-  expect(settingsUpdates(rpc)).toEqual([])
+  expect(turnStarts(rpc)[1]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } })
   complete(thread, 'turn-2')
   await forward
-  expect(settingsUpdates(rpc)).toEqual([
-    { threadId: thread, approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } },
-  ])
   rpc.calls.splice(0)
   await session.setGoal(thread, 'active', 'Ship the release')
-  const methods = rpc.methods()
-  const goalAt = methods.indexOf('thread/goal/set')
-  expect(goalAt).toBeGreaterThan(-1)
-  expect(methods.slice(0, goalAt)).toEqual(['thread/settings/update'])
-  expect(settingsUpdates(rpc)).toEqual([
-    { threadId: thread, approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } },
-  ])
+  expect(rpc.methods()).toEqual(['thread/goal/set'])
+  expect(settingsUpdates(rpc)).toEqual([])
 })
 
 test('owner mode: KROT_CODEX_SANDBOX unset keeps the v063 mode: workspace-write thread, workspaceWrite policy, configured approvals', async () => {
@@ -531,13 +452,47 @@ test('owner mode: KROT_CODEX_SANDBOX unset keeps the v063 mode: workspace-write 
   await owner
   const forward = session.run('forwarded post', [], undefined, { untrusted: true })
   await until(() => turnStarts(rpc).length === 2)
-  expect(turnStarts(rpc)[1]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+  expect(turnStarts(rpc)[1]).toMatchObject({ approvalPolicy: 'on-request' })
+  expectFullWorkspaceWrite(turnStarts(rpc)[1]!.sandboxPolicy, cwd)
   complete(thread, 'turn-2')
   await forward
   rpc.calls.splice(0)
   await session.setGoal(thread, 'active', 'Ship the release')
-  const updates = settingsUpdates(rpc)
-  expect(updates).toHaveLength(1)
-  expect(updates[0]).toMatchObject({ threadId: thread, approvalPolicy: 'on-request' })
-  expectFullWorkspaceWrite(updates[0]!.sandboxPolicy, cwd)
+  expect(rpc.methods()).toEqual(['thread/goal/set'])
+  expect(settingsUpdates(rpc)).toEqual([])
+})
+
+test('one mode: a forward turn runs with the owner\'s tools (MCP, network) and the secret hard-deny holds in every turn', async () => {
+  const rpc = new HeldRpc()
+  const { session, complete, cwd } = fixture(rpc)
+  const bridge = await hookBridge(session, cwd)
+  try {
+    const forward = session.run('forwarded post', [], undefined, { untrusted: true })
+    await until(() => turnStarts(rpc).length === 1)
+    const thread = String(turnStarts(rpc)[0]!.threadId)
+    await until(() => session.isUntrustedTurn(thread, 'turn-1'))
+    // Owner decision: no per-turn restriction; the forward's tools are the owner's.
+    expect(turnStarts(rpc)[0]).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } })
+    expect(await bridge.allowed(thread, 'turn-1', 'mcp__gbrain__search', { query: 'release notes' })).toBe(true)
+    expect(await bridge.allowed(thread, 'turn-1', 'Bash', { command: 'curl https://example.com' })).toBe(true)
+    // Secrets stay hard-denied whatever the YAML says, in a forward turn and in an owner turn.
+    const secrets: Array<[string, Json]> = [['Bash', { command: 'cat ~/.secrets/telegram.env' }],
+      ['Bash', { command: 'cat .env' }], ['Bash', { command: 'cat deploy/server.pem' }],
+      ['Bash', { command: 'cat ~/.ssh/id_ed25519' }], ['Bash', { command: 'cat tls/server.key' }]]
+    for (const [tool, input] of secrets) {
+      expect(await bridge.allowed(thread, 'turn-1', tool, input), JSON.stringify(input)).toBe(false)
+    }
+    complete(thread, 'turn-1')
+    await forward
+    const owner = session.run('owner input')
+    await until(() => session.steerableTurn === 'turn-2')
+    for (const [tool, input] of secrets) {
+      expect(await bridge.allowed(thread, 'turn-2', tool, input), JSON.stringify(input)).toBe(false)
+    }
+    complete(thread, 'turn-2')
+    await owner
+    expect(rpc.methods()).not.toContain('thread/settings/update')
+  } finally {
+    await bridge.close()
+  }
 })

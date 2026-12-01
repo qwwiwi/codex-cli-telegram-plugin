@@ -4,8 +4,8 @@
 // (core/src/agent/control/completion.rs, InterAgentCommunication with trigger_turn: false) and starts no parent
 // turn: wake_on_agent_messages is UnderDevelopment and off. A running parent turn drains the mailbox at its next
 // model request; an idle one would never see it. So, when a subagent of the main thread finishes while the main
-// thread is idle, the bridge queues one service input; it runs as a restricted main-thread turn (not the owner's,
-// no owner permissions) and Codex itself reports the result to the owner.
+// thread is idle, the bridge queues one service input; it runs as a foreign-origin main-thread turn (not the owner's,
+// no owner approvals, questions or chat actions) and Codex itself reports the result to the owner.
 
 import { createHash } from 'node:crypto'
 import type { Message } from 'grammy/types'

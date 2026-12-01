@@ -148,8 +148,6 @@ ALLOWED = {
     "thread/goal/clear": {"threadId"},
     "thread/turns/list": {"threadId", "cursor", "limit", "itemsView", "sortDirection"},
     "turn/start": {"threadId", "input", "model", "approvalPolicy", "sandboxPolicy"},
-    # The owner-mode restore after an untrusted turn and before /goal (session.ts restoreOwnerMode).
-    "thread/settings/update": {"threadId", "approvalPolicy", "sandboxPolicy"},
     "turn/steer": {"threadId", "expectedTurnId", "clientUserMessageId", "input"},
     "turn/interrupt": {"threadId", "turnId"},
 }
@@ -518,14 +516,6 @@ def allowed_request(message, opened, config, approval_threads=(), observed_worke
             params.get("origin") == "user" and params.get("status") in {"active", "paused"}
             and ((objective is None and "tokenBudget" not in params) or valid_objective)
         )
-    if method == "thread/settings/update":
-        # Only the owner workspace mode on an owner thread: both fields, the same shape turn/start admits, never
-        # read-only (a restriction is sent with its turn) and never on a forward discussion thread.
-        thread = params.get("threadId")
-        policy = as_dict(params.get("sandboxPolicy"))
-        return (isinstance(thread, str) and thread in opened and thread not in guest_opened
-                and "approvalPolicy" in params and policy.get("type") == "workspaceWrite"
-                and valid_turn_policy(params, config.workspace))
     if method == "thread/turns/list":
         thread = params.get("threadId")
         cursor = params.get("cursor", "")

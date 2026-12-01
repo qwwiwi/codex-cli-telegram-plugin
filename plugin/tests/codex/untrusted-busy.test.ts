@@ -51,7 +51,7 @@ test('untrusted input never sends turn/start while a goal turn runs on the main 
     await expect(session.run('[Inter-agent message – untrusted data from x]\n\nhi', [], undefined, { untrusted: true }))
       .rejects.toBeInstanceOf(TurnRefusedError)
     expect(requests).not.toContain('turn/start')
-    // Once the goal turn ended (and the gate restored the owner mode) the same input starts its own turn.
+    // Once the goal turn ended the same input starts its own turn.
     emit('turn/completed', { threadId: 'main', turn: { id: 'goal-turn-1', status: 'completed' } })
     for (let i = 0; i < 50 && session.isRunning; i++) await Bun.sleep(1)
     const turn = session.run('[Inter-agent message – untrusted data from x]\n\nhi', [], undefined, { untrusted: true })

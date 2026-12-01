@@ -138,7 +138,7 @@ import {
   doctorPublicRoles, proofCacheLine, provePublicHooks, startPublicBackends, type ProofCacheProblem, type StartedPublicRole,
 } from './public-backends.js'
 import { CodexSession, readSavedMainThread } from './session.js'
-import { mainThreadBusy, requeueRefused } from './queued-turn.js'
+import { mainThreadBusy, PersistBackoff, requeueRefused } from './queued-turn.js'
 import { hideQuestionMarker, questionFallback, QuestionCards, QUESTION_CALLBACK } from './questions.js'
 import { CodexWorkStatus } from './work-status.js'
 import { object } from './rpc.js'
@@ -161,10 +161,7 @@ const bridgeRepoRoot = join(import.meta.dir, '..', '..', '..')
 
 // Owner notices for the turn gate's alerts (thread-gate.ts alertOwner).
 const gateAlerts: Record<string, string> = {
-  'turn-collision': 'Сообщение попало в уже идущий ход Codex. Этот ход остановлен, ограничения сохранены.',
-  'restore-refused': 'Codex не принял возврат обычного режима после чужого сообщения. Обычные задачи работают, /goal недоступна до перезапуска моста.',
-  'goal-from-untrusted-turn': 'Цель Codex появилась во время обработки чужого сообщения и поставлена на паузу. Если это твоя цель, запусти её через /goal.',
-  'mode-drift': 'Во время обработки чужого сообщения Codex сообщил о расширенных правах. Этот ход остановлен.',
+  'turn-collision': 'Сообщение попало в уже идущий ход Codex. Этот ход остановлен.',
   'thread-unverified': 'Не удаётся проверить состояние диалога Codex. Новые задачи ждут, мост повторяет проверку.',
 }
 
@@ -733,6 +730,8 @@ async function main(): Promise<void> {
     }
     const quotedAttachments = new Map<number, Message>()
     let goalActive = Boolean(controls.goalThread)
+    // Retry delays of a queued start whose turn gate record could not be written (queued-turn.ts).
+    const persistBackoff = new PersistBackoff()
     let resetting = false
     let deliveringGoal = false
     let completedGoalNotification: string | undefined
@@ -801,7 +800,7 @@ async function main(): Promise<void> {
       onWarning: message => log.warn(message),
       onTokenUsage: (threadId, tokenUsage) => cacheStats.record(threadId, tokenUsage),
       onSubagentFinished: event => wakeOnSubagent(event),
-      // The main thread's turn gate is idle again (a turn ended, a restore answered, a goal ended): drain the queue.
+      // The main thread's turn gate is idle again (a turn ended, a goal ended): drain the queue.
       onAdmissible: () => { if (!stopping) setTimeout(startNext, 0) },
       // What the owner must hear from the turn gate (turn-roles.md 3.3), once per connection each.
       onGateAlert: code => {
@@ -2714,7 +2713,7 @@ async function main(): Promise<void> {
       return !stopping && epoch === stopEpoch ? interim : undefined
     }
 
-    // A message from another agent: one restricted turn (workspace-write, no approvals) and a plain reply
+    // A message from another agent: one foreign-origin turn (the owner's mode, bridge approvals declined) and a plain reply
     // to the owner. No owner-intent classifiers, pending owner task, goal continuation, lease, learning,
     // memory, bridge restart, question cards, chat actions or attachments.
     async function runAgentTurn(first: Message, text: string, sender: { agent: string; verified?: boolean },
@@ -2723,7 +2722,7 @@ async function main(): Promise<void> {
       // A sender name only the message text claims stays marked wherever it is shown.
       const agent = agentLabel(sender)
       // Single session S3b: the bridge's own «subagent finished» input. It must run on the main thread, whose
-      // mailbox holds the result, as a restricted turn that is not the owner's; Codex's answer is the message.
+      // mailbox holds the result, as a foreign-origin turn that is not the owner's; Codex's answer is the message.
       const wake = isSubagentWake(first, agentProvenance(sender.agent, sender.verified === true))
       const origin = classifyTurn([first], ownerId, agentProvenance(sender.agent),
         { brain: brain.enabled && !wake, key: brainKey(first) })
@@ -2733,7 +2732,7 @@ async function main(): Promise<void> {
       const save = (turnId: string) => {
         try { inbox.assignTurn(id, turnId) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
       }
-      // Single session S4: one thread per chat, with Brain on or off. The restricted turn runs on the main thread.
+      // Single session S4: one thread per chat, with Brain on or off. The foreign-origin turn runs on the main thread.
       const result = await brainTurn.run(() => codex.run(prompt, [], save, { untrusted: true }))
       if (stopping) return
       if (wake) {
@@ -2913,6 +2912,7 @@ async function main(): Promise<void> {
           // Every Codex turn of this task: their components decide what happens to the final answer.
           const turnIds: string[] = []
           const saveTurn = (turnId: string) => {
+            persistBackoff.reset()
             latestTurnId = turnId
             turnIds.push(turnId)
             try { inbox.assignTurn(first.message_id, turnId) } catch (error) { warnError(error, 'Could not persist the Codex turn ID') }
@@ -2954,8 +2954,8 @@ async function main(): Promise<void> {
             ...(foreignTurn ? [] : [renderEyes.takeNote()].filter(Boolean)), input.text,
             ...(editTarget ? ['Для редактирования верни только готовый новый текст цитируемого сообщения в нужном формате.'] : []),
           ], foreignTurn ? '' : agentChatInstructions)
-          // S1b: a forward or other foreign-origin turn runs restricted (approvals never, every approval declined);
-          // the owner's next own turn gets his configured mode back (session.ts turnPermissions).
+          // S1b: a forward or other foreign-origin turn runs in the owner's mode (turn-roles.md 0), its input delimited
+          // as data; the bridge declines its approvals and gives it no owner questions or chat actions.
           let result = await brainTurn.run(() => codex.run(prompt, input.images, saveTurn, foreignTurn ? { untrusted: true } : {}))
           await agentChat.flush()
           for (let count = 0; count < 4 && !stopping && epoch === stopEpoch && result.status === 'completed'; count++) {
@@ -3052,8 +3052,11 @@ async function main(): Promise<void> {
         } catch (error) {
           // The turn gate refused the start before turn/start (busy, goal, transition): no turn ran, so the message
           // goes back to the head of the queue and waits for the gate's admissible signal. No failure notice.
-          if (!stopping && requeueRefused(inbox, first.message_id, error)) {
-            log.info('Turn held until the main-thread gate admits it', { messageId: first.message_id })
+          // A gate record that could not be written gets no admissible signal: the queue retries it on a timer.
+          const held = stopping ? undefined : requeueRefused(inbox, first.message_id, error)
+          if (held) {
+            log.info('Turn held until the main-thread gate admits it', { messageId: first.message_id, reason: held.reason })
+            if (held.reason === 'persist') setTimeout(() => { if (!stopping) startNext() }, persistBackoff.next()).unref?.()
             progressResult = 'Работа отложена'
             return
           }
@@ -3274,7 +3277,7 @@ async function main(): Promise<void> {
       }
       const provenance = agentProvenance(delivery.agentId, delivery.senderVerified)
       const notify = () => { void send(redactSecrets(delivery.notice, secrets)).catch((error: unknown) => warnError(error, 'Could not notify the owner about an agent message')) }
-      // Single session S4: always the main thread's queue. Idle, startNext runs it as a restricted turn; busy, it
+      // Single session S4: always the main thread's queue. Idle, startNext runs it as a foreign-origin turn; busy, it
       // waits for its own turn (never a steer into the owner's turn, never a side thread).
       const outcome = inbox.receive(message, provenance)
       if (outcome !== 'accepted') return outcome
