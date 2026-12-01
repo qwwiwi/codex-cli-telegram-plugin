@@ -500,3 +500,53 @@ test('review thread-gate.ts:360 a turn/start without an id never binds a head it
   second.complete('mine', 'answer')
   expect(await run).toEqual({ status: 'completed', text: 'answer' })
 })
+
+// Codex's own history of a turn: one userMessage item per input it took.
+const historyTurn = (id: string, ...texts: string[]) => ({ id, status: 'completed',
+  items: texts.map(text => ({ type: 'userMessage', content: [{ type: 'text', text }] })) })
+
+test('review session.ts:1232 a steer whose ACK times out is reconciled by Codex history: taken once, never re-run', async () => {
+  const rpc = new ScriptRpc()
+  rpc.hold.add('turn/steer')
+  const { session, complete } = fixture(rpc)
+  const owner = session.run('owner task')
+  await until(() => session.steerableTurn === 'turn-1')
+  let outcome: boolean | undefined
+  const steer = session.steer('one more thing', 7).then(value => { outcome = value })
+  await until(() => rpc.held.length === 1)
+  rpc.timeout('turn/steer')
+  // No answer either way while the turn runs: the message is neither re-run nor dropped yet.
+  await Bun.sleep(10)
+  expect(outcome).toBeUndefined()
+  // Codex's history of the turn holds the steered input: it was delivered, the bridge must not run it again.
+  rpc.heads.push(historyTurn('turn-1', 'owner task', 'one more thing') as unknown as { id: string; status: string })
+  complete('turn-1')
+  await owner
+  await steer
+  expect(outcome).toBe(true)
+  expect(rpc.calls.find(call => call.method === 'thread/turns/list')?.params).toEqual({
+    threadId: 'main', limit: 10, itemsView: 'full', sortDirection: 'desc' })
+})
+
+test('review session.ts:1232 a timed-out steer missing from Codex history runs as the next turn (no loss); an unreadable history prefers no loss', async () => {
+  for (const history of ['missing', 'unreadable'] as const) {
+    const rpc = new ScriptRpc()
+    rpc.hold.add('turn/steer')
+    const { session, complete } = fixture(rpc)
+    const owner = session.run('owner task')
+    await until(() => session.steerableTurn === 'turn-1')
+    const steer = session.steer('one more thing', 7)
+    await until(() => rpc.held.length === 1)
+    rpc.timeout('turn/steer')
+    if (history === 'missing') rpc.heads.push(historyTurn('turn-1', 'owner task') as unknown as { id: string; status: string })
+    else rpc.hold.add('thread/turns/list')
+    complete('turn-1')
+    await owner
+    if (history === 'unreadable') {
+      await until(() => rpc.held.some(call => call.method === 'thread/turns/list'))
+      rpc.refuse('thread/turns/list')
+    }
+    // False: the server requeues the message and it runs as the next turn.
+    expect(await steer).toBe(false)
+  }
+})
