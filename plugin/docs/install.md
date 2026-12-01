@@ -266,7 +266,7 @@ listener is off by default; nothing changes until you set
 | `KROT_AGENT_WEBHOOK_LISTEN` | `host:port` to listen on, for example `192.0.2.10:8097`. IPv6 as `[::1]:8097`. |
 | `KROT_AGENT_WEBHOOK_TOKEN` | Bearer token. When set, `Authorization: Bearer <token>` must match (constant-time compare), otherwise 401. |
 | `KROT_AGENT_WEBHOOK_ALLOW_IPS` | Comma-separated source IPs. When set, any other socket peer gets 403. `X-Forwarded-For` is ignored. |
-| `KROT_AGENT_WEBHOOK_OWNER_NOTICE` | `brief` (default), `full`, or `off`. Controls Telegram notices and whether webhook replies are echoed to the owner. |
+| `KROT_AGENT_WEBHOOK_OWNER_NOTICE` | Only `off` has an effect: it mutes the echo of agent replies and the failure notices to the owner. Any other value (`brief`, the default, or `full`) keeps them. |
 
 Set the token, the IP list or both. With neither, the bridge logs an error and
 does not start the listener: it never runs open. When both are set, both must

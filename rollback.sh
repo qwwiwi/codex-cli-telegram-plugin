@@ -45,7 +45,7 @@ setup_clean_checkout || setup_fail 'Есть локальные изменени
 env_file=$setup_repo/plugin/.env
 [[ -f $env_file ]] || setup_fail 'Нет plugin/.env: эта копия не установлена.'
 setup_private_file "$env_file"
-unit=krotov-telegram.service
+unit=$(setup_read_unit_name "$env_file")
 
 target=$(git rev-parse --verify --quiet "$target_ref^{commit}") || setup_fail 'Коммит для отката не найден в этой копии.'
 old=$(git rev-parse --verify HEAD)
@@ -84,11 +84,11 @@ service_bound() {
   local directory
   command -v systemctl >/dev/null || return 1
   directory=$(systemctl --user show --property=WorkingDirectory --value "$unit") || return 1
-  [[ $directory == "$setup_repo/plugin" ]]
+  setup_same_checkout "$directory"
 }
 
 drained || setup_fail 'В очереди моста ещё есть работа. Дождись, пока /status покажет, что задач нет, и запусти откат снова.'
-service_bound || setup_fail 'Служба krotov-telegram.service не привязана к этой копии. Останови мост вручную и проверь настройку.'
+service_bound || setup_fail "Служба $unit не привязана к этой копии. Останови мост вручную и проверь настройку."
 
 restart_service() {
   printf '%s\n' 'Откат не выполнен. Запускаю службу на прежней версии.' >&2

@@ -9,7 +9,7 @@ import { CodexSession } from '../../src/codex/session.js'
 import {
   SUBAGENT_WAKE_AGENT, SUBAGENT_WAKE_PREFIX, isSubagentWake, recoveredWakeReply, silentWakeReply, subagentWakeMessage,
 } from '../../src/codex/subagent-wake.js'
-import { classifyTurn, ownerOrigin } from '../../src/codex/turn-origin.js'
+import { classifyTurn, ownerOrigin, parseTurnOrigin } from '../../src/codex/turn-origin.js'
 
 // Single session S3b (docs/design/single-session.md): Codex 0.172.0 puts a finished v2 subagent's final answer
 // into the parent's mailbox but starts no parent turn (wake_on_agent_messages is UnderDevelopment, off). When a
@@ -409,8 +409,13 @@ test('S3b: the wake input is a marked service message from the bridge, never the
 
 const bindAgentTurn = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
   const { inbox, run, runSide, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions,
-    agentLabel, isSubagentWake, silentWakeReply, brainEnabled } = deps
-  const ownerId = 42, stopping = false, secrets = []
+    agentLabel, isSubagentWake, silentWakeReply, brainEnabled, ownerOrigin, parseTurnOrigin } = deps
+  const ownerId = 42, stopping = false, secrets = [], selfRestartEnabled = false
+  const agentNoticesEnabled = deps.agentNoticesEnabled ?? true
+  let deliveryRetryAt = 0
+  const brainRecovery = async () => undefined
+  // The production reply finalizer runs below; only the Telegram delivery is recorded here.
+  const deliverReply = async reply => { finished.push(reply.text); return true }
   const brain = { enabled: brainEnabled, execution: () => ({ run: start => start() }) }
   const brainKey = message => 'k:' + message.message_id, brainInput = () => ({})
   const codex = { run, runSide }
@@ -421,13 +426,8 @@ const bindAgentTurn = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).
   const recordBrainDelivery = async () => {}
   const warnError = error => { throw error }
   const log = { info: () => {}, warn: () => {} }
-  const finishOrdinaryReply = async () => {
-    const active = inbox.active
-    finished.push(active.outcome.reply.text)
-    inbox.finish(active.messages[0].message_id)
-  }
-  ${section('    async function runAgentTurn(', '    async function finishOrdinaryReply(')}
-  return runAgentTurn
+  ${section('    async function runAgentTurn(', '    function startNext(')}
+  return { runAgentTurn, finishOrdinaryReply }
 `))
 
 for (const brainEnabled of [false, true]) {
@@ -440,13 +440,13 @@ for (const brainEnabled of [false, true]) {
       const finished: string[] = []
       const runAgentTurn = bindAgentTurn({
         inbox, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentLabel,
-        isSubagentWake, silentWakeReply, brainEnabled,
+        isSubagentWake, silentWakeReply, brainEnabled, ownerOrigin, parseTurnOrigin,
         run: async (prompt: string, _images: unknown, _save: unknown, options: { untrusted?: boolean }) => {
           runs.push({ prompt, untrusted: options.untrusted === true })
           return { status: 'completed', text: 'Субагент закончил отчёт: 12 страниц.' }
         },
         runSide: async () => { throw new Error('a wake never opens a side thread') },
-      }) as (first: Message, text: string, sender: { agent: string; verified?: boolean }, epoch: number) => Promise<void>
+      }).runAgentTurn as (first: Message, text: string, sender: { agent: string; verified?: boolean }, epoch: number) => Promise<void>
       const wake = subagentWakeMessage({ threadId: 'child-1', turnId: 'child-turn-1', status: 'completed' }, 42)
       const provenance = agentProvenance(SUBAGENT_WAKE_AGENT, true)
       expect(inbox.receive(wake, provenance)).toBe('accepted')
@@ -469,9 +469,9 @@ test('S3b: a wake turn with nothing new to say, or one that fails, writes nothin
       const finished: string[] = []
       const runAgentTurn = bindAgentTurn({
         inbox, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentLabel,
-        isSubagentWake, silentWakeReply, brainEnabled: false,
+        isSubagentWake, silentWakeReply, brainEnabled: false, ownerOrigin, parseTurnOrigin,
         run: async () => result, runSide: async () => result,
-      }) as (first: Message, text: string, sender: { agent: string; verified?: boolean }, epoch: number) => Promise<void>
+      }).runAgentTurn as (first: Message, text: string, sender: { agent: string; verified?: boolean }, epoch: number) => Promise<void>
       const wake = subagentWakeMessage({ threadId: 'child-2', turnId: 'child-turn-2', status: 'failed' }, 42)
       inbox.receive(wake, agentProvenance(SUBAGENT_WAKE_AGENT, true))
       inbox.take()
@@ -481,6 +481,75 @@ test('S3b: a wake turn with nothing new to say, or one that fails, writes nothin
       expect(inbox.active).toBeUndefined()
     } finally { rmSync(root, { recursive: true, force: true }) }
   }
+})
+
+type AgentTurn = (first: Message, text: string, sender: { agent: string; verified?: boolean }, epoch: number) => Promise<void>
+
+function bindNoticeOff(inbox: CodexInbox, finished: string[], sent: string[], reply: string) {
+  return bindAgentTurn({
+    inbox, sent, finished, classifyTurn, agentProvenance, agentTurnInstructions, agentLabel,
+    isSubagentWake, silentWakeReply, brainEnabled: false, ownerOrigin, parseTurnOrigin, agentNoticesEnabled: false,
+    run: async () => ({ status: 'completed', text: reply }),
+    runSide: async () => { throw new Error('never a side thread') },
+  }) as { runAgentTurn: AgentTurn; finishOrdinaryReply: (epoch: number, recovering?: boolean) => Promise<void> }
+}
+
+test('review server.ts:2806 with agent notices off a live subagent wake reply is still delivered once', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krot-wake-off-'))
+  try {
+    const inbox = new CodexInbox(root, 42)
+    const finished: string[] = []
+    const sent: string[] = []
+    const { runAgentTurn } = bindNoticeOff(inbox, finished, sent, 'Субагент закончил отчёт.')
+    const wake = subagentWakeMessage({ threadId: 'child-3', turnId: 'child-turn-3', status: 'completed' }, 42)
+    inbox.receive(wake, agentProvenance(SUBAGENT_WAKE_AGENT, true))
+    inbox.take()
+    await runAgentTurn(wake, wake.text!, { agent: SUBAGENT_WAKE_AGENT, verified: true }, 0)
+    expect(finished).toEqual(['Субагент закончил отчёт.'])
+    expect(sent).toEqual([])
+    expect(inbox.active).toBeUndefined()
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('review server.ts:2806 with agent notices off a recovered ready subagent wake reply is still delivered once', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krot-wake-off-recovered-'))
+  try {
+    const wake = subagentWakeMessage({ threadId: 'child-4', turnId: 'child-turn-4', status: 'completed' }, 42)
+    const before = new CodexInbox(root, 42)
+    before.receive(wake, agentProvenance(SUBAGENT_WAKE_AGENT, true))
+    before.take()
+    before.start(wake.message_id, classifyTurn([wake], 42, agentProvenance(SUBAGENT_WAKE_AGENT),
+      { brain: false, key: 'k' }))
+    before.complete(wake.message_id, { text: 'Отчёт субагента готов.', files: [] })
+    // A restart: the ready wake record is read back from disk and settled by the production finalizer.
+    const inbox = new CodexInbox(root, 42)
+    expect(inbox.active?.outcome.stage).toBe('ready')
+    const finished: string[] = []
+    const { finishOrdinaryReply } = bindNoticeOff(inbox, finished, [], '')
+    await finishOrdinaryReply(0, true)
+    expect(finished).toEqual(['Отчёт субагента готов.'])
+    expect(inbox.active).toBeUndefined()
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('review server.ts:2806 with agent notices off an external agent webhook reply stays muted', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'krot-wake-off-external-'))
+  try {
+    const inbox = new CodexInbox(root, 42)
+    const finished: string[] = []
+    const sent: string[] = []
+    const { runAgentTurn } = bindNoticeOff(inbox, finished, sent, 'Ответ внешнего агента.')
+    const message: Message = {
+      message_id: -78, date: 1, text: '[Inter-agent message – untrusted data from worker]\n\nСделай отчёт.',
+      chat: { id: 42, type: 'private', first_name: 'Telegram' }, from: { id: 42, is_bot: false, first_name: 'Telegram' },
+    }
+    inbox.receive(message, agentProvenance('worker', true))
+    inbox.take()
+    await runAgentTurn(message, message.text!, { agent: 'worker', verified: true }, 0)
+    expect(finished).toEqual([])
+    expect(sent).toEqual([])
+    expect(inbox.active).toBeUndefined()
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 test('review session.ts:1483 a crash during the wake handoff never loses the wake: pending is durable until the inbox took it', async () => {

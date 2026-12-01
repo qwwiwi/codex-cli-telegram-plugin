@@ -47,11 +47,13 @@ function fixture(inbox: unknown) {
   }
   const stub = (name: string, body: string) => writeFileSync(join(bin, name), '#!/usr/bin/env bash\n' + body + '\n', { mode: 0o700 })
   stub('bun', `printf 'bun %s\\n' "$*" >> "$SETUP_CALLS"
-if [[ "$1" == --no-env-file && "$2" == -e ]]; then exec "$SETUP_REAL_BUN" "$@"; fi
+if [[ "$1" == --no-env-file && ( "$2" == -e || "$3" == -e ) ]]; then exec "$SETUP_REAL_BUN" "$@"; fi
 exit 0`)
   stub('codex', 'exit 0')
-  // A user unit bound to this copy; is-active follows start/stop.
+  // Only the configured user unit (SETUP_UNIT) exists and is bound to this copy; is-active follows start/stop.
+  // Any other unit name fails like a missing unit, so a script that queries the default unit is caught.
   stub('systemctl', `printf 'systemctl %s\\n' "$*" >> "$SETUP_CALLS"
+[[ "\${@: -1}" == "\${SETUP_UNIT:-krotov-telegram.service}" ]] || exit 5
 case "$*" in
   *'show --property=WorkingDirectory'*) printf '%s\\n' "$SETUP_REPO" ;;
   *' stop '*) rm -f "$SETUP_ACTIVE"; [[ -z ${'${SETUP_FILL_ON_STOP:-}'} ]] || cp "$SETUP_FILL_ON_STOP" "$(dirname "$SETUP_FILL_ON_STOP")/codex-inbox.json" ;;
@@ -100,6 +102,24 @@ test('R3-A6: rollback moves a drained copy back to the old commit with ingress s
   expect(stop).toBeGreaterThanOrEqual(0)
   expect(install).toBeGreaterThan(stop)
   expect(start).toBeGreaterThan(install)
+  expect(existsSync(env.SETUP_ACTIVE)).toBe(true)
+})
+
+test('review rollback.sh:48 a copy bound only to a custom unit looks up, stops and starts that unit', () => {
+  const { repo, env, git, old, calls } = fixture(drained)
+  const envFile = join(repo, 'plugin/.env')
+  writeFileSync(envFile, readFileSync(envFile, 'utf8') + 'KROT_CODEX_SERVICE_NAME=krotov-test.service\n', { mode: 0o600 })
+  const result = command(repo, { ...env, SETUP_UNIT: 'krotov-test.service' }, 'bash', './rollback.sh', '--to', old)
+  expect(result.code, result.text).toBe(0)
+  expect(git('rev-parse', 'HEAD')).toBe(old)
+  const log = readFileSync(calls, 'utf8').split('\n').filter(line => line.startsWith('systemctl '))
+  const show = log.filter(line => line.includes('show --property=WorkingDirectory'))
+  const stop = log.filter(line => line.includes(' stop '))
+  const start = log.filter(line => line.includes(' start '))
+  expect(show).toEqual(['systemctl --user show --property=WorkingDirectory --value krotov-test.service'])
+  expect(stop).toEqual(['systemctl --user stop krotov-test.service'])
+  expect(start).toEqual(['systemctl --user start krotov-test.service'])
+  expect(log.every(line => line.endsWith(' krotov-test.service'))).toBe(true)
   expect(existsSync(env.SETUP_ACTIVE)).toBe(true)
 })
 

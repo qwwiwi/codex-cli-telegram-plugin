@@ -9,6 +9,7 @@ import { CodexInbox } from '../../src/codex/inbox.js'
 import {
   agentProvenance, agentTurnInstructions, ownerProvenance, turnIntent, type Provenance,
 } from '../../src/codex/provenance.js'
+import { isSubagentWake } from '../../src/codex/subagent-wake.js'
 import { classifyTurn, ownerOrigin, parseTurnOrigin } from '../../src/codex/turn-origin.js'
 
 const OWNER = 42
@@ -199,14 +200,14 @@ test('off mode settles an agent reply recovered from the inbox without echoing i
   const end = source.indexOf('    function startNext()', start)
   if (start < 0 || end < 0) throw new Error('Could not locate the reply callback')
   const echoed: string[] = []
-  const finish: unknown = new Function('inbox', 'parseTurnOrigin', 'ownerOrigin', 'deliverReply',
+  const finish: unknown = new Function('inbox', 'parseTurnOrigin', 'ownerOrigin', 'isSubagentWake', 'deliverReply',
     new Bun.Transpiler({ loader: 'ts' }).transformSync(`
       const agentNoticesEnabled = false, selfRestartEnabled = false, stopping = false
       let deliveryRetryAt = 0
       const brainRecovery = async () => undefined, recordBrainDelivery = async () => {}
       ${source.slice(start, end)}
       return finishOrdinaryReply
-    `))(inbox, parseTurnOrigin, ownerOrigin, async (reply: { text: string }) => { echoed.push(reply.text); return true })
+    `))(inbox, parseTurnOrigin, ownerOrigin, isSubagentWake, async (reply: { text: string }) => { echoed.push(reply.text); return true })
   if (typeof finish !== 'function') throw new Error('Could not bind the reply callback')
   await finish(0, true)
   expect(echoed).toEqual([])

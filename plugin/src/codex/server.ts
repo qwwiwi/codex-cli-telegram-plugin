@@ -2803,7 +2803,8 @@ async function main(): Promise<void> {
       const restartVerification = by !== undefined && active.outcome.restartVerification === true
       const ticket = brainTurn ? brainTurn.ticket : (await brainRecovery(active.messages[0]!)) ?? undefined
       if (ticket) await brain.turnAnswered(ticket, reply.text)
-      if (provenance.origin === 'agent' && !agentNoticesEnabled) {
+      // The off mode mutes external agent-webhook replies only; the bridge's own verified subagent wake is the owner's result.
+      if (provenance.origin === 'agent' && !agentNoticesEnabled && !isSubagentWake(active.messages[0]!, provenance)) {
         await recordBrainDelivery(ticket, { status: 'cancelled' })
         inbox.finish(id)
         return
