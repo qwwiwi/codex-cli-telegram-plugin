@@ -5,6 +5,7 @@ import { type ApprovalSetup, resolveApprovalSetup } from '../src/codex/approval-
 import { ackReactionMode, parseReactionPalette } from '../src/codex/reactions.js'
 import { OWNER_INSTRUCTIONS_CHECK_PREFIX, ownerInstructionChecks, ownerInstructionsHome } from '../src/codex/owner-instructions-lock.js'
 import { CodexRpc, object } from '../src/codex/rpc.js'
+import { probeSandbox, sandboxFix, sandboxProblem, type SandboxProbe } from '../src/codex/sandbox-probe.js'
 import { bridgeUnitName, unitDrift } from '../src/codex/unit-contract.js'
 import { checkHooksPack, defaultPaths, listedHooks, managedCheck, rulesetCheck, type Check, type ListedHook } from '../../codex-hooks/src/install.js'
 import type { Runner } from '../../codex-hooks/src/types.js'
@@ -31,6 +32,8 @@ type Probes = {
   managedCheck?: () => Check
   // Lock status for owner instruction files in the resolved Codex home.
   ownerInstructionChecks?: (codexHome: string) => Check[]
+  // Runs one command in the Codex sandbox; not probed when absent.
+  sandboxProbe?: (env: NodeJS.ProcessEnv, workspace: string) => Promise<SandboxProbe>
 }
 
 function readUnitFile(env: NodeJS.ProcessEnv): string | undefined {
@@ -153,6 +156,19 @@ async function telegram(method: TelegramMethod, token: string): Promise<Record<s
   return data.ok ? data.result ?? null : null
 }
 
+// Never blocking: an update must still go through, it may carry the fix.
+function sandboxCheck(probe: SandboxProbe, fullAccess: boolean): Check {
+  const problem = sandboxProblem(probe)
+  if (problem) {
+    return fullAccess
+      ? { status: 'warning', message: `${problem} Ходам владельца с полным доступом она не нужна, но ограниченные ходы команд не выполнят. ${sandboxFix(probe)}` }
+      : { status: 'error', blocking: false, message: `${problem} Агент отвечает, но ни одна его команда не запустится. ${sandboxFix(probe)}` }
+  }
+  return probe.status === 'ok'
+    ? { status: 'ok', message: 'Песочница Codex выполняет команды.' }
+    : { status: 'warning', message: `Песочницу Codex не удалось проверить (${probe.detail ?? 'нет ответа'}). Попросите бота выполнить команду pwd.` }
+}
+
 // The reaction settings; the schema has already validated both, so this only reports them.
 function reactionCheck(env: RuntimeEnv): Check {
   const ack = ackReactionMode(env) === 'off'
@@ -201,7 +217,7 @@ function httpMcpApprovalWarnings(codexHome: string): Check[] {
 
 export async function runDoctor(
   env: NodeJS.ProcessEnv,
-  probes: Probes = { checkCodex, telegram },
+  probes: Probes = { checkCodex, telegram, sandboxProbe: probeSandbox },
 ): Promise<Check[]> {
   const checks: Check[] = []
   const report = (passed: boolean, success: string, failure: string) => {
@@ -261,7 +277,11 @@ export async function runDoctor(
   checks.push(await probes.checkCodex(env, workspace))
   // Set by the bridge when it refused danger-full-access at startup (plugin/src/codex/full-access.ts).
   if (env.KROT_CODEX_SANDBOX_FALLBACK) {
-    checks.push({ status: 'error', message: `Полный доступ (KROT_CODEX_SANDBOX=danger-full-access) отключён при запуске моста: ${env.KROT_CODEX_SANDBOX_FALLBACK}. Агент работает в песочнице workspace-write. Запустите ./install.sh --hooks --full-access и перезапустите мост.` })
+    checks.push({ status: 'error', message: `Полный доступ (KROT_CODEX_SANDBOX=danger-full-access) отключён при запуске моста: ${env.KROT_CODEX_SANDBOX_FALLBACK}. Агент работает в песочнице workspace-write. Запустите ./install.sh --hooks, выполните строку sudo install, которую он напечатает, ещё раз запустите ./install.sh --hooks и перезапустите мост.` })
+  }
+  if (probes.sandboxProbe && workspace && !env.KROT_CODEX_PROXY) {
+    const fullAccess = env.KROT_CODEX_SANDBOX === 'danger-full-access' && !env.KROT_CODEX_SANDBOX_FALLBACK
+    checks.push(sandboxCheck(await probes.sandboxProbe(env, workspace), fullAccess))
   }
   if (env.KROT_CODEX_HOOKS === '1') {
     const list = probes.listHooks ?? listHooksViaAppServer

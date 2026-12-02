@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadConfig } from '../../../codex-hooks/src/config.js'
-import { activateFullAccess, fullAccessGuards, guardsActive, installHookPack, installHooks, launcherScript, managedCheck, managedToml, PACK_EVENTS, selfTest, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
+import { activateFullAccess, fullAccessGuards, guardsActive, installHookPack, installHooks, launcherScript, managedCheck, managedToml, PACK_EVENTS, selfTest, stageManaged, staleManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
 import { printDoctorChecks } from '../../scripts/doctor.js'
 
 // The test files belong to the runner: trust its uid where the code trusts only root.
@@ -467,4 +467,24 @@ describe('bridge-uid: one validation for the full-access gate, doctor and the in
     expect(line).toContain(`'${join(pack.codexHome, 'managed-hooks', 'bridge-uid')}' '${uidFile}'`)
     expect(readFileSync(join(pack.codexHome, 'managed-hooks', 'bridge-uid'), 'utf8')).toBe(`${process.getuid?.()}\n`)
   })
+})
+
+test('[#36] an update finds a root launcher of an older release and returns the installer sudo line', async () => {
+  const etc = join(root, 'etc-codex')
+  // Nothing installed from root: nothing is stale.
+  expect(await staleManaged(paths(), etc, me)).toBeUndefined()
+  const staging = join(root, '.codex', 'managed-hooks')
+  const { command } = await stageManaged(paths(), staging, etc)
+  installStaged(staging, etc)
+  expect(await staleManaged(paths(), etc, me)).toBeUndefined()
+  writeFileSync(join(etc, 'hooks', 'run'), '#!/bin/sh\n# older launcher\n')
+  const stale = await staleManaged(paths(), etc, me)
+  expect(stale?.why).toContain('launcher отличается')
+  expect(stale?.command).toBe(command)
+  expect(readFileSync(join(staging, 'run'), 'utf8')).toBe(launcherScript(`${etc}/hooks`))
+  // It only reports: the old launcher stays until the administrator runs the line.
+  expect(readFileSync(join(etc, 'hooks', 'run'), 'utf8')).toContain('older launcher')
+  // A pack that belongs to another bridge user is not this user's to replace.
+  writeFileSync(join(etc, 'hooks', 'bridge-uid'), `${(process.getuid?.() ?? 0) + 1}\n`)
+  expect(await staleManaged(paths(), etc, me)).toBeUndefined()
 })

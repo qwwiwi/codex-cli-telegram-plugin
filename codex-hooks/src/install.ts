@@ -515,6 +515,24 @@ export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_
 }
 
 
+// After an update: the installed root pack of this user is from another release, so guardsActive
+// refuses full access. Stages the current files and returns the same sudo line as the installer.
+// undefined: no root pack, a current one, or one that belongs to another bridge user.
+export async function staleManaged(paths: PackPaths, etc = ETC_CODEX, trust: OwnerTrust = rootOnly):
+  Promise<{ why: string; command: string } | undefined> {
+  const managedDir = `${etc}/hooks`
+  const launcher = `${managedDir}/${LAUNCHER}`
+  let toml = ''
+  try { toml = readFileSync(`${etc}/requirements.toml`, 'utf8') } catch { /* judged by the launcher alone */ }
+  if (!existsSync(launcher) && !toml.includes(MANAGED_MARK)) return undefined
+  const recorded = readBridgeUid(managedDir, trust)
+  if (recorded.ok && recorded.uid !== process.getuid?.()) return undefined
+  const why = !managedFileMatches(launcher, Buffer.from(launcherScript(managedDir)))
+    ? `${launcher}: launcher отличается от текущей версии`
+    : packToml(toml, managedDir) ? undefined : `${etc}/requirements.toml отличается от файла управляемых хуков пакета`
+  return why ? { why, command: (await stageManaged(paths, join(paths.codexHome, 'managed-hooks'), etc)).command } : undefined
+}
+
 export interface SelfTest { ok: boolean; why: string }
 
 interface ProbeRun { code: number | null; stdout: string; stderr: string }
@@ -584,6 +602,11 @@ export function bridgeScope(managedDir: string, trust: OwnerTrust = rootOnly,
   return { ok: true, why: 'ok' }
 }
 
+// Not a substring test: a file can carry our handler text as data and another real handler.
+// The launcher's deadlines are sized for the handler timeout in it (LAUNCHER_BUDGET_S < it).
+const packToml = (content: string, managedDir: string): boolean => content === managedToml(managedDir)
+  || content === formatManagedToml(managedDir, PACK_EVENTS, false) || content === formatManagedToml(managedDir, PACK_EVENTS, true)
+
 // The managed guards are active when requirements.toml matches an exact pack template, including
 // the pre-Brain template for existing installs. It, the launcher, the bun copy, its bunfig, the bundle and their directories
 // are owned by root and not writable by anyone else; bridge-uid is trusted and names the calling
@@ -594,10 +617,7 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
   const managedDir = `${etc}/hooks`
   let content: string
   try { content = readFileSync(toml, 'utf8') } catch { return { active: false, why: `нет ${toml}` } }
-  // Not a substring test: a file can carry our handler text as data and another real handler.
-  // The launcher's deadlines are sized for the handler timeout in it (LAUNCHER_BUDGET_S < it).
-  if (content !== managedToml(managedDir) && content !== formatManagedToml(managedDir, PACK_EVENTS, false)
-    && content !== formatManagedToml(managedDir, PACK_EVENTS, true)) {
+  if (!packToml(content, managedDir)) {
     return { active: false, why: `${toml} отличается от файла управляемых хуков пакета (нужны только обработчики пакета с timeout = ${HOOK_TIMEOUT_S}) – перезапусти установщик и строку sudo` }
   }
   for (const file of [toml, ...[BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, LAUNCHER].map(name => `${managedDir}/${name}`), managedDir, etc]) {

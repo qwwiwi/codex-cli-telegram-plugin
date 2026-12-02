@@ -44,6 +44,7 @@ function checkout(name = 'repo with spaces') {
 if [[ "$1" == --no-env-file && "$2" == --env-file=* && "$3" == -e ]]; then exec "$SETUP_REAL_BUN" "$@"; fi
 if [[ "$1" == --no-env-file && "$2" == test && -f broken ]]; then exit 8; fi
 if [[ "$*" == *'run doctor' && -v FAIL_DOCTOR ]]; then exit 9; fi
+if [[ "$*" == *setup-final-check.ts && -v FINAL_CHECK_CODE ]]; then echo 'FINAL BANNER'; exit "$FINAL_CHECK_CODE"; fi
 if [[ "$*" == --env-file* && "$1" != --env-file=* ]]; then exit 13; fi`)
   stub('codex', 'exit 0')
   stub('curl', `input=$(cat)
@@ -492,4 +493,40 @@ test('[S2] a rerun migrates a unit an earlier installer generated and leaves a c
   writeFileSync(unitFile, custom)
   expect(command(repo, env, 'bash', './install.sh', '--non-interactive').code).toBe(0)
   expect(readFileSync(unitFile, 'utf8')).toBe(custom)
+})
+
+test('[#36] update.sh ends with the final check and a non-zero exit when root action is needed', () => {
+  const { root, repo, env, git } = checkout()
+  const remote = localUpstream(root, git)
+  const publisher = join(root, 'publisher')
+  git('-C', remote, 'fetch', '-q', repo, 'main:main')
+  git('clone', '-q', remote, publisher)
+  writeFileSync(join(repo, 'plugin/.env'), 'saved fixture\n', { mode: 0o600 })
+  writeFileSync(join(publisher, 'new'), 'release')
+  expect(command(publisher, env, 'git', 'add', '.').code).toBe(0)
+  expect(command(publisher, env, 'git', 'commit', '-qm', 'release').code).toBe(0)
+  git('-C', remote, 'fetch', '-q', publisher, 'main:main')
+  const pending = { ...env, FINAL_CHECK_CODE: '3' }
+  const updated = command(repo, pending, 'bash', './update.sh')
+  expect(updated.code, updated.text).toBe(3)
+  // The update itself is applied; the banner comes after the success line.
+  expect(existsSync(join(repo, 'new'))).toBe(true)
+  expect(updated.text).toMatch(/Обновление готово[^\n]*\nFINAL BANNER\n/)
+  // A copy that is already current but still has the old root launcher is told too.
+  const current = command(repo, pending, 'bash', './update.sh')
+  expect(current.text).toContain('Копия уже актуальна')
+  expect(current.code).toBe(3)
+  // A check that could not run is not a pass.
+  const broken = command(repo, { ...env, FINAL_CHECK_CODE: '1' }, 'bash', './update.sh')
+  expect(broken.code).toBe(1)
+  expect(broken.text).toContain('Итоговая проверка не выполнилась')
+  expect(command(repo, env, 'bash', './update.sh').code).toBe(0)
+})
+
+test('[#36] install.sh finishes the setup, then ends with the final check', () => {
+  const { repo, env, home } = checkout()
+  const result = command(repo, { ...env, FINAL_CHECK_CODE: '3' }, 'bash', './install.sh', '--non-interactive', '--owner-id', '987654321')
+  expect(result.code, result.text).toBe(3)
+  expect(existsSync(join(home, '.config/systemd/user/krotov-telegram.service'))).toBe(true)
+  expect(result.text.trimEnd()).toEndWith('FINAL BANNER')
 })

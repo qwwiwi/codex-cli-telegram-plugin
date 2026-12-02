@@ -438,3 +438,4 @@ if (( start )); then
 else
   printf '%s\n' 'Проверка пройдена. Для запуска и автозапуска выполни ./install.sh --start.'
 fi
+setup_final_check "$env_file" || exit $?

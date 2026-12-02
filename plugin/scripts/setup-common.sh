@@ -63,6 +63,18 @@ setup_clean_checkout() {
   [[ -z $changes ]]
 }
 
+# The last step of install.sh and update.sh. Prints a banner and returns 3 when an administrator
+# must still act (a stale root launcher, a sandbox that runs nothing); see setup-final-check.ts.
+setup_final_check() {
+  local code=0
+  "$setup_bun" --no-env-file --env-file="$1" "$setup_repo/plugin/scripts/setup-final-check.ts" || code=$?
+  if (( code != 0 && code != 3 )); then
+    printf '%s\n' 'Итоговая проверка не выполнилась. Запусти bun run doctor в папке plugin и проверь /doctor в Telegram.' >&2
+    code=1
+  fi
+  return "$code"
+}
+
 setup_install_deps() {
   "$setup_bun" install --frozen-lockfile --ignore-scripts
 }

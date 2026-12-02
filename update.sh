@@ -68,6 +68,7 @@ git fetch -- "$upstream_remote"
 target=$(git rev-parse --verify '@{upstream}^{commit}') || setup_fail 'Не удалось определить версию upstream.'
 if [[ $target == "$old" ]]; then
   printf '%s\n' 'Копия уже актуальна.'
+  setup_final_check "$env_file" || exit $?
   exit 0
 fi
 git merge-base --is-ancestor "$old" "$target" ||
@@ -122,3 +123,4 @@ if (( restart )); then
 else
   printf 'Обновление готово. Когда бот свободен, перезапусти его командой systemctl --user restart %s.\n' "$unit"
 fi
+setup_final_check "$env_file" || exit $?
