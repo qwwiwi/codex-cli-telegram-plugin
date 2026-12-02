@@ -224,6 +224,8 @@ test('[R29] the staged install, tests, build and doctor keep temporary files and
     expect(tmpExists).toBe(true)
     expect(env && 'HOME' in env).toBe(false)
   }
+  // [#38] Only the doctor is told where the live checkout is: user-level hooks name that path.
+  expect(envs.map(({ env }) => env?.KROT_LIVE_CHECKOUT)).toEqual([undefined, undefined, undefined, '/repo'])
   // The stage, its temporary files and caches included, is gone afterwards.
   expect(existsSync(stage)).toBe(false)
 })
