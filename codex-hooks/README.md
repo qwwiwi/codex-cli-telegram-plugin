@@ -344,6 +344,15 @@ Doctor (`bun run doctor`, and the `/doctor` command in the chat) checks the pack
 `KROT_CODEX_HOOKS=1`: hooks registered for every event and trusted by Codex. `/doctor` lists a
 missing or untrusted pack as a problem and shows a healthy one as a line under the report.
 
+Before an update is applied, the doctor of the new release runs from a separate copy, while user-level
+hooks name the installed checkout. `update.sh` and the automatic update pass that checkout as
+`KROT_LIVE_CHECKOUT` (an absolute path of an existing directory; a doctor inside a git checkout ignores
+it). Updaters of v0.6.3 and older do not pass it, so the doctor then takes the checkout from the
+`--env-file=<checkout>/plugin/.env` argument of the process that started it (Linux `/proc`). What
+remains: the update still stops with «не установлены или устарели» when that argument cannot be read or
+names another file (run `KROT_LIVE_CHECKOUT="$PWD" ./update.sh` in the installed checkout), and when
+the hooks really belong to another checkout (run `./install.sh --hooks` in the installed one first).
+
 The PreToolUse hook's deny for `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md` is a best-effort
 early warning. The Linux immutable flag is the enforcement boundary. At deployment, the owner
 sets it on each existing file with `sudo chattr +i "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"`.

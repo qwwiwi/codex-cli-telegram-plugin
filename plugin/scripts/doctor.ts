@@ -215,6 +215,31 @@ function httpMcpApprovalWarnings(codexHome: string): Check[] {
   return checks
 }
 
+// The --env-file of the process that started this one (`bun --env-file=<checkout>/plugin/.env run doctor`).
+function launcherEnvFile(): string | undefined {
+  try {
+    return readFileSync(`/proc/${process.ppid}/cmdline`, 'utf8').split('\0')
+      .find(arg => arg.startsWith('--env-file='))?.slice('--env-file='.length)
+  } catch {
+    return
+  }
+}
+
+/**
+ * The checkout an updater is about to update, when this doctor runs from the exported copy of the new
+ * release; undefined in a live checkout. User-level hooks name that checkout, not the copy (#38).
+ * The updater passes it as KROT_LIVE_CHECKOUT. One from v0.6.3 or older does not, but both of them
+ * (update.sh and auto-update.ts) start the doctor with --env-file=<checkout>/plugin/.env.
+ */
+function liveCheckout(env: NodeJS.ProcessEnv, repo: string): string | undefined {
+  if (existsSync(join(repo, '.git'))) return
+  if (env.KROT_LIVE_CHECKOUT !== undefined) return directory(env.KROT_LIVE_CHECKOUT, false)
+  const envFile = launcherEnvFile()
+  if (!envFile?.endsWith('/plugin/.env')) return
+  const checkout = directory(resolve(envFile, '..', '..'), false)
+  return checkout && existsSync(join(checkout, '.git')) ? checkout : undefined
+}
+
 export async function runDoctor(
   env: NodeJS.ProcessEnv,
   probes: Probes = { checkCodex, telegram, sandboxProbe: probeSandbox },
@@ -285,7 +310,9 @@ export async function runDoctor(
   }
   if (env.KROT_CODEX_HOOKS === '1') {
     const list = probes.listHooks ?? listHooksViaAppServer
-    checks.push(...await checkHooksPack(defaultPaths(env),
+    const paths = defaultPaths(env)
+    const live = liveCheckout(env, resolve(import.meta.dir, '..', '..'))
+    checks.push(...await checkHooksPack(live ? { ...paths, main: join(live, 'codex-hooks', 'src', 'main.ts') } : paths,
       () => workspace ? list(env, workspace) : Promise.reject(new Error('no workspace'))))
     // main is protected by GitHub, not by the hooks: warn when the workspace repo has no ruleset.
     checks.push((probes.managedCheck ?? managedCheck)())

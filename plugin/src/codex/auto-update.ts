@@ -127,9 +127,10 @@ export async function stageUpdate(options: StageOptions): Promise<StageResult> {
     const build = await options.run(options.bun, ['--no-env-file', 'build', 'src/codex/server.ts', '--target=bun', '--outdir', join(stage, 'build')],
       { cwd: plugin, timeoutMs: 300_000, env })
     if (build.code !== 0) return failed('build', build)
-    // Like update.sh: the doctor reads the production settings only after the tests finished.
+    // Like update.sh: the doctor reads the production settings only after the tests finished, and is told
+    // which checkout the user-level hooks belong to (liveCheckout in doctor.ts).
     const doctor = await options.run(options.bun, [`--env-file=${join(options.repo, 'plugin', '.env')}`, 'run', 'doctor'],
-      { cwd: plugin, timeoutMs: 300_000, env })
+      { cwd: plugin, timeoutMs: 300_000, env: { ...env, KROT_LIVE_CHECKOUT: options.repo } })
     if (doctor.code !== 0) return failed('doctor', doctor)
     return { ok: true }
   } catch (error) {

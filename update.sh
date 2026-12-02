@@ -88,7 +88,9 @@ if ! (
 # Doctor derives paths from the saved copy, including the production token,
 # only after tests have finished in the separate directory. The final check below prints what an
 # administrator must do, so the staged doctor does not ask for a rerun (updateRerunNotice in doctor.ts).
-if ! (cd "$stage/plugin" && KROT_FINAL_CHECK_FOLLOWS=1 "$setup_bun" --env-file="$env_file" run doctor); then
+# User-level hooks name this checkout, not the staged copy: KROT_LIVE_CHECKOUT tells the doctor (liveCheckout).
+if ! (cd "$stage/plugin" && KROT_FINAL_CHECK_FOLLOWS=1 KROT_LIVE_CHECKOUT="$setup_repo" \
+    "$setup_bun" --env-file="$env_file" run doctor); then
   setup_fail 'Doctor обнаружил проблему. Обновление рабочей копии не применено.'
 fi
 
