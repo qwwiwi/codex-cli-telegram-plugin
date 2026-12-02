@@ -20,6 +20,9 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 - A `/etc/codex/requirements.toml` edited by an administrator is never in the printed `sudo`
   line; the installer asks to compare it by hand. If the bridge user cannot look into
   `/etc/codex`, no `sudo` line is printed at all (#36).
+- An install whose hooks are only in `~/.codex/hooks.json` can update again. The doctor in the
+  separate copy looked for hooks of that copy and refused the update; now it checks the hooks of the
+  installed checkout, also when the old `update.sh` or the old automatic update starts it (#38).
 - Every start logs the effective sandbox. `/doctor` no longer suggests the
   nonexistent `./install.sh --full-access` (#36).
 

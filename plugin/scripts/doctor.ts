@@ -1,4 +1,5 @@
-import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { accessSync, closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { loadConfig, type RuntimeEnv, RuntimeEnvSchema } from '../src/config.js'
 import { type ApprovalSetup, resolveApprovalSetup } from '../src/codex/approval-mode.js'
@@ -215,6 +216,89 @@ function httpMcpApprovalWarnings(codexHome: string): Check[] {
   return checks
 }
 
+// Two paths of PATH_MAX (4096) with room to spare; an updater's command line is far shorter.
+const LAUNCHER_MAX_BYTES = 16_384
+
+/**
+ * <checkout> from the command line of the process that started this one. Every updater (update.sh and
+ * auto-update.ts, v0.6.3 and older too) uses exactly `bun --env-file=<checkout>/plugin/.env run doctor`
+ * with an absolute normalized path; anything else names no checkout.
+ */
+function launcherCheckout(): string | undefined {
+  const bytes = Buffer.alloc(LAUNCHER_MAX_BYTES + 1)
+  let size = 0
+  try {
+    const fd = openSync(`/proc/${process.ppid}/cmdline`, 'r')
+    try {
+      while (size < bytes.length) {
+        const read = readSync(fd, bytes, size, bytes.length - size, null)
+        if (read === 0) break
+        size += read
+      }
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return
+  }
+  if (size > LAUNCHER_MAX_BYTES) return
+  // Every argument ends with NUL, so the last element is empty.
+  const [, option, run, script, end, ...rest] = bytes.toString('utf8', 0, size).split('\0')
+  if (!option?.startsWith('--env-file=') || run !== 'run' || script !== 'doctor' || end !== '' || rest.length > 0) return
+  const envFile = option.slice('--env-file='.length)
+  if (!isAbsolute(envFile) || resolve(envFile) !== envFile || !envFile.endsWith('/plugin/.env')) return
+  return directory(resolve(envFile, '..', '..'), false)
+}
+
+/**
+ * Whether `checkout` is the top of a git worktree that has fetched the release in `stage` and can
+ * fast-forward to it. The target is the upstream branch (update.sh) or FETCH_HEAD (auto-update.ts, which
+ * may take another branch). Compares every tracked file of the target with the copy; changes nothing in
+ * the checkout: the index is a temporary one.
+ */
+function receivesRelease(env: NodeJS.ProcessEnv, checkout: string, stage: string): boolean {
+  let temp: string | undefined
+  try {
+    temp = mkdtempSync(join(tmpdir(), 'krot-doctor-'))
+    // codexEnv drops GIT_DIR and the like: git must find the repository by itself.
+    const gitEnv = { ...codexEnv(env), GIT_INDEX_FILE: join(temp, 'index') }
+    const git = (cwd: string, ...args: string[]): string | undefined => {
+      const result = Bun.spawnSync(['git', '-c', 'core.fsmonitor=false', '-c', 'core.sparseCheckout=false', ...args],
+        { cwd, env: gitEnv, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: 30_000 })
+      return result.exitCode === 0 ? result.stdout.toString().replace(/\n$/, '') : undefined
+    }
+    if (git(checkout, 'rev-parse', '--show-toplevel') !== checkout) return false
+    const gitDir = git(checkout, 'rev-parse', '--absolute-git-dir')
+    if (!gitDir) return false
+    return ['@{upstream}', 'FETCH_HEAD'].some(name => {
+      const target = git(checkout, 'rev-parse', '--verify', '--quiet', `${name}^{commit}`)
+      const staged = [`--git-dir=${gitDir}`, `--work-tree=${stage}`]
+      return target !== undefined
+        && git(checkout, 'merge-base', '--is-ancestor', 'HEAD', target) !== undefined
+        && git(stage, ...staged, 'read-tree', target) !== undefined
+        && git(stage, ...staged, 'diff', '--quiet', '--no-ext-diff', '--no-textconv', target, '--') !== undefined
+    })
+  } catch {
+    return false
+  } finally {
+    if (temp) rmSync(temp, { recursive: true, force: true })
+  }
+}
+
+/**
+ * The checkout an updater is about to update, when this doctor runs from the exported copy of the new
+ * release; undefined in a live checkout. User-level hooks name that checkout, not the copy (#38).
+ * It always comes from the updater's command line and is verified with git. KROT_LIVE_CHECKOUT, which
+ * updaters after v0.6.3 pass, must name the same directory: it never replaces the verified one.
+ */
+function liveCheckout(env: NodeJS.ProcessEnv, repo: string): string | undefined {
+  if (existsSync(join(repo, '.git'))) return
+  const checkout = launcherCheckout()
+  if (!checkout) return
+  if (env.KROT_LIVE_CHECKOUT !== undefined && directory(env.KROT_LIVE_CHECKOUT, false) !== checkout) return
+  return receivesRelease(env, checkout, repo) ? checkout : undefined
+}
+
 export async function runDoctor(
   env: NodeJS.ProcessEnv,
   probes: Probes = { checkCodex, telegram, sandboxProbe: probeSandbox },
@@ -285,7 +369,9 @@ export async function runDoctor(
   }
   if (env.KROT_CODEX_HOOKS === '1') {
     const list = probes.listHooks ?? listHooksViaAppServer
-    checks.push(...await checkHooksPack(defaultPaths(env),
+    const paths = defaultPaths(env)
+    const live = liveCheckout(env, resolve(import.meta.dir, '..', '..'))
+    checks.push(...await checkHooksPack(live ? { ...paths, main: join(live, 'codex-hooks', 'src', 'main.ts') } : paths,
       () => workspace ? list(env, workspace) : Promise.reject(new Error('no workspace'))))
     // main is protected by GitHub, not by the hooks: warn when the workspace repo has no ruleset.
     checks.push((probes.managedCheck ?? managedCheck)())
