@@ -51,7 +51,8 @@ import { CacheStats, cacheStatusLine } from './cache-stats.js'
 import { codexAgentName, codexCommandSet, isBuiltInCommand, parseCodexCommand } from './commands.js'
 import { brainHookStatus, chatReportChars, collectDoctorReport, DoctorCommand, formatDoctorReport, runDoctorScript } from './doctor-command.js'
 import { collectUsage, usageCommand } from './usage-command.js'
-import { startupSandbox } from './full-access.js'
+import { reportSandboxAtStartup, startupSandbox } from './full-access.js'
+import { probeSandbox } from './sandbox-probe.js'
 import { checkHooksPack, ETC_CODEX, defaultPaths as hookPaths, fullAccessGuards, listedHooks } from '../../../codex-hooks/src/install.js'
 import { codexHandshake, listHooksViaAppServer } from '../../scripts/doctor.js'
 import {
@@ -633,7 +634,13 @@ async function main(): Promise<void> {
   // workspace-write when the managed hooks are not root-owned, self-tested and listed by Codex.
   const sandbox = await startupSandbox(env.KROT_CODEX_SANDBOX,
     () => fullAccessGuards(ETC_CODEX, () => listHooksViaAppServer(process.env, workspace)))
-  if (sandbox.fallback) log.warn(`Full access refused at startup, Codex runs in workspace-write: ${sandbox.fallback}`)
+  // Not awaited: the probe must not delay the bot. The root relay has its own sandbox and is not probed.
+  const sandboxProbeAbort = new AbortController()
+  void reportSandboxAtStartup({
+    decision: sandbox, repo: bridgeRepo, unitName, sendOwner,
+    probe: proxy ? async () => ({ status: 'ok' }) : () => probeSandbox(process.env, workspace, { signal: sandboxProbeAbort.signal }),
+    info: text => log.info(text), warn: text => log.warn(text),
+  }).catch((error: unknown) => warnError(error, 'Could not send the sandbox notice'))
   let stopping = false
   let session: CodexSession | undefined
   // KROT_MULTIUSER=1: one app-server per public role, separate from the owner's.
@@ -673,6 +680,7 @@ async function main(): Promise<void> {
     })
     startup?.ready()
     health.cancel()
+    sandboxProbeAbort.abort()
     learningAbort.abort()
     brain.stop()
     albums.flushAll()

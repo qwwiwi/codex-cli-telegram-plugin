@@ -152,9 +152,39 @@ Approval modes:
 
 ### Full access and managed hooks
 
-On Linux, full access lets the agent write wherever its dedicated system user can write. Run `./install.sh --hooks` as that user. Have an administrator review and run the single `sudo install …` line printed by the installer, then rerun `./install.sh --hooks` and check `/doctor` in Telegram or run `bun run doctor` from `plugin/`. In approval mode `never`, the bridge enables full access after it verifies the root-owned hooks. If verification fails, it uses the workspace sandbox.
+On Linux, full access lets the agent write wherever its dedicated system user can write. Run `./install.sh --hooks` as that user. Have an administrator review and run the single `sudo install …` line printed by the installer, then rerun `./install.sh --hooks` and check `/doctor` in Telegram or run `bun run doctor` from `plugin/`. In approval mode `never`, the bridge enables full access after it verifies the root-owned hooks. If verification fails, it uses the workspace sandbox, sends you one Telegram message with the reason and the fix commands at every such start, and shows the same in `/doctor`. The journal has one line per start: `Codex sandbox at startup: …`.
+
+A new release can change the root-owned launcher `/etc/codex/hooks/run`. The bridge never updates it itself. `./update.sh` and `./install.sh` end with a «ТРЕБУЕТСЯ ДЕЙСТВИЕ» banner and exit code 3 when the installed guards do not work: files from another release, a missing or not root-owned file, or a failed self-test. The bridge files are already updated at that point; to finish:
+
+1. an administrator runs the `sudo install …` line from the banner;
+2. as the bridge user: `./install.sh --hooks`, then `systemctl --user restart krotov-telegram.service`.
+
+If an administrator edited `/etc/codex/requirements.toml`, or another program created it, the `sudo` line leaves that file alone and the banner asks for a manual comparison instead. Full access needs the file to match the pack's exactly. If your own rules must stay in it, keep it: the agent then works in the workspace sandbox. If the bridge user cannot look into `/etc/codex` at all (for example, mode `0700`), no `sudo` line is printed: an administrator checks the directory by hand.
 
 The hooks protect `AGENTS.md` and `AGENTS.override.md` in Codex home. For host-wide setup and protecting those files with the Linux immutable flag, see the [hooks guide](codex-hooks/README.md).
+
+### Sandbox on Ubuntu 24.04
+
+Ubuntu 24.04 lets only programs with an AppArmor profile create user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). The `bwrap` program that Codex uses for its sandbox has no such profile there, so every sandboxed command fails with `bwrap: setting up uid map: Permission denied`: the bot answers, but its commands never run. The bridge runs one trivial command through the Codex sandbox at startup and in `/doctor`, and tells you if it fails.
+
+Two ways to fix it:
+
+- **Preferred:** finish [full access with managed hooks](#full-access-and-managed-hooks). Your turns then do not use the sandbox, and the root-owned hooks guard them.
+- **Keep the sandbox:** an administrator installs the system `bwrap` and loads a profile that allows user namespaces for it. Codex 0.172 takes `bwrap` from `PATH` first and uses its own bundled copy only without one. The bridge message, `/doctor` and the installer banner print the line for your server. For the system `bwrap` it is:
+
+```bash
+sudo apt-get install -y bubblewrap
+BWRAP=/usr/bin/bwrap
+NAME=krotov-codex-bwrap-system
+printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' "profile $NAME \"$BWRAP\" flags=(unconfined) {" '  userns,' '}' | sudo tee "/etc/apparmor.d/$NAME" >/dev/null
+sudo apparmor_parser -r "/etc/apparmor.d/$NAME"
+```
+
+Then check `/doctor`. If `/etc/apparmor.d/bwrap-userns-restrict` already exists, install only the package: a second profile for the same file would conflict with it.
+
+**Security caveat.** `/usr/bin/bwrap` belongs to root, so the bot cannot replace it, but every user of the server can then create user namespaces through it.
+
+**If the system `bwrap` still fails with its profile loaded,** Codex may have fallen back to its bundled copy. The bridge then prints a line for that file. A copy inside a Codex installed for one user belongs to that user, so anything running as the bot can replace it and the profile lifts this Ubuntu protection for the whole user. Use it only for a dedicated user without sudo. If a Codex update moves the file, the bridge reports the sandbox again; run the new line. No line is printed for a file that other users can replace: if the file or a directory above it is writable by its group or by everyone (`namei -l /path/to/bwrap` shows the modes), first remove that access with `chmod go-w`. Then, if there is still no line, find the file with `find ~ -name bwrap -type f` and put its path in `BWRAP` and the id of the bot's user instead of `system` in `NAME`. To undo: `sudo apparmor_parser -R /etc/apparmor.d/NAME`, then delete that file.
 
 ### Brain memory
 
@@ -181,6 +211,10 @@ Update (fast-forward from the tracked branch, tests and `doctor` run on a staged
 ./update.sh --restart  # restart right away
 ```
 
+Exit code 3 with a «ТРЕБУЕТСЯ ДЕЙСТВИЕ» banner means that the update is applied, but an administrator must still run the printed `sudo` line: see [full access](#full-access-and-managed-hooks).
+
+**First update from v0.6.3 or older:** the old `update.sh` does this update and cannot print that banner. If it shows «ПОСЛЕ ЭТОГО ОБНОВЛЕНИЯ НУЖЕН ЕЩЁ ОДИН ШАГ», run `./update.sh` once more when it is done: the new one prints the commands and exits with code 3. Running it again is always safe.
+
 Uninstall:
 
 ```bash
@@ -197,6 +231,7 @@ Then delete the clone, the state directory and, if you no longer need it, the wo
 |---|---|
 | Installer says Telegram did not confirm the token, though the token is right | The command ran without network access, for example inside a Codex sandbox. Run `./install.sh` from a normal shell. |
 | Installer or `doctor` reports an active webhook | The bridge uses long polling (`getUpdates`); Telegram does not deliver updates by polling while a webhook is set. Use a new bot or remove the webhook from the other integration. |
+| Bot answers, but its commands never run; `bwrap: setting up uid map: Permission denied` | See [Sandbox on Ubuntu 24.04](#sandbox-on-ubuntu-2404). |
 | Bot stops answering, log shows `409 Conflict` | Another process polls the same token. Stop it; only one poller per token works. |
 | A restart killed a running task | A restart stops the Codex process and its current turn; nothing resumes mid-turn. On start the bridge looks up the final answer of the interrupted task and delivers it, or tells you the result could not be restored. Queued messages continue. Restart only when the bot is idle (`update.sh` without `--restart`, then restart yourself). |
 | `/help` works, ordinary messages get no answer | Check `codex login status` as the service user and `journalctl --user -u krotov-telegram.service -n 50`. |

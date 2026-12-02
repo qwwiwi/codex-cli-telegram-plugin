@@ -75,6 +75,8 @@ rm -f -- <TOKEN_FILE>
 
 Without a known ID, use `--pair-code` as described in [INSTALL-WITH-AGENT.md](INSTALL-WITH-AGENT.md). The installer writes the private `plugin/.env`, the workspace, the state directory and the Codex hooks pack. If `loginctl` needs an administrator to enable linger, ask the owner for that one command, then run `./install.sh --start` again.
 
+Exit code 3 with a «ТРЕБУЕТСЯ ДЕЙСТВИЕ» banner (also from `./update.sh`) means that the files are in place, but the agent is limited: the root-owned guards do not work (for example, the launcher is from another release), or the Codex sandbox cannot run commands. Do not run the printed `sudo` lines yourself: send them to the owner word for word, with the steps after them. After the first `./update.sh` from v0.6.3 or older, run it once more: only the second run can print this banner. Details: [README](README.md#sandbox-on-ubuntu-2404).
+
 ## 5. Run the tests
 
 ```bash

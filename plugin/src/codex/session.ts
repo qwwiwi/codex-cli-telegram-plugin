@@ -52,6 +52,18 @@ export type CodexSandboxPolicy =
     excludeSlashTmp: boolean
   }
 
+// Writes only inside the bridge workspace; network stays on because agent
+// tasks need git, gh and remote MCP servers. Temp directories keep their default access.
+export function workspaceWritePolicy(cwd: string): CodexSandboxPolicy {
+  return {
+    type: 'workspaceWrite',
+    writableRoots: [resolvePath(cwd)],
+    networkAccess: true,
+    excludeTmpdirEnvVar: false,
+    excludeSlashTmp: false,
+  }
+}
+
 /**
  * The turn gate (thread-gate.ts) refused a start, compaction or /goal before anything was sent to Codex: the
  * thread is busy, holds a goal, sets a goal or is not verified. A refused turn was never sent as turn/start, so
@@ -998,19 +1010,7 @@ export class CodexSession {
     const { approvalPolicy, sandbox } = this.permissions()
     return {
       approvalPolicy,
-      sandboxPolicy: sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : this.workspaceWritePolicy(),
-    }
-  }
-
-  // Writes only inside the bridge workspace; network stays on because agent
-  // tasks need git, gh and remote MCP servers. Temp directories keep their default access.
-  private workspaceWritePolicy(): CodexSandboxPolicy {
-    return {
-      type: 'workspaceWrite',
-      writableRoots: [resolvePath(this.settings.cwd)],
-      networkAccess: true,
-      excludeTmpdirEnvVar: false,
-      excludeSlashTmp: false,
+      sandboxPolicy: sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : workspaceWritePolicy(this.settings.cwd),
     }
   }
 

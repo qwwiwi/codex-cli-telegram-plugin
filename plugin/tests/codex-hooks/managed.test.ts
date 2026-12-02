@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadConfig } from '../../../codex-hooks/src/config.js'
-import { activateFullAccess, fullAccessGuards, guardsActive, installHookPack, installHooks, launcherScript, managedCheck, managedToml, PACK_EVENTS, selfTest, stageManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
+import { activateFullAccess, fullAccessGuards, guardsActive, installHookPack, installHooks, launcherScript, managedCheck, managedToml, PACK_EVENTS, selfTest, stageManaged, staleManaged, uninstallHooks } from '../../../codex-hooks/src/install.js'
 import { printDoctorChecks } from '../../scripts/doctor.js'
 
 // The test files belong to the runner: trust its uid where the code trusts only root.
@@ -42,7 +42,7 @@ test('[R17] staging writes the managed files and returns one sudo install line w
   const staged = await stageManaged(paths(), staging, etc)
   expect(existsSync(join(staging, 'requirements.toml'))).toBe(true)
   expect(readFileSync(join(staging, 'codex-hooks.js'), 'utf8')).toContain('PreToolUse')
-  expect(staged.command.split('\n')).toHaveLength(1)
+  expect(staged.command?.split('\n')).toHaveLength(1)
   expect(staged.command).toStartWith('sudo install ')
   expect(staged.command).toContain(join(staging, 'requirements.toml'))
   expect(staged.command).toContain(`${etc}/requirements.toml`)
@@ -467,4 +467,144 @@ describe('bridge-uid: one validation for the full-access gate, doctor and the in
     expect(line).toContain(`'${join(pack.codexHome, 'managed-hooks', 'bridge-uid')}' '${uidFile}'`)
     expect(readFileSync(join(pack.codexHome, 'managed-hooks', 'bridge-uid'), 'utf8')).toBe(`${process.getuid?.()}\n`)
   })
+})
+
+describe('[#36] what an update or an install tells about the installed root pack', () => {
+  const okProbe = () => ({ ok: true, why: 'ok' })
+  const all = () => true
+  const install = async () => {
+    const etc = join(root, 'etc-codex')
+    const staging = join(root, '.codex', 'managed-hooks')
+    const { command } = await stageManaged(paths(), staging, etc, all)
+    installStaged(staging, etc)
+    return { etc, staging, command }
+  }
+
+  test('a root launcher of an older release is reported with the installer sudo line', async () => {
+    // Nothing installed from root: nothing is stale.
+    expect(await staleManaged(paths(), join(root, 'etc-codex'), me, all, okProbe)).toBeUndefined()
+    const { etc, staging, command } = await install()
+    expect(await staleManaged(paths(), etc, me, all, okProbe)).toBeUndefined()
+    writeFileSync(join(etc, 'hooks', 'run'), '#!/bin/sh\n# older launcher\n')
+    const stale = await staleManaged(paths(), etc, me, all, okProbe)
+    expect(stale?.why).toContain('launcher отличается')
+    expect(stale?.command).toBe(command)
+    expect(stale?.manual).toBeUndefined()
+    expect(readFileSync(join(staging, 'run'), 'utf8')).toBe(launcherScript(`${etc}/hooks`))
+    // It only reports: the old launcher stays until the administrator runs the line.
+    expect(readFileSync(join(etc, 'hooks', 'run'), 'utf8')).toContain('older launcher')
+    // A pack that belongs to another bridge user is not this user's to replace.
+    writeFileSync(join(etc, 'hooks', 'bridge-uid'), `${(process.getuid?.() ?? 0) + 1}\n`)
+    expect(await staleManaged(paths(), etc, me, all, okProbe)).toBeUndefined()
+  })
+
+  test('a missing bundle, a wrong owner and a failed self-test are reported too', async () => {
+    const { etc } = await install()
+    const wrongOwner = await staleManaged(paths(), etc, me, path => !path.endsWith('/bun'), okProbe)
+    expect(wrongOwner?.why).toContain(`${etc}/hooks/bun принадлежит не root`)
+    expect(wrongOwner?.command).toContain('sudo install ')
+    const failing = await staleManaged(paths(), etc, me, all, () => ({ ok: false, why: 'самопроверка: хук запрещает всё' }))
+    expect(failing?.why).toContain('самопроверка')
+    rmSync(join(etc, 'hooks', 'codex-hooks.js'))
+    expect((await staleManaged(paths(), etc, me, all, okProbe))?.why).toBe(`нет ${etc}/hooks/codex-hooks.js`)
+    // What is left of a pack without its launcher and requirements.toml is still a broken pack.
+    rmSync(join(etc, 'hooks', 'run'))
+    rmSync(join(etc, 'requirements.toml'))
+    expect((await staleManaged(paths(), etc, me, all, okProbe))?.why).toBe(`нет ${etc}/requirements.toml`)
+  })
+
+  test('the sudo line takes back a directory that does not belong to root: install -D would keep its owner', async () => {
+    const { etc } = await install()
+    const dir = `${etc}/hooks`
+    const stale = await staleManaged(paths(), etc, me, path => path !== dir, okProbe)
+    expect(stale?.why).toContain(dir)
+    expect(stale?.command).toStartWith(`sudo chown root:root '${dir}' && sudo chmod go-w '${dir}' && sudo install `)
+  })
+
+  const custom: Array<[string, (toml: string) => string]> = [
+    ['the pack file with an added rule', toml => `${toml}\n[rules]\nprefix_rules = []\n`],
+    ['a file of another origin', () => 'allowed_approval_policies = ["on-request"]\n'],
+  ]
+  for (const [what, edit] of custom) {
+    test(`requirements.toml customized by an administrator is never in the sudo line: ${what}`, async () => {
+      const { etc, staging } = await install()
+      const toml = join(etc, 'requirements.toml')
+      const edited = edit(readFileSync(toml, 'utf8'))
+      writeFileSync(toml, edited)
+      const stale = await staleManaged(paths(), etc, me, all, okProbe)
+      expect(stale?.why).toContain(toml)
+      // Our own files may be updated; the administrator's file may not.
+      expect(stale?.command).toContain(`'${etc}/hooks/run'`)
+      expect(stale?.command).not.toContain('requirements.toml')
+      expect(stale?.manual).toContain('вручную')
+      expect(stale?.manual).toContain(`sudo diff -u '${toml}' '${join(staging, 'requirements.toml')}'`)
+      // The installer the banner sends the owner to says the same.
+      const messages: string[] = []
+      await installHookPack(paths(), async () => [], {
+        etc, trustedOwner: me, inspectGuards: dir => guardsActive(dir, all, okProbe, me), report: line => messages.push(line),
+      })
+      expect(messages.some(line => line.includes('sudo install '))).toBe(true)
+      expect(messages.filter(line => line.includes('sudo install ')).join()).not.toContain('requirements.toml')
+      expect(messages.join('\n')).toContain(`sudo diff -u '${toml}'`)
+      expect(messages.join('\n')).not.toContain('команда его заменит')
+      // Nor do the doctor and the refusal reason ask to rerun a replacing line.
+      const reason = guardsActive(etc, all, okProbe, me).why
+      expect(reason).toContain('вручную')
+      expect(reason).not.toContain('строку sudo')
+      expect(managedCheck(etc, me, all, okProbe).message).toContain('вручную')
+      expect(managedCheck(etc, me, all, okProbe).message).not.toContain('строку sudo')
+      expect(readFileSync(toml, 'utf8')).toBe(edited)
+    })
+  }
+
+  test('a requirements.toml that cannot be read is not replaced either', async () => {
+    const { etc } = await install()
+    rmSync(join(etc, 'requirements.toml'))
+    mkdirSync(join(etc, 'requirements.toml'))
+    const stale = await staleManaged(paths(), etc, me, all, okProbe)
+    expect(stale?.command).not.toContain('requirements.toml')
+    expect(stale?.manual).toContain('вручную')
+  })
+
+  // Only "no such file" proves that there is nothing to overwrite.
+  const hidden: Array<[string, boolean, (etc: string) => void]> = [
+    // The runner owns the directory, so mode 0 stands in for a root-owned 0700 one. Root itself can look into both.
+    ['EACCES', process.getuid?.() === 0, etc => {
+      mkdirSync(etc)
+      writeFileSync(join(etc, 'requirements.toml'), 'allowed_approval_policies = ["on-request"]\n')
+      chmodSync(etc, 0)
+    }],
+    ['ENOTDIR', false, etc => writeFileSync(etc, '')],
+  ]
+  for (const [code, skip, hide] of hidden) {
+    test.skipIf(skip)(`a requirements.toml that cannot be inspected is not absent: no sudo line is printed (${code})`, async () => {
+      const etc = join(root, 'etc-codex')
+      const toml = `${etc}/requirements.toml`
+      hide(etc)
+      try {
+        expect(() => statSync(toml)).toThrow(code)
+        const staged = await stageManaged(paths(), join(root, '.codex', 'managed-hooks'), etc, all)
+        expect(staged.command).toBeUndefined()
+        expect(staged.manual).toContain('вручную')
+        expect(staged.manual).toContain(toml)
+
+        const messages: string[] = []
+        const result = await installHookPack(paths(), async () => [], {
+          etc, trustedOwner: me, inspectGuards: dir => guardsActive(dir, all, okProbe, me), report: line => messages.push(line),
+        })
+        expect(result.active).toBe(false)
+        expect(result.why).toContain('нельзя проверить')
+        expect(messages.join('\n')).not.toMatch(/sudo (install|chown|chmod)|undefined|одной командой/)
+        expect(messages).toContain(staged.manual ?? '')
+
+        // The update banner and the doctor do not take it for "no root pack" either.
+        const stale = await staleManaged(paths(), etc, me, all, okProbe)
+        expect(stale?.why).toContain('нельзя проверить')
+        expect(stale?.command).toBeUndefined()
+        expect(managedCheck(etc, me, all, okProbe).message).toContain('нельзя проверить')
+      } finally {
+        chmodSync(etc, 0o700)
+      }
+    })
+  }
 })

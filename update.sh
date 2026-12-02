@@ -68,6 +68,7 @@ git fetch -- "$upstream_remote"
 target=$(git rev-parse --verify '@{upstream}^{commit}') || setup_fail 'Не удалось определить версию upstream.'
 if [[ $target == "$old" ]]; then
   printf '%s\n' 'Копия уже актуальна.'
+  setup_final_check "$env_file" || exit $?
   exit 0
 fi
 git merge-base --is-ancestor "$old" "$target" ||
@@ -85,8 +86,9 @@ if ! (
 ); then setup_fail 'Проверка обновления не прошла. Рабочая копия и служба остались на прежней версии.'; fi
 
 # Doctor derives paths from the saved copy, including the production token,
-# only after tests have finished in the separate directory.
-if ! (cd "$stage/plugin" && "$setup_bun" --env-file="$env_file" run doctor); then
+# only after tests have finished in the separate directory. The final check below prints what an
+# administrator must do, so the staged doctor does not ask for a rerun (updateRerunNotice in doctor.ts).
+if ! (cd "$stage/plugin" && KROT_FINAL_CHECK_FOLLOWS=1 "$setup_bun" --env-file="$env_file" run doctor); then
   setup_fail 'Doctor обнаружил проблему. Обновление рабочей копии не применено.'
 fi
 
@@ -122,3 +124,4 @@ if (( restart )); then
 else
   printf 'Обновление готово. Когда бот свободен, перезапусти его командой systemctl --user restart %s.\n' "$unit"
 fi
+setup_final_check "$env_file" || exit $?
