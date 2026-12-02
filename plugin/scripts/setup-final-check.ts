@@ -1,7 +1,7 @@
 // The last step of install.sh and update.sh: what still needs an administrator, as a loud banner.
 // Exit 0: nothing. Exit 3: the files are in place, but the agent is limited until the printed steps are done.
 import { resolve } from 'node:path'
-import { defaultPaths, staleManaged } from '../../codex-hooks/src/install.js'
+import { defaultPaths, staleManaged, type StagedPack } from '../../codex-hooks/src/install.js'
 import { fullAccessFix } from '../src/codex/full-access.js'
 import { probeSandbox, sandboxFix, sandboxProblem, type SandboxProbe } from '../src/codex/sandbox-probe.js'
 import { bridgeUnitName } from '../src/codex/unit-contract.js'
@@ -9,7 +9,8 @@ import { bridgeUnitName } from '../src/codex/unit-contract.js'
 const ACTION_NEEDED = 3
 
 interface FinalProbes {
-  stale: () => Promise<{ why: string; command: string } | undefined>
+  // The broken root pack of this user and the way out (staleManaged).
+  stale: () => Promise<(StagedPack & { why: string }) | undefined>
   probe: () => Promise<SandboxProbe>
 }
 
@@ -19,9 +20,10 @@ export async function finalCheck(env: NodeJS.ProcessEnv, repo: string, probes: F
   const unitName = bridgeUnitName(env.KROT_CODEX_SERVICE_NAME)
   const stale = env.KROT_CODEX_HOOKS === '1' ? await probes.stale() : undefined
   if (stale) {
-    lines.push(`Защита от root устарела: ${stale.why}.`,
-      'Пока она не обновлена, мост не даёт агенту полный доступ и запускает его в песочнице.',
+    lines.push(`Защита от root не работает: ${stale.why}.`,
+      'Пока она не исправлена, мост не даёт агенту полный доступ и запускает его в песочнице.',
       '1. Администратор выполняет одну строку (она заменяет файлы защиты в /etc/codex):', stale.command,
+      ...(stale.manual ? [stale.manual] : []),
       '2. Затем под пользователем моста:', ...fullAccessFix(repo, unitName))
   }
   // Under full access the owner's turns do not use the sandbox; the bridge reports a refusal itself.

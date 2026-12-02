@@ -154,30 +154,37 @@ Approval modes:
 
 On Linux, full access lets the agent write wherever its dedicated system user can write. Run `./install.sh --hooks` as that user. Have an administrator review and run the single `sudo install …` line printed by the installer, then rerun `./install.sh --hooks` and check `/doctor` in Telegram or run `bun run doctor` from `plugin/`. In approval mode `never`, the bridge enables full access after it verifies the root-owned hooks. If verification fails, it uses the workspace sandbox, sends you one Telegram message with the reason and the fix commands at every such start, and shows the same in `/doctor`. The journal has one line per start: `Codex sandbox at startup: …`.
 
-A new release can change the root-owned launcher `/etc/codex/hooks/run`. The bridge never updates it itself. `./update.sh` and `./install.sh` end with a «ТРЕБУЕТСЯ ДЕЙСТВИЕ» banner and exit code 3 when the installed one is from another release. The files are already updated at that point; to finish:
+A new release can change the root-owned launcher `/etc/codex/hooks/run`. The bridge never updates it itself. `./update.sh` and `./install.sh` end with a «ТРЕБУЕТСЯ ДЕЙСТВИЕ» banner and exit code 3 when the installed guards do not work: files from another release, a missing or not root-owned file, or a failed self-test. The bridge files are already updated at that point; to finish:
 
 1. an administrator runs the `sudo install …` line from the banner;
 2. as the bridge user: `./install.sh --hooks`, then `systemctl --user restart krotov-telegram.service`.
+
+If an administrator edited `/etc/codex/requirements.toml`, or another program created it, the `sudo` line leaves that file alone and the banner asks for a manual comparison instead. Full access needs the file to match the pack's exactly. If your own rules must stay in it, keep it: the agent then works in the workspace sandbox.
 
 The hooks protect `AGENTS.md` and `AGENTS.override.md` in Codex home. For host-wide setup and protecting those files with the Linux immutable flag, see the [hooks guide](codex-hooks/README.md).
 
 ### Sandbox on Ubuntu 24.04
 
-Ubuntu 24.04 lets only programs with an AppArmor profile create user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). The `bwrap` bundled with a Codex installed for one user has no profile, so every sandboxed command fails with `bwrap: setting up uid map: Permission denied`: the bot answers, but its commands never run. The bridge runs one trivial command through the Codex sandbox at startup and in `/doctor`, and tells you if it fails.
+Ubuntu 24.04 lets only programs with an AppArmor profile create user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). The `bwrap` program that Codex uses for its sandbox has no such profile there, so every sandboxed command fails with `bwrap: setting up uid map: Permission denied`: the bot answers, but its commands never run. The bridge runs one trivial command through the Codex sandbox at startup and in `/doctor`, and tells you if it fails.
 
 Two ways to fix it:
 
 - **Preferred:** finish [full access with managed hooks](#full-access-and-managed-hooks). Your turns then do not use the sandbox, and the root-owned hooks guard them.
-- **Keep the sandbox:** an administrator loads a profile that allows user namespaces for the bundled `bwrap`. The bridge message, `/doctor` and the installer banner print it as one line with the path filled in. If they could not find the file, look for it with `find ~ -name bwrap -type f` and run as the bridge user (it needs `sudo`; an administrator can run it with that user's id in `NAME`):
+- **Keep the sandbox:** an administrator installs the system `bwrap` and loads a profile that allows user namespaces for it. Codex 0.172 takes `bwrap` from `PATH` first and uses its own bundled copy only without one. The bridge message, `/doctor` and the installer banner print the line for your server. For the system `bwrap` it is:
 
 ```bash
-BWRAP=<full path of the bwrap file>
-NAME=krotov-codex-bwrap-$(id -u)
+sudo apt-get install -y bubblewrap
+BWRAP=/usr/bin/bwrap
+NAME=krotov-codex-bwrap-system
 printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' "profile $NAME \"$BWRAP\" flags=(unconfined) {" '  userns,' '}' | sudo tee "/etc/apparmor.d/$NAME" >/dev/null
 sudo apparmor_parser -r "/etc/apparmor.d/$NAME"
 ```
 
-**Security caveat.** The bundled `bwrap` belongs to the bot's user, so anything running as that user can replace the file and get user namespaces: the profile lifts this Ubuntu protection for the whole user. Use it only for a dedicated user without sudo. If a Codex update moves the file, the bridge reports the sandbox again; run the new line. To undo: `sudo apparmor_parser -R /etc/apparmor.d/NAME`, then delete that file.
+Then check `/doctor`. If `/etc/apparmor.d/bwrap-userns-restrict` already exists, install only the package: a second profile for the same file would conflict with it.
+
+**Security caveat.** `/usr/bin/bwrap` belongs to root, so the bot cannot replace it, but every user of the server can then create user namespaces through it.
+
+**If the system `bwrap` still fails with its profile loaded,** Codex may have fallen back to its bundled copy. The bridge then prints a line for that file. A copy inside a Codex installed for one user belongs to that user, so anything running as the bot can replace it and the profile lifts this Ubuntu protection for the whole user. Use it only for a dedicated user without sudo. If a Codex update moves the file, the bridge reports the sandbox again; run the new line. If no line is printed, find the file with `find ~ -name bwrap -type f` and put its path in `BWRAP` and the id of the bot's user instead of `system` in `NAME`. To undo: `sudo apparmor_parser -R /etc/apparmor.d/NAME`, then delete that file.
 
 ### Brain memory
 
@@ -205,6 +212,8 @@ Update (fast-forward from the tracked branch, tests and `doctor` run on a staged
 ```
 
 Exit code 3 with a «ТРЕБУЕТСЯ ДЕЙСТВИЕ» banner means that the update is applied, but an administrator must still run the printed `sudo` line: see [full access](#full-access-and-managed-hooks).
+
+**First update from v0.6.3 or older:** the old `update.sh` does this update and cannot print that banner. If it shows «ПОСЛЕ ЭТОГО ОБНОВЛЕНИЯ НУЖЕН ЕЩЁ ОДИН ШАГ», run `./update.sh` once more when it is done: the new one prints the commands and exits with code 3. Running it again is always safe.
 
 Uninstall:
 

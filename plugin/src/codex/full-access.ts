@@ -57,7 +57,13 @@ export async function reportSandboxAtStartup(report: SandboxReport): Promise<voi
   const { decision, warn } = report
   report.info(sandboxStartupLine(decision))
   if (decision.fallback !== undefined) warn(`Full access refused at startup, Codex runs in workspace-write: ${decision.fallback}`)
-  const probe = await report.probe()
+  let probe: SandboxProbe
+  try {
+    probe = await report.probe()
+  } catch (error) {
+    // The refusal below must reach the owner whatever happened to the probe.
+    probe = { status: 'unknown', detail: error instanceof Error ? error.message : 'the probe failed' }
+  }
   const problem = sandboxProblem(probe)
   if (problem) warn(`Codex sandbox cannot run commands: ${probe.detail ?? probe.status}`)
   else if (probe.status === 'unknown') warn(`Codex sandbox was not verified: ${probe.detail ?? 'no answer'}`)
@@ -67,13 +73,13 @@ export async function reportSandboxAtStartup(report: SandboxReport): Promise<voi
     parts.push('⚠️ Агент работает с ограничениями: полный доступ отключён, команды идут в песочнице (workspace-write).\n' +
       `Причина: ${decision.fallback}.\n\n` +
       `Как вернуть, на сервере под пользователем моста:\n1. ${install}\n` +
-      '2. Выполните от администратора строку sudo install, которую напечатает установщик.\n' +
+      '2. Выполните от администратора то, что напечатает установщик.\n' +
       `3. Ещё раз: ${install}\n4. ${restart}`)
   }
   // With full access the owner's turns do not use the sandbox: /doctor and the journal are enough.
   if (problem && decision.sandbox !== 'danger-full-access') {
     parts.push(`⚠️ ${problem} Агент отвечает, но ни одна его команда не запустится.\n` +
-      `Как исправить: ${(report.fix ?? sandboxFix)(probe)}`)
+      `Как исправить: ${report.fix ? report.fix(probe) : sandboxFix(probe)}`)
   }
   if (parts.length) await report.sendOwner(parts.join('\n\n'))
 }

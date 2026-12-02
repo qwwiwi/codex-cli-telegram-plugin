@@ -9,9 +9,15 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
   the reason and the fix commands. Before, only the journal had a line (#36).
 - The bridge runs one trivial command through the Codex sandbox at startup and in
   `/doctor`, and reports a sandbox that cannot execute, with an AppArmor fix for
-  Ubuntu 24.04 (#36).
+  Ubuntu 24.04. The fix is for the `bwrap` Codex really runs: the system one on `PATH`
+  first, the bundled copy second (#36).
 - `./update.sh` and `./install.sh` end with a banner, the exact `sudo install` line
-  and exit code 3 when the root-owned launcher is from another release (#36).
+  and exit code 3 when the root-owned guards do not work: files from another release, a
+  missing or not root-owned file, a failed self-test (#36).
+- **First update from v0.6.3 or older:** the old `update.sh` cannot print that banner. The
+  new doctor it runs shows a notice instead: run `./update.sh` once more (#36).
+- A `/etc/codex/requirements.toml` edited by an administrator is never in the printed `sudo`
+  line; the installer asks to compare it by hand (#36).
 - Every start logs the effective sandbox. `/doctor` no longer suggests the
   nonexistent `./install.sh --full-access` (#36).
 

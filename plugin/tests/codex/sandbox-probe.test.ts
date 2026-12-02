@@ -1,11 +1,11 @@
 // Issue #36: the owner must learn that the agent lost full access or that its sandbox runs nothing.
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { reportSandboxAtStartup, sandboxStartupLine } from '../../src/codex/full-access.js'
 import { CodexRpcError } from '../../src/codex/rpc.js'
-import { bwrapProfileCommand, classifySandboxProbe, findBundledBwrap, probeSandbox, type SandboxProbe } from '../../src/codex/sandbox-probe.js'
+import { bwrapFile, bwrapProfileCommand, classifySandboxProbe, findBundledBwrap, probeSandbox, sandboxFix, type SandboxHost, type SandboxProbe } from '../../src/codex/sandbox-probe.js'
 import { finalCheck } from '../../scripts/setup-final-check.js'
 import { runDoctor } from '../../scripts/doctor.js'
 
@@ -53,9 +53,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(await probeSandbox(process.env, dir, { command: [process.execPath, server] })).toEqual(userns)
     const requests = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { method: string; params: unknown })
     expect(requests.find(request => request.method === 'command/exec')?.params).toMatchObject({
-      command: ['/bin/true'], cwd: dir, sandboxPolicy: { type: 'workspaceWrite', writableRoots: [dir], networkAccess: true },
+      command: ['/bin/sh', '-c', 'exit 0'], cwd: dir, sandboxPolicy: { type: 'workspaceWrite', writableRoots: [dir], networkAccess: true },
     })
   })
+})
+
+test('[#36] a probe whose App Server cannot even be started is unknown, not an exception', async () => {
+  // A NUL byte makes spawn itself throw, before any RPC exists.
+  expect((await probeSandbox(process.env, temp(), { command: ['codex\0'] })).status).toBe('unknown')
 })
 
 describe('startup report', () => {
@@ -108,9 +113,85 @@ describe('startup report', () => {
     expect(unknown.warn).toHaveLength(1)
   })
 
-  test('[#36] the bridge reports the sandbox once per start', () => {
-    const source = readFileSync(join(import.meta.dir, '..', '..', 'src', 'codex', 'server.ts'), 'utf8')
-    expect(source.match(/\breportSandboxAtStartup\(/g)).toHaveLength(1)
+  test('[#36] a probe that fails is unknown: the refused full access is still reported', async () => {
+    for (const probe of [() => Promise.reject(new Error('spawn EAGAIN')), () => { throw new Error('spawn EAGAIN') }]) {
+      const sent: string[] = []
+      const warn: string[] = []
+      await reportSandboxAtStartup({
+        decision: { sandbox: 'workspace-write', fallback: LAUNCHER }, probe, repo: '/srv/b', unitName: 'my.service',
+        info: () => undefined, warn: text => { warn.push(text) }, sendOwner: async text => { sent.push(text) },
+      })
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toContain(LAUNCHER)
+      expect(sent[0]).not.toContain(DEAD)
+      expect(warn.join('\n')).toContain('not verified: spawn EAGAIN')
+    }
+  })
+})
+
+describe('which bwrap the fix is for (Codex takes bwrap from PATH first, its bundled copy second)', () => {
+  const host = (over: Partial<SandboxHost> = {}): SandboxHost => ({ restricted: true, profiled: false, uid: 1001, ...over })
+  const bundled = { path: '/home/a/codex/bwrap', owner: 'self' } as const
+  const system = { path: '/usr/bin/bwrap', owner: 'root' } as const
+  const REPLACEABLE = 'может заменить сам пользователь бота'
+
+  test('[#36] a root-owned bwrap on PATH gets the profile, with the caveat for a root-owned file', () => {
+    const fix = sandboxFix(userns, host({ onPath: system, bundled }))
+    expect(fix).toContain('"/usr/bin/bwrap" flags=(unconfined)')
+    expect(fix).toContain('/etc/apparmor.d/krotov-codex-bwrap-system')
+    expect(fix).not.toContain('apt-get')
+    expect(fix).not.toContain(bundled.path)
+    expect(fix).not.toContain(REPLACEABLE)
+    expect(fix).toContain('любой пользователь сервера')
+  })
+
+  test('[#36] without bwrap on PATH the line installs the system one first', () => {
+    const fix = sandboxFix(userns, host({ bundled }))
+    expect(fix).toContain('sudo apt-get install -y bubblewrap && printf ')
+    expect(fix).toContain('"/usr/bin/bwrap" flags=(unconfined)')
+    expect(fix).not.toContain(bundled.path)
+    expect(fix).not.toContain('\n')
+    // A distribution profile for /usr/bin/bwrap is already there: a second one for the same file would conflict.
+    const profiled = sandboxFix(userns, host({ profiled: true, bundled }))
+    expect(profiled).toContain('sudo apt-get install -y bubblewrap')
+    expect(profiled).not.toContain('apparmor_parser')
+  })
+
+  test('[#36] a system bwrap that fails with its profile in place: Codex fell back to the bundled copy', () => {
+    const own = sandboxFix(userns, host({ onPath: system, profiled: true, bundled }))
+    expect(own).toContain(`"${bundled.path}" flags=(unconfined)`)
+    expect(own).toContain('krotov-codex-bwrap-1001')
+    expect(own).toContain(REPLACEABLE)
+    // A Codex installed by root: the bot cannot replace the file, so the caveat must not say so.
+    const root = sandboxFix(userns, host({ onPath: system, profiled: true, bundled: { path: '/opt/codex/bwrap', owner: 'root' } }))
+    expect(root).toContain('"/opt/codex/bwrap" flags=(unconfined)')
+    expect(root).not.toContain(REPLACEABLE)
+    // A file a third user can replace gets no profile.
+    const other = sandboxFix(userns, host({ onPath: system, profiled: true, bundled: { path: '/home/b/bwrap', owner: 'other' } }))
+    expect(other).not.toContain('apparmor_parser')
+    expect(other).toContain('README')
+  })
+
+  test('[#36] a bwrap on PATH that is not root-owned shadows the system one', () => {
+    const own = sandboxFix(userns, host({ onPath: { path: '/home/a/bin/bwrap', owner: 'self' } }))
+    expect(own).toContain('"/home/a/bin/bwrap" flags=(unconfined)')
+    expect(own).toContain(REPLACEABLE)
+    expect(sandboxFix(userns, host({ onPath: { path: '/home/b/bwrap', owner: 'other' } }))).not.toContain('apparmor_parser')
+  })
+
+  test('[#36] no AppArmor advice on a host without the Ubuntu restriction', () => {
+    expect(sandboxFix(userns, host({ restricted: false, onPath: system }))).not.toContain('apparmor_parser')
+  })
+
+  test('[#36] the owner of a bwrap file is read from the real file and every directory above it', () => {
+    const dir = temp()
+    const file = join(dir, 'bwrap')
+    writeFileSync(file, '', { mode: 0o755 })
+    symlinkSync(file, join(dir, 'link'))
+    expect(bwrapFile(join(dir, 'link'))).toEqual({ path: realpathSync(file), owner: 'self' })
+    expect(bwrapFile('/bin/sh')?.owner).toBe('root')
+    expect(bwrapFile(join(dir, 'absent'))).toBeUndefined()
+    expect(bwrapFile(null)).toBeUndefined()
   })
 })
 
@@ -166,12 +247,15 @@ describe('doctor and the installers', () => {
 
   test('[#36] the final check prints the sudo line of a stale launcher and asks for action', async () => {
     const stale = async () => ({ why: LAUNCHER, command: 'sudo install STAGED' })
+    const custom = async () => ({ why: LAUNCHER, command: 'sudo install STAGED', manual: 'СВЕРИТЬ ВРУЧНУЮ' })
     const ok = async (): Promise<SandboxProbe> => ({ status: 'ok' })
     const full = { KROT_CODEX_HOOKS: '1', KROT_CODEX_SANDBOX: 'danger-full-access' }
     const lines = await finalCheck(full, '/srv/b', { stale, probe: ok })
     expect(lines).toContain('sudo install STAGED')
     expect(lines.join('\n')).toContain('ТРЕБУЕТСЯ ДЕЙСТВИЕ')
     expect(lines.join('\n')).toContain(LAUNCHER)
+    expect(lines.join('\n')).not.toContain('СВЕРИТЬ')
+    expect(await finalCheck(full, '/srv/b', { stale: custom, probe: ok })).toContain('СВЕРИТЬ ВРУЧНУЮ')
     expect(await finalCheck(full, '/srv/b', { stale: async () => undefined, probe: ok })).toEqual([])
     // --no-hooks: the pack in /etc/codex is not this bridge's.
     expect(await finalCheck({}, '/srv/b', { stale, probe: ok })).toEqual([])

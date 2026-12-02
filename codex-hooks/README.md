@@ -184,7 +184,8 @@ prints one `sudo install …` line for the owner. For an existing managed instal
 changed bundle, launcher, `bridge-uid` or `requirements.toml` and prints the replacement command.
 The guards count as active only when the installed launcher is byte-identical to the current one
 and `/etc/codex/requirements.toml` exactly matches a generated pack template. The five-event
-template from before Brain also qualifies. A file containing extra handlers triggers a full restage. Run
+template from before Brain also qualifies. Any other content is the administrator's: the sudo line
+never replaces that file, and the installer, `update.sh` and `/doctor` ask to compare it by hand. Run
 `./install.sh --hooks` again after the sudo line: it then drops the user-level copy from
 `hooks.json` and, in mode `never`, writes `KROT_CODEX_SANDBOX=danger-full-access` to
 `plugin/.env`. Full access is written only when every managed file and its directory is

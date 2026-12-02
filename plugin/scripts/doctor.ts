@@ -1,5 +1,5 @@
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { loadConfig, type RuntimeEnv, RuntimeEnvSchema } from '../src/config.js'
 import { type ApprovalSetup, resolveApprovalSetup } from '../src/codex/approval-mode.js'
 import { ackReactionMode, parseReactionPalette } from '../src/codex/reactions.js'
@@ -7,7 +7,7 @@ import { OWNER_INSTRUCTIONS_CHECK_PREFIX, ownerInstructionChecks, ownerInstructi
 import { CodexRpc, object } from '../src/codex/rpc.js'
 import { probeSandbox, sandboxFix, sandboxProblem, type SandboxProbe } from '../src/codex/sandbox-probe.js'
 import { bridgeUnitName, unitDrift } from '../src/codex/unit-contract.js'
-import { checkHooksPack, defaultPaths, listedHooks, managedCheck, rulesetCheck, type Check, type ListedHook } from '../../codex-hooks/src/install.js'
+import { checkHooksPack, defaultPaths, listedHooks, managedCheck, managedProblem, rulesetCheck, type Check, type ListedHook } from '../../codex-hooks/src/install.js'
 import type { Runner } from '../../codex-hooks/src/types.js'
 
 // A missing executable or other spawn failure is handled like a failed ruleset probe.
@@ -277,7 +277,7 @@ export async function runDoctor(
   checks.push(await probes.checkCodex(env, workspace))
   // Set by the bridge when it refused danger-full-access at startup (plugin/src/codex/full-access.ts).
   if (env.KROT_CODEX_SANDBOX_FALLBACK) {
-    checks.push({ status: 'error', message: `Полный доступ (KROT_CODEX_SANDBOX=danger-full-access) отключён при запуске моста: ${env.KROT_CODEX_SANDBOX_FALLBACK}. Агент работает в песочнице workspace-write. Запустите ./install.sh --hooks, выполните строку sudo install, которую он напечатает, ещё раз запустите ./install.sh --hooks и перезапустите мост.` })
+    checks.push({ status: 'error', message: `Полный доступ (KROT_CODEX_SANDBOX=danger-full-access) отключён при запуске моста: ${env.KROT_CODEX_SANDBOX_FALLBACK}. Агент работает в песочнице workspace-write. Запустите ./install.sh --hooks, выполните то, что он напечатает для администратора, ещё раз запустите ./install.sh --hooks и перезапустите мост.` })
   }
   if (probes.sandboxProbe && workspace && !env.KROT_CODEX_PROXY) {
     const fullAccess = env.KROT_CODEX_SANDBOX === 'danger-full-access' && !env.KROT_CODEX_SANDBOX_FALLBACK
@@ -332,6 +332,37 @@ export function printDoctorChecks(checks: readonly Check[], log = console.log): 
   return checks.some(check => check.status === 'error' && check.blocking !== false) ? 1 : 0
 }
 
+/**
+ * The updater runs this doctor from an exported copy of the new release before it applies it. An update.sh
+ * without the final check (v0.6.3 and older) ends without a word about the administrator's part, so the
+ * notice about it comes from here. A newer one prints the banner itself and sets KROT_FINAL_CHECK_FOLLOWS.
+ * Empty when the rerun would have nothing to say. Reads only: the update may still be refused after it.
+ */
+export async function updateRerunNotice(env: NodeJS.ProcessEnv, repo: string, sandboxProbe: () => Promise<SandboxProbe>): Promise<string[]> {
+  if (existsSync(join(repo, '.git')) || env.KROT_FINAL_CHECK_FOLLOWS === '1') return []
+  const why = env.KROT_CODEX_HOOKS === '1' ? managedProblem() : undefined
+  const reasons = why ? [`Защита от root не подходит к новой версии: ${why}.`] : []
+  // The same condition as in setup-final-check.ts: with full access the owner's turns do not use the sandbox.
+  if (!env.KROT_CODEX_PROXY && (why || env.KROT_CODEX_SANDBOX !== 'danger-full-access')) {
+    const problem = sandboxProblem(await sandboxProbe())
+    if (problem) reasons.push(problem)
+  }
+  if (reasons.length === 0) return []
+  const rule = '='.repeat(72)
+  return ['', rule, '!!! ПОСЛЕ ЭТОГО ОБНОВЛЕНИЯ НУЖЕН ЕЩЁ ОДИН ШАГ !!!', rule, ...reasons,
+    'Когда обновление закончится, запусти ./update.sh ещё раз: он напечатает точные команды для администратора и завершится с кодом 3.',
+    'Без них агент работает с ограничениями.', rule, '']
+}
+
 if (import.meta.main) {
-  process.exitCode = printDoctorChecks(await runDoctor(process.env))
+  let probed: Promise<SandboxProbe> | undefined
+  const sandboxProbe = (env: NodeJS.ProcessEnv, workspace: string) => probed ??= probeSandbox(env, workspace)
+  const code = printDoctorChecks(await runDoctor(process.env, { checkCodex, telegram, sandboxProbe }))
+  // A blocking error stops the update: there is nothing to do after it.
+  if (code === 0) {
+    const notice = await updateRerunNotice(process.env, resolve(import.meta.dir, '..', '..'),
+      () => sandboxProbe(process.env, process.env.TELEGRAM_WORKSPACE_ROOT || process.cwd()))
+    for (const line of notice) console.log(line)
+  }
+  process.exitCode = code
 }
