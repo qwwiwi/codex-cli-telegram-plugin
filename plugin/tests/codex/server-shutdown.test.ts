@@ -23,6 +23,7 @@ const compiled = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).trans
   const startup = { ready: mark('startup.ready') }
   const health = { cancel: mark('health.cancel') }
   const learningAbort = { abort: mark('learning.abort') }
+  const sandboxProbeAbort = { abort: mark('sandboxProbe.abort') }
   const brain = { stop: mark('brain.stop') }
   const albums = { flushAll: mark('albums.flushAll') }
   const outboxTimer = undefined, watchdogTimer = undefined, workerStatusTimer = undefined, groupSweepTimer = undefined
@@ -51,6 +52,7 @@ test('F3 shutdown: the public lane stops first, so no queued public turn runs, a
   expect(calls[0]).toBe('publicLane.stop')
   expect(calls).toContain('brain.stop')
   expect(calls).toContain('publicSession.close')
+  expect(calls).toContain('sandboxProbe.abort')
   // A second signal does nothing.
   shutdown()
   expect(calls.filter(call => call === 'publicLane.stop')).toHaveLength(1)
