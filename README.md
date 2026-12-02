@@ -159,7 +159,7 @@ A new release can change the root-owned launcher `/etc/codex/hooks/run`. The bri
 1. an administrator runs the `sudo install …` line from the banner;
 2. as the bridge user: `./install.sh --hooks`, then `systemctl --user restart krotov-telegram.service`.
 
-If an administrator edited `/etc/codex/requirements.toml`, or another program created it, the `sudo` line leaves that file alone and the banner asks for a manual comparison instead. Full access needs the file to match the pack's exactly. If your own rules must stay in it, keep it: the agent then works in the workspace sandbox.
+If an administrator edited `/etc/codex/requirements.toml`, or another program created it, the `sudo` line leaves that file alone and the banner asks for a manual comparison instead. Full access needs the file to match the pack's exactly. If your own rules must stay in it, keep it: the agent then works in the workspace sandbox. If the bridge user cannot look into `/etc/codex` at all (for example, mode `0700`), no `sudo` line is printed: an administrator checks the directory by hand.
 
 The hooks protect `AGENTS.md` and `AGENTS.override.md` in Codex home. For host-wide setup and protecting those files with the Linux immutable flag, see the [hooks guide](codex-hooks/README.md).
 
@@ -184,7 +184,7 @@ Then check `/doctor`. If `/etc/apparmor.d/bwrap-userns-restrict` already exists,
 
 **Security caveat.** `/usr/bin/bwrap` belongs to root, so the bot cannot replace it, but every user of the server can then create user namespaces through it.
 
-**If the system `bwrap` still fails with its profile loaded,** Codex may have fallen back to its bundled copy. The bridge then prints a line for that file. A copy inside a Codex installed for one user belongs to that user, so anything running as the bot can replace it and the profile lifts this Ubuntu protection for the whole user. Use it only for a dedicated user without sudo. If a Codex update moves the file, the bridge reports the sandbox again; run the new line. If no line is printed, find the file with `find ~ -name bwrap -type f` and put its path in `BWRAP` and the id of the bot's user instead of `system` in `NAME`. To undo: `sudo apparmor_parser -R /etc/apparmor.d/NAME`, then delete that file.
+**If the system `bwrap` still fails with its profile loaded,** Codex may have fallen back to its bundled copy. The bridge then prints a line for that file. A copy inside a Codex installed for one user belongs to that user, so anything running as the bot can replace it and the profile lifts this Ubuntu protection for the whole user. Use it only for a dedicated user without sudo. If a Codex update moves the file, the bridge reports the sandbox again; run the new line. No line is printed for a file that other users can replace: if the file or a directory above it is writable by its group or by everyone (`namei -l /path/to/bwrap` shows the modes), first remove that access with `chmod go-w`. Then, if there is still no line, find the file with `find ~ -name bwrap -type f` and put its path in `BWRAP` and the id of the bot's user instead of `system` in `NAME`. To undo: `sudo apparmor_parser -R /etc/apparmor.d/NAME`, then delete that file.
 
 ### Brain memory
 

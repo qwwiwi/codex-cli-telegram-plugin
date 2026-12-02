@@ -22,8 +22,9 @@ export async function finalCheck(env: NodeJS.ProcessEnv, repo: string, probes: F
   if (stale) {
     lines.push(`Защита от root не работает: ${stale.why}.`,
       'Пока она не исправлена, мост не даёт агенту полный доступ и запускает его в песочнице.',
-      '1. Администратор выполняет одну строку (она заменяет файлы защиты в /etc/codex):', stale.command,
-      ...(stale.manual ? [stale.manual] : []),
+      ...(stale.command !== undefined
+        ? ['1. Администратор выполняет одну строку (она заменяет файлы защиты в /etc/codex):', stale.command, ...(stale.manual ? [stale.manual] : [])]
+        : [`1. ${stale.manual}`]),
       '2. Затем под пользователем моста:', ...fullAccessFix(repo, unitName))
   }
   // Under full access the owner's turns do not use the sandbox; the bridge reports a refusal itself.

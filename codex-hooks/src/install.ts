@@ -494,11 +494,16 @@ const installManagedFile = (mode: string, source: string, target: string) =>
 
 // What is at <etc>/requirements.toml. `pack`: a template the guards accept. `older`: exactly what an
 // earlier build generated (the field under the PreToolUse handler that Codex does not have); a newer
-// file may replace it. `custom`: anything else, unreadable included. It may hold the
-// administrator's own requirements, so no printed command ever replaces it.
-function requirementsState(etc: string): 'absent' | 'pack' | 'older' | 'custom' {
+// file may replace it. `custom`: anything else, unreadable included. `hidden`: this user cannot even
+// see whether the file exists (a root-owned 0700 directory). Both may hold the administrator's own
+// requirements, so no printed command ever replaces them.
+function requirementsState(etc: string): 'absent' | 'pack' | 'older' | 'custom' | 'hidden' {
   const toml = `${etc}/requirements.toml`
-  if (!lexists(toml)) return 'absent'
+  try {
+    lstatSync(toml)
+  } catch (error) {
+    return record(error).code === 'ENOENT' ? 'absent' : 'hidden'
+  }
   let content: string
   try { content = readFileSync(toml, 'utf8') } catch { return 'custom' }
   if (packToml(content, `${etc}/hooks`)) return 'pack'
@@ -510,14 +515,12 @@ const ownedBy = (trust: OwnerTrust) => (path: string): boolean => {
   try { const stat = statSync(path); return trust(stat.uid) && (stat.mode & 0o022) === 0 } catch { return false }
 }
 
-export interface StagedPack {
-  // The sudo line. It leaves a customized requirements.toml alone.
-  command: string
-  // Set for a customized requirements.toml: how the administrator reconciles it by hand.
-  manual?: string
-}
+// `command`: the sudo line. It leaves a customized requirements.toml alone. There is none when the bridge user
+// cannot see what is in the directory: every line could then overwrite a file of the administrator.
+// `manual`: set for a customized or hidden requirements.toml, how the administrator reconciles it by hand.
+export type StagedPack = { command: string; manual?: string } | { command?: undefined; manual: string }
 
-// Writes the managed files to staging and returns the command the owner can run to install them.
+// Writes the managed files to staging and returns the command the owner can run to install them, if one is safe.
 export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_CODEX,
   owned: (path: string) => boolean = rootOwned): Promise<StagedPack> {
   const bundle = await buildManagedBundle(paths)
@@ -530,7 +533,13 @@ export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_
   writeAtomic(join(staging, BRIDGE_UID_FILE), bridgeUidContent())
   const put = (mode: string, name: string, target: string) => installManagedFile(mode, join(staging, name), target)
   const toml = `${etc}/requirements.toml`
-  const custom = requirementsState(etc) === 'custom'
+  const state = requirementsState(etc)
+  if (state === 'hidden') {
+    return { manual: `${toml} нельзя проверить от имени пользователя моста: возможно, там правила администратора. Готовой строки sudo поэтому нет, она могла бы их затереть. ` +
+      `Администратор проверяет вручную, что там лежит: sudo ls -la ${quote(etc)}, и сверяет с файлами пакета в ${quote(staging)}. ` +
+      `Установщик напечатает строку, только когда пользователь моста сможет открыть каталог ${etc}. Если доступ закрыт намеренно, оставьте как есть: агент будет работать в песочнице.` }
+  }
+  const custom = state === 'custom'
   const command = [
     // install -D keeps the owner of a directory that already exists.
     ...[etc, managedDir].filter(dir => existsSync(dir) && !owned(dir))
@@ -554,6 +563,8 @@ export async function stageManaged(paths: PackPaths, staging: string, etc = ETC_
 export function managedProblem(etc = ETC_CODEX, trust: OwnerTrust = rootOnly,
   owned: (path: string) => boolean = rootOwned, probe: (etc: string) => SelfTest = selfTest): string | undefined {
   const managedDir = `${etc}/hooks`
+  // Whether a pack is installed there is unknown, which is not the same as none.
+  if (requirementsState(etc) === 'hidden') return guardsActive(etc, owned, probe, trust).why
   let toml = ''
   try { toml = readFileSync(`${etc}/requirements.toml`, 'utf8') } catch { /* judged by the other files */ }
   const installed = [LAUNCHER, BUNDLE, MANAGED_BUN, MANAGED_BUNFIG, BRIDGE_UID_FILE].some(name => lexists(`${managedDir}/${name}`))
@@ -656,6 +667,9 @@ export function guardsActive(etc = ETC_CODEX, owned: (path: string) => boolean =
   const managedDir = `${etc}/hooks`
   const requirements = requirementsState(etc)
   if (requirements === 'absent') return { active: false, why: `нет ${toml}` }
+  if (requirements === 'hidden') {
+    return { active: false, why: `${toml} нельзя проверить: у пользователя моста нет доступа к ${etc} – администратор сверяет его вручную, порядок печатает ./install.sh --hooks` }
+  }
   if (requirements !== 'pack') {
     return { active: false, why: `${toml} отличается от файла управляемых хуков пакета (нужны только обработчики пакета с timeout = ${HOOK_TIMEOUT_S}) – ` +
       (requirements === 'older' ? 'перезапусти установщик и строку sudo' : 'администратор сверяет его вручную, порядок печатает ./install.sh --hooks') }
@@ -840,8 +854,10 @@ export async function installHookPack(paths: PackPaths, listHooks: () => Promise
     pending = { active: false, why: stale }
   } else {
     const staged = await stageManaged(paths, staging, etc, ownedBy(trustedOwner))
-    report('Чтобы агент не мог отключить защиту, установите её от root одной командой:')
-    report(staged.command)
+    if (staged.command !== undefined) {
+      report('Чтобы агент не мог отключить защиту, установите её от root одной командой:')
+      report(staged.command)
+    }
     if (staged.manual) report(staged.manual)
   }
   report('Потом снова запустите ./install.sh --hooks: полный доступ агенту включится только после этого.')

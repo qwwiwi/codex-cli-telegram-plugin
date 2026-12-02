@@ -82,7 +82,10 @@ export function findBundledBwrap(codex: string | null = Bun.which('codex')): str
   return search(scope ?? dirname(real), scope ? 8 : 2)
 }
 
-/** A bwrap file with its symlinks resolved (AppArmor matches the real path) and who can replace it. */
+/**
+ * A bwrap file with its symlinks resolved (AppArmor matches the real path) and who can replace it.
+ * `other`: anyone besides root and the bot, a member of the file's or a directory's group included.
+ */
 export interface Bwrap { path: string; owner: 'root' | 'self' | 'other' }
 
 export function bwrapFile(file: string | null | undefined, uid = process.getuid?.()): Bwrap | undefined {
@@ -93,8 +96,9 @@ export function bwrapFile(file: string | null | undefined, uid = process.getuid?
     // Whoever owns a directory above the file can replace it as well.
     for (let part = path; ; part = dirname(part)) {
       const stat = statSync(part)
-      const sticky = (stat.mode & 0o1000) !== 0
-      if ((stat.uid !== 0 && stat.uid !== uid) || (!sticky && (stat.mode & (stat.uid === 0 ? 0o022 : 0o002)) !== 0)) return { path, owner: 'other' }
+      // The sticky bit keeps others from replacing the entries of a directory; on a file it protects nothing.
+      const sticky = stat.isDirectory() && (stat.mode & 0o1000) !== 0
+      if ((stat.uid !== 0 && stat.uid !== uid) || (!sticky && (stat.mode & 0o022) !== 0)) return { path, owner: 'other' }
       if (stat.uid !== 0) owner = 'self'
       if (part === dirname(part)) return { path, owner }
     }

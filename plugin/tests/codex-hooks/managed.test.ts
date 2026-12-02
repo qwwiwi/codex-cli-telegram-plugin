@@ -42,7 +42,7 @@ test('[R17] staging writes the managed files and returns one sudo install line w
   const staged = await stageManaged(paths(), staging, etc)
   expect(existsSync(join(staging, 'requirements.toml'))).toBe(true)
   expect(readFileSync(join(staging, 'codex-hooks.js'), 'utf8')).toContain('PreToolUse')
-  expect(staged.command.split('\n')).toHaveLength(1)
+  expect(staged.command?.split('\n')).toHaveLength(1)
   expect(staged.command).toStartWith('sudo install ')
   expect(staged.command).toContain(join(staging, 'requirements.toml'))
   expect(staged.command).toContain(`${etc}/requirements.toml`)
@@ -565,4 +565,46 @@ describe('[#36] what an update or an install tells about the installed root pack
     expect(stale?.command).not.toContain('requirements.toml')
     expect(stale?.manual).toContain('вручную')
   })
+
+  // Only "no such file" proves that there is nothing to overwrite.
+  const hidden: Array<[string, boolean, (etc: string) => void]> = [
+    // The runner owns the directory, so mode 0 stands in for a root-owned 0700 one. Root itself can look into both.
+    ['EACCES', process.getuid?.() === 0, etc => {
+      mkdirSync(etc)
+      writeFileSync(join(etc, 'requirements.toml'), 'allowed_approval_policies = ["on-request"]\n')
+      chmodSync(etc, 0)
+    }],
+    ['ENOTDIR', false, etc => writeFileSync(etc, '')],
+  ]
+  for (const [code, skip, hide] of hidden) {
+    test.skipIf(skip)(`a requirements.toml that cannot be inspected is not absent: no sudo line is printed (${code})`, async () => {
+      const etc = join(root, 'etc-codex')
+      const toml = `${etc}/requirements.toml`
+      hide(etc)
+      try {
+        expect(() => statSync(toml)).toThrow(code)
+        const staged = await stageManaged(paths(), join(root, '.codex', 'managed-hooks'), etc, all)
+        expect(staged.command).toBeUndefined()
+        expect(staged.manual).toContain('вручную')
+        expect(staged.manual).toContain(toml)
+
+        const messages: string[] = []
+        const result = await installHookPack(paths(), async () => [], {
+          etc, trustedOwner: me, inspectGuards: dir => guardsActive(dir, all, okProbe, me), report: line => messages.push(line),
+        })
+        expect(result.active).toBe(false)
+        expect(result.why).toContain('нельзя проверить')
+        expect(messages.join('\n')).not.toMatch(/sudo (install|chown|chmod)|undefined|одной командой/)
+        expect(messages).toContain(staged.manual ?? '')
+
+        // The update banner and the doctor do not take it for "no root pack" either.
+        const stale = await staleManaged(paths(), etc, me, all, okProbe)
+        expect(stale?.why).toContain('нельзя проверить')
+        expect(stale?.command).toBeUndefined()
+        expect(managedCheck(etc, me, all, okProbe).message).toContain('нельзя проверить')
+      } finally {
+        chmodSync(etc, 0o700)
+      }
+    })
+  }
 })

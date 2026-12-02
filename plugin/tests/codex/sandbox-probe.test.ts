@@ -1,6 +1,6 @@
 // Issue #36: the owner must learn that the agent lost full access or that its sandbox runs nothing.
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { reportSandboxAtStartup, sandboxStartupLine } from '../../src/codex/full-access.js'
@@ -193,6 +193,33 @@ describe('which bwrap the fix is for (Codex takes bwrap from PATH first, its bun
     expect(bwrapFile(join(dir, 'absent'))).toBeUndefined()
     expect(bwrapFile(null)).toBeUndefined()
   })
+
+  test('[#36] a bwrap that its group or anyone else can replace gets no profile, even when the bot owns it', () => {
+    const bin = join(temp(), 'bin')
+    const file = join(bin, 'bwrap')
+    mkdirSync(bin)
+    writeFileSync(file, '')
+    const found = (directory: number, executable: number) => {
+      for (const [path, mode] of [[bin, directory], [file, executable]] as const) {
+        // Not chmodSync: the one of Bun drops the sticky bit.
+        Bun.spawnSync(['chmod', mode.toString(8), path])
+        expect(statSync(path).mode & 0o7777).toBe(mode)
+      }
+      const onPath = bwrapFile(file)
+      if (!onPath) throw new Error('bwrap not found')
+      return { owner: onPath.owner, offered: sandboxFix(userns, host({ onPath })).includes('apparmor_parser') }
+    }
+    const safe = { owner: 'self', offered: true } as const
+    const replaceable = { owner: 'other', offered: false } as const
+    expect(found(0o755, 0o755)).toEqual(safe)
+    expect(found(0o775, 0o755)).toEqual(replaceable)
+    expect(found(0o757, 0o755)).toEqual(replaceable)
+    expect(found(0o755, 0o775)).toEqual(replaceable)
+    expect(found(0o755, 0o757)).toEqual(replaceable)
+    // The sticky bit protects the entries of a directory, not the content of a file.
+    expect(found(0o1777, 0o755)).toEqual(safe)
+    expect(found(0o755, 0o1775)).toEqual(replaceable)
+  })
 })
 
 describe('AppArmor profile for the bundled bwrap', () => {
@@ -257,6 +284,11 @@ describe('doctor and the installers', () => {
     expect(lines.join('\n')).not.toContain('СВЕРИТЬ')
     expect(await finalCheck(full, '/srv/b', { stale: custom, probe: ok })).toContain('СВЕРИТЬ ВРУЧНУЮ')
     expect(await finalCheck(full, '/srv/b', { stale: async () => undefined, probe: ok })).toEqual([])
+    // No line is safe to print: only the manual step, without the promise of a line.
+    const manualOnly = await finalCheck(full, '/srv/b', { stale: async () => ({ why: LAUNCHER, manual: 'СВЕРИТЬ ВРУЧНУЮ' }), probe: ok })
+    expect(manualOnly).toContain('1. СВЕРИТЬ ВРУЧНУЮ')
+    expect(manualOnly.join('\n')).not.toContain('одну строку')
+    expect(manualOnly.every(line => typeof line === 'string')).toBe(true)
     // --no-hooks: the pack in /etc/codex is not this bridge's.
     expect(await finalCheck({}, '/srv/b', { stale, probe: ok })).toEqual([])
     expect((await finalCheck({}, '/srv/b', { stale, probe: async () => userns })).join('\n')).toContain(DEAD)
