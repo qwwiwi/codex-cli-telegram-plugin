@@ -10,13 +10,17 @@ setup_clear_bridge_env
 
 restart=0
 dry_run=0
+codex_update=1
 while (( $# )); do
   case $1 in
     --restart) restart=1 ;;
     --dry-run) dry_run=1 ;;
+    --no-codex-update) codex_update=0 ;;
     -h|--help)
-      printf '%s\n' 'Использование: ./update.sh [--dry-run] [--restart]' \
+      printf '%s\n' 'Использование: ./update.sh [--dry-run] [--restart] [--no-codex-update]' \
         'Проверяет новую версию в отдельном каталоге и обновляет чистую рабочую копию. Состояние и plugin/.env сохраняются.' \
+        'Codex CLI обновляется, если установлен через npm в домашней папке. Чтобы пропустить этот шаг, укажи --no-codex-update.' \
+        '--dry-run показывает план.' \
         'Укажи --restart только когда бот свободен. Перезапуск выполняется для службы этой копии.'
       exit 0 ;;
     *) setup_fail 'Неизвестный параметр. Посмотри ./update.sh --help.' ;;
@@ -25,7 +29,9 @@ while (( $# )); do
 done
 
 if (( dry_run )); then
-  printf '%s\n' 'План: получить upstream, проверить чистую копию, протестировать обновление в отдельном каталоге и обновить только fast-forward.'
+  printf '%s\n' 'План: проверить, что рабочая копия чистая.'
+  if (( codex_update )); then printf '%s\n' 'Проверить версию Codex CLI и при необходимости обновить установку npm в домашней папке.'; fi
+  printf '%s\n' 'Получить upstream, протестировать обновление в отдельном каталоге и обновить только fast-forward.'
   if (( restart )); then printf '%s\n' 'После проверки будет перезапущена служба этой копии.'; fi
   exit 0
 fi
@@ -64,10 +70,19 @@ fi
 upstream_remote=$(git config --get "branch.$branch.remote") || setup_fail 'У текущей ветки не настроен upstream.'
 [[ $upstream_remote != . && $upstream_remote != -* ]] || setup_fail 'Для обновления нужен удалённый upstream.'
 old=$(git rev-parse --verify HEAD)
+if (( codex_update )); then setup_update_codex; fi
+setup_check_codex_min_version
 git fetch -- "$upstream_remote"
 target=$(git rev-parse --verify '@{upstream}^{commit}') || setup_fail 'Не удалось определить версию upstream.'
 if [[ $target == "$old" ]]; then
   printf '%s\n' 'Копия уже актуальна.'
+  if (( restart )); then
+    restart_target || setup_fail 'Привязка пользовательской службы изменилась во время проверки.'
+    if ! systemctl --user restart "$unit" || ! systemctl --user is-active --quiet "$unit"; then
+      setup_fail 'Не удалось перезапустить службу. Проверь журнал службы.'
+    fi
+    printf '%s\n' 'Служба перезапущена. Проверь обычный ответ бота в Telegram.'
+  fi
   setup_final_check "$env_file" || exit $?
   exit 0
 fi

@@ -76,7 +76,7 @@ Manual setup on Ubuntu or Debian: [plugin/docs/quickstart.md](plugin/docs/quicks
 ## Requirements
 
 - Linux with systemd user services for `install.sh` and `update.sh`; `loginctl enable-linger` so the bot keeps running after you log out.
-- `bun`, `codex`, `git`, `flock`, `curl`, `jq` in `PATH` (checked by the installer).
+- `bun`, `codex` (0.177.1 or later), `git`, `flock`, `curl`, `jq` in `PATH` (checked by the installer).
 - A ChatGPT account with Codex access. The bridge checks at start that Codex is signed in through ChatGPT.
 - A Telegram bot token from BotFather with no webhook set.
 - Optional: a Groq API key for voice messages.
@@ -224,6 +224,12 @@ systemctl --user daemon-reload
 ```
 
 Then delete the clone, the state directory and, if you no longer need it, the workspace.
+
+### Update Codex CLI
+
+Run `./update.sh` from the bridge checkout to update Codex CLI if you installed it with npm in your home directory. This also works when the bridge is already up to date. If your copy just received the new `update.sh`, run it again to update Codex. Use `--dry-run` to see the plan or `--no-codex-update` to skip the Codex upgrade.
+
+To update an npm installation yourself, run `npm install -g @openai/codex@latest` as the user who runs the bot. For other installations, use your original installation method. When the bot is idle, run `./update.sh --restart`. Then open **/cc → Модель** to see the new models the updated Codex CLI makes available.
 
 ## Troubleshooting
 

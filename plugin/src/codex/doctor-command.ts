@@ -11,7 +11,7 @@ import { cacheDoctorProblem, cacheStatusLine, type CacheShare } from './cache-st
 import { type ErrorEntry, type ErrorSummary, repeatedWarnLimit } from './error-log.js'
 import { readFatal, type FatalFile } from './exit-codes.js'
 import type { PendingUpdate } from './self-update.js'
-import type { CodexUpdateRecord } from './codex-update.js'
+import { compareVersions, type CodexUpdateRecord } from './codex-update.js'
 import { OWNER_INSTRUCTIONS_CHECK_PREFIX } from './owner-instructions-lock.js'
 import type { RenderDiff } from './render-eyes.js'
 import { formatSelfTests, type SelfTestResult } from './self-test.js'
@@ -149,9 +149,8 @@ export function errorJournalProblem(summary: ErrorSummary): DoctorProblem {
   }
 }
 
-// docs/codex-known-problems.md (row 5): the documentation states no minimum Codex CLI version yet,
-// so the default compares nothing; a caller passes one once the docs name it.
-const documentedMinimumCodexVersion: string | undefined = undefined
+// Keep in sync with setup_codex_min_version in plugin/scripts/setup-common.sh.
+const minimumSupportedCodexVersion = '0.177.1'
 
 const doctorLabels: Record<string, DoctorCheck['status']> = { OK: 'ok', 'ИНФО': 'info', 'ВНИМАНИЕ': 'warning', 'ОШИБКА': 'error' }
 const refName = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/
@@ -218,15 +217,6 @@ async function localCodexVersion(): Promise<string | undefined> {
   if (!codex) return undefined
   const { code, stdout } = await run([codex, '--version'], process.cwd(), 10_000, safeEnv())
   return code === 0 ? /\d+\.\d+\.\d+[\w.+-]*/.exec(stdout)?.[0] : undefined
-}
-
-function olderThan(version: string, minimum: string): boolean {
-  const parse = (value: string) => value.split(/[.+-]/).slice(0, 3).map(part => Number.parseInt(part, 10) || 0)
-  const [a, b] = [parse(version), parse(minimum)]
-  for (let index = 0; index < 3; index++) {
-    if ((a[index] ?? 0) !== (b[index] ?? 0)) return (a[index] ?? 0) < (b[index] ?? 0)
-  }
-  return false
 }
 
 /** Compares plugin/bun.lock with the installed plugin/node_modules. */
@@ -567,11 +557,11 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<Docto
   if (drift) report.problems.push(drift)
   const version = await (options.codexVersion ?? localCodexVersion)().catch(() => undefined)
   if (version) report.codexVersion = version
-  const minimum = options.minimumCodexVersion ?? documentedMinimumCodexVersion
-  if (version && minimum && olderThan(version, minimum)) {
+  const minimum = options.minimumCodexVersion ?? minimumSupportedCodexVersion
+  if (version && compareVersions(version, minimum) < 0) {
     report.problems.push({
       text: `Codex CLI ${version} старее минимальной версии ${minimum}.`,
-      fix: 'Обновите Codex CLI по официальной инструкции от пользователя службы и проверьте codex --version.',
+      fix: 'Обновите Codex CLI от пользователя службы. Для установки через npm: npm install -g @openai/codex@latest. Затем проверьте codex --version.',
     })
   }
   const pending = await options.pendingUpdate?.().catch(() => undefined)

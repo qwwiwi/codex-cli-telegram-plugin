@@ -1,5 +1,9 @@
 # Shared by the Linux installer and updater.
 
+readonly setup_codex_min_version=0.177.1
+readonly setup_codex_version_pattern='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'
+readonly setup_codex_upgrade_command='npm install -g @openai/codex@latest'
+
 setup_fail() {
   printf '%s\n' "$*" >&2
   exit 1
@@ -23,6 +27,69 @@ setup_lock() {
   exec 9>"$lock"
   flock -n 9 || setup_fail 'Другой установщик или обновление уже работает с этой копией.'
 }
+
+setup_codex_version() {
+  local output
+  output=$("$1" --version 2>/dev/null) || return 1
+  [[ $output =~ ^codex-cli[[:blank:]]+($setup_codex_version_pattern)(\+[0-9A-Za-z.-]+)?$ ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+setup_codex_older() {
+  [[ $1 != "$2" ]] || return 1
+  # With version sort, "~" makes a prerelease sort before the corresponding release.
+  local prerelease='~'
+  printf '%s\n' "${1/-/$prerelease}" "${2/-/$prerelease}" | LC_ALL=C sort -V -C 2>/dev/null
+}
+
+setup_check_codex_min_version() {
+  local installed
+  if installed=$(setup_codex_version codex) && setup_codex_older "$installed" "$setup_codex_min_version"; then
+    printf 'Внимание: Codex CLI %s старее минимальной версии %s. Если Codex установлен через npm, обнови его командой %s.\n' \
+      "$installed" "$setup_codex_min_version" "$setup_codex_upgrade_command" >&2
+  fi
+}
+
+setup_codex_update_warning() {
+  printf 'Внимание: Не удалось обновить Codex CLI. %s Обновление моста продолжается.\n' "$1" >&2
+}
+
+setup_update_codex() (
+  local codex_bin home_dir prefix package installed latest updated compare_status codex_lock
+  if ! codex_bin=$(command -v codex) ||
+     ! home_dir=$(realpath -e -- "$HOME" 2>/dev/null) ||
+     ! prefix=$(realpath -e -- "$(dirname -- "$(dirname -- "$codex_bin")")" 2>/dev/null) ||
+     [[ $prefix != "$home_dir/"* ]] ||
+     ! package=$(realpath -e -- "$prefix/lib/node_modules/@openai/codex" 2>/dev/null) ||
+     [[ $package != "$prefix/lib/node_modules/@openai/codex" || ! -d $package ]]; then
+    setup_codex_update_warning "Автообновление доступно для установки через npm в домашней папке. Обнови Codex способом, которым его установил. Для npm: $setup_codex_upgrade_command."
+    return 0
+  fi
+  # Different bridge checkouts can share the same Codex CLI.
+  if ! { exec {codex_lock}<"$prefix"; } 2>/dev/null || ! flock -n "$codex_lock" 2>/dev/null; then
+    setup_codex_update_warning 'Не удалось заблокировать папку установки. Попробуй позже.'
+    return 0
+  fi
+  if ! installed=$(setup_codex_version "$codex_bin"); then
+    setup_codex_update_warning 'Команда codex --version не вернула версию.'
+    return 0
+  fi
+  if ! latest=$(npm view @openai/codex version 2>/dev/null) || [[ ! $latest =~ ^$setup_codex_version_pattern$ ]]; then
+    setup_codex_update_warning 'Не удалось узнать последнюю версию через npm. Проверь, что npm доступен и есть доступ к реестру.'
+    return 0
+  fi
+  setup_codex_older "$installed" "$latest" || {
+    compare_status=$?
+    if (( compare_status != 1 )); then setup_codex_update_warning 'Не удалось сравнить версии.'; fi
+    return 0
+  }
+  if ! npm install -g --prefix "$prefix" "@openai/codex@$latest" >/dev/null 2>&1 ||
+     ! updated=$(setup_codex_version "$codex_bin") || [[ $updated != "$latest" ]]; then
+    setup_codex_update_warning "Проверь codex --version. Для ручного обновления через npm выполни $setup_codex_upgrade_command."
+    return 0
+  fi
+  printf 'Codex CLI обновлён: %s → %s. Запущенный бот использует прежний Codex до перезапуска (--restart).\n' "$installed" "$updated"
+)
 
 setup_clear_bridge_env() {
   local name

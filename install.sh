@@ -103,6 +103,7 @@ fi
 
 setup_prerequisites curl jq systemctl
 setup_lock
+setup_check_codex_min_version
 plugin_dir=$setup_repo/plugin
 env_file=$plugin_dir/.env
 if [[ -e $env_file || -L $env_file ]]; then setup_private_file "$env_file"; fi

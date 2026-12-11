@@ -63,7 +63,7 @@ function fixture() {
 }
 
 const healthy = async () => [{ status: 'ok' as const, message: 'Токен действителен и принадлежит указанному боту.' }]
-const codexVersion = async () => '0.130.0'
+const codexVersion = async () => '0.177.1'
 
 test('/doctor shows widget availability and the restart hint after a refusal', () => {
   expect(formatDoctorReport({ problems: [], widgetsAvailable: true })).toContain('Виджеты Telegram: доступны.')
@@ -151,7 +151,7 @@ test('[R21] doctor reports a clean installation that matches GitHub as all right
   const text = formatDoctorReport(report)
   expect(text).toContain('всё в порядке')
   expect(text).toContain(git(repo, 'rev-parse', '--short', 'HEAD'))
-  expect(text).toContain('0.130.0')
+  expect(text).toContain('0.177.1')
 })
 
 function hookPackDoctor(root: string, withPreCompact = false) {
@@ -270,6 +270,15 @@ test('[R21] doctor lists failed self-checks, dependency drift and an old Codex C
   expect(text).toContain('zod')
   expect(text).toContain('bun install --frozen-lockfile')
   expect(text).toContain('0.200.0')
+})
+
+test('[codex-update] /doctor reports the supported minimum and the npm upgrade command', async () => {
+  const { repo } = fixture()
+  const report = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion: async () => '0.172.0' })
+  expect(report.problems).toContainEqual({
+    text: 'Codex CLI 0.172.0 старее минимальной версии 0.177.1.',
+    fix: expect.stringContaining('npm install -g @openai/codex@latest'),
+  })
 })
 
 test('[R21] the dependency check parses the real plugin/bun.lock format', () => {

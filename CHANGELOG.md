@@ -5,6 +5,10 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 
 ## Unreleased
 
+- `./update.sh` also upgrades Codex CLI installations managed by npm in the user's
+  home directory, even when the bridge is current. Use `--no-codex-update` to skip it.
+  The updated CLI supplies new models in **/cc → Модель** after a restart. The
+  installer, updater and `/doctor` warn below Codex CLI 0.177.1.
 - When full access is refused at startup, the owner gets one Telegram message with
   the reason and the fix commands. Before, only the journal had a line (#36).
 - The bridge runs one trivial command through the Codex sandbox at startup and in
