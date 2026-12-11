@@ -530,3 +530,104 @@ test('[#36] install.sh finishes the setup, then ends with the final check', () =
   expect(existsSync(join(home, '.config/systemd/user/krotov-telegram.service'))).toBe(true)
   expect(result.text.trimEnd()).toEndWith('FINAL BANNER')
 })
+
+// A Codex CLI installed the way the docs say: `npm install -g` into a prefix inside the home directory.
+// The fake npm answers `view` from NPM_LATEST; `install` rewrites the fake codex to the requested version.
+function npmCodex(fixture: ReturnType<typeof checkout>, installed: string, latest: string) {
+  const { root, env, home } = fixture
+  const prefix = join(home, '.npm-global')
+  const codexBin = join(prefix, 'bin/codex')
+  mkdirSync(join(prefix, 'bin'), { recursive: true })
+  mkdirSync(join(prefix, 'lib/node_modules/@openai/codex'), { recursive: true })
+  const codexBody = (version: string) => `#!/usr/bin/env bash\necho 'codex-cli ${version}'\n`
+  writeFileSync(codexBin, codexBody(installed), { mode: 0o700 })
+  writeFileSync(join(root, 'bin/npm'), `#!/usr/bin/env bash
+printf 'npm %s\\n' "$*" >> "$SETUP_CALLS"
+if [[ -v NPM_FAIL ]]; then echo 'npm ERR! network' >&2; exit 1; fi
+if [[ "$1" == view ]]; then echo "$NPM_LATEST"; exit 0; fi
+if [[ "$1" == install ]]; then
+  version=\${!#}; version=\${version##*@}
+  printf '#!/usr/bin/env bash\\necho "codex-cli %s"\\n' "$version" > '${codexBin}'
+fi
+`, { mode: 0o700 })
+  return { ...env, PATH: join(prefix, 'bin') + ':' + env.PATH, NPM_LATEST: latest }
+}
+
+// A copy that is already current: update.sh reaches the Codex step and ends at "Копия уже актуальна".
+function currentCopy(fixture: ReturnType<typeof checkout>) {
+  const { root, repo, git } = fixture
+  const remote = localUpstream(root, git)
+  git('-C', remote, 'fetch', '-q', repo, 'main:main')
+  writeFileSync(join(repo, 'plugin/.env'), 'saved fixture\n', { mode: 0o600 })
+}
+
+const npmCalls = (env: NodeJS.ProcessEnv) =>
+  existsSync(env.SETUP_CALLS!) ? readFileSync(env.SETUP_CALLS!, 'utf8').split('\n').filter(line => line.startsWith('npm ')) : []
+
+test('[codex-update] update.sh upgrades an older Codex CLI and says the running bot needs a restart', () => {
+  const fixture = checkout()
+  currentCopy(fixture)
+  const env = npmCodex(fixture, '0.172.0', '0.177.1')
+  const result = command(fixture.repo, env, 'bash', './update.sh')
+  expect(result.code, result.text).toBe(0)
+  expect(npmCalls(env)).toContain(`npm install -g --prefix ${join(fixture.home, '.npm-global')} @openai/codex@0.177.1`)
+  expect(result.text).toContain('0.172.0 → 0.177.1')
+  expect(result.text).toContain('--restart')
+  expect(command(fixture.repo, env, 'codex', '--version').text).toContain('0.177.1')
+})
+
+test('[codex-update] update.sh leaves a Codex CLI that is already the latest alone', () => {
+  const fixture = checkout()
+  currentCopy(fixture)
+  const env = npmCodex(fixture, '0.177.1', '0.177.1')
+  const result = command(fixture.repo, env, 'bash', './update.sh')
+  expect(result.code, result.text).toBe(0)
+  expect(npmCalls(env).filter(line => line.startsWith('npm install'))).toEqual([])
+  expect(result.text).not.toContain('→')
+})
+
+test('[codex-update] a failed Codex upgrade warns in Russian and does not break the plugin update', () => {
+  const fixture = checkout()
+  currentCopy(fixture)
+  const env = npmCodex(fixture, '0.172.0', '0.177.1')
+  const result = command(fixture.repo, { ...env, NPM_FAIL: '1' }, 'bash', './update.sh')
+  expect(result.code, result.text).toBe(0)
+  expect(result.text).toContain('Не удалось обновить Codex CLI')
+  expect(result.text).toContain('Копия уже актуальна')
+})
+
+test('[codex-update] --no-codex-update and --dry-run never call npm', () => {
+  const fixture = checkout()
+  currentCopy(fixture)
+  const env = npmCodex(fixture, '0.172.0', '0.177.1')
+  const skipped = command(fixture.repo, env, 'bash', './update.sh', '--no-codex-update')
+  expect(skipped.code, skipped.text).toBe(0)
+  const planned = command(fixture.repo, env, 'bash', './update.sh', '--dry-run')
+  expect(planned.code, planned.text).toBe(0)
+  expect(planned.text).toContain('Codex CLI')
+  const plannedSkip = command(fixture.repo, env, 'bash', './update.sh', '--dry-run', '--no-codex-update')
+  expect(plannedSkip.text).not.toContain('Codex CLI')
+  expect(npmCalls(env)).toEqual([])
+})
+
+test('[codex-update] a Codex CLI below the minimum version gets a Russian warning with the upgrade command', () => {
+  const fixture = checkout()
+  currentCopy(fixture)
+  const old = command(fixture.repo, npmCodex(fixture, '0.172.0', '0.177.1'), 'bash', './update.sh', '--no-codex-update')
+  expect(old.code, old.text).toBe(0)
+  expect(old.text).toContain('0.177.1')
+  expect(old.text).toContain('npm install -g @openai/codex@latest')
+  const fine = command(fixture.repo, npmCodex(fixture, '0.177.1', '0.177.1'), 'bash', './update.sh', '--no-codex-update')
+  expect(fine.text).not.toContain('npm install -g @openai/codex@latest')
+})
+
+test('[codex-update] a Codex CLI that was not installed with npm into the home directory is left alone with a hint', () => {
+  const fixture = checkout()
+  currentCopy(fixture)
+  const env = npmCodex(fixture, '0.172.0', '0.177.1')
+  // The default fixture codex lives in the shared bin directory: no npm prefix of the user.
+  const result = command(fixture.repo, { ...env, PATH: join(fixture.root, 'bin') + ':/usr/bin:/bin' }, 'bash', './update.sh')
+  expect(result.code, result.text).toBe(0)
+  expect(result.text).toContain('npm install -g @openai/codex@latest')
+  expect(npmCalls(env)).toEqual([])
+})
