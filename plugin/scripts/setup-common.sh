@@ -14,7 +14,7 @@ setup_prerequisites() {
   (( EUID != 0 )) || setup_fail 'Подключись под обычным пользователем, который будет запускать бота.'
   export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
   local tool
-  for tool in bun codex git flock "$@"; do
+  for tool in bun git flock "$@"; do
     command -v "$tool" >/dev/null || setup_fail "Не найдена команда $tool. Подготовь зависимости по INSTALL-WITH-AGENT.md."
   done
   setup_bun=$(command -v bun)
@@ -54,15 +54,45 @@ setup_codex_update_warning() {
   printf 'Внимание: Не удалось обновить Codex CLI. %s Обновление моста продолжается.\n' "$1" >&2
 }
 
+setup_skip_codex_update_for_bot() (
+  cd -- "$setup_repo/plugin" || return 1
+  "$setup_bun" --no-env-file --env-file="$1" -e '
+    import { readFileSync } from "node:fs"
+    import { homedir } from "node:os"
+    import { join } from "node:path"
+    const state = process.env.TELEGRAM_STATE_DIR ?? join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "krotov-plugin")
+    try {
+      const { phase } = JSON.parse(readFileSync(join(state, "codex-update.json"), "utf8"))
+      process.exitCode = phase === "staging" || phase === "switching" ? 0 : 1
+    } catch { process.exitCode = 1 }
+  ' 2>/dev/null || return 1
+  printf '%s\n' 'Обновление Codex CLI пропущено. Дождись завершения /update codex в Telegram.'
+)
+
+setup_codex_npm() {
+  local seconds=$1
+  shift
+  if command -v timeout >/dev/null; then
+    timeout --kill-after=5 "$seconds" npm "$@"
+  else
+    npm "$@"
+  fi
+}
+
+# FD 3 returns the recovery hint to update.sh. The subshell releases the prefix lock on return.
 setup_update_codex() (
-  local codex_bin home_dir prefix package installed latest updated compare_status codex_lock
+  local codex_bin codex_target home_dir prefix package installed latest updated compare_status codex_lock
+  local npm_stderr npm_error npm_status=0
+  if setup_skip_codex_update_for_bot "$1"; then return 0; fi
   if ! codex_bin=$(command -v codex) ||
      ! home_dir=$(realpath -e -- "$HOME" 2>/dev/null) ||
      ! prefix=$(realpath -e -- "$(dirname -- "$(dirname -- "$codex_bin")")" 2>/dev/null) ||
      [[ $prefix != "$home_dir/"* ]] ||
      ! package=$(realpath -e -- "$prefix/lib/node_modules/@openai/codex" 2>/dev/null) ||
-     [[ $package != "$prefix/lib/node_modules/@openai/codex" || ! -d $package ]]; then
-    setup_codex_update_warning "Автообновление доступно для установки через npm в домашней папке. Обнови Codex способом, которым его установил. Для npm: $setup_codex_upgrade_command."
+     [[ $package != "$prefix/lib/node_modules/@openai/codex" || ! -d $package ]] ||
+     ! codex_target=$(realpath -e -- "$codex_bin" 2>/dev/null) ||
+     [[ -L $codex_bin && $codex_target != "$package/"* ]]; then
+    printf '%s\n' 'Codex CLI установлен не через npm в домашней папке – обнови его тем способом, которым ставил.'
     return 0
   fi
   # Different bridge checkouts can share the same Codex CLI.
@@ -74,8 +104,15 @@ setup_update_codex() (
     setup_codex_update_warning 'Команда codex --version не вернула версию.'
     return 0
   fi
-  if ! latest=$(npm view @openai/codex version 2>/dev/null) || [[ ! $latest =~ ^$setup_codex_version_pattern$ ]]; then
-    setup_codex_update_warning 'Не удалось узнать последнюю версию через npm. Проверь, что npm доступен и есть доступ к реестру.'
+  if ! npm_stderr=$(mktemp); then
+    setup_codex_update_warning 'Не удалось создать временный файл для вывода npm.'
+    return 0
+  fi
+  trap 'rm -f -- "$npm_stderr"' EXIT
+  printf '%s\n' 'Проверяю Codex CLI…'
+  if ! latest=$(setup_codex_npm 60 view @openai/codex version 2>"$npm_stderr") || [[ ! $latest =~ ^$setup_codex_version_pattern$ ]]; then
+    npm_error=$(tail -n 1 -- "$npm_stderr")
+    setup_codex_update_warning "Не удалось узнать последнюю версию через npm. Проверь, что npm доступен и есть доступ к реестру.${npm_error:+ $npm_error}"
     return 0
   fi
   setup_codex_older "$installed" "$latest" || {
@@ -83,12 +120,19 @@ setup_update_codex() (
     if (( compare_status != 1 )); then setup_codex_update_warning 'Не удалось сравнить версии.'; fi
     return 0
   }
-  if ! npm install -g --prefix "$prefix" "@openai/codex@$latest" >/dev/null 2>&1 ||
-     ! updated=$(setup_codex_version "$codex_bin") || [[ $updated != "$latest" ]]; then
-    setup_codex_update_warning "Проверь codex --version. Для ручного обновления через npm выполни $setup_codex_upgrade_command."
+  if setup_skip_codex_update_for_bot "$1"; then return 0; fi
+  setup_codex_npm 600 install -g --prefix "$prefix" "@openai/codex@$latest" >/dev/null 2>"$npm_stderr" || npm_status=$?
+  updated=$(setup_codex_version "$codex_bin") || updated=''
+  if [[ -n $updated && $updated != "$installed" ]]; then
+    printf 'Сейчас установлен Codex CLI %s. Чтобы вернуть версию %s, выполни: npm install -g --prefix %q @openai/codex@%s\n' \
+      "$updated" "$installed" "$prefix" "$installed" >&3
+  fi
+  if (( npm_status != 0 )) || [[ $updated != "$latest" ]]; then
+    npm_error=$(tail -n 1 -- "$npm_stderr")
+    setup_codex_update_warning "Проверь codex --version. Для ручного обновления через npm выполни $setup_codex_upgrade_command.${npm_error:+ $npm_error}"
     return 0
   fi
-  printf 'Codex CLI обновлён: %s → %s. Запущенный бот использует прежний Codex до перезапуска (--restart).\n' "$installed" "$updated"
+  printf 'Codex CLI обновлён: %s → %s. Краткоживущие процессы Codex сразу используют новую версию. Когда бот свободен, перезапусти его с --restart, чтобы основной процесс Codex тоже обновился.\n' "$installed" "$updated"
 )
 
 setup_clear_bridge_env() {

@@ -70,7 +70,19 @@ fi
 upstream_remote=$(git config --get "branch.$branch.remote") || setup_fail 'У текущей ветки не настроен upstream.'
 [[ $upstream_remote != . && $upstream_remote != -* ]] || setup_fail 'Для обновления нужен удалённый upstream.'
 old=$(git rev-parse --verify HEAD)
-if (( codex_update )); then setup_update_codex; fi
+codex_recovery=''
+stage=''
+finish_update() {
+  if (( $1 != 0 && $1 != 3 )) && [[ -n $codex_recovery ]]; then
+    printf '%s\n' "$codex_recovery" >&2
+  fi
+  if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
+}
+trap 'finish_update "$?"' EXIT
+if (( codex_update )); then
+  # Capture the recovery hint while forwarding progress to the original stdout.
+  { codex_recovery=$(setup_update_codex "$env_file" 3>&1 >&4); } 4>&1
+fi
 setup_check_codex_min_version
 git fetch -- "$upstream_remote"
 target=$(git rev-parse --verify '@{upstream}^{commit}') || setup_fail 'Не удалось определить версию upstream.'
@@ -90,7 +102,6 @@ git merge-base --is-ancestor "$old" "$target" ||
   setup_fail 'Ветка расходится с upstream. Разреши расхождение вручную. Откат на старую версию делает ./rollback.sh --to <коммит>.'
 
 stage=$(mktemp -d)
-trap 'rm -rf -- "$stage"' EXIT
 git archive "$target" | tar -xf - -C "$stage"
 printf 'Проверяю версию %s в отдельном каталоге.\n' "${target:0:12}"
 if ! (

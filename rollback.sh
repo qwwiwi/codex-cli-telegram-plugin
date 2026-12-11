@@ -38,7 +38,7 @@ if (( dry_run )); then
   exit 0
 fi
 
-setup_prerequisites tar
+setup_prerequisites codex tar
 setup_lock
 cd "$setup_repo"
 setup_clean_checkout || setup_fail 'Есть локальные изменения или новые файлы. Сохрани их перед откатом.'

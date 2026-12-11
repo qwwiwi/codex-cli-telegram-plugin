@@ -101,7 +101,7 @@ if (( dry_run )); then
   exit 0
 fi
 
-setup_prerequisites curl jq systemctl
+setup_prerequisites codex curl jq systemctl
 setup_lock
 setup_check_codex_min_version
 plugin_dir=$setup_repo/plugin

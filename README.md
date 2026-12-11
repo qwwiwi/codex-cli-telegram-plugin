@@ -227,6 +227,8 @@ Then delete the clone, the state directory and, if you no longer need it, the wo
 
 ### Update Codex CLI
 
+`/update codex` in Telegram is the safer path. It stages the release, probes Codex App Server and keeps the previous version for `/update codex rollback`.
+
 Run `./update.sh` from the bridge checkout to update Codex CLI if you installed it with npm in your home directory. This also works when the bridge is already up to date. If your copy just received the new `update.sh`, run it again to update Codex. Use `--dry-run` to see the plan or `--no-codex-update` to skip the Codex upgrade.
 
 To update an npm installation yourself, run `npm install -g @openai/codex@latest` as the user who runs the bot. For other installations, use your original installation method. When the bot is idle, run `./update.sh --restart`. Then open **/cc → Модель** to see the new models the updated Codex CLI makes available.
