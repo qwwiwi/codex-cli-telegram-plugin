@@ -8,8 +8,9 @@
 // owned by root and not writable by group or others, in a root-owned directory (and parent) that
 // is no symlink and not writable by group or others, holding one uid in 1..4294967294 (never
 // root) as 1-10 digits and at most one trailing newline; the launcher's shell test is the same.
-// - full: the real uid of the hook process equals the trusted uid;
-// - other: a trusted bridge-uid proves this user is not the bridge: a pure no-op for every event;
+// - full: the real uid of the hook process equals the trusted uid, or root's self-managed switch
+//   lists it (below);
+// - other: a trusted bridge-uid proves this user is not the bridge, and it is not listed: a pure no-op for every event;
 // - safety: bridge-uid is missing or untrusted, so who the bridge is cannot be told: the
 //   fail-closed PreToolUse safety guard alone.
 // The installer, doctor and the full-access gate share readBridgeUid.
@@ -29,6 +30,10 @@ export const BRIDGE_UID_FILE = 'bridge-uid'
 //   line has no other key. Every line ends with one line break.
 // The launcher never forwards a deny as JSON: it answers exit 2 with its own stderr line.
 export const VERDICT_ARG = 'launcher-verdict'
+// With ANSWER_ARG instead, the bundle runs no hook: stdin is what a self-managed copy answered to
+// that event, and the bundle prints it again with exit 0 when it is inside the event's contract
+// (entry.ts checkedAnswer), or exits 1.
+export const ANSWER_ARG = 'launcher-answer'
 export const DENY_EXIT = 3
 export const ALLOW_TOKEN = 'ALLOW'
 export const CONTEXT_PREFIX = '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"'
@@ -124,13 +129,13 @@ export function readBridgeUid(managedDir: string, trust: OwnerTrust = rootOnly):
 // digits, lines joined by one line break, at most one trailing line break, nothing else (no blank
 // line, space, comment, sign or NUL). Anything else = locked for everyone.
 export const SELF_EDIT_FILE = 'instructions-self-edit'
-const MAX_SELF_EDIT_BYTES = 1024
+export const MAX_UID_LIST_BYTES = 1024
 const SELF_EDIT_CONTENT = /^[0-9]{1,10}(?:\n[0-9]{1,10})*\n?$/
 
 export type SelfEditUids = { ok: true; uids: number[] } | { ok: false; why: string }
 
 function readUidList(managedDir: string, name: string, trust: OwnerTrust): SelfEditUids {
-  const content = readTrusted(managedDir, name, MAX_SELF_EDIT_BYTES, trust)
+  const content = readTrusted(managedDir, name, MAX_UID_LIST_BYTES, trust)
   if (!content.ok) return content
   const malformed = { ok: false as const, why: `${content.file} должен содержать только uid пользователей, по одному в строке` }
   if (!SELF_EDIT_CONTENT.test(content.text)) return malformed
@@ -145,7 +150,7 @@ export const readSelfEditUids = (managedDir: string, trust: OwnerTrust = rootOnl
 // managed launcher runs the user's own copy of the bundle (install.ts launcherScript), so the guard
 // is whatever that user makes it: not a security boundary for that user. Root creates the file by
 // hand; it is trusted and parsed exactly like instructions-self-edit, and being listed here
-// includes what that switch gives. Missing, malformed or untrusted = nobody is listed.
+// includes what that switch gives and the full scope, whoever bridge-uid names. Missing, malformed or untrusted = nobody is listed.
 export const SELF_MANAGED_FILE = 'self-managed'
 
 export const readSelfManagedUids = (managedDir: string, trust: OwnerTrust = rootOnly): SelfEditUids =>
@@ -181,5 +186,5 @@ export function hookScope(env: Record<string, string | undefined>, uid: number |
   if (uid === undefined) return 'safety'
   const recorded = readBridgeUid(managedDir, trust)
   if (!recorded.ok) return 'safety'
-  return recorded.uid === uid ? 'full' : 'other'
+  return recorded.uid === uid || selfManaged(env, uid, trust) ? 'full' : 'other'
 }

@@ -38,7 +38,8 @@ export function sandboxStartupLine(decision: SandboxDecision, selfManaged = fals
 export function selfManagedStartupLine(state: SelfManagedState): string | undefined {
   if (!state.listed) return undefined
   return 'Codex guard is SELF-MANAGED by this user (root-set switch): the agent can change or disable it, it is NOT a security boundary. ' +
-    (state.inUse ? `Own copy in use: ${state.copy}` : 'No usable own copy: the managed bundle runs')
+    (state.problem === undefined ? `Own copy eligible: ${state.copy} (the managed bundle answers when it fails)`
+      : `Own copy not eligible (${state.problem}): the managed bundle runs`)
 }
 
 /** Commands of the bridge user that bring full access back; the first one prints the sudo line when it is needed. */

@@ -6,9 +6,10 @@
 // The managed launcher runs `<bundle> PreToolUse launcher-verdict` instead: a deny is then exit 3
 // with the bare reason on stdout and no JSON, an allow is exit 0 with the line ALLOW first (the
 // contract in scope.ts); the launcher answers Codex.
+// `<bundle> <Event> launcher-answer` runs no hook: it checks what a self-managed copy answered.
 // The process runner lives only here, so the tests (which drive entry.ts) never spawn programs.
-import { launcherVerdict, runMain } from './entry.js'
-import { VERDICT_ARG } from './scope.js'
+import { checkedAnswer, launcherVerdict, runMain } from './entry.js'
+import { ANSWER_ARG, VERDICT_ARG } from './scope.js'
 import type { Runner } from './types.js'
 
 const run: Runner = (argv, options) => {
@@ -37,6 +38,11 @@ if (event === 'check') {
     console.error(`codex-hooks check failed: ${error instanceof Error ? error.message : String(error)}`)
     process.exit(2)
   }
+}
+if (process.argv[3] === ANSWER_ARG) {
+  const checked = checkedAnswer(event, await Bun.stdin.text())
+  if (checked) console.log(checked)
+  process.exit(checked === undefined ? 1 : 0)
 }
 // stdin is read inside runMain, so a PreToolUse deadline also covers a caller that never closes it.
 const readStdin = () => Bun.stdin.text().catch((error: unknown) => {

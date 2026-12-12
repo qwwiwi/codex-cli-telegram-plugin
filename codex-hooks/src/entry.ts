@@ -166,6 +166,32 @@ export function launcherVerdict(result: MainResult): MainResult {
   return deny('Заблокировано: ответ хука не в известной форме.')
 }
 
+const CONTEXT_EVENTS: ReadonlySet<string> = new Set<HookEvent>(['SessionStart', 'UserPromptSubmit', 'PostToolUse'])
+const BLOCK_EVENTS: ReadonlySet<string> = new Set<HookEvent>(['UserPromptSubmit', 'PostToolUse', 'Stop'])
+
+// What a self-managed copy answered to an event other than PreToolUse (that one has the verdict
+// above): the answer as one JSON line, '' for no output, or undefined when it is outside the
+// event's output contract (codex-hooks/README.md, "The Codex hook contract").
+export function checkedAnswer(eventName: string | undefined, answer: string): string | undefined {
+  if (!eventName || eventName === 'PreToolUse' || !EVENTS.some(name => name === eventName)) return undefined
+  if (!answer.trim()) return ''
+  let parsed: unknown
+  try { parsed = JSON.parse(answer) } catch { return undefined }
+  if (!plainObject(parsed)) return undefined
+  const blocks = parsed.decision === 'block' && BLOCK_EVENTS.has(eventName) && typeof parsed.reason === 'string' && parsed.reason.trim() !== ''
+  const valid = Object.entries(parsed).every(([key, value]) => {
+    switch (key) {
+      case 'continue': case 'suppressOutput': return typeof value === 'boolean'
+      case 'stopReason': case 'systemMessage': return typeof value === 'string'
+      case 'decision': case 'reason': return blocks
+      case 'hookSpecificOutput': return CONTEXT_EVENTS.has(eventName) && plainObject(value) && value.hookEventName === eventName
+        && typeof value.additionalContext === 'string' && Object.keys(value).length === 2
+      default: return false
+    }
+  })
+  return valid ? JSON.stringify(parsed) : undefined
+}
+
 export function hookFailure(eventName: string | undefined, problem: string, error: unknown,
   env: Record<string, string | undefined>): MainResult {
   const detail = scrub({ secrets: knownSecrets(env, []) }, error instanceof Error ? error.message : String(error))

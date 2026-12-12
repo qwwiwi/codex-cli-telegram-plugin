@@ -11,15 +11,17 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
   runs that user's own copy of the bundle, `~/.config/krotov-plugin/codex-hooks.js` in the
   home the passwd database names (never `HOME` or `CODEX_HOME`), when it is a regular file of
   that user, not writable by group or others, below directories of the same kind; a copy
-  that crashes, hangs or answers nonsense falls back to the managed bundle in the same run.
-  Being listed includes editing the user's own `AGENTS.md`. **This removes a protection:**
+  that crashes, hangs, prints too much or answers anything outside the event's contract falls
+  back to the managed bundle in the same run. A listed user is served in full also when
+  `bridge-uid` names another user. Being listed includes editing the user's own `AGENTS.md`. **This removes a protection:**
   for a listed user the guard is not a security boundary, and the bridge journal and
   `/doctor` say so. Users who are not listed get the same answers from the same bundle (while
   the switch file exists, a hook run also reads it and the launcher's deadline for a
   PreToolUse run is one second shorter), and a listed user cannot change what runs for
   anybody else. The launcher
-  `/etc/codex/hooks/run` and the bundle change, so the updater asks for the usual `sudo`
-  line. Read [the risk, the steps and the rollback](codex-hooks/README.md#letting-one-agent-own-its-guard-self-managed)
+  `/etc/codex/hooks/run` and the bundle change. An existing installation keeps working with
+  the launcher it has as long as there is no switch file; before you create the file, run
+  `./install.sh --hooks` and the `sudo` line it prints. Read [the risk, the steps and the rollback](codex-hooks/README.md#letting-one-agent-own-its-guard-self-managed)
   first.
 
 - The owner can let the agent of one Linux user edit its own `AGENTS.md` and

@@ -33,7 +33,8 @@ Every other user that a trusted `bridge-uid` proves is not the bridge user (for 
 `codex exec "Reply with OK"` as another Linux user) gets nothing from the pack: all six events,
 PreToolUse included, print nothing and exit 0. No context, no session check, no safety rule, no
 remote MCP or Telegram call, no network, no log and no files in their home (no `~/.trash`). The pack
-is the bridge's guard; other users keep whatever Codex itself enforces for them.
+is the bridge's guard; other users keep whatever Codex itself enforces for them. The one exception
+is a user root lists in `self-managed` (below): the pack serves it in full.
 
 When `bridge-uid` is missing, unreadable, malformed, a symlink or FIFO, or writable by others, the
 pack cannot tell who the bridge user is and fails closed for everyone, the bridge user included:
@@ -48,7 +49,7 @@ pack cannot tell who the bridge user is and fails closed for everyone, the bridg
   the installer itself with sudo: it refuses to record root as the bridge user.
 
 When a trusted `bridge-uid` names another uid than the user running the bridge, the bridge's own
-hook runs are no-ops; doctor, the installer and the full-access gate report it with the same
+hook runs are no-ops (unless `self-managed` lists that user); doctor, the installer and the full-access gate report it with the same
 instruction, and full access stays off.
 
 A user-level install (the handlers in the installing user's own `hooks.json`, no
@@ -124,7 +125,7 @@ How the pieces fit:
   and every answer it does not know as an allow leave with exit 3;
 - a PreToolUse call of the bridge user has one absolute deadline. The launcher Codex waits for
   does no file work of its own: after the `bridge-uid` lookup it runs itself again as the judge
-  (`run PreToolUse judge <its pid>`) under one `timeout` of 25 seconds (killed 1 second later).
+  (`run PreToolUse judge <its pid>`; every event, while a `self-managed` file exists) under one `timeout` of 25 seconds (killed 1 second later).
   Everything that touches `/tmp` (`mktemp`, the drain, `wc`, bun, the read of the answer) happens
   inside that judge, so a stalled `/tmp` ends as a block, not as a Codex timeout;
 - the judge makes one owner-only directory `/tmp/codex-hooks.<launcher pid>.*` and drains
@@ -175,15 +176,17 @@ the launcher cannot start bun or prove another user, so it blocks every PreToolU
 no NUL), with a value from 1 to 4294967294; the launcher and the TypeScript reader apply the same
 rule. Anything else means "cannot tell": the safety guard runs.
 
-A user a trusted `bridge-uid` proves is not the bridge gets exit 0 and no output from the
-launcher, which then does not start bun at all. Other events keep failing open. Hook errors report
+A user a trusted `bridge-uid` proves is not the bridge, and that `self-managed` does not list, gets
+exit 0 and no output from the launcher, which then does not start bun at all. Other events keep failing open. Hook errors report
 the failing operation when available, with recognized secrets redacted.
 
 Codex runs system-layer hooks without a trust step and the agent cannot edit them. The installer
 prints one `sudo install …` line for the owner. For an existing managed installation it stages any
 changed bundle, launcher, `bridge-uid` or `requirements.toml` and prints the replacement command.
-The guards count as active only when the installed launcher is byte-identical to the current one
-and `/etc/codex/requirements.toml` exactly matches a generated pack template. The five-event
+The guards count as active only when the installed launcher is byte-identical to the current one,
+or to the one releases since v0.4.0 installed while there is no `self-managed` file (that launcher
+does not know the switch; without the file both do the same, so an update alone needs no new
+`sudo` line), and `/etc/codex/requirements.toml` exactly matches a generated pack template. The five-event
 template from before Brain also qualifies. Any other content is the administrator's: the sudo line
 never replaces that file, and the installer, `update.sh` and `/doctor` ask to compare it by hand. Run
 `./install.sh --hooks` again after the sudo line: it then drops the user-level copy from
@@ -463,7 +466,10 @@ are the permissions of its Linux user. Do not use it
 - for a Linux user that is not dedicated to the agent, or that has `sudo`;
 - when you want the guard to stop the agent rather than to help it: keep the default then.
 
-**Switch on** (as root; replace `<agent-user>` with the Linux user the agent runs as):
+**Switch on.** First bring the managed pack up to date: run `./install.sh --hooks` as the bridge
+user and the `sudo` line it prints, if it prints one. An older launcher does not know the switch,
+and with the switch file present it no longer counts as current: full access stays off until it is
+replaced. Then, as root (replace `<agent-user>` with the Linux user the agent runs as):
 
 ```sh
 id -u <agent-user> | sudo install -o root -g root -m 0644 /dev/stdin /etc/codex/hooks/self-managed
@@ -489,12 +495,21 @@ that user and not writable by group or others, and the home directory, `.config`
 bundle runs, as without the switch. Deleting the copy brings the managed bundle back.
 
 **A broken copy does not lock the agent out.** The copy has 6 seconds per hook run, for every
-event. When it crashes, does not answer in that time, or answers a PreToolUse call with anything
-but a well-formed verdict, the launcher asks the managed bundle instead, in the same hook run and
-inside the same 30-second handler timeout: the managed bundle gets the time that is left. A deny
-of the copy and a well-formed allow of the copy are final. For the other events the copy's output
-counts when it exits 0 (its stderr is dropped); otherwise the managed bundle runs on the same
-input. So after a bad edit the managed rules are back and the agent can repair or delete its copy.
+event. Its answer goes to a temporary file, never straight to Codex, so a program the copy leaves
+running in the background cannot hold the hook up; its stderr is dropped. The launcher uses the
+answer only when it is at most 65536 bytes and well-formed for that event:
+
+- PreToolUse: the verdict described above (a deny, or an allow). Both are final;
+- the other events: exit 0 and either nothing or one JSON object with only the fields
+  [the Codex hook contract](#the-codex-hook-contract-verified) has for that event. The managed
+  bundle checks this (within 2 seconds). Plain text is not an answer.
+
+In every other case (a crash, a timeout, anything malformed or too long) the managed bundle answers
+instead, in the same hook run and on the same input, inside the same 30-second handler timeout. It
+gets the time that is left, measured on the system's monotonic clock, so a corrected wall clock
+changes nothing. So after a bad edit the managed rules are back and the agent can repair or delete
+its copy. No file the copy writes can grow above 256 MiB (the size the pack's own snapshots may
+reach): a copy that prints without end is stopped there.
 
 **What a listed user may edit.** Its own copy, its switchboard
 (`~/.config/krotov-plugin/codex-hooks.json`), its `$CODEX_HOME/hooks.json`, and its own
@@ -505,22 +520,26 @@ globs, no symlinks). Remove the immutable flag from the instruction files if you
 
 **What does not change.** For a user who is not listed, the same bundle gives the same answers
 as before, and without the switch file the launcher does nothing new at all. While the file
-exists, every hook run of a user the pack acts on first reads it (a lookup of at most 3 seconds,
-normally a few milliseconds), and the launcher's own deadline for the managed bundle of a
+exists, every hook run of every user first reads it (a lookup of at most 3 seconds, normally a few
+milliseconds), and the launcher's own deadline for the managed bundle of a
 PreToolUse run is at least one second shorter (19 s instead of 20 s; the bundle's own deadline is
 18 s). A run that would overrun is blocked, as before. A
 listed user never decides what runs for anybody else: the launcher runs as the calling user, takes
 the copy from that user's passwd home, requires the real and the effective uid to be the same and
-never root, and no environment variable or path can point it at another user's file. Users that a
-trusted `bridge-uid` proves are not the bridge user still run no hooks of this pack, listed or
-not, and `/doctor` does not report the switch for them. The managed files, the switch and
+never root, and no environment variable or path can point it at another user's file. A listed user
+is served whoever `bridge-uid` names: its copy runs, and the managed bundle behind it runs in full
+(all events), as for the bridge user. Users that a trusted `bridge-uid` proves are not the bridge
+user and that are not listed still run no hooks of this pack. The managed files, the switch and
 `requirements.toml` stay root's. The installer, the
 update and the self-test keep checking the root-owned pack: the self-test asks the launcher for
 the managed bundle (`CODEX_HOOKS_MANAGED_ONLY=1`, which can only take the copy out of a run), so it
 says whether the fallback works, not what the user's copy does.
 
-**How you see it.** `/doctor` reads the switch each time and shows a warning that names it, says
-whether a copy is in use, and gives the command that switches it off. The bridge journal says it
+**How you see it.** `/doctor` reads the switch each time and shows a warning that names it and gives
+the command that switches it off. It says whether the copy is *eligible* (the launcher will try it),
+or which check failed: the file or directory that is missing, is a symlink, belongs to another user
+or can be written by group or others. Eligible does not mean that the copy works: `/doctor` does not
+run it, and a broken copy falls back to the managed bundle. The bridge journal says it
 at every bridge start: `Codex guard is SELF-MANAGED by this user … it is NOT a security boundary`,
 and the sandbox line reads
 `danger-full-access (guard self-managed by this user: not a security boundary)`. The switch itself

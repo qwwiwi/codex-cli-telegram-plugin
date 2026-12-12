@@ -7,9 +7,9 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { runHook } from '../../../codex-hooks/src/entry.js'
-import { BLOCK_PREFIX, LAUNCHER_BUDGET_S, launcherScript, stageManaged, MANAGED_ONLY_ENV, OWN_BUNDLE, SELF_MANAGED_FALLBACK_MIN_S, selfManagedCheck, selfManagedState, selfTest } from '../../../codex-hooks/src/install.js'
-import { BRIDGE_UID_FILE, instructionsSelfEdit, MANAGED_DIR_ENV, readSelfManagedUids, SELF_MANAGED_FILE, selfManaged } from '../../../codex-hooks/src/scope.js'
+import { checkedAnswer, runHook } from '../../../codex-hooks/src/entry.js'
+import { BLOCK_PREFIX, guardsActive, LAUNCHER_BUDGET_S, launcherScript, managedCheck, managedToml, stageManaged, MANAGED_ONLY_ENV, OWN_BUNDLE, SELF_MANAGED_FALLBACK_MIN_S, selfManagedCheck, selfManagedState, selfTest } from '../../../codex-hooks/src/install.js'
+import { ANSWER_ARG, BRIDGE_UID_FILE, hookScope, instructionsSelfEdit, MANAGED_DIR_ENV, readSelfManagedUids, SELF_MANAGED_FILE, selfManaged } from '../../../codex-hooks/src/scope.js'
 import type { Runner } from '../../../codex-hooks/src/types.js'
 import { reportSandboxAtStartup, sandboxStartupLine, selfManagedStartupLine } from '../../src/codex/full-access.js'
 
@@ -25,11 +25,15 @@ let copyDir = ''
 let copy = ''
 let log = ''
 
-// The fake bun runs the "bundle" as a shell script and records which bundle it was given.
-const fakeBun = () => `#!/bin/sh\nshift 2\nprintf '%s\\n' "$1" >> '${log}'\nexec /bin/sh "$@"\n`
+const MAIN = join(import.meta.dir, '..', '..', '..', 'codex-hooks', 'src', 'main.ts')
+// The fake bun runs the "bundle" as a shell script and records which bundle it was given. The check of
+// a copy's answer is the real one: the managed bundle's own entry.
+const fakeBun = () => `#!/bin/sh\nshift 2\n[ "\${3-}" = ${ANSWER_ARG} ] && exec '${process.execPath}' --no-env-file '${MAIN}' "$2" ${ANSWER_ARG}\nprintf '%s\\n' "$1" >> '${log}'\nexec /bin/sh "$@"\n`
 const DENY = (who: string) => `echo ${who}\nexit 3\n`
 const ALLOW = 'echo ALLOW\necho "{}"\n'
 const ECHO = (who: string) => `printf '${who}:%s:' "$1"\ncat\n`
+// A well-formed Stop answer whose reason names the bundle, the event and the input it got.
+const STOP = (who: string) => `printf '{"decision":"block","reason":"${who}:%s:%s"}\\n' "$1" "$(cat)"\n`
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'codex-hooks-self-managed-'))
@@ -52,11 +56,11 @@ function put(file: string, content: string, mode = 0o644): void {
 }
 const writeSwitch = (content: string, mode = 0o644) => put(join(managedDir, SELF_MANAGED_FILE), content, mode)
 
-interface Fixture { bridgeUid?: number; managed?: string; own?: string; timeoutS?: number; ownTimeoutS?: number; passwdHome?: string; ownRel?: string }
+interface Fixture { bridgeUid?: number; managed?: string; own?: string; timeoutS?: number; ownTimeoutS?: number; passwdHome?: string; ownRel?: string; uptime?: string; ownFileBlocks?: number }
 
 // A managed dir whose launcher trusts the test runner as root, with a fake bun and a fake passwd
 // lookup that names `home` as the home of every uid.
-function fixture({ bridgeUid = myUid, managed = DENY('MANAGED'), own, timeoutS, ownTimeoutS, passwdHome = home, ownRel }: Fixture = {}): string {
+function fixture({ bridgeUid = myUid, managed = DENY('MANAGED'), own, timeoutS, ownTimeoutS, passwdHome = home, ownRel, uptime, ownFileBlocks }: Fixture = {}): string {
   put(join(managedDir, BRIDGE_UID_FILE), `${bridgeUid}\n`)
   put(join(managedDir, 'bun'), fakeBun(), 0o755)
   put(join(managedDir, 'codex-hooks.js'), managed)
@@ -65,7 +69,7 @@ function fixture({ bridgeUid = myUid, managed = DENY('MANAGED'), own, timeoutS, 
   put(getent, `#!/bin/sh\necho "user:x:$2:$2::${passwdHome}:/bin/sh"\n`, 0o755)
   const launcher = join(managedDir, 'run')
   put(launcher, launcherScript(managedDir, { trustedOwnerUid: myUid, getent, ...(timeoutS ? { timeoutS } : {}),
-    ...(ownTimeoutS ? { ownTimeoutS } : {}), ...(ownRel ? { ownRel } : {}) }), 0o755)
+    ...(ownTimeoutS ? { ownTimeoutS } : {}), ...(ownRel ? { ownRel } : {}), ...(uptime ? { uptime } : {}), ...(ownFileBlocks ? { ownFileBlocks } : {}) }), 0o755)
   return launcher
 }
 
@@ -123,11 +127,11 @@ describe('the launcher: whose bundle runs', () => {
       for (const mode of [0o775, 0o757]) {
         chmodSync(dir, mode)
         expect({ dir, mode, ...launch(launcher) }).toEqual({ dir, mode, ...blockedBy('MANAGED') })
-        expect({ dir, mode, ...selfManagedState(etc, myUid, anyOwner, () => home) }).toEqual({ dir, mode, listed: true, copy, inUse: false })
+        expect({ dir, mode, ...selfManagedState(etc, myUid, anyOwner, () => home) }).toEqual({ dir, mode, listed: true, copy, problem: `${dir} доступен на запись группе или другим` })
       }
       chmodSync(dir, 0o755)
     }
-    expect(selfManagedState(etc, myUid, anyOwner, () => home)).toEqual({ listed: true, copy, inUse: true })
+    expect(selfManagedState(etc, myUid, anyOwner, () => home)).toEqual({ listed: true, copy, problem: undefined })
     // The directory itself a symlink to a directory with a good copy.
     chmodSync(copyDir, 0o755)
     const elsewhere = join(root, 'elsewhere')
@@ -146,7 +150,7 @@ describe('the launcher: whose bundle runs', () => {
     const launcher = fixture({ passwdHome: '/usr', ownRel: 'bin/env' })
     expect(launch(launcher)).toEqual(blockedBy('MANAGED'))
     expect(ran()).toEqual(MANAGED_RAN)
-    expect(selfManagedState(etc, myUid, anyOwner, () => '/usr', 'bin/env')).toEqual({ listed: true, copy: '/usr/bin/env', inUse: false })
+    expect(selfManagedState(etc, myUid, anyOwner, () => '/usr', 'bin/env')).toEqual({ listed: true, copy: '/usr/bin/env', problem: '/usr принадлежит другому пользователю' })
   })
 
   test('[self-managed] HOME and CODEX_HOME do not choose the copy: only the passwd home does', () => {
@@ -163,10 +167,37 @@ describe('the launcher: whose bundle runs', () => {
     expect(ran()).toEqual([...MANAGED_RAN, copy])
   })
 
-  test('[self-managed] a user a trusted bridge-uid proves is not the bridge stays a no-op, listed or not', () => {
-    writeSwitch(`${myUid}\n`)
-    expect(launch(fixture({ bridgeUid: myUid + 1, own: DENY('OWN') }))).toEqual({ code: 0, stdout: '', stderr: '' })
+  test('[self-managed] a listed uid is served also when bridge-uid names another user; an unlisted one stays a no-op', () => {
+    const launcher = fixture({ bridgeUid: myUid + 1, own: DENY('OWN') })
+    const nothing = { code: 0, stdout: '', stderr: '' }
+    // Not listed (no switch, another uid, a malformed switch): no bundle is started at all.
+    for (const content of [undefined, `${myUid + 1}\n`, `${myUid}\n\n`]) {
+      if (content !== undefined) writeSwitch(content)
+      expect({ content, ...launch(launcher) }).toEqual({ content, ...nothing })
+      expect({ content, ...launch(launcher, 'Stop') }).toEqual({ content, ...nothing })
+    }
     expect(ran()).toEqual([])
+    writeSwitch(`${myUid}\n`)
+    expect(launch(launcher)).toEqual(blockedBy('OWN'))
+    put(copy, STOP('OWN'))
+    expect(launch(launcher, 'Stop', '1')).toEqual({ code: 0, stdout: '{"decision":"block","reason":"OWN:Stop:1"}\n', stderr: '' })
+    // A broken or a missing copy: the managed bundle, like for the bridge user.
+    put(copy, 'exit 1\n')
+    expect(launch(launcher)).toEqual(blockedBy('MANAGED'))
+    rmSync(copy)
+    expect(launch(launcher)).toEqual(blockedBy('MANAGED'))
+    expect(ran()).toEqual([copy, copy, copy, ...MANAGED_RAN, ...MANAGED_RAN])
+    // The self-test's request for the root-owned pack: that pack is not for this user.
+    expect(launch(launcher, 'PreToolUse', '{}', { [MANAGED_ONLY_ENV]: '1' })).toEqual(nothing)
+  })
+
+  test('[self-managed] the bundle of a listed uid runs in full scope whatever bridge-uid names', () => {
+    put(join(managedDir, BRIDGE_UID_FILE), `${myUid + 1}\n`)
+    const env = { [MANAGED_DIR_ENV]: managedDir }
+    expect(hookScope(env, myUid, anyOwner)).toBe('other')
+    writeSwitch(`${myUid}\n`)
+    expect(hookScope(env, myUid, anyOwner)).toBe('full')
+    expect(hookScope(env, myUid + 2, anyOwner)).toBe('other')
   })
 
   test('[self-managed] the caller can ask for the managed bundle only (the self-test does)', () => {
@@ -222,16 +253,43 @@ describe('the launcher: a broken copy falls back to the managed bundle', () => {
     // The lookup (2 s + 1 s kill) and the copy (6 s + 1 s kill) are taken out of bun's 20 s.
     expect(script).toMatch(/own=\$\("\$T" -k 1 2 \/bin\/sh -c '[^']*passwd "\$me"/)
     expect(script).toContain('limit=6')
-    // What the managed bundle has left at the least: 20 - (lookup 3 + drain 3 + copy 7) - 1.
-    expect(SELF_MANAGED_FALLBACK_MIN_S).toBe(6)
-    expect(script).toContain('limit=$((20 - (now - started) - 1))')
+    // What the managed bundle has left at the least: 20 - (lookup 3 + drain 3 + copy 7 + check 3) - 1.
+    expect(SELF_MANAGED_FALLBACK_MIN_S).toBe(3)
+    // One deadline, on the monotonic clock: a corrected wall clock cannot move it.
+    expect(script).toContain('read -r now rest </proc/uptime')
+    expect(script).toContain('deadline=$((now + 20 - 1))')
+    expect(script).toContain('limit=$((deadline - now))')
+    expect(script).not.toMatch(/\bdate\b/)
     expect(LAUNCHER_BUDGET_S).toBe(29)
-    expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' PreToolUse judge "$$"`)
+    expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' "$event" judge "$$"`)
   })
+
+  test('[self-managed] root is never self-managed, and the input of every event is read under a timeout', () => {
+    const script = launcherScript(managedDir)
+    // Not testable without root: the text that keeps root and a set-uid caller out.
+    expect(script).toContain('[ "$me" = "$effective" ] && [ "$me" -gt 0 ] || exit 1')
+    expect(script).toContain('"$T" -k 1 2 cat >"$call"')
+  })
+
+  test('[self-managed] the fallback deadline follows the monotonic clock', () => {
+    writeSwitch(`${myUid}\n`)
+    const uptime = join(root, 'uptime')
+    put(uptime, '100.95 1.00\n')
+    // Five seconds pass on that clock while the copy runs: 9 - 1 - 5 are left for the managed bundle.
+    const launcher = fixture({ own: `echo '105.01 1.00' > '${uptime}'\nexit 1\n`, managed: 'sleep 30\n', timeoutS: 9, uptime })
+    expect(launch(launcher)).toMatchObject({ code: 2, stderr: expect.stringContaining('не ответил за 3 с') })
+    put(uptime, '100.95 1.00\n')
+    put(copy, `echo '109.00 1.00' > '${uptime}'\nexit 1\n`)
+    expect(launch(launcher)).toMatchObject({ code: 2, stderr: expect.stringContaining('не осталось времени') })
+    // No clock at all: the copy is not used, the managed bundle answers.
+    put(uptime, 'nonsense\n')
+    put(join(managedDir, 'codex-hooks.js'), DENY('MANAGED'))
+    expect(launch(launcher)).toEqual(blockedBy('MANAGED'))
+  }, 30_000)
 
   test('[self-managed] another event runs the copy and falls back with the same input when it fails', () => {
     writeSwitch(`${myUid}\n`)
-    expect(launch(fixture({ own: ECHO('OWN'), managed: ECHO('MANAGED') }), 'Stop', '{"a":1}')).toEqual({ code: 0, stdout: 'OWN:Stop:{"a":1}\n', stderr: '' })
+    expect(launch(fixture({ own: STOP('OWN'), managed: ECHO('MANAGED') }), 'Stop', '12')).toEqual({ code: 0, stdout: '{"decision":"block","reason":"OWN:Stop:12"}\n', stderr: '' })
     expect(launch(fixture({ own: 'echo half\nexit 2\n', managed: ECHO('MANAGED') }), 'UserPromptSubmit', '{"a":1}'))
       .toEqual({ code: 0, stdout: 'MANAGED:UserPromptSubmit:{"a":1}', stderr: '' })
     expect(ran()).toEqual([copy, copy, ...MANAGED_RAN])
@@ -249,6 +307,68 @@ describe('the launcher: a broken copy falls back to the managed bundle', () => {
     writeSwitch(`${myUid + 1}\n`)
     expect(launch(fixture({ own: ECHO('OWN'), managed: ECHO('MANAGED') }), 'Stop', '{"a":1}\n')).toEqual({ code: 0, stdout: 'MANAGED:Stop:{"a":1}\n', stderr: '' })
   }, 30_000)
+
+  const PROMPT_CONTEXT = '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"c"}}'
+  test('[self-managed] on another event only an answer inside that event\'s contract counts', () => {
+    writeSwitch(`${myUid}\n`)
+    const launcher = fixture({ managed: ECHO('MANAGED') })
+    const say = (event: string, answer: string) => {
+      put(join(root, 'answer'), answer)
+      put(copy, `cat '${join(root, 'answer')}'\n`)
+      return launch(launcher, event, 'in')
+    }
+    for (const [event, answer] of [['Stop', 'plain text\n'], ['Stop', '{"decision":"block"'], ['Stop', PROMPT_CONTEXT], ['Stop', '{}\n{}\n'],
+      ['UserPromptSubmit', `${PROMPT_CONTEXT.replace('"c"', `"${'x'.repeat(70_000)}"`)}`]] as const) {
+      expect({ answer: answer.slice(0, 80), ...say(event, answer) }).toEqual({ answer: answer.slice(0, 80), code: 0, stdout: `MANAGED:${event}:in`, stderr: '' })
+    }
+    expect(say('UserPromptSubmit', PROMPT_CONTEXT)).toEqual({ code: 0, stdout: `${PROMPT_CONTEXT}\n`, stderr: '' })
+    expect(say('Stop', '{}\n')).toEqual({ code: 0, stdout: '{}\n', stderr: '' })
+    expect(say('Stop', '')).toEqual({ code: 0, stdout: '', stderr: '' })
+  }, 60_000)
+
+  test('[self-managed] a child the copy leaves behind holds nothing: not Codex, not the fallback, not its answer', () => {
+    writeSwitch(`${myUid}\n`)
+    const leave = 'setsid sh -c "sleep 1; echo late, and longer than the answer; sleep 12" &\n'
+    let started = Date.now()
+    expect(launch(fixture({ own: `${leave}exit 1\n`, managed: ECHO('MANAGED') }), 'Stop', 'in')).toEqual({ code: 0, stdout: 'MANAGED:Stop:in', stderr: '' })
+    expect(Date.now() - started).toBeLessThan(8_000)
+    started = Date.now()
+    expect(launch(fixture({ own: `${leave}echo '{}'\n` }), 'Stop')).toEqual({ code: 0, stdout: '{}\n', stderr: '' })
+    expect(Date.now() - started).toBeLessThan(8_000)
+    // PreToolUse: what that child prints later does not get into the managed bundle's answer.
+    expect(launch(fixture({ own: `${leave}exit 1\n`, managed: 'sleep 2\necho ALLOW\necho "{}"\n' }))).toEqual({ code: 0, stdout: '{}\n', stderr: '' })
+  }, 60_000)
+
+  test('[self-managed] a copy that prints without end is stopped by the size of its file, on every event', () => {
+    writeSwitch(`${myUid}\n`)
+    for (const [event, expected] of [['Stop', { code: 3, stdout: 'MANAGED\n', stderr: '' }], ['PreToolUse', blockedBy('MANAGED')]] as const) {
+      const launcher = fixture({ own: 'exec yes\n', ownTimeoutS: 12, timeoutS: 20, ownFileBlocks: 2048 })
+      const started = Date.now()
+      expect({ event, ...launch(launcher, event) }).toEqual({ event, ...expected })
+      expect(Date.now() - started).toBeLessThan(8_000)
+    }
+    // 256 MiB: the largest file the pack itself may write (a snapshot, snapshot.ts DEFAULT_LIMITS).
+    expect(launcherScript(managedDir).match(/ulimit -f 524288 /g)?.length).toBe(2)
+  }, 60_000)
+
+  test('[self-managed] the answer contract of the events, as the Codex schemas have it', () => {
+    const context = (event: string, extra = {}) => ({ hookSpecificOutput: { hookEventName: event, additionalContext: 'c', ...extra } })
+    const block = { decision: 'block', reason: 'r' }
+    const ok = (event: string, value: unknown) => checkedAnswer(event, `${JSON.stringify(value)}\n`) === JSON.stringify(value)
+    for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'PreCompact']) {
+      expect(checkedAnswer(event, '\n')).toBe('')
+      for (const value of [{}, { continue: false, stopReason: 's' }, { systemMessage: 'm', suppressOutput: true }]) expect({ event, value, ok: ok(event, value) }).toEqual({ event, value, ok: true })
+      expect({ event, context: ok(event, context(event)), block: ok(event, block) }).toEqual({ event,
+        context: ['SessionStart', 'UserPromptSubmit', 'PostToolUse'].includes(event), block: ['UserPromptSubmit', 'PostToolUse', 'Stop'].includes(event) })
+      for (const value of [[], null, 'text', 5, { continue: 'no' }, { systemMessage: 1 }, { unknown: 1 }, { decision: 'block' }, { decision: 'block', reason: ' ' },
+        { decision: 'approve', reason: 'r' }, { reason: 'r' }, context('PreToolUse'), context(event, { permissionDecision: 'deny' }), context(event, { additionalContext: 1 })]) {
+        expect({ event, value, ok: ok(event, value) }).toEqual({ event, value, ok: false })
+      }
+    }
+    // PreToolUse has its own contract (the verdict); an unknown event has none.
+    expect(checkedAnswer('PreToolUse', '{}')).toBeUndefined()
+    expect(checkedAnswer('Other', '{}')).toBeUndefined()
+  })
 })
 
 describe('the switch file: the shell and the reader agree', () => {
@@ -258,7 +378,7 @@ describe('the switch file: the shell and the reader agree', () => {
     [`${other}\n`, false], ['', false], ['\n', false], [`${myUid}\n\n`, false], [`\n${myUid}\n`, false], [`${myUid}\n\n${other}\n`, false],
     [` ${myUid}\n`, false], [`${myUid} \n`, false], [`${myUid}\t${other}\n`, false], [`${myUid}\r\n`, false], [`${myUid}\0\n`, false],
     [`# me\n${myUid}\n`, false], [`+${myUid}\n`, false], [`${myUid}\n0\n`, false], [`${myUid}\n4294967295\n`, false],
-    [`${myUid}\n99999999999\n`, false], [`${myUid}\n4294967294\n`, true],
+    [`${myUid}\n99999999999\n`, false], [`${String(myUid).padStart(11, '0')}\n`, false], [`\0${myUid}\n`, false], [`${myUid}\n\0`, false], [`${myUid}\n4294967294\n`, true],
   ]
   for (const [content, listed] of cases) {
     test(`[self-managed] ${JSON.stringify(content)} lists this uid: ${listed}`, () => {
@@ -342,55 +462,67 @@ describe('the managed bundle for a listed uid', () => {
 describe('what the doctor, the bridge and the self-test say', () => {
   const passwd = () => home
 
-  test('[self-managed] the state names the copy and whether the launcher would run it', () => {
-    expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: false })
+  test('[self-managed] the state names the copy and the check that keeps the launcher from trying it', () => {
+    const state = () => selfManagedState(etc, myUid, anyOwner, passwd)
+    expect(state()).toEqual({ listed: false })
     writeSwitch(`${myUid}\n`)
-    expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: true, copy, inUse: false })
+    expect(state()).toEqual({ listed: true, copy, problem: `нет ${copy}` })
     put(copy, ALLOW)
-    expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: true, copy, inUse: true })
+    expect(state()).toEqual({ listed: true, copy, problem: undefined })
     expect(selfManagedState(etc, myUid + 1, anyOwner, passwd)).toEqual({ listed: false })
     expect(selfManagedState(etc, myUid, undefined, passwd)).toEqual({ listed: false })
-    // A user a trusted bridge-uid proves is not the bridge: the launcher runs nothing for it, listed or not.
+    // Whoever bridge-uid names: the launcher serves a listed user.
     put(join(managedDir, BRIDGE_UID_FILE), `${myUid + 1}\n`)
-    expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: false })
-    expect(selfManagedCheck(etc, myUid, anyOwner, passwd)).toBeUndefined()
-    put(join(managedDir, BRIDGE_UID_FILE), `${myUid}\n`)
-    expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: true, copy, inUse: true })
+    expect(state()).toEqual({ listed: true, copy, problem: undefined })
     chmodSync(copy, 0o664)
-    expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: true, copy, inUse: false })
+    expect(state()).toEqual({ listed: true, copy, problem: `${copy} доступен на запись группе или другим` })
     chmodSync(copy, 0o644)
     chmodSync(copyDir, 0o775)
-    expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: true, copy, inUse: false })
+    expect(state()).toEqual({ listed: true, copy, problem: `${copyDir} доступен на запись группе или другим` })
     chmodSync(copyDir, 0o755)
     rmSync(copy)
     symlinkSync(join(root, 'bun.log'), copy)
-    expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: true, copy, inUse: false })
+    expect(state()).toEqual({ listed: true, copy, problem: `${copy} не обычный файл (или символьная ссылка)` })
+    rmSync(copyDir, { recursive: true })
+    expect(state()).toEqual({ listed: true, copy, problem: `нет ${copyDir}` })
+    put(copyDir, '')
+    expect(state()).toEqual({ listed: true, copy, problem: `${copyDir} не каталог (или символьная ссылка)` })
     // No passwd home: listed, nothing to run.
-    expect(selfManagedState(etc, myUid, anyOwner, () => undefined)).toEqual({ listed: true, copy: undefined, inUse: false })
+    expect(selfManagedState(etc, myUid, anyOwner, () => undefined)).toEqual({ listed: true, copy: undefined, problem: 'домашний каталог не найден в базе passwd' })
     expect(OWN_BUNDLE).toBe('.config/krotov-plugin/codex-hooks.js')
   })
 
-  test('[self-managed] the doctor is silent for a user not listed and plain for a listed one', () => {
+  test('[self-managed] a process that asks for the managed bundle only is told its copy is not used', () => {
+    writeSwitch(`${myUid}\n`)
+    put(copy, ALLOW)
+    expect(selfManagedState(etc, myUid, anyOwner, passwd, OWN_BUNDLE, { [MANAGED_ONLY_ENV]: '1' }))
+      .toEqual({ listed: true, copy, problem: `задана переменная ${MANAGED_ONLY_ENV}` })
+  })
+
+  test('[self-managed] the doctor is silent for a user not listed, and says eligible or which check failed for a listed one', () => {
     expect(selfManagedCheck(etc, myUid, anyOwner, passwd)).toBeUndefined()
     writeSwitch(`${myUid}\n`)
     const without = selfManagedCheck(etc, myUid, anyOwner, passwd)
     expect(without?.status).toBe('warning')
     expect(without?.message).toContain('не является границей безопасности')
     expect(without?.message).toContain(join(managedDir, SELF_MANAGED_FILE))
-    expect(without?.message).toContain('своей копии нет')
-    put(copy, ALLOW)
+    expect(without?.message).toContain(`Своя копия не подходит (not eligible): нет ${copy}.`)
+    // A copy with a syntax error is eligible too: the doctor must not claim that it runs.
+    put(copy, 'this is not javascript (\n')
     const withCopy = selfManagedCheck(etc, myUid, anyOwner, passwd)
     expect(withCopy?.status).toBe('warning')
     expect(withCopy?.message).toContain('не является границей безопасности')
-    expect(withCopy?.message).toContain(copy)
+    expect(withCopy?.message).toContain(`Своя копия подходит для запуска (eligible): ${copy}.`)
+    expect(withCopy?.message).toContain('управляемый пакет')
+    expect(withCopy?.message).not.toContain('Работает своя копия')
     expect(selfManagedCheck(etc, myUid + 1, anyOwner, passwd)).toBeUndefined()
   })
 
   test('[self-managed] the bridge journal line says the guard is not a security boundary', () => {
     expect(selfManagedStartupLine({ listed: false })).toBeUndefined()
-    expect(selfManagedStartupLine({ listed: true, copy, inUse: true })).toBe(
-      `Codex guard is SELF-MANAGED by this user (root-set switch): the agent can change or disable it, it is NOT a security boundary. Own copy in use: ${copy}`)
-    expect(selfManagedStartupLine({ listed: true, copy, inUse: false })).toContain('NOT a security boundary. No usable own copy: the managed bundle runs')
+    expect(selfManagedStartupLine({ listed: true, copy, problem: undefined })).toBe(
+      `Codex guard is SELF-MANAGED by this user (root-set switch): the agent can change or disable it, it is NOT a security boundary. Own copy eligible: ${copy} (the managed bundle answers when it fails)`)
+    expect(selfManagedStartupLine({ listed: true, copy, problem: 'X' })).toContain('NOT a security boundary. Own copy not eligible (X): the managed bundle runs')
   })
 
   test('[self-managed] bridge startup warns in the journal and does not call the guards managed', async () => {
@@ -406,9 +538,9 @@ describe('what the doctor, the bridge and the self-test say', () => {
     }
     expect(await run()).toEqual({ info: ['Codex sandbox at startup: danger-full-access (managed guards active)'], warn: [] })
     expect(await run({ listed: false })).toEqual({ info: ['Codex sandbox at startup: danger-full-access (managed guards active)'], warn: [] })
-    const listed = await run({ listed: true, copy, inUse: true })
+    const listed = await run({ listed: true, copy, problem: undefined })
     expect(listed.info).toEqual(['Codex sandbox at startup: danger-full-access (guard self-managed by this user: not a security boundary)'])
-    expect(listed.warn).toEqual([selfManagedStartupLine({ listed: true, copy, inUse: true }) ?? ''])
+    expect(listed.warn).toEqual([selfManagedStartupLine({ listed: true, copy, problem: undefined }) ?? ''])
     expect(sandboxStartupLine({ sandbox: 'workspace-write', fallback: 'x' }, true)).toBe('Codex sandbox at startup: workspace-write (full access refused)')
   })
 
@@ -423,6 +555,37 @@ describe('what the doctor, the bridge and the self-test say', () => {
   })
 })
 
+describe('an installation that still has the previous launcher', () => {
+  const previous = () => readFileSync(join(import.meta.dir, 'fixtures', 'previous-launcher.txt'), 'utf8').replaceAll('/etc/codex', etc)
+  const active = () => guardsActive(etc, anyOwner, () => ({ ok: true, why: 'ok' }), anyOwner)
+  const launcher = () => join(managedDir, 'run')
+  beforeEach(() => {
+    put(join(etc, 'requirements.toml'), managedToml(managedDir))
+    for (const name of ['codex-hooks.js', 'bun', 'bunfig.toml']) put(join(managedDir, name), '')
+    put(join(managedDir, BRIDGE_UID_FILE), `${myUid}\n`)
+  })
+
+  test('[self-managed] it stays active after the plugin update while there is no switch file', () => {
+    put(launcher(), previous())
+    expect(active()).toEqual({ active: true, why: 'ok' })
+    expect(managedCheck(etc, anyOwner, anyOwner, () => ({ ok: true, why: 'ok' })).status).toBe('ok')
+    // That launcher does not know the switch: with any switch file the current one is needed.
+    writeSwitch('')
+    expect(active().why).toContain('launcher отличается от текущей версии')
+    expect(managedCheck(etc, anyOwner, anyOwner, () => ({ ok: true, why: 'ok' })).status).toBe('error')
+    put(launcher(), launcherScript(managedDir))
+    expect(active()).toEqual({ active: true, why: 'ok' })
+  })
+
+  test('[self-managed] no other text is accepted', () => {
+    for (const text of [`${previous()}\n`, previous().replace('exit 2', 'exit 0'), previous().replace(etc, '/etc/codex'), previous().replaceAll(etc, '/etc/codex'),
+      previous().replaceAll(etc, '<etc>'), previous().replace(etc, '<etc>'), '']) {
+      put(launcher(), text)
+      expect(active().why).toContain('launcher отличается от текущей версии')
+    }
+  })
+})
+
 describe('the real bundle behind the real launcher', () => {
   const call = (command: string) => JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 's', turn_id: 't', cwd: root,
     tool_name: 'shell', tool_input: { command }, tool_use_id: 'u' })
@@ -430,7 +593,7 @@ describe('the real bundle behind the real launcher', () => {
   test('[self-managed] a copy of the managed bundle guards, an edited copy decides, a broken copy falls back', async () => {
     const staging = join(root, 'staging')
     await stageManaged({ codexHome: join(root, '.codex'), configFile: join(root, 'x.json'), bun: process.execPath,
-      main: join(import.meta.dir, '..', '..', '..', 'codex-hooks', 'src', 'main.ts') }, staging, etc)
+      main: MAIN }, staging, etc)
     for (const name of ['codex-hooks.js', 'bun', 'bunfig.toml', BRIDGE_UID_FILE]) copyFileSync(join(staging, name), join(managedDir, name))
     chmodSync(join(managedDir, 'bun'), 0o755)
     const getent = join(root, 'getent')
@@ -456,6 +619,12 @@ describe('the real bundle behind the real launcher', () => {
     expect(fallback.code).toBe(2)
     expect(fallback.stderr).toStartWith(BLOCK_PREFIX)
     expect(launch(launcher, 'PreToolUse', call(`cp ${join(managedDir, 'codex-hooks.js')} ${copy}`))).toEqual(allowed)
+    // Another event: the real managed bundle checks the copy's answer.
+    put(copy, 'console.log(JSON.stringify({ decision: "block", reason: "mine" }))\n')
+    expect(launch(launcher, 'Stop', '{}')).toEqual({ code: 0, stdout: '{"decision":"block","reason":"mine"}\n', stderr: '' })
+    put(copy, 'console.log("mine")\n')
+    // Rejected; the managed bundle answers nothing to it here, because this bridge-uid is not root's.
+    expect(launch(launcher, 'Stop', '{}')).toEqual({ code: 0, stdout: '', stderr: '' })
     // Switched off by root: the edited copy no longer counts.
     put(copy, 'console.log("ALLOW\\n{}")\n')
     rmSync(join(managedDir, SELF_MANAGED_FILE))
