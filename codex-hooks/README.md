@@ -441,6 +441,92 @@ that is a symlink or not a regular file is still reported as a problem by both, 
 of this pack at all (see above), so for them the switch changes nothing: their files are guarded
 by `chattr +i` alone.
 
+### Letting one agent own its guard (self-managed)
+
+Default: off. The owner of an installation can decide that the agent of one Linux user maintains
+its own guard: it may change the rules, add its own, or switch them off, and no root step is
+needed for that user ever again. The switch is a file only root can write, next to the managed
+pack: `/etc/codex/hooks/self-managed`. It lists numeric uids, one per line, under the same rules as
+`instructions-self-edit` above (regular file, root's, not writable by group or others, nothing but
+uids, at most 1024 bytes; anything else lists nobody). The installer never creates it and an
+update never touches it.
+
+**What it removes, before you switch it on.** For a listed user the guard stops being a security
+boundary. Everything the pack promises about the root-owned hooks («the agent cannot edit or
+switch them off») no longer holds for that user: an agent that is talked into it by hostile text
+can rewrite its guard so that it allows everything, and the change stays until somebody notices.
+The bridge still grants full access to such a user. What is left between that agent and the host
+are the permissions of its Linux user. Do not use it
+
+- for an agent that reads untrusted input (web pages, mail, other people's messages) on a host
+  where its Linux user can reach anything you care about;
+- for a Linux user that is not dedicated to the agent, or that has `sudo`;
+- when you want the guard to stop the agent rather than to help it: keep the default then.
+
+**Switch on** (as root; replace `<agent-user>` with the Linux user the agent runs as):
+
+```sh
+id -u <agent-user> | sudo install -o root -g root -m 0644 /dev/stdin /etc/codex/hooks/self-managed
+```
+
+It applies to the next hook run; nothing is restarted. Several users: one uid per line.
+
+**The user's own copy.** A listed user (or its agent) creates it from the managed bundle, as that
+user, with no root step:
+
+```sh
+install -D -m 0644 /etc/codex/hooks/codex-hooks.js ~/.config/krotov-plugin/codex-hooks.js
+```
+
+From then on the managed launcher runs this file instead of the managed bundle, for that user
+only. It is plain JavaScript and can be edited in place, or rebuilt from a checkout the user
+changed: `bun build codex-hooks/src/main.ts --target=bun --outfile ~/.config/krotov-plugin/codex-hooks.js`.
+The place is fixed: `.config/krotov-plugin/codex-hooks.js` below the home directory the passwd
+database gives for the user (`getent passwd <uid>`), never `HOME`, `CODEX_HOME` or
+`XDG_CONFIG_HOME`. The launcher runs the copy only when it is a regular file (no symlink) owned by
+that user and not writable by group or others, in a directory of the same kind; otherwise the
+managed bundle runs, as without the switch. Deleting the copy brings the managed bundle back.
+
+**A broken copy does not lock the agent out.** When the copy crashes, does not answer a
+PreToolUse call within 6 seconds, or answers anything but a well-formed verdict, the launcher asks
+the managed bundle instead, in the same hook run and inside the same 30-second handler timeout. A
+deny of the copy and a well-formed allow of the copy are final. For the other events the copy's
+output counts when it exits 0; otherwise the managed bundle runs on the same input. So after a bad
+edit the managed rules are back and the agent can repair or delete its copy.
+
+**What a listed user may edit.** Its own copy, its switchboard
+(`~/.config/krotov-plugin/codex-hooks.json`), its `$CODEX_HOME/hooks.json`, and its own
+`AGENTS.md` and `AGENTS.override.md`: being listed includes everything `instructions-self-edit`
+gives, with the same limits while the managed bundle is the one that answers (exact paths, no
+globs, no symlinks). Remove the immutable flag from the instruction files if you set it
+(`sudo chattr -i …`).
+
+**What does not change.** For a user who is not listed, every answer is the same as before. A
+listed user never decides what runs for anybody else: the launcher runs as the calling user, takes
+the copy from that user's passwd home, requires the real and the effective uid to be the same and
+never root, and no environment variable or path can point it at another user's file. Users that a
+trusted `bridge-uid` proves are not the bridge user still run no hooks of this pack, listed or
+not. The managed files, the switch and `requirements.toml` stay root's. The installer, the
+update and the self-test keep checking the root-owned pack: the self-test asks the launcher for
+the managed bundle (`CODEX_HOOKS_MANAGED_ONLY=1`, which can only take the copy out of a run), so it
+says whether the fallback works, not what the user's copy does.
+
+**How you see it.** At every start the bridge journal has
+`Codex guard is SELF-MANAGED by this user … it is NOT a security boundary`, and the sandbox line
+reads `danger-full-access (guard self-managed by this user: not a security boundary)`. `/doctor`
+shows a warning that names the switch, whether a copy is in use, and the command that switches it
+off.
+
+**Switch off (rollback)** = delete the file, or install it again without that uid:
+
+```sh
+sudo rm /etc/codex/hooks/self-managed
+```
+
+The managed bundle answers again from the next hook run. The user's copy stays on disk and is
+ignored. Deleting the switch does not undo what the agent did while it was on: review its
+instruction files and `hooks.json`.
+
 ## The Codex hook contract (verified)
 
 Codex CLI 0.172.0 could not be run inside the job that built this pack, so the contract was read

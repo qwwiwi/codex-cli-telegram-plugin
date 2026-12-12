@@ -106,8 +106,11 @@ describe('the switch file: who is switched on', () => {
     // The fixture cannot chown, so the owner test answers by turn: the parent, the managed dir, the file.
     let asked = 0
     const onlyTheDirectories = () => ++asked <= 2
-    expect(instructionsSelfEdit(env(), LISTED, onlyTheDirectories)).toBe(false)
+    expect(readSelfEditUids(managedDir, onlyTheDirectories).ok).toBe(false)
     expect(asked).toBe(3)
+    // The self-managed switch is asked as well (it includes this one): still not honoured.
+    asked = 0
+    expect(instructionsSelfEdit(env(), LISTED, onlyTheDirectories)).toBe(false)
   })
 
   test('[self-edit] a switch file writable by group or others is not honoured', () => {

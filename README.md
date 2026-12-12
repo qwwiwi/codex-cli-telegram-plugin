@@ -163,6 +163,8 @@ If an administrator edited `/etc/codex/requirements.toml`, or another program cr
 
 The hooks protect `AGENTS.md` and `AGENTS.override.md` in Codex home. For host-wide setup and protecting those files with the Linux immutable flag, see the [hooks guide](codex-hooks/README.md).
 
+Off by default: root can list one Linux user in `/etc/codex/hooks/self-managed`, and the agent of that user then maintains its own copy of the guard (`~/.config/krotov-plugin/codex-hooks.js`) with no further root step. This removes a protection: for that user the guard is no longer a security boundary, because the agent can change or disable it, and full access stays on. The journal and `/doctor` say so. Do not use it for an agent that reads untrusted input or for a user that is not dedicated to the agent. Switch it off with `sudo rm /etc/codex/hooks/self-managed`. Read [the risk, the steps and the rollback](codex-hooks/README.md#letting-one-agent-own-its-guard-self-managed) first.
+
 ### Sandbox on Ubuntu 24.04
 
 Ubuntu 24.04 lets only programs with an AppArmor profile create user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). The `bwrap` program that Codex uses for its sandbox has no such profile there, so every sandboxed command fails with `bwrap: setting up uid map: Permission denied`: the bot answers, but its commands never run. The bridge runs one trivial command through the Codex sandbox at startup and in `/doctor`, and tells you if it fails.

@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { ETC_CODEX } from '../../../codex-hooks/src/install.js'
-import { instructionsSelfEdit, MANAGED_DIR_ENV, rootOnly, SELF_EDIT_FILE, type OwnerTrust } from '../../../codex-hooks/src/scope.js'
+import { instructionsSelfEdit, MANAGED_DIR_ENV, rootOnly, SELF_EDIT_FILE, SELF_MANAGED_FILE, selfManaged, type OwnerTrust } from '../../../codex-hooks/src/scope.js'
 
 export const OWNER_INSTRUCTIONS_CHECK_PREFIX = 'Защита инструкций Codex: '
 const instructionFiles = ['AGENTS.md', 'AGENTS.override.md']
@@ -12,13 +12,17 @@ export function ownerInstructionsHome(env: NodeJS.ProcessEnv, cwd = process.cwd(
   return resolve(cwd, env.CODEX_HOME || join(env.HOME ?? homedir(), '.codex'))
 }
 
-// Whether the owner's root-set switch next to the managed hooks lists `uid`: that user's agent may
-// edit its own instruction files, so a missing chattr flag on them is the owner's decision. The
-// same reader as the PreToolUse guard: a missing, malformed or untrusted switch means locked.
+// Whether an owner's root-set switch next to the managed hooks lists `uid` (instructions-self-edit,
+// or self-managed, which includes it): that user's agent may edit its own instruction files, so a
+// missing chattr flag on them is the owner's decision. The same reader as the PreToolUse guard: a
+// missing, malformed or untrusted switch means locked.
 export function instructionsSelfEditOn(etc = ETC_CODEX, uid: number | undefined = process.getuid?.(),
   trust: OwnerTrust = rootOnly): boolean {
   return instructionsSelfEdit({ [MANAGED_DIR_ENV]: join(etc, 'hooks') }, uid, trust)
 }
+
+// The switch that lists this user: the self-managed one when it does, else instructions-self-edit.
+const switchName = () => selfManaged({ [MANAGED_DIR_ENV]: join(ETC_CODEX, 'hooks') }) ? SELF_MANAGED_FILE : SELF_EDIT_FILE
 
 function readAttributes(path: string): string {
   return execFileSync('lsattr', ['-d', '--', path], {
@@ -65,7 +69,7 @@ function checkFiles(codexHome: string, read: typeof readAttributes, startup: boo
     // state is reported as what it is, and none of them asks for chattr +i.
     if (selfEdit && protection !== 'protected') {
       const label = OWNER_INSTRUCTIONS_CHECK_PREFIX + path
-      const by = `(переключатель ${join(ETC_CODEX, 'hooks', SELF_EDIT_FILE)})`
+      const by = `(переключатель ${join(ETC_CODEX, 'hooks', switchName())})`
       checks.push(protection === 'invalid'
         // The guard does not open a symlink to a listed user either (codex-hooks safety.ts).
         ? { status: 'warning', message: `${label}: путь должен указывать на обычный файл. Пока это ссылка или не файл, агент править его не может, ` +

@@ -132,7 +132,8 @@ test('[hardening2] one absolute deadline: lookup and the judge are the whole bud
   expect(LAUNCHER_BUDGET_S).toBeLessThan(30)
   const judge = script.slice(outerEnd(script))
   expect(judge).toContain(`"$T" -k 1 2 /bin/sh -c 'head -c 4194305 && cat >/dev/null' >"$call"`)
-  expect(judge).toContain('"$T" -k 1 20 ./bun')
+  expect(judge).toContain('limit=20\n')
+  expect(judge).toContain('"$T" -k 1 "$limit" ./bun')
   expect(2 + 1 + 20 + 1).toBeLessThan(25)
   expect(HOOK_DEADLINE_MS).toBe(18_000)
   // The outer launcher starts exactly two timed children: the lookup and the judge.

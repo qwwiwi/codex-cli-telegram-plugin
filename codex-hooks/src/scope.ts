@@ -129,8 +129,8 @@ const SELF_EDIT_CONTENT = /^[0-9]{1,10}(?:\n[0-9]{1,10})*\n?$/
 
 export type SelfEditUids = { ok: true; uids: number[] } | { ok: false; why: string }
 
-export function readSelfEditUids(managedDir: string, trust: OwnerTrust = rootOnly): SelfEditUids {
-  const content = readTrusted(managedDir, SELF_EDIT_FILE, MAX_SELF_EDIT_BYTES, trust)
+function readUidList(managedDir: string, name: string, trust: OwnerTrust): SelfEditUids {
+  const content = readTrusted(managedDir, name, MAX_SELF_EDIT_BYTES, trust)
   if (!content.ok) return content
   const malformed = { ok: false as const, why: `${content.file} должен содержать только uid пользователей, по одному в строке` }
   if (!SELF_EDIT_CONTENT.test(content.text)) return malformed
@@ -138,15 +138,39 @@ export function readSelfEditUids(managedDir: string, trust: OwnerTrust = rootOnl
   return uids.every(validUid) ? { ok: true, uids } : malformed
 }
 
-// Whether `uid` (the real uid of this process) is listed in the trusted switch of the managed dir
-// named in the environment (the managed launcher sets it). No managed dir, no uid, no trusted
-// switch: false.
-export function instructionsSelfEdit(env: Record<string, string | undefined>, uid: number | undefined = process.getuid?.(),
-  trust: OwnerTrust = rootOnly): boolean {
+export const readSelfEditUids = (managedDir: string, trust: OwnerTrust = rootOnly): SelfEditUids =>
+  readUidList(managedDir, SELF_EDIT_FILE, trust)
+
+// The owner's switch <managedDir>/self-managed: the uids that own their guard. For such a user the
+// managed launcher runs the user's own copy of the bundle (install.ts launcherScript), so the guard
+// is whatever that user makes it: not a security boundary for that user. Root creates the file by
+// hand; it is trusted and parsed exactly like instructions-self-edit, and being listed here
+// includes what that switch gives. Missing, malformed or untrusted = nobody is listed.
+export const SELF_MANAGED_FILE = 'self-managed'
+
+export const readSelfManagedUids = (managedDir: string, trust: OwnerTrust = rootOnly): SelfEditUids =>
+  readUidList(managedDir, SELF_MANAGED_FILE, trust)
+
+function listedIn(read: typeof readSelfEditUids, env: Record<string, string | undefined>, uid: number | undefined, trust: OwnerTrust): boolean {
   const managedDir = env[MANAGED_DIR_ENV]
   if (!managedDir || uid === undefined) return false
-  const listed = readSelfEditUids(managedDir, trust)
+  const listed = read(managedDir, trust)
   return listed.ok && listed.uids.includes(uid)
+}
+
+// Whether `uid` (the real uid of this process) is listed in the trusted self-managed switch of the
+// managed dir named in the environment. No managed dir, no uid, no trusted switch: false.
+export function selfManaged(env: Record<string, string | undefined>, uid: number | undefined = process.getuid?.(),
+  trust: OwnerTrust = rootOnly): boolean {
+  return listedIn(readSelfManagedUids, env, uid, trust)
+}
+
+// Whether `uid` (the real uid of this process) may write its own instruction files: it is listed in
+// the trusted instructions-self-edit switch, or in the self-managed one, of the managed dir named in
+// the environment (the managed launcher sets it). No managed dir, no uid, no trusted switch: false.
+export function instructionsSelfEdit(env: Record<string, string | undefined>, uid: number | undefined = process.getuid?.(),
+  trust: OwnerTrust = rootOnly): boolean {
+  return listedIn(readSelfEditUids, env, uid, trust) || selfManaged(env, uid, trust)
 }
 
 export function hookScope(env: Record<string, string | undefined>, uid: number | undefined = process.getuid?.(),

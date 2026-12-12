@@ -53,7 +53,7 @@ import { brainHookStatus, chatReportChars, collectDoctorReport, DoctorCommand, f
 import { collectUsage, usageCommand } from './usage-command.js'
 import { reportSandboxAtStartup, startupSandbox } from './full-access.js'
 import { probeSandbox } from './sandbox-probe.js'
-import { checkHooksPack, ETC_CODEX, defaultPaths as hookPaths, fullAccessGuards, listedHooks } from '../../../codex-hooks/src/install.js'
+import { checkHooksPack, ETC_CODEX, defaultPaths as hookPaths, fullAccessGuards, listedHooks, selfManagedState } from '../../../codex-hooks/src/install.js'
 import { codexHandshake, listHooksViaAppServer } from '../../scripts/doctor.js'
 import {
   directOwnerTask, followUpInstructions, hideContinuationMarker, normalizeChatReply,
@@ -637,7 +637,7 @@ async function main(): Promise<void> {
   // Not awaited: the probe must not delay the bot. The root relay has its own sandbox and is not probed.
   const sandboxProbeAbort = new AbortController()
   void reportSandboxAtStartup({
-    decision: sandbox, repo: bridgeRepo, unitName, sendOwner,
+    decision: sandbox, repo: bridgeRepo, unitName, sendOwner, selfManaged: selfManagedState(),
     probe: proxy ? async () => ({ status: 'ok' }) : () => probeSandbox(process.env, workspace, { signal: sandboxProbeAbort.signal }),
     info: text => log.info(text), warn: text => log.warn(text),
   }).catch((error: unknown) => warnError(error, 'Could not send the sandbox notice'))

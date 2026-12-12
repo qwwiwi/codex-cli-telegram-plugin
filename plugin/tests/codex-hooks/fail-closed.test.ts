@@ -502,7 +502,8 @@ test('[fail-closed] the drained envelope is removed, stdin is closed before bun 
   expect(bun).toBeGreaterThan(closed)
   // lookup 2+1, judge 25+1 (drain 2+1 and bun 20+1 inside it, the entry deadline of 18 s inside that).
   expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' PreToolUse judge "$$"`)
-  expect(script).toContain('"$T" -k 1 20 ./bun')
+  expect(script).toContain('limit=20\n')
+  expect(script).toContain('"$T" -k 1 "$limit" ./bun')
   expect(HOOK_DEADLINE_MS).toBe(18_000)
   expect(LAUNCHER_BUDGET_S).toBe(29)
 })
