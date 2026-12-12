@@ -83,5 +83,6 @@ export function safetyView(ctx: HookContext): SafetyView {
     },
     tmpDirs: ctx.tmpDirs ?? [tmpdir(), '/tmp', '/var/tmp'],
     now: ctx.now,
+    ...(ctx.selfEdit ? { selfEdit: ctx.selfEdit } : {}),
   }
 }

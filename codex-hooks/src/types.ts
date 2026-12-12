@@ -1,4 +1,5 @@
 import type { HooksConfig } from './config.js'
+import type { SelfEdit } from './scope.js'
 import type { Limits } from './snapshot.js'
 
 export type Json = Record<string, unknown>
@@ -47,6 +48,8 @@ export interface HookContext {
   tmpDirs?: string[]
   // Another user of the host-wide managed pack: only the PreToolUse safety guard runs.
   safetyOnly?: boolean
+  // The owner's switch lists this user: it may write its own instruction files (scope.ts).
+  selfEdit?: SelfEdit
   // Snapshot caps (file count, bytes copied); default snapshot.ts DEFAULT_LIMITS.
   snapshotLimits?: Limits
   // The lstat behind the guard's "does this path exist" (default node:fs lstatSync; tests inject errors).

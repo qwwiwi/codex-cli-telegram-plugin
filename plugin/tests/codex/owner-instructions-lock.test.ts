@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ownerInstructionsHome } from '../../src/codex/owner-instructions-lock.js'
 
+// The owner's self-edit switch is off in these fixtures, whatever the host's real switch file says.
+const LOCKED = false
 let root: string
 let codexHome: string
 beforeEach(() => {
@@ -44,11 +46,11 @@ test('the immutable probe uses the flag field and omits an absent override', asy
   const { ownerInstructionChecks } = await import('../../src/codex/owner-instructions-lock.js')
   const main = create('AGENTS.md')
   const probe = (path: string) => `----i---------e------- ${path}\n`
-  expect(ownerInstructionChecks(codexHome, probe)).toEqual([{
+  expect(ownerInstructionChecks(codexHome, probe, LOCKED)).toEqual([{
     status: 'ok', message: expect.stringContaining(`${main}: protected`),
   }])
   const override = create('AGENTS.override.md')
-  expect(ownerInstructionChecks(codexHome, probe)[1]).toEqual({
+  expect(ownerInstructionChecks(codexHome, probe, LOCKED)[1]).toEqual({
     status: 'ok', message: expect.stringContaining(`${override}: protected`),
   })
 })
@@ -56,7 +58,7 @@ test('the immutable probe uses the flag field and omits an absent override', asy
 test('the lock check marks a mutable override as an error with the precedence and chattr hint', async () => {
   const { ownerInstructionChecks } = await import('../../src/codex/owner-instructions-lock.js')
   const override = create('AGENTS.override.md')
-  const checks = ownerInstructionChecks(codexHome, path => `--------------e------- ${path}\n`)
+  const checks = ownerInstructionChecks(codexHome, path => `--------------e------- ${path}\n`, LOCKED)
   expect(checks[1]?.status).toBe('error')
   expect(checks[1]?.message).toContain('AGENTS.override.md exists and is not owner-locked – Codex reads it instead of AGENTS.md')
   expect(checks[1]?.message).toContain(`sudo chattr +i '${override}'`)
@@ -69,7 +71,7 @@ test('bridge startup sends one notice for a mutable override even when AGENTS.md
   const warnings: string[] = []
   const notices: string[] = []
   await reportOwnerInstructionsAtStartup(codexHome, text => { warnings.push(text) }, async text => { notices.push(text) }, path =>
-    `${path === main ? '----i---------e-------' : '--------------e-------'} ${path}\n`)
+    `${path === main ? '----i---------e-------' : '--------------e-------'} ${path}\n`, LOCKED)
 
   expect(warnings).toEqual(notices)
   expect(notices).toHaveLength(1)
@@ -87,7 +89,7 @@ test('bridge startup groups unprotected files in a single owner notice and toler
   const sendOwner = async (text: string) => { notices.push(text) }
   const missingLsattr = () => { throw Object.assign(new Error('lsattr unavailable'), { code: 'ENOENT' }) }
 
-  await reportOwnerInstructionsAtStartup(codexHome, warn, sendOwner, missingLsattr)
+  await reportOwnerInstructionsAtStartup(codexHome, warn, sendOwner, missingLsattr, LOCKED)
   expect(warnings).toHaveLength(1)
   expect(notices).toHaveLength(1)
   for (const path of [main, override]) {
@@ -95,8 +97,8 @@ test('bridge startup groups unprotected files in a single owner notice and toler
     expect(notices[0]).toContain(`sudo chattr +i '${path}'`)
   }
   expect(notices[0]).toContain('lsattr')
-  await reportOwnerInstructionsAtStartup(codexHome, warn, sendOwner, path => `----i----------------- ${path}\n`)
-  await reportOwnerInstructionsAtStartup(join(root, 'missing'), warn, sendOwner, missingLsattr)
+  await reportOwnerInstructionsAtStartup(codexHome, warn, sendOwner, path => `----i----------------- ${path}\n`, LOCKED)
+  await reportOwnerInstructionsAtStartup(join(root, 'missing'), warn, sendOwner, missingLsattr, LOCKED)
   expect(warnings).toHaveLength(1)
   expect(notices).toHaveLength(1)
 })
@@ -113,4 +115,71 @@ test('the bridge startup guards the owner lock probe with the proxy setting', ()
   const server = readFileSync(join(import.meta.dir, '..', '..', 'src', 'codex', 'server.ts'), 'utf8')
   expect(server).toContain('const proxy = process.env.KROT_CODEX_PROXY')
   expect(/if \(!proxy\) \{\s*void reportOwnerInstructionsAtStartup\(/.test(server)).toBe(true)
+})
+
+const SELF_EDIT_NOTE = 'агент правит этот файл сам – так решил владелец'
+
+test('with self-edit switched on, a mutable or unverifiable instruction file is a plain fact, not a chattr warning', async () => {
+  const { ownerInstructionChecks } = await import('../../src/codex/owner-instructions-lock.js')
+  const main = create('AGENTS.md')
+  const override = create('AGENTS.override.md')
+  const mutable = (path: string) => `--------------e------- ${path}\n`
+  const missingLsattr = () => { throw Object.assign(new Error('lsattr unavailable'), { code: 'ENOENT' }) }
+  for (const probe of [mutable, missingLsattr]) {
+    const checks = ownerInstructionChecks(codexHome, probe, true)
+    expect(checks.map(check => check.status)).toEqual(['ok', 'ok'])
+    for (const [index, path] of [main, override].entries()) {
+      expect(checks[index]?.message).toContain(path)
+      expect(checks[index]?.message).toContain(SELF_EDIT_NOTE)
+      expect(checks[index]?.message).not.toContain('chattr')
+      expect(checks[index]?.message).not.toContain('NOT protected')
+    }
+  }
+  // A file the owner still keeps immutable is reported as it is.
+  expect(ownerInstructionChecks(codexHome, path => `----i---------e------- ${path}\n`, true)[0])
+    .toEqual({ status: 'ok', message: expect.stringContaining(`${main}: protected`) })
+})
+
+test('with self-edit switched off, the lock check answers as before', async () => {
+  const { ownerInstructionChecks } = await import('../../src/codex/owner-instructions-lock.js')
+  const main = create('AGENTS.md')
+  const override = create('AGENTS.override.md')
+  const checks = ownerInstructionChecks(codexHome, path => `--------------e------- ${path}\n`, false)
+  expect(checks.map(check => check.status)).toEqual(['warning', 'error'])
+  expect(checks[0]?.message).toContain(`${main}: NOT protected`)
+  expect(checks[0]?.message).toContain(`sudo chattr +i '${main}'`)
+  expect(checks[1]?.message).toContain(`sudo chattr +i '${override}'`)
+  expect(checks.some(check => check.message.includes(SELF_EDIT_NOTE))).toBe(false)
+})
+
+test('bridge startup sends no notice about a missing chattr flag when self-edit is switched on', async () => {
+  const { reportOwnerInstructionsAtStartup } = await import('../../src/codex/owner-instructions-lock.js')
+  create('AGENTS.md')
+  create('AGENTS.override.md')
+  const warnings: string[] = []
+  const notices: string[] = []
+  const mutable = (path: string) => `--------------e------- ${path}\n`
+  await reportOwnerInstructionsAtStartup(codexHome, text => { warnings.push(text) }, async text => { notices.push(text) }, mutable, true)
+  expect(warnings).toEqual([])
+  expect(notices).toEqual([])
+  await reportOwnerInstructionsAtStartup(codexHome, text => { warnings.push(text) }, async text => { notices.push(text) }, mutable, false)
+  expect(notices).toHaveLength(1)
+})
+
+test('the lock check asks the root-set switch next to the managed hooks for the calling uid', async () => {
+  const { instructionsSelfEditOn } = await import('../../src/codex/owner-instructions-lock.js')
+  const etc = join(root, 'etc-codex')
+  const hooks = join(etc, 'hooks')
+  mkdirSync(hooks, { recursive: true })
+  chmodSync(etc, 0o755)
+  chmodSync(hooks, 0o755)
+  const anyOwner = () => true
+  expect(instructionsSelfEditOn(etc, 1000, anyOwner)).toBe(false)
+  writeFileSync(join(hooks, 'instructions-self-edit'), '1000\n')
+  chmodSync(join(hooks, 'instructions-self-edit'), 0o644)
+  expect(instructionsSelfEditOn(etc, 1000, anyOwner)).toBe(true)
+  expect(instructionsSelfEditOn(etc, 1001, anyOwner)).toBe(false)
+  expect(instructionsSelfEditOn(etc, 1000, () => false)).toBe(false)
+  chmodSync(join(hooks, 'instructions-self-edit'), 0o664)
+  expect(instructionsSelfEditOn(etc, 1000, anyOwner)).toBe(false)
 })

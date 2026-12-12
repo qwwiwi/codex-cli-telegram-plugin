@@ -5,6 +5,15 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 
 ## Unreleased
 
+- The owner can let the agent of one Linux user edit its own `AGENTS.md` and
+  `AGENTS.override.md`: root lists the uid in `/etc/codex/hooks/instructions-self-edit`.
+  Without that file, or when it is malformed, a symlink or not root's, the files stay
+  locked as before; deleting the file switches it off. Nothing else is relaxed, and
+  `/doctor` and bridge startup no longer ask for `chattr +i` for a listed user. A
+  prompt-injected agent can then rewrite its own rules, and the change survives
+  restarts: read [the risk, install and rollback](codex-hooks/README.md#letting-one-agent-edit-its-own-instruction-files)
+  first.
+
 - `./update.sh` also upgrades Codex CLI installations managed by npm in the user's
   home directory, even when the bridge is current. Use `--no-codex-update` to skip it.
   The updated CLI supplies new models in **/cc → Модель** after a restart. The

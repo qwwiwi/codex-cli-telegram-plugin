@@ -73,9 +73,14 @@ function untrustedDir(path: string, trust: OwnerTrust): string | undefined {
   return undefined
 }
 
-// Reads and validates <managedDir>/bridge-uid. Never throws, never blocks on a FIFO or a device.
-export function readBridgeUid(managedDir: string, trust: OwnerTrust = rootOnly): BridgeUid {
-  const file = join(managedDir, BRIDGE_UID_FILE)
+type TrustedText = { ok: true; text: string; file: string } | { ok: false; why: string }
+
+// The bytes of <managedDir>/<name>, only when the file can be trusted: a regular file of at most
+// `maxBytes`, opened without following a symlink and without blocking, checked on the open
+// descriptor, owned by a trusted uid and not writable by group or others, in a managed dir (and
+// parent) that passes the same test. Never throws, never blocks on a FIFO or a device.
+function readTrusted(managedDir: string, name: string, maxBytes: number, trust: OwnerTrust): TrustedText {
+  const file = join(managedDir, name)
   for (const dir of [dirname(managedDir), managedDir]) {
     const why = untrustedDir(dir, trust)
     if (why) return { ok: false, why }
@@ -91,19 +96,62 @@ export function readBridgeUid(managedDir: string, trust: OwnerTrust = rootOnly):
     if (!stat.isFile()) return { ok: false, why: `${file} не обычный файл` }
     if (!trust(stat.uid)) return { ok: false, why: `${file} принадлежит не root` }
     if (stat.mode & GROUP_OTHER_WRITE) return { ok: false, why: `${file} доступен на запись не только владельцу` }
-    if (stat.size > MAX_UID_BYTES) return { ok: false, why: `${file} слишком большой` }
-    const buffer = Buffer.alloc(MAX_UID_BYTES + 1)
+    if (stat.size > maxBytes) return { ok: false, why: `${file} слишком большой` }
+    const buffer = Buffer.alloc(maxBytes + 1)
     const read = readSync(fd, buffer, 0, buffer.length, 0)
-    if (read > MAX_UID_BYTES) return { ok: false, why: `${file} слишком большой` }
-    const text = buffer.subarray(0, read).toString('latin1')
-    const uid = Number(text.replace(/\n$/, ''))
-    if (!UID_CONTENT.test(text) || !validUid(uid)) return { ok: false, why: `${file} не содержит uid пользователя (root не может быть пользователем моста)` }
-    return { ok: true, uid }
+    if (read > maxBytes) return { ok: false, why: `${file} слишком большой` }
+    return { ok: true, text: buffer.subarray(0, read).toString('latin1'), file }
   } catch {
     return { ok: false, why: `${file} не читается` }
   } finally {
     try { closeSync(fd) } catch { /* already closed */ }
   }
+}
+
+// Reads and validates <managedDir>/bridge-uid. Never throws, never blocks on a FIFO or a device.
+export function readBridgeUid(managedDir: string, trust: OwnerTrust = rootOnly): BridgeUid {
+  const content = readTrusted(managedDir, BRIDGE_UID_FILE, MAX_UID_BYTES, trust)
+  if (!content.ok) return content
+  const uid = Number(content.text.replace(/\n$/, ''))
+  if (!UID_CONTENT.test(content.text) || !validUid(uid)) return { ok: false, why: `${content.file} не содержит uid пользователя (root не может быть пользователем моста)` }
+  return { ok: true, uid }
+}
+
+// The owner's switch <managedDir>/instructions-self-edit: the uids that may write their OWN
+// $CODEX_HOME/AGENTS.md and AGENTS.override.md (safety.ts). Root creates it by hand; the installer
+// never does, and nothing replaces a missing file: no file = locked. It is trusted under the same
+// rule as bridge-uid (readTrusted) and parsed strictly: one uid in 1..4294967294 per line as 1-10
+// digits, lines joined by one line break, at most one trailing line break, nothing else (no blank
+// line, space, comment, sign or NUL). Anything else = locked for everyone.
+export const SELF_EDIT_FILE = 'instructions-self-edit'
+const MAX_SELF_EDIT_BYTES = 1024
+const SELF_EDIT_CONTENT = /^[0-9]{1,10}(?:\n[0-9]{1,10})*\n?$/
+
+export type SelfEditUids = { ok: true; uids: number[] } | { ok: false; why: string }
+
+export function readSelfEditUids(managedDir: string, trust: OwnerTrust = rootOnly): SelfEditUids {
+  const content = readTrusted(managedDir, SELF_EDIT_FILE, MAX_SELF_EDIT_BYTES, trust)
+  if (!content.ok) return content
+  const malformed = { ok: false as const, why: `${content.file} должен содержать только uid пользователей, по одному в строке` }
+  if (!SELF_EDIT_CONTENT.test(content.text)) return malformed
+  const uids = content.text.replace(/\n$/, '').split('\n').map(Number)
+  return uids.every(validUid) ? { ok: true, uids } : malformed
+}
+
+// Set for a hook run whose user the owner let edit its own instruction files.
+export interface SelfEdit {
+  // The managed dir the switch was read from: the guard keeps it closed to this user.
+  managedDir: string
+}
+
+// Whether `uid` (the real uid of this process) is listed in the trusted switch of the managed dir
+// the launcher named. No managed dir (a user-level install), no uid, no trusted switch: undefined.
+export function instructionsSelfEdit(env: Record<string, string | undefined>, uid: number | undefined = process.getuid?.(),
+  trust: OwnerTrust = rootOnly): SelfEdit | undefined {
+  const managedDir = env[MANAGED_DIR_ENV]
+  if (!managedDir || uid === undefined) return undefined
+  const listed = readSelfEditUids(managedDir, trust)
+  return listed.ok && listed.uids.includes(uid) ? { managedDir } : undefined
 }
 
 export function hookScope(env: Record<string, string | undefined>, uid: number | undefined = process.getuid?.(),

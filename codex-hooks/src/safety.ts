@@ -1,6 +1,7 @@
 // Hook 4 (PreToolUse): the safety guard. Blocks destructive shell commands and printing secret
 // files to the model, and plans the snapshot (snapshot.ts) a recognised deletion or overwrite needs
 // before it may run. Fails closed: dispatch.ts turns any exception here into a deny.
+import type { SelfEdit } from './scope.js'
 import type { CleanModel, Plan } from './snapshot.js'
 import { basename, guardedMention, normalizePath, program, readCommand, resolveDir, resolvePathWord, SHELLS, stripHeredocs, viaXargs, type Reading, type SimpleCommand, type Word } from './shell.js'
 
@@ -23,6 +24,8 @@ export interface SafetyView {
   // Scratch temp directories (default /tmp and /var/tmp): deleting below them needs no snapshot.
   tmpDirs?: string[]
   now?: () => number
+  // The owner's root-set switch lists this user: its own instruction files are open (ownerTargets).
+  selfEdit?: SelfEdit
 }
 
 const PREFIX = 'Заблокировано защитой: '
@@ -37,6 +40,9 @@ const DB_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3', 'mongosh', 's
 const ENV_DUMP = 'печать переменных окружения покажет ключи. Проверяй наличие переменной без вывода значения.'
 const OWNER_INSTRUCTIONS = 'AGENTS.md меняет только владелец. Предложи правку владельцу.'
 const AGENTS_FILES = ['AGENTS.md', 'AGENTS.override.md']
+// The reason for a user whose own instruction files the owner opened (scope.ts SELF_EDIT_FILE).
+const SELF_EDIT_KEPT = 'хуки защиты и их настройки, AGENTS.md других пользователей и папка Codex целиком: это меняет только владелец. '
+  + 'Свои AGENTS.md и AGENTS.override.md правь по одному файлу.'
 
 export function isSecretPath(path: string): boolean {
   const name = basename(path)
@@ -168,13 +174,66 @@ function codexHomeOf(view: SafetyView): string {
   return dir ? resolveDir(dir, view.cwd, home) : ''
 }
 
+const parentOf = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/'
+const segmentsOf = (path: string) => path.split('/').filter(Boolean)
+const globMatches = (pattern: string, text: string) => new Bun.Glob(pattern).match(text)
+
+// What the owner check denies and why. Without the owner's switch: the user's own instruction
+// files. With it (view.selfEdit) exactly those two files open and nothing else does; the same
+// check then keeps closed what would let the agent widen its own rights: the managed dir (hook
+// files, bridge-uid, the switch itself), the hook registration next to it, and the instruction
+// files in the Codex home of another user.
+const ownerDenial = (view: SafetyView) => view.selfEdit
+  ? { reason: SELF_EDIT_KEPT, mention: 'защищённый путь' }
+  : { reason: OWNER_INSTRUCTIONS, mention: 'путь к AGENTS.md' }
+
 // Compare both directory entries and referents. Keep `..` until after resolving symlinks.
 function ownerTargets(view: SafetyView) {
   const codexHome = codexHomeOf(view)
   const variants = (path: string) => view.realpath ? [real(view, path, true), real(view, path, false)] : [normalizePath(path)]
-  const files = codexHome ? AGENTS_FILES.flatMap(name => variants(`${codexHome}/${name}`)) : []
+  const own = codexHome ? AGENTS_FILES.flatMap(name => variants(`${codexHome}/${name}`)) : []
+  const selfEdit = view.selfEdit
+  // The directory entries of the user's own files: a referent elsewhere (a symlink) is not "own".
+  const ownEntries = codexHome ? AGENTS_FILES.map(name => variants(`${codexHome}/${name}`)[0]) : []
+  const closed = selfEdit ? [selfEdit.managedDir, `${parentOf(normalizePath(selfEdit.managedDir))}/requirements.toml`].flatMap(variants) : []
+  const homes = view.home ? variants(view.home) : []
+  const homeParents = homes.map(parentOf)
+  // <a sibling of the user's home, or /root>/.codex/AGENTS.md: the Codex home of another user. A
+  // Codex home elsewhere cannot be told from a project directory; the file permissions guard it.
+  const foreign = (candidate: string): boolean => {
+    const dir = parentOf(candidate)
+    const owner = parentOf(dir)
+    return AGENTS_FILES.includes(basename(candidate)) && basename(dir) === '.codex' && !homes.includes(owner)
+      && (homeParents.includes(parentOf(owner)) || owner === '/root') && !ownEntries.includes(candidate)
+  }
+  const inClosed = (candidate: string) => closed.some(root => candidate === root || under(candidate, root))
+  const exact = (candidate: string) => selfEdit ? inClosed(candidate) || foreign(candidate) : own.includes(candidate)
+  // A recursive command on a directory above a protected file reaches the file.
+  const above = (candidate: string) => [...own, ...closed].some(file => under(file, candidate))
+  // A glob (already joined to its literal directory) that can name a protected path.
+  const globHits = (dir: string, rest: string, recursive: boolean): boolean => {
+    const glob = new Bun.Glob(`${dir.replace(/\/$/, '')}/${rest}`)
+    if (recursive && own.some(file => glob.match(parentOf(file)))) return true
+    if (!selfEdit) return own.some(file => glob.match(file))
+    if (inClosed(dir)) return true
+    const pattern = segmentsOf(`${dir}/${rest}`)
+    for (const root of closed) {
+      const target = segmentsOf(root)
+      const depth = Math.min(pattern.length, target.length)
+      if (pattern.length < target.length && !recursive) continue
+      if (pattern.slice(0, depth).every((segment, index) => globMatches(segment, target[index] ?? ''))) return true
+    }
+    const names = AGENTS_FILES.filter(name => globMatches(pattern.at(-1) ?? '', name))
+    if (!rest.includes('/')) return names.some(name => foreign(`${dir.replace(/\/$/, '')}/${name}`))
+    // A glob in a directory segment: closed when it can name <homes>/<anyone>/.codex/<file>.
+    const [user, codex] = pattern.slice(-3)
+    const base = `/${pattern.slice(0, -3).join('/')}`
+    return names.length > 0 && pattern.length >= 3 && globMatches(codex ?? '', '.codex')
+      && [...homeParents, '/'].some(parent => base === parent || globMatches(base, parent))
+      && !homes.some(home => basename(home) === user)
+  }
   return (word: Word, cwd: string, mode: 'file' | 'literal' | 'tree' | 'delete' = 'file'): boolean => {
-    if (!files.length) return false
+    if (!own.length && !closed.length) return false
     if (word.variable && !/^\$(?:HOME|CODEX_HOME|\{(?:HOME|CODEX_HOME)\})(?=\/|$)/.test(word.text)) return false
     const path = resolvePathWord(word, cwd, view.home ?? '', codexHome)
     const recursive = mode === 'tree' || mode === 'delete'
@@ -182,15 +241,12 @@ function ownerTargets(view: SafetyView) {
     if (wild >= 0) {
       const slash = path.lastIndexOf('/', wild)
       const parent = path.slice(0, slash) || '/'
-      return variants(parent).some(dir => {
-        const glob = new Bun.Glob(`${dir.replace(/\/$/, '')}/${path.slice(slash + 1)}`)
-        return files.some(file => glob.match(file) || (recursive && glob.match(file.slice(0, file.lastIndexOf('/')))))
-      })
+      return variants(parent).some(dir => globHits(dir, path.slice(slash + 1), recursive))
     }
-    return variants(path).some(candidate => files.includes(candidate) || (recursive
+    return variants(path).some(candidate => exact(candidate) || (recursive
       // The deletion guard supplies its own reason for catastrophic targets.
       && (mode !== 'delete' || !catastrophic(candidate, view, cwd, true))
-      && files.some(file => under(file, candidate))))
+      && above(candidate)))
   }
 }
 
@@ -256,7 +312,8 @@ const OWNER_VALUE_OPTIONS: Record<string, ReadonlySet<string>> = {
 }
 
 function ownerCommandReason(command: SimpleCommand, line: string, view: SafetyView, hits: OwnerTarget): string | undefined {
-  if (command.writes.some(write => command.shellCwds.some(cwd => hits(write.word, cwd)))) return OWNER_INSTRUCTIONS
+  const { reason, mention } = ownerDenial(view)
+  if (command.writes.some(write => command.shellCwds.some(cwd => hits(write.word, cwd)))) return reason
   const args = program(command.argv)
   const name = basename(args[0] ?? '')
   const words = command.words.slice(command.argv.length - args.length + 1)
@@ -271,14 +328,14 @@ function ownerCommandReason(command: SimpleCommand, line: string, view: SafetyVi
   const targetMode = name === 'rm' || name === 'rmdir' ? 'delete' : recursivePermissions ? 'tree' : 'file'
   for (const cwd of command.cwds) {
     if (inline && words.some(word => mentionsOwnerPath(word.text, cwd, hits))) {
-      return `${OWNER_INSTRUCTIONS} ${unparsedHint(`${name}: код интерпретатора`, 'путь к AGENTS.md')}`
+      return `${reason} ${unparsedHint(`${name}: код интерпретатора`, mention)}`
     }
-    if (['cp', 'mv', 'ln', 'install'].includes(name) && ownerTransfer(name, words, cwd, view, hits)) return OWNER_INSTRUCTIONS
+    if (['cp', 'mv', 'ln', 'install'].includes(name) && ownerTransfer(name, words, cwd, view, hits)) return reason
     if ((inPlace || OWNER_OPERANDS.has(name))
-      && operands(words, OWNER_VALUE_OPTIONS[name]).some(word => hits(word, cwd, targetMode))) return OWNER_INSTRUCTIONS
-    if (name === 'dd' && words.some(word => word.text.startsWith('of=') && hits({ ...word, text: word.text.slice(3) }, cwd))) return OWNER_INSTRUCTIONS
+      && operands(words, OWNER_VALUE_OPTIONS[name]).some(word => hits(word, cwd, targetMode))) return reason
+    if (name === 'dd' && words.some(word => word.text.startsWith('of=') && hits({ ...word, text: word.text.slice(3) }, cwd))) return reason
     if (name === 'apply_patch' && (words.some(word => patchHitsOwner(word.text, cwd, hits))
-      || (command.stdinRedirect && patchHitsOwner(line, cwd, hits)))) return OWNER_INSTRUCTIONS
+      || (command.stdinRedirect && patchHitsOwner(line, cwd, hits)))) return reason
   }
   return
 }
@@ -784,7 +841,7 @@ function patchHitsOwner(patch: string, cwd: string, hits: OwnerTarget): boolean 
 export function assessPatch(patch: string, view: SafetyView): Assessment {
   const plans: Plan[] = []
   const hits = ownerTargets(view)
-  if (patchHitsOwner(patch, view.cwd, hits)) return { deny: PREFIX + OWNER_INSTRUCTIONS, plans }
+  if (patchHitsOwner(patch, view.cwd, hits)) return { deny: PREFIX + ownerDenial(view).reason, plans }
   for (const match of patchTargets(patch)) {
     const target = resolveDir((match[2] ?? '').trim(), view.cwd, view.home ?? '')
     const path = view.realpath ? real(view, target, match[1] === 'Delete File') : normalizePath(target)
@@ -831,7 +888,8 @@ export function assess(line: string, view: SafetyView): Assessment {
   if (reading.unparsed) {
     // The owner check can inspect literal shell scripts. The other guards use the mention fallback.
     if (mentionsOwnerOutsideShellReads(reading.stdinShell ? line : stripHeredocs(line), reading, view, hits)) {
-      return denied(PREFIX + OWNER_INSTRUCTIONS + ' ' + unparsedHint(reading.unparsed, 'путь к AGENTS.md'))
+      const { reason, mention } = ownerDenial(view)
+      return denied(PREFIX + reason + ' ' + unparsedHint(reading.unparsed, mention))
     }
     const piped = reading.stdinShell ? pipedScriptReason(reading.commands) : undefined
     if (piped) return denied(PREFIX + piped)

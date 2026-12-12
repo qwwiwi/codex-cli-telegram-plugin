@@ -218,7 +218,7 @@ closed: if they crash, the tool call is denied.
 | 2 | `recall` | UserPromptSubmit | Remote recall on the owner message, top 5 lines |
 | 3 | `correction` | UserPromptSubmit | asks a Brain session to save a correction or explicit memory request with `brain remember`. Uses the legacy workspace `learning/` lesson when Brain is unavailable for that session |
 | 12 | `subagent-nudge` | UserPromptSubmit | research or multi-part ask («параллельно», «изучи», «сравни», 3+ list items or questions): split into subagents |
-| 4 | `safety` | PreToolUse | denies writes to the invoking user's `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md` (`$CODEX_HOME` defaults to `~/.codex`), including patch changes, redirects and permission changes; denies `rm -r` on `/`, `~`, a top-level directory or a variable path; force push, remote branch delete, `filter-branch`/`filter-repo`, `reset --hard`/`rebase` on main; DROP/TRUNCATE against a non-local database; `sudo`; `curl \| sh`; printing `.env`, `*.key`, `*.pem`, `~/.secrets/*`, `gbrain.env`, bare `printenv` |
+| 4 | `safety` | PreToolUse | denies writes to the invoking user's `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md` (`$CODEX_HOME` defaults to `~/.codex`), including patch changes, redirects and permission changes, unless the owner [listed that user's uid](#letting-one-agent-edit-its-own-instruction-files); denies `rm -r` on `/`, `~`, a top-level directory or a variable path; force push, remote branch delete, `filter-branch`/`filter-repo`, `reset --hard`/`rebase` on main; DROP/TRUNCATE against a non-local database; `sudo`; `curl \| sh`; printing `.env`, `*.key`, `*.pem`, `~/.secrets/*`, `gbrain.env`, bare `printenv` |
 | 5 | `git-gate` | PreToolUse | allows only `git push [-u] <remote> <branch>` to a non-main branch; merges are gated by the GitHub ruleset and the `codex-hooks/check` status, not by receipts |
 | 14a | `main-branch-edit` | PreToolUse | editing a repo that is on main: reminds to branch, once per repo per turn |
 | 6 | `secret-warning` | PostToolUse | a token-shaped secret in tool output (the bridge redactor's shapes, `findSecretKinds`): tells the model not to repeat it |
@@ -364,6 +364,69 @@ owner once when it finds an unprotected file, and `/doctor` shows each file's pr
 To edit the file, the owner runs `sudo chattr -i "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"`, makes the
 edit, and runs `sudo chattr +i "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"` to restore protection.
 Use the override's path when editing it.
+
+### Letting one agent edit its own instruction files
+
+By default nobody but the owner changes `AGENTS.md`. The owner of an installation can decide that
+the agent of one Linux user may edit its own `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md`
+permanently. The switch is a file only root can write, next to the managed pack:
+`/etc/codex/hooks/instructions-self-edit`. It lists numeric uids, one per line. The installer never
+creates it, an update never touches it, and there is no environment variable, `.env` value or file in
+`$CODEX_HOME` with the same effect: the agent could set those itself.
+
+**The risk, before you switch it on.** `AGENTS.md` is the agent's standing rules. An agent that
+reads hostile text (a web page, an email, a file) can be talked into rewriting them, and the
+change survives restarts: it is loaded again in every later session until somebody notices and
+reverts it. With the switch off, such an attack ends with the session. Switch it on only for an
+agent whose instruction files you review or keep under version control.
+
+**Switch on** (as root; replace `<agent-user>` with the Linux user the agent runs as):
+
+```sh
+id -u <agent-user> | sudo install -o root -g root -m 0644 /dev/stdin /etc/codex/hooks/instructions-self-edit
+sudo chattr -i /home/<agent-user>/.codex/AGENTS.md    # and AGENTS.override.md, if it exists
+```
+
+It applies to the next tool call; nothing is restarted. To list several users, write each uid on
+its own line (`printf '%s\n' <uid> <uid> | sudo install …`). Running the same commands again is
+safe: the file is replaced as a whole.
+
+**Switch off (rollback)** = delete the file, and lock the files again:
+
+```sh
+sudo rm /etc/codex/hooks/instructions-self-edit
+sudo chattr +i /home/<agent-user>/.codex/AGENTS.md    # and AGENTS.override.md, if it exists
+```
+
+To take one user off the list, install the file again without that uid. Deleting the switch does
+not undo what the agent wrote while it was on: review the instruction files before locking them.
+
+**When the switch counts.** Only when all of this holds; otherwise the files are locked as before:
+
+- the hook runs from the managed pack in `/etc/codex` (a user-level install in `hooks.json` has no
+  switch);
+- the file is a regular file, not a symlink, owned by root and not writable by group or others, in
+  directories that pass the same test (the rule `bridge-uid` is trusted under);
+- it holds nothing but uids: 1 to 10 digits per line, lines separated by one line break, at most
+  one trailing line break, at most 1024 bytes. No blank lines, spaces, comments or names, and never
+  `0`. One malformed line locks every user.
+
+**What changes for a listed uid, and what does not.** The PreToolUse guard lets that user write
+exactly two paths: its own `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md`. Every other rule of
+the guard answers as before, and a command that touches the Codex home as a whole (`rm -r ~/.codex`,
+`chmod -R`, moving the directory) is still denied. Because this agent can now persist its own
+rules, the guard also denies it, in every write form it knows, writes to `/etc/codex/hooks/`
+(hook files, `bridge-uid`, the switch itself), to `/etc/codex/requirements.toml`, and to
+`AGENTS.md` / `AGENTS.override.md` in `<another home>/.codex` (homes next to the user's own home,
+and `/root`), including through a symlink. Those paths are root's or another user's, so the file
+permissions already refuse the write; the guard's deny is the early answer. For users who are not
+listed, nothing changes.
+
+Bridge startup and `/doctor` stop asking for `chattr +i` on the instruction files of a listed
+user: `/doctor` shows «агент правит этот файл сам – так решил владелец» for each of them, and startup
+sends no notice. A file the owner still keeps immutable is shown as protected. Users that a
+trusted `bridge-uid` proves are not the bridge user run no hooks of this pack at all (see above),
+so for them the switch changes nothing: their files are guarded by `chattr +i` alone.
 
 ## The Codex hook contract (verified)
 

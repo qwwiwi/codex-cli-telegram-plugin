@@ -46,7 +46,8 @@ async function checkInstallation(options: { botId?: number; webhook?: string; om
     const lockCheck = mock((home: string) => ownerInstructionChecks(home, path => {
       const flags = options.instructionsProtected === false || path === override ? '--------------e-------' : '----i---------e-------'
       return `${flags} ${path}\n`
-    }))
+    // The host's own self-edit switch must not decide this fixture.
+    }, false))
     const calls: string[] = []
     const checks = await runDoctor({
       TELEGRAM_BOT_TOKEN: token,

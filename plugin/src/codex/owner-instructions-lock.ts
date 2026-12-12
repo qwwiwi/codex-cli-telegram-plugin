@@ -2,12 +2,22 @@ import { execFileSync } from 'node:child_process'
 import { lstatSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { ETC_CODEX } from '../../../codex-hooks/src/install.js'
+import { instructionsSelfEdit, MANAGED_DIR_ENV, rootOnly, SELF_EDIT_FILE, type OwnerTrust } from '../../../codex-hooks/src/scope.js'
 
 export const OWNER_INSTRUCTIONS_CHECK_PREFIX = 'Защита инструкций Codex: '
 const instructionFiles = ['AGENTS.md', 'AGENTS.override.md']
 
 export function ownerInstructionsHome(env: NodeJS.ProcessEnv, cwd = process.cwd()): string {
   return resolve(cwd, env.CODEX_HOME || join(env.HOME ?? homedir(), '.codex'))
+}
+
+// Whether the owner's root-set switch next to the managed hooks lists `uid`: that user's agent may
+// edit its own instruction files, so a missing chattr flag on them is the owner's decision. The
+// same reader as the PreToolUse guard: a missing, malformed or untrusted switch means locked.
+export function instructionsSelfEditOn(etc = ETC_CODEX, uid: number | undefined = process.getuid?.(),
+  trust: OwnerTrust = rootOnly): boolean {
+  return instructionsSelfEdit({ [MANAGED_DIR_ENV]: join(etc, 'hooks') }, uid, trust) !== undefined
 }
 
 function readAttributes(path: string): string {
@@ -45,12 +55,18 @@ const reasons = {
   unverified: ' (не удалось проверить атрибут через lsattr)',
 }
 
-function checkFiles(codexHome: string, read: typeof readAttributes, startup: boolean) {
+function checkFiles(codexHome: string, read: typeof readAttributes, startup: boolean, selfEdit: boolean) {
   const checks: { status: 'ok' | 'warning' | 'error'; message: string }[] = []
   for (const name of instructionFiles) {
     const path = join(codexHome, name)
     const protection = fileProtection(path, read)
     if (protection === 'missing' && (startup || name === 'AGENTS.override.md')) continue
+    // Switched on by the owner: a writable file is what was asked for, not a missing lock.
+    if (selfEdit && protection !== 'protected' && protection !== 'invalid') {
+      checks.push({ status: 'ok', message: `${OWNER_INSTRUCTIONS_CHECK_PREFIX}${path}: агент правит этот файл сам – так решил владелец ` +
+        `(переключатель ${join(ETC_CODEX, 'hooks', SELF_EDIT_FILE)})` })
+      continue
+    }
     if (name === 'AGENTS.override.md' && protection === 'mutable') {
       checks.push({
         status: 'error',
@@ -67,13 +83,13 @@ function checkFiles(codexHome: string, read: typeof readAttributes, startup: boo
   return checks
 }
 
-export function ownerInstructionChecks(codexHome: string, read = readAttributes) {
-  return checkFiles(codexHome, read, false)
+export function ownerInstructionChecks(codexHome: string, read = readAttributes, selfEdit = instructionsSelfEditOn()) {
+  return checkFiles(codexHome, read, false, selfEdit)
 }
 
 export async function reportOwnerInstructionsAtStartup(codexHome: string, warn: (text: string) => void,
-  sendOwner: (text: string) => Promise<unknown>, read = readAttributes): Promise<void> {
-  const messages = checkFiles(codexHome, read, true).filter(check => check.status !== 'ok').map(check => check.message)
+  sendOwner: (text: string) => Promise<unknown>, read = readAttributes, selfEdit = instructionsSelfEditOn()): Promise<void> {
+  const messages = checkFiles(codexHome, read, true, selfEdit).filter(check => check.status !== 'ok').map(check => check.message)
   if (messages.length === 0) return
   warn(messages.join(' | '))
   await sendOwner(messages.join('\n'))
