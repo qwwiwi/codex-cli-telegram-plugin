@@ -286,6 +286,34 @@ describe('SessionStart', () => {
     })
     expect(await dispatch(ctx)).toEqual({})
   })
+
+  function runSessionWithSubagentConfig(config: string) {
+    mkdirSync(join(root, '.codex'), { recursive: true })
+    writeFileSync(join(root, '.codex', 'config.toml'), 'model = "gpt-5"\napproval_policy = "never"\n' + config)
+    writeFileSync(join(root, '.codex', 'AGENTS.md'), '# profile\n')
+    return dispatch(fake('SessionStart', { source: 'startup' }, { gbrainOff: 'no agent id' }).ctx)
+  }
+
+  test.each([
+    ['table', '[features.multi_agent_v2]\nenabled = true # Use the dispatcher\nmulti_agent_mode_hint_text = """\nDelegate long tasks.\n"""\n'],
+    ['legacy flag', '[features]\nmulti_agent = true\n'],
+  ])('[R17] session sanity accepts subagents enabled via the %s', async (_label, config) => {
+    expect(await runSessionWithSubagentConfig(config)).toEqual({})
+  })
+
+  test.each([
+    ['off in the table', '[features.multi_agent_v2]\nenabled = false\n'],
+    ['off as a flag', '[features]\nmulti_agent_v2 = false\n'],
+    ['enabled in a different table', '[other]\nmulti_agent_v2 = true\n'],
+    ['enabled only in a multiline string', '[features.multi_agent_v2]\nenabled = false\nmulti_agent_mode_hint_text = """\nmulti_agent_v2 = true\n"""\n'],
+  ])('[R17] session sanity warns when subagents are %s', async (_label, config) => {
+    expect(JSON.stringify(await runSessionWithSubagentConfig(config))).toContain('субагенты выключены')
+  })
+
+  test('[R17] session sanity reports an unreadable subagent configuration', async () => {
+    const config = '[features]\nmulti_agent_v2 = true\n[features.multi_agent_v2]\nenabled = true\n'
+    expect(JSON.stringify(await runSessionWithSubagentConfig(config))).toContain('не удалось прочитать настройки субагентов')
+  })
 })
 
 describe('Stop', () => {

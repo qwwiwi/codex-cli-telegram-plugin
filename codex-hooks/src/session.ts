@@ -31,6 +31,21 @@ function topLevel(toml: string): string {
   return table < 0 ? toml : toml.slice(0, table)
 }
 
+function subagentConfigProblem(toml: string): string | undefined {
+  try {
+    const { features } = Bun.TOML.parse(toml) as {
+      features?: { multi_agent?: boolean; multi_agent_v2?: boolean | { enabled?: boolean } }
+    }
+    const v2 = features?.multi_agent_v2
+    if (features?.multi_agent === true || v2 === true || (typeof v2 === 'object' && v2?.enabled === true)) {
+      return undefined
+    }
+  } catch {
+    return 'не удалось прочитать настройки субагентов в config.toml'
+  }
+  return 'субагенты выключены: укажи multi_agent_v2 = true в [features] или enabled = true в [features.multi_agent_v2]'
+}
+
 export async function sessionSanityHook(ctx: HookContext): Promise<HookResult> {
   const problems: string[] = []
   let toml = ''
@@ -39,7 +54,8 @@ export async function sessionSanityHook(ctx: HookContext): Promise<HookResult> {
   if (!/^\s*model\s*=\s*"[^"]+"/m.test(top)) problems.push('в config.toml не задан model')
   const approval = /^\s*approval_policy\s*=\s*"([^"]*)"/m.exec(top)?.[1]
   if (approval !== undefined && approval !== 'never') problems.push(`approval_policy = "${approval}", а агент должен работать с approval never`)
-  if (!/^\s*multi_agent(?:_v2)?\s*=\s*true/m.test(toml)) problems.push('субагенты выключены: нет multi_agent_v2 = true в [features]')
+  const subagentProblem = subagentConfigProblem(toml)
+  if (subagentProblem) problems.push(subagentProblem)
   // Every configured MCP server the tools use, pinged in parallel so a dead one costs one timeout, not several.
   // Hooks log a skip when remote MCP is unconfigured.
   const gbrain = ctx.gbrain
