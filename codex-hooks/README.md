@@ -484,15 +484,17 @@ changed: `bun build codex-hooks/src/main.ts --target=bun --outfile ~/.config/kro
 The place is fixed: `.config/krotov-plugin/codex-hooks.js` below the home directory the passwd
 database gives for the user (`getent passwd <uid>`), never `HOME`, `CODEX_HOME` or
 `XDG_CONFIG_HOME`. The launcher runs the copy only when it is a regular file (no symlink) owned by
-that user and not writable by group or others, in a directory of the same kind; otherwise the
-managed bundle runs, as without the switch. Deleting the copy brings the managed bundle back.
+that user and not writable by group or others, and the home directory, `.config` and
+`.config/krotov-plugin` are directories (no symlinks) of the same kind; otherwise the managed
+bundle runs, as without the switch. Deleting the copy brings the managed bundle back.
 
-**A broken copy does not lock the agent out.** When the copy crashes, does not answer a
-PreToolUse call within 6 seconds, or answers anything but a well-formed verdict, the launcher asks
-the managed bundle instead, in the same hook run and inside the same 30-second handler timeout. A
-deny of the copy and a well-formed allow of the copy are final. For the other events the copy's
-output counts when it exits 0; otherwise the managed bundle runs on the same input. So after a bad
-edit the managed rules are back and the agent can repair or delete its copy.
+**A broken copy does not lock the agent out.** The copy has 6 seconds per hook run, for every
+event. When it crashes, does not answer in that time, or answers a PreToolUse call with anything
+but a well-formed verdict, the launcher asks the managed bundle instead, in the same hook run and
+inside the same 30-second handler timeout: the managed bundle gets the time that is left. A deny
+of the copy and a well-formed allow of the copy are final. For the other events the copy's output
+counts when it exits 0 (its stderr is dropped); otherwise the managed bundle runs on the same
+input. So after a bad edit the managed rules are back and the agent can repair or delete its copy.
 
 **What a listed user may edit.** Its own copy, its switchboard
 (`~/.config/krotov-plugin/codex-hooks.json`), its `$CODEX_HOME/hooks.json`, and its own
@@ -501,21 +503,30 @@ gives, with the same limits while the managed bundle is the one that answers (ex
 globs, no symlinks). Remove the immutable flag from the instruction files if you set it
 (`sudo chattr -i …`).
 
-**What does not change.** For a user who is not listed, every answer is the same as before. A
+**What does not change.** For a user who is not listed, the same bundle gives the same answers
+as before, and without the switch file the launcher does nothing new at all. While the file
+exists, every hook run of a user the pack acts on first reads it (a lookup of at most 3 seconds,
+normally a few milliseconds), and the launcher's own deadline for the managed bundle of a
+PreToolUse run is at least one second shorter (19 s instead of 20 s; the bundle's own deadline is
+18 s). A run that would overrun is blocked, as before. A
 listed user never decides what runs for anybody else: the launcher runs as the calling user, takes
 the copy from that user's passwd home, requires the real and the effective uid to be the same and
 never root, and no environment variable or path can point it at another user's file. Users that a
 trusted `bridge-uid` proves are not the bridge user still run no hooks of this pack, listed or
-not. The managed files, the switch and `requirements.toml` stay root's. The installer, the
+not, and `/doctor` does not report the switch for them. The managed files, the switch and
+`requirements.toml` stay root's. The installer, the
 update and the self-test keep checking the root-owned pack: the self-test asks the launcher for
 the managed bundle (`CODEX_HOOKS_MANAGED_ONLY=1`, which can only take the copy out of a run), so it
 says whether the fallback works, not what the user's copy does.
 
-**How you see it.** At every start the bridge journal has
-`Codex guard is SELF-MANAGED by this user … it is NOT a security boundary`, and the sandbox line
-reads `danger-full-access (guard self-managed by this user: not a security boundary)`. `/doctor`
-shows a warning that names the switch, whether a copy is in use, and the command that switches it
-off.
+**How you see it.** `/doctor` reads the switch each time and shows a warning that names it, says
+whether a copy is in use, and gives the command that switches it off. The bridge journal says it
+at every bridge start: `Codex guard is SELF-MANAGED by this user … it is NOT a security boundary`,
+and the sandbox line reads
+`danger-full-access (guard self-managed by this user: not a security boundary)`. The switch itself
+works without a restart, so between switching it on and the next bridge start only `/doctor` shows
+it. Both describe the bridge process: a Codex started with `CODEX_HOOKS_MANAGED_ONLY` set runs the
+managed bundle whatever they say.
 
 **Switch off (rollback)** = delete the file, or install it again without that uid:
 

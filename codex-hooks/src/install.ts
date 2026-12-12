@@ -265,22 +265,26 @@ export const LAUNCHER_BUDGET_S = LOOKUP_TIMEOUT_S + LOOKUP_KILL_S + JUDGE_TIMEOU
 // A self-managed guard (scope.ts SELF_MANAGED_FILE). For a listed uid the launcher runs that user's
 // own copy of the bundle: OWN_BUNDLE below the home directory the passwd database gives for the
 // real uid (never HOME or CODEX_HOME), and only a regular file of that uid, not writable by group
-// or others, in a directory of the same kind. A copy that fails falls back to the managed bundle.
+// or others, below directories of the same kind from that home down. A copy that fails falls back
+// to the managed bundle.
 export const OWN_BUNDLE = '.config/krotov-plugin/codex-hooks.js'
 // Set (to anything) by a caller that wants the managed bundle whatever the switch says: the
 // self-test does, so it judges the root-owned pack. It can only take the own copy out of a run.
 export const MANAGED_ONLY_ENV = 'CODEX_HOOKS_MANAGED_ONLY'
-// The lookup (switch, passwd home, the copy's owner and mode) and the own copy of a PreToolUse run
-// are stopped after these seconds and killed one later. Their time comes out of bun's
-// LAUNCHER_TIMEOUT_S: the managed bundle that runs after them gets what the clock says is left, less
-// one second for the clock's rounding. So lookup + copy + fallback + kill never exceed the bun
-// deadline the judge's watchdog is sized for, and LAUNCHER_BUDGET_S does not change.
+// The lookup (switch, passwd home, the copy's owner and mode) and the own copy are stopped after
+// these seconds and killed one later, for every event. Their time comes out of bun's
+// LAUNCHER_TIMEOUT_S: the managed bundle that runs after them gets what the clock says is left
+// since the lookup started, less one second for the clock's rounding. So lookup + drain + copy +
+// fallback + kill never exceed the bun deadline (20 s + 1 s): a PreToolUse run stays inside the
+// judge's watchdog and LAUNCHER_BUDGET_S, another event inside 3 s + 21 s.
 const SELF_LOOKUP_TIMEOUT_S = 2
 const SELF_LOOKUP_KILL_S = 1
 const OWN_TIMEOUT_S = 6
 const OWN_KILL_S = 1
-const SELF_SPENT_S = SELF_LOOKUP_TIMEOUT_S + SELF_LOOKUP_KILL_S + OWN_TIMEOUT_S + OWN_KILL_S
-export const SELF_MANAGED_WORST_S = SELF_SPENT_S + (LAUNCHER_TIMEOUT_S - SELF_SPENT_S) + LAUNCHER_KILL_S
+// The least the managed bundle has left after a lookup, a drain and a copy that all ran into their
+// kill: its deadline is LAUNCHER_TIMEOUT_S less what the clock shows, less one second.
+export const SELF_MANAGED_FALLBACK_MIN_S = LAUNCHER_TIMEOUT_S
+  - (SELF_LOOKUP_TIMEOUT_S + SELF_LOOKUP_KILL_S + DRAIN_TIMEOUT_S + DRAIN_KILL_S + OWN_TIMEOUT_S + OWN_KILL_S) - 1
 // The judge's exit code when the own copy gave no verdict (inside the judge only).
 const OWN_NO_VERDICT = 11
 // The longest self-managed switch read (scope.ts MAX_SELF_EDIT_BYTES).
@@ -347,8 +351,8 @@ const otherScript = (trustedOwnerUid: number) => [
 // only digits and line breaks, no blank line, at most one trailing line break, every line 1-10
 // digits in 1..4294967294, one of them the real uid of this process. That uid is also the
 // effective one and not root. The copy: `$5` below the home the passwd database (`$4`) gives for
-// that uid, a regular file in a directory, both owned by that uid, not group/other-writable, no
-// symlinks.
+// that uid, a regular file; it, the home and every directory between them owned by that uid, not
+// group/other-writable, no symlinks.
 const selfScript = (trustedOwnerUid: number) => [
   `trusted=$(find "$1" "$2" "$3" -prune \\( -type d -o -type f -size -${SELF_MANAGED_MAX_BYTES + 1}c \\) -user ${trustedOwnerUid} ! -perm /022 2>/dev/null | wc -l) || exit 1`,
   '[ "$trusted" -eq 3 ] || exit 1',
@@ -368,10 +372,16 @@ const selfScript = (trustedOwnerUid: number) => [
   '[ "$listed" -eq 1 ] || exit 1',
   'home=$("$4" passwd "$me" | cut -d: -f6) || exit 1',
   'case $home in /*) ;; *) exit 1;; esac',
-  'own=$home/$5',
-  'dir=$(find "${own%/*}" -prune -type d -user "$me" ! -perm /022 2>/dev/null | wc -l) || exit 1',
+  'own=$home',
+  'rest=$5',
+  'while :; do',
+  '  dir=$(find "$own" -prune -type d -user "$me" ! -perm /022 2>/dev/null | wc -l) || exit 1',
+  '  [ "$dir" -eq 1 ] || exit 1',
+  '  case $rest in */*) own=$own/${rest%%/*}; rest=${rest#*/};; *) break;; esac',
+  'done',
+  'own=$own/$rest',
   'file=$(find "$own" -prune -type f -user "$me" ! -perm /022 2>/dev/null | wc -l) || exit 1',
-  '[ "$dir" -eq 1 ] && [ "$file" -eq 1 ] || exit 1',
+  '[ "$file" -eq 1 ] || exit 1',
   'printf "%s\\n" "$own"',
 ].join('\n')
 
@@ -405,8 +415,9 @@ const selfScript = (trustedOwnerUid: number) => [
 // - PreToolUse: the judge first asks the copy, in a subshell and under OWN_TIMEOUT_S. Its deny and
 //   its well-formed allow are the answer. Everything else (a crash, a timeout, any other output) is
 //   no verdict: the managed bundle then decides as above, with the time that is left.
-// - other events: stdin is read once, the copy runs, and its output is the answer when it exits 0;
-//   otherwise the managed bundle runs on the same input.
+// - other events: stdin is read once (DRAIN_TIMEOUT_S), the copy runs under OWN_TIMEOUT_S, and its
+//   output is the answer when it exits 0; otherwise the managed bundle runs on the same input with
+//   the time that is left.
 // Needs GNU coreutils (timeout, mktemp, head, tr, wc, cat, id, printf, rm, date, cut), sed, findutils
 // (find -perm /022) and getent for the self-managed lookup.
 export function launcherScript(managedDir: string,
@@ -486,15 +497,26 @@ export function launcherScript(managedDir: string,
     `  [ -n "$started" ] && own=$("$T" -k ${SELF_LOOKUP_KILL_S} ${SELF_LOOKUP_TIMEOUT_S} /bin/sh -c '${selfScript(trustedOwnerUid)}' sh ${quote(dirname(managedDir))} ${quote(managedDir)} ${quote(switchFile)} ${quote(getent)} ${quote(ownRel)} </dev/null 2>/dev/null) || own=`,
     '  case $own in /*) ;; *) own=;; esac',
     'fi',
+    // What the managed bundle may still use once the switch was looked up (and the copy has run).
+    'left() {',
+    '  [ -n "$started" ] || return 0',
+    '  now=$(date +%s) || fail "часы не прочитаны" 1',
+    `  ${number('now', 'fail "часы не прочитаны" 1')}`,
+    `  limit=$((${timeoutS} - (now - started) - 1))`,
+    '  [ "$limit" -ge 1 ] || fail "не осталось времени" 1',
+    '}',
     `if [ "$stage" != ${JUDGE_ARG} ]; then`,
     '  if [ -n "$own" ]; then',
-    '    call=$(cat)',
+    `    call=$("$T" -k ${DRAIN_KILL_S} ${DRAIN_TIMEOUT_S} cat) || fail "вызов не прочитан" 1`,
     '    bundle=$own',
-    `    answer=$(printf '%s' "$call" | hook) && {`,
+    `    limit=${ownTimeoutS}`,
+    // The copy's stderr is dropped, with the shell's own note about a copy it had to kill.
+    `    answer=$({ printf '%s' "$call" | hook; } 2>/dev/null) && {`,
     `      [ -n "$answer" ] && printf '%s\\n' "$answer"`,
     '      exit 0',
     '    }',
     `    bundle=./${BUNDLE}`,
+    '    left',
     `    printf '%s' "$call" | hook`,
     '    exit "$?"',
     '  fi',
@@ -592,12 +614,7 @@ export function launcherScript(managedDir: string,
     `  bundle=./${BUNDLE}`,
     'fi',
     // The switch exists: the managed bundle gets what the lookup and the copy left of bun's time.
-    'if [ -n "$started" ]; then',
-    '  now=$(date +%s) || fail "часы не прочитаны" 1',
-    `  ${number('now', 'fail "часы не прочитаны" 1')}`,
-    `  limit=$((${timeoutS} - (now - started) - 1))`,
-    '  [ "$limit" -ge 1 ] || fail "не осталось времени" 1',
-    'fi',
+    'left',
     'verdict',
     ''].join('\n')
 }
@@ -903,21 +920,28 @@ export function passwdHome(uid: number): string | undefined {
   }
 }
 
-// Whether the owner's self-managed switch lists `uid`, and whether the launcher would run that
-// user's own copy right now (the same owner, type and mode test as selfScript). Reads only.
+// Whether the owner's self-managed switch counts for `uid`, and whether the launcher would run that
+// user's own copy right now (the same owner, type and mode test as selfScript). A user a trusted
+// bridge-uid proves is not the bridge is not listed here: the launcher runs nothing for it before
+// it looks at the switch. Reads only.
 export type SelfManagedState = { listed: false } | { listed: true; copy: string | undefined; inUse: boolean }
 
 export function selfManagedState(etc = ETC_CODEX, uid: number | undefined = process.getuid?.(), trust: OwnerTrust = rootOnly,
   homeOf: (uid: number) => string | undefined = passwdHome, ownRel = OWN_BUNDLE): SelfManagedState {
-  const listed = readSelfManagedUids(join(etc, 'hooks'), trust)
+  const managedDir = join(etc, 'hooks')
+  const listed = readSelfManagedUids(managedDir, trust)
   if (uid === undefined || !listed.ok || !listed.uids.includes(uid)) return { listed: false }
+  const bridge = readBridgeUid(managedDir, trust)
+  if (bridge.ok && bridge.uid !== uid) return { listed: false }
   const home = homeOf(uid)
   if (!home) return { listed: true, copy: undefined, inUse: false }
   const copy = `${home}/${ownRel}`
   const mine = (path: string, kind: 'isFile' | 'isDirectory') => {
     try { const stat = lstatSync(path); return stat[kind]() && stat.uid === uid && (stat.mode & 0o022) === 0 } catch { return false }
   }
-  return { listed: true, copy, inUse: mine(dirname(copy), 'isDirectory') && mine(copy, 'isFile') }
+  // The home and every directory below it down to the copy.
+  const dirs = ownRel.split('/').slice(0, -1).reduce<string[]>((all, part) => [...all, `${all[all.length - 1]}/${part}`], [home])
+  return { listed: true, copy, inUse: dirs.every(dir => mine(dir, 'isDirectory')) && mine(copy, 'isFile') }
 }
 
 // The doctor line for a user whose guard is self-managed; nothing for everyone else.

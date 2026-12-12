@@ -10,11 +10,14 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
   missing, malformed or untrusted file lists nobody). For a listed user the managed launcher
   runs that user's own copy of the bundle, `~/.config/krotov-plugin/codex-hooks.js` in the
   home the passwd database names (never `HOME` or `CODEX_HOME`), when it is a regular file of
-  that user that nobody else can write; a copy that crashes, hangs or answers nonsense falls
-  back to the managed bundle in the same run. Being listed includes editing the user's own
-  `AGENTS.md`. **This removes a protection:** for a listed user the guard is not a security
-  boundary, and the bridge journal and `/doctor` say so. Nothing changes for users who are
-  not listed, and a listed user cannot change what runs for anybody else. The launcher
+  that user, not writable by group or others, below directories of the same kind; a copy
+  that crashes, hangs or answers nonsense falls back to the managed bundle in the same run.
+  Being listed includes editing the user's own `AGENTS.md`. **This removes a protection:**
+  for a listed user the guard is not a security boundary, and the bridge journal and
+  `/doctor` say so. Users who are not listed get the same answers from the same bundle (while
+  the switch file exists, a hook run also reads it and the launcher's deadline for a
+  PreToolUse run is one second shorter), and a listed user cannot change what runs for
+  anybody else. The launcher
   `/etc/codex/hooks/run` and the bundle change, so the updater asks for the usual `sudo`
   line. Read [the risk, the steps and the rollback](codex-hooks/README.md#letting-one-agent-own-its-guard-self-managed)
   first.

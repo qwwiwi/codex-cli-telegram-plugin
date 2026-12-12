@@ -288,7 +288,9 @@ test('[self-managed] the doctor reports a self-managed guard next to the managed
   const note = { status: 'warning' as const, message: 'Хуки Codex: self-managed fixture' }
   const withSwitch = await checkInstallation({ env: { KROT_CODEX_HOOKS: '1' }, selfManaged: note })
   const messages = withSwitch.checks.map(check => check.message)
-  expect(messages.indexOf(note.message)).toBe(messages.indexOf('Managed hooks fixture') + 1)
+  expect(messages.indexOf(note.message)).toBeGreaterThan(messages.indexOf('Managed hooks fixture'))
+  // The hook checks may be off: the switch is reported all the same.
+  expect((await checkInstallation({ selfManaged: note })).checks.map(check => check.message)).toContain(note.message)
   const without = await checkInstallation({ env: { KROT_CODEX_HOOKS: '1' } })
   expect(without.checks.map(check => check.message)).not.toContain(note.message)
   expect(without.checks.length).toBe(withSwitch.checks.length - 1)

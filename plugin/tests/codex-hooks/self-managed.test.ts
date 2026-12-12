@@ -8,7 +8,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runHook } from '../../../codex-hooks/src/entry.js'
-import { BLOCK_PREFIX, LAUNCHER_BUDGET_S, launcherScript, stageManaged, MANAGED_ONLY_ENV, OWN_BUNDLE, SELF_MANAGED_WORST_S, selfManagedCheck, selfManagedState, selfTest } from '../../../codex-hooks/src/install.js'
+import { BLOCK_PREFIX, LAUNCHER_BUDGET_S, launcherScript, stageManaged, MANAGED_ONLY_ENV, OWN_BUNDLE, SELF_MANAGED_FALLBACK_MIN_S, selfManagedCheck, selfManagedState, selfTest } from '../../../codex-hooks/src/install.js'
 import { BRIDGE_UID_FILE, instructionsSelfEdit, MANAGED_DIR_ENV, readSelfManagedUids, SELF_MANAGED_FILE, selfManaged } from '../../../codex-hooks/src/scope.js'
 import type { Runner } from '../../../codex-hooks/src/types.js'
 import { reportSandboxAtStartup, sandboxStartupLine, selfManagedStartupLine } from '../../src/codex/full-access.js'
@@ -41,7 +41,7 @@ beforeEach(() => {
   log = join(root, 'bun.log')
   mkdirSync(managedDir, { recursive: true })
   mkdirSync(copyDir, { recursive: true })
-  for (const dir of [etc, managedDir, home, copyDir]) chmodSync(dir, 0o755)
+  for (const dir of [etc, managedDir, home, join(home, '.config'), copyDir]) chmodSync(dir, 0o755)
 })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
@@ -118,10 +118,16 @@ describe('the launcher: whose bundle runs', () => {
       expect({ mode, ...launch(launcher) }).toEqual({ mode, ...blockedBy('MANAGED') })
     }
     put(copy, ALLOW)
-    for (const mode of [0o775, 0o757]) {
-      chmodSync(copyDir, mode)
-      expect({ mode, ...launch(launcher) }).toEqual({ mode, ...blockedBy('MANAGED') })
+    // Every directory from the passwd home down to the copy must be the user's alone.
+    for (const dir of [copyDir, join(home, '.config'), home]) {
+      for (const mode of [0o775, 0o757]) {
+        chmodSync(dir, mode)
+        expect({ dir, mode, ...launch(launcher) }).toEqual({ dir, mode, ...blockedBy('MANAGED') })
+        expect({ dir, mode, ...selfManagedState(etc, myUid, anyOwner, () => home) }).toEqual({ dir, mode, listed: true, copy, inUse: false })
+      }
+      chmodSync(dir, 0o755)
     }
+    expect(selfManagedState(etc, myUid, anyOwner, () => home)).toEqual({ listed: true, copy, inUse: true })
     // The directory itself a symlink to a directory with a good copy.
     chmodSync(copyDir, 0o755)
     const elsewhere = join(root, 'elsewhere')
@@ -131,7 +137,7 @@ describe('the launcher: whose bundle runs', () => {
     symlinkSync(elsewhere, copyDir)
     expect(launch(launcher)).toEqual(blockedBy('MANAGED'))
     expect(ran().every(bundle => bundle === './codex-hooks.js')).toBe(true)
-    expect(ran().length).toBe(7)
+    expect(ran().length).toBe(11)
   })
 
   test('[self-managed] a copy owned by another uid is not run', () => {
@@ -216,7 +222,9 @@ describe('the launcher: a broken copy falls back to the managed bundle', () => {
     // The lookup (2 s + 1 s kill) and the copy (6 s + 1 s kill) are taken out of bun's 20 s.
     expect(script).toMatch(/own=\$\("\$T" -k 1 2 \/bin\/sh -c '[^']*passwd "\$me"/)
     expect(script).toContain('limit=6')
-    expect(SELF_MANAGED_WORST_S).toBe(21)
+    // What the managed bundle has left at the least: 20 - (lookup 3 + drain 3 + copy 7) - 1.
+    expect(SELF_MANAGED_FALLBACK_MIN_S).toBe(6)
+    expect(script).toContain('limit=$((20 - (now - started) - 1))')
     expect(LAUNCHER_BUDGET_S).toBe(29)
     expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' PreToolUse judge "$$"`)
   })
@@ -227,10 +235,20 @@ describe('the launcher: a broken copy falls back to the managed bundle', () => {
     expect(launch(fixture({ own: 'echo half\nexit 2\n', managed: ECHO('MANAGED') }), 'UserPromptSubmit', '{"a":1}'))
       .toEqual({ code: 0, stdout: 'MANAGED:UserPromptSubmit:{"a":1}', stderr: '' })
     expect(ran()).toEqual([copy, copy, ...MANAGED_RAN])
+    // A hanging copy is cut after its own deadline, not bun's: the managed bundle answers in time.
+    writeSwitch(`${myUid}\n`)
+    let started = Date.now()
+    expect(launch(fixture({ own: 'trap "" TERM\nsleep 30\n', managed: ECHO('MANAGED'), ownTimeoutS: 1, timeoutS: 8 }), 'Stop', '{"a":1}'))
+      .toEqual({ code: 0, stdout: 'MANAGED:Stop:{"a":1}', stderr: '' })
+    expect(Date.now() - started).toBeLessThan(5_000)
+    // Both hang: the run still ends inside bun's deadline (here 5 s + 1 s kill), not after two of them.
+    started = Date.now()
+    expect(launch(fixture({ own: 'trap "" TERM\nsleep 30\n', managed: 'sleep 30\n', ownTimeoutS: 1, timeoutS: 5 }), 'Stop', '{"a":1}').code).toBe(124)
+    expect(Date.now() - started).toBeLessThan(7_000)
     // Not listed: the input goes straight to the managed bundle, as before.
     writeSwitch(`${myUid + 1}\n`)
     expect(launch(fixture({ own: ECHO('OWN'), managed: ECHO('MANAGED') }), 'Stop', '{"a":1}\n')).toEqual({ code: 0, stdout: 'MANAGED:Stop:{"a":1}\n', stderr: '' })
-  })
+  }, 30_000)
 })
 
 describe('the switch file: the shell and the reader agree', () => {
@@ -332,6 +350,12 @@ describe('what the doctor, the bridge and the self-test say', () => {
     expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: true, copy, inUse: true })
     expect(selfManagedState(etc, myUid + 1, anyOwner, passwd)).toEqual({ listed: false })
     expect(selfManagedState(etc, myUid, undefined, passwd)).toEqual({ listed: false })
+    // A user a trusted bridge-uid proves is not the bridge: the launcher runs nothing for it, listed or not.
+    put(join(managedDir, BRIDGE_UID_FILE), `${myUid + 1}\n`)
+    expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: false })
+    expect(selfManagedCheck(etc, myUid, anyOwner, passwd)).toBeUndefined()
+    put(join(managedDir, BRIDGE_UID_FILE), `${myUid}\n`)
+    expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: true, copy, inUse: true })
     chmodSync(copy, 0o664)
     expect(selfManagedState(etc, myUid, anyOwner, passwd)).toEqual({ listed: true, copy, inUse: false })
     chmodSync(copy, 0o644)

@@ -377,12 +377,12 @@ export async function runDoctor(
       () => workspace ? list(env, workspace) : Promise.reject(new Error('no workspace'))))
     // main is protected by GitHub, not by the hooks: warn when the workspace repo has no ruleset.
     checks.push((probes.managedCheck ?? managedCheck)())
-    // Said plainly, whatever the managed check found: this user's guard is its own.
-    const selfManaged = (probes.selfManagedCheck ?? selfManagedCheck)()
-    if (selfManaged) checks.push(selfManaged)
     const ruleset = workspace ? rulesetCheck(spawnRun, workspace) : undefined
     if (ruleset) checks.push(ruleset)
   }
+  // Said plainly, with or without the hook checks and whatever they found: this user's guard is its own.
+  const selfManaged = (probes.selfManagedCheck ?? selfManagedCheck)()
+  if (selfManaged) checks.push(selfManaged)
 
   const token = env.TELEGRAM_BOT_TOKEN
   if (!token || !/^\d+:[\w-]+$/.test(token)) {
