@@ -98,6 +98,14 @@ describe('the switch file: who is switched on', () => {
     if (process.getuid?.() !== 0) expect(instructionsSelfEdit(env(), LISTED)).toBeUndefined()
   })
 
+  test('[self-edit] a switch file with a wrong owner inside trusted directories is not honoured', () => {
+    // The fixture cannot chown, so the owner test answers by turn: the parent, the managed dir, the file.
+    let asked = 0
+    const onlyTheDirectories = () => ++asked <= 2
+    expect(instructionsSelfEdit(env(), LISTED, onlyTheDirectories)).toBeUndefined()
+    expect(asked).toBe(3)
+  })
+
   test('[self-edit] a switch file writable by group or others is not honoured', () => {
     for (const mode of [0o664, 0o646, 0o666]) {
       writeSwitch(`${LISTED}\n`, mode)
