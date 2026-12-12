@@ -8,8 +8,14 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 - The owner can let the agent of one Linux user edit its own `AGENTS.md` and
   `AGENTS.override.md`: root lists the uid in `/etc/codex/hooks/instructions-self-edit`.
   Without that file, or when it is malformed, a symlink or not root's, the files stay
-  locked as before; deleting the file switches it off. Nothing else is relaxed, and
-  `/doctor` and bridge startup no longer ask for `chattr +i` for a listed user. A
+  locked as before; deleting the file switches it off. For a listed user the guard changes
+  one answer: a command or patch that names one of those two regular files by its exact
+  path is allowed. The Codex home as a whole, globs, recursive commands and a symlinked
+  `AGENTS.md` stay denied, and the switch adds no deny. The hooks, the switch and other
+  users' files are protected by root ownership and file permissions, not by this check.
+  Only the managed install pins the switch's directory; a user-level install reads it
+  from its caller's environment. `/doctor` and bridge startup no longer ask for
+  `chattr +i` for a listed user. A
   prompt-injected agent can then rewrite its own rules, and the change survives
   restarts: read [the risk, install and rollback](codex-hooks/README.md#letting-one-agent-edit-its-own-instruction-files)
   first.

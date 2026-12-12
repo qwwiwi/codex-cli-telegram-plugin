@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ownerInstructionsHome } from '../../src/codex/owner-instructions-lock.js'
@@ -119,25 +119,68 @@ test('the bridge startup guards the owner lock probe with the proxy setting', ()
 
 const SELF_EDIT_NOTE = 'агент правит этот файл сам – так решил владелец'
 
-test('with self-edit switched on, a mutable or unverifiable instruction file is a plain fact, not a chattr warning', async () => {
+test('with self-edit switched on, a mutable instruction file is a plain fact, not a chattr warning', async () => {
   const { ownerInstructionChecks } = await import('../../src/codex/owner-instructions-lock.js')
   const main = create('AGENTS.md')
   const override = create('AGENTS.override.md')
-  const mutable = (path: string) => `--------------e------- ${path}\n`
-  const missingLsattr = () => { throw Object.assign(new Error('lsattr unavailable'), { code: 'ENOENT' }) }
-  for (const probe of [mutable, missingLsattr]) {
-    const checks = ownerInstructionChecks(codexHome, probe, true)
-    expect(checks.map(check => check.status)).toEqual(['ok', 'ok'])
-    for (const [index, path] of [main, override].entries()) {
-      expect(checks[index]?.message).toContain(path)
-      expect(checks[index]?.message).toContain(SELF_EDIT_NOTE)
-      expect(checks[index]?.message).not.toContain('chattr')
-      expect(checks[index]?.message).not.toContain('NOT protected')
-    }
+  const checks = ownerInstructionChecks(codexHome, path => `--------------e------- ${path}\n`, true)
+  expect(checks.map(check => check.status)).toEqual(['ok', 'ok'])
+  for (const [index, path] of [main, override].entries()) {
+    expect(checks[index]?.message).toContain(path)
+    expect(checks[index]?.message).toContain(SELF_EDIT_NOTE)
+    expect(checks[index]?.message).not.toContain('chattr')
+    expect(checks[index]?.message).not.toContain('NOT protected')
   }
   // A file the owner still keeps immutable is reported as it is.
   expect(ownerInstructionChecks(codexHome, path => `----i---------e------- ${path}\n`, true)[0])
     .toEqual({ status: 'ok', message: expect.stringContaining(`${main}: protected`) })
+})
+
+test('with self-edit switched on, an attribute that could not be checked is reported as unchecked, not as writable', async () => {
+  const { ownerInstructionChecks } = await import('../../src/codex/owner-instructions-lock.js')
+  const main = create('AGENTS.md')
+  const missingLsattr = () => { throw Object.assign(new Error('lsattr unavailable'), { code: 'ENOENT' }) }
+  const checks = ownerInstructionChecks(codexHome, missingLsattr, true)
+  expect(checks).toHaveLength(1)
+  expect(checks[0]?.status).toBe('ok')
+  expect(checks[0]?.message).toContain(main)
+  expect(checks[0]?.message).toContain('не удалось проверить атрибут через lsattr')
+  expect(checks[0]?.message).toContain('владелец разрешил агенту править этот файл')
+  expect(checks[0]?.message).not.toContain(SELF_EDIT_NOTE)
+  expect(checks[0]?.message).not.toContain('sudo chattr')
+})
+
+test('with self-edit switched on, an absent AGENTS.md is reported as absent', async () => {
+  const { ownerInstructionChecks } = await import('../../src/codex/owner-instructions-lock.js')
+  const checks = ownerInstructionChecks(codexHome, path => `--------------e------- ${path}\n`, true)
+  expect(checks).toHaveLength(1)
+  expect(checks[0]?.status).toBe('ok')
+  expect(checks[0]?.message).toContain(join(codexHome, 'AGENTS.md'))
+  expect(checks[0]?.message).toContain('файл отсутствует')
+  expect(checks[0]?.message).toContain('владелец разрешил агенту создать и править его')
+  expect(checks[0]?.message).not.toContain(SELF_EDIT_NOTE)
+  expect(checks[0]?.message).not.toContain('sudo chattr')
+})
+
+test('with self-edit switched on, a symlinked instruction file is a problem without the chattr advice', async () => {
+  const { ownerInstructionChecks, reportOwnerInstructionsAtStartup } = await import('../../src/codex/owner-instructions-lock.js')
+  const main = join(codexHome, 'AGENTS.md')
+  symlinkSync(join(root, 'draft'), main)
+  const mutable = (path: string) => `--------------e------- ${path}\n`
+  const checks = ownerInstructionChecks(codexHome, mutable, true)
+  expect(checks).toHaveLength(1)
+  expect(checks[0]?.status).toBe('warning')
+  expect(checks[0]?.message).toContain(main)
+  expect(checks[0]?.message).toContain('путь должен указывать на обычный файл')
+  expect(checks[0]?.message).not.toContain('chattr')
+  expect(checks[0]?.message).not.toContain(SELF_EDIT_NOTE)
+  const notices: string[] = []
+  await reportOwnerInstructionsAtStartup(codexHome, () => {}, async text => { notices.push(text) }, mutable, true)
+  expect(notices).toHaveLength(1)
+  expect(notices[0]).toContain(main)
+  expect(notices[0]).not.toContain('chattr')
+  // Without the switch the same file keeps the owner command.
+  expect(ownerInstructionChecks(codexHome, mutable, false)[0]?.message).toContain(`sudo chattr +i '${main}'`)
 })
 
 test('with self-edit switched off, the lock check answers as before', async () => {

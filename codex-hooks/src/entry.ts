@@ -8,7 +8,7 @@ import { dispatch } from './dispatch.js'
 import { invokingHome } from './home.js'
 import { createGbrain, mcpUrlFromToml, tokenFromEnvFile } from './mcp.js'
 import { patchText } from './pre.js'
-import { ALLOW_TOKEN, CONTEXT_PREFIX, CONTEXT_SUFFIX, DENY_EXIT, hookScope, instructionsSelfEdit, type Scope, type SelfEdit } from './scope.js'
+import { ALLOW_TOKEN, CONTEXT_PREFIX, CONTEXT_SUFFIX, DENY_EXIT, hookScope, instructionsSelfEdit, type Scope } from './scope.js'
 import { knownSecrets, scrub } from './secrets.js'
 import { commandOf, SHELL_TOOLS } from './shell.js'
 import { record, type Gbrain, type HookContext, type HookEvent, type McpClient, type Runner } from './types.js'
@@ -74,7 +74,7 @@ function readableToolCall(parsed: unknown): boolean {
 // the default switchboard, no MCP and no workspace; every other event answers nothing.
 export async function runHook(eventName: string | undefined, stdin: string,
   env: Record<string, string | undefined>, home: string, run: Runner, scope: Scope = 'full',
-  selfEditOf: (env: Record<string, string | undefined>) => SelfEdit | undefined = instructionsSelfEdit): Promise<string> {
+  selfEditOf: (env: Record<string, string | undefined>) => boolean = instructionsSelfEdit): Promise<string> {
   if (silentFor(eventName, scope)) return ''
   const stateDir = env.CODEX_HOOKS_STATE_DIR ?? join(env.XDG_STATE_HOME ?? join(home, '.local', 'state'), 'krotov-plugin', 'codex-hooks')
   const logFile = join(stateDir, 'hooks.log')
@@ -104,8 +104,7 @@ export async function runHook(eventName: string | undefined, stdin: string,
   const codexHome = env.CODEX_HOME || join(home, '.codex')
   // Only the safety guard asks; the switch is read once per PreToolUse run, so a change by root
   // applies to the next tool call.
-  const selfEdit = event === 'PreToolUse' ? selfEditOf(env) : undefined
-  const selfEditField = selfEdit ? { selfEdit } : {}
+  const selfEditField = event === 'PreToolUse' && selfEditOf(env) ? { selfEdit: true } : {}
   if (scope === 'safety') {
     const ctx: HookContext = {
       event, input, config: DEFAULT_CONFIG, home, codexHome, stateDir, run, log, now: () => Date.now(),

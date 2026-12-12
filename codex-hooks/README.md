@@ -403,30 +403,43 @@ not undo what the agent wrote while it was on: review the instruction files befo
 
 **When the switch counts.** Only when all of this holds; otherwise the files are locked as before:
 
-- the hook runs from the managed pack in `/etc/codex` (a user-level install in `hooks.json` has no
-  switch);
+- the hook process is told where the managed pack is (`CODEX_HOOKS_MANAGED_DIR`) and its real uid
+  is in the list. The managed launcher in `/etc/codex/hooks` sets that directory itself in a clean
+  environment, so in the managed install the agent cannot point the hook at another file. A
+  user-level install (`hooks.json`) has no launcher: it sees the variable only if its caller's
+  environment carries it. The rules below still apply there, so the file it names must be root's;
 - the file is a regular file, not a symlink, owned by root and not writable by group or others, in
   directories that pass the same test (the rule `bridge-uid` is trusted under);
 - it holds nothing but uids: 1 to 10 digits per line, lines separated by one line break, at most
   one trailing line break, at most 1024 bytes. No blank lines, spaces, comments or names, and never
   `0`. One malformed line locks every user.
 
-**What changes for a listed uid, and what does not.** The PreToolUse guard lets that user write
-exactly two paths: its own `$CODEX_HOME/AGENTS.md` and `AGENTS.override.md`. Every other rule of
-the guard answers as before, and a command that touches the Codex home as a whole (`rm -r ~/.codex`,
-`chmod -R`, moving the directory) is still denied. Because this agent can now persist its own
-rules, the guard also denies it, in every write form it knows, writes to `/etc/codex/hooks/`
-(hook files, `bridge-uid`, the switch itself), to `/etc/codex/requirements.toml`, and to
-`AGENTS.md` / `AGENTS.override.md` in `<another home>/.codex` (homes next to the user's own home,
-and `/root`), including through a symlink. Those paths are root's or another user's, so the file
-permissions already refuse the write; the guard's deny is the early answer. For users who are not
-listed, nothing changes.
+**What changes for a listed uid, and what does not.** One thing changes: a command or patch that
+names the user's own `$CODEX_HOME/AGENTS.md` or `AGENTS.override.md` directly, as an exact path,
+is no longer denied by the owner check. Every other answer of the guard is the same as without
+the switch:
+
+- a command that reaches the files through the Codex home as a whole, a glob or a recursive
+  operation (`rm -rf ~/.codex/*`, `chmod -R 700 ~/.codex`, `mv ~/.codex …`, `tee ~/.codex/AGENTS*.md`)
+  is still denied; the agent edits its two files one at a time;
+- an own `AGENTS.md` (or override) that is a symlink stays closed, both the link and the file it
+  points at, and so does a symlink elsewhere that points at an own file;
+- every other rule (`sudo`, secrets, destructive commands, the git gate) is untouched, and the
+  switch adds no deny of its own.
+
+The switch does not make the guard watch any other path. The managed hooks in `/etc/codex/hooks/`,
+`/etc/codex/requirements.toml`, the switch file itself and other users' instruction files are
+protected by root ownership and file permissions, not by this check: the agent's user cannot write
+them, with or without the switch. For users who are not listed, nothing changes.
 
 Bridge startup and `/doctor` stop asking for `chattr +i` on the instruction files of a listed
-user: `/doctor` shows «агент правит этот файл сам – так решил владелец» for each of them, and startup
-sends no notice. A file the owner still keeps immutable is shown as protected. Users that a
-trusted `bridge-uid` proves are not the bridge user run no hooks of this pack at all (see above),
-so for them the switch changes nothing: their files are guarded by `chattr +i` alone.
+user. `/doctor` shows «агент правит этот файл сам – так решил владелец» for a writable file, says so
+when the file is absent or when its attribute could not be checked with `lsattr`, and shows a file
+the owner still keeps immutable as protected; for these states startup sends no notice. A path
+that is a symlink or not a regular file is still reported as a problem by both, without the
+`chattr +i` command. Users that a trusted `bridge-uid` proves are not the bridge user run no hooks
+of this pack at all (see above), so for them the switch changes nothing: their files are guarded
+by `chattr +i` alone.
 
 ## The Codex hook contract (verified)
 

@@ -138,20 +138,15 @@ export function readSelfEditUids(managedDir: string, trust: OwnerTrust = rootOnl
   return uids.every(validUid) ? { ok: true, uids } : malformed
 }
 
-// Set for a hook run whose user the owner let edit its own instruction files.
-export interface SelfEdit {
-  // The managed dir the switch was read from: the guard keeps it closed to this user.
-  managedDir: string
-}
-
 // Whether `uid` (the real uid of this process) is listed in the trusted switch of the managed dir
-// the launcher named. No managed dir (a user-level install), no uid, no trusted switch: undefined.
+// named in the environment (the managed launcher sets it). No managed dir, no uid, no trusted
+// switch: false.
 export function instructionsSelfEdit(env: Record<string, string | undefined>, uid: number | undefined = process.getuid?.(),
-  trust: OwnerTrust = rootOnly): SelfEdit | undefined {
+  trust: OwnerTrust = rootOnly): boolean {
   const managedDir = env[MANAGED_DIR_ENV]
-  if (!managedDir || uid === undefined) return undefined
+  if (!managedDir || uid === undefined) return false
   const listed = readSelfEditUids(managedDir, trust)
-  return listed.ok && listed.uids.includes(uid) ? { managedDir } : undefined
+  return listed.ok && listed.uids.includes(uid)
 }
 
 export function hookScope(env: Record<string, string | undefined>, uid: number | undefined = process.getuid?.(),

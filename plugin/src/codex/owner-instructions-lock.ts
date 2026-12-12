@@ -17,7 +17,7 @@ export function ownerInstructionsHome(env: NodeJS.ProcessEnv, cwd = process.cwd(
 // same reader as the PreToolUse guard: a missing, malformed or untrusted switch means locked.
 export function instructionsSelfEditOn(etc = ETC_CODEX, uid: number | undefined = process.getuid?.(),
   trust: OwnerTrust = rootOnly): boolean {
-  return instructionsSelfEdit({ [MANAGED_DIR_ENV]: join(etc, 'hooks') }, uid, trust) !== undefined
+  return instructionsSelfEdit({ [MANAGED_DIR_ENV]: join(etc, 'hooks') }, uid, trust)
 }
 
 function readAttributes(path: string): string {
@@ -61,10 +61,20 @@ function checkFiles(codexHome: string, read: typeof readAttributes, startup: boo
     const path = join(codexHome, name)
     const protection = fileProtection(path, read)
     if (protection === 'missing' && (startup || name === 'AGENTS.override.md')) continue
-    // Switched on by the owner: a writable file is what was asked for, not a missing lock.
-    if (selfEdit && protection !== 'protected' && protection !== 'invalid') {
-      checks.push({ status: 'ok', message: `${OWNER_INSTRUCTIONS_CHECK_PREFIX}${path}: агент правит этот файл сам – так решил владелец ` +
-        `(переключатель ${join(ETC_CODEX, 'hooks', SELF_EDIT_FILE)})` })
+    // Switched on by the owner: a writable file is what was asked for, not a missing lock. Each
+    // state is reported as what it is, and none of them asks for chattr +i.
+    if (selfEdit && protection !== 'protected') {
+      const label = OWNER_INSTRUCTIONS_CHECK_PREFIX + path
+      const by = `(переключатель ${join(ETC_CODEX, 'hooks', SELF_EDIT_FILE)})`
+      checks.push(protection === 'invalid'
+        // The guard does not open a symlink to a listed user either (codex-hooks safety.ts).
+        ? { status: 'warning', message: `${label}: путь должен указывать на обычный файл. Пока это ссылка или не файл, агент править его не может, ` +
+          `хотя владелец это разрешил ${by}` }
+        : { status: 'ok', message: `${label}: ${{
+          mutable: 'агент правит этот файл сам – так решил владелец',
+          missing: 'файл отсутствует; владелец разрешил агенту создать и править его',
+          unverified: 'владелец разрешил агенту править этот файл; не удалось проверить атрибут через lsattr, поэтому неизвестно, открыт ли файл для записи',
+        }[protection]} ${by}` })
       continue
     }
     if (name === 'AGENTS.override.md' && protection === 'mutable') {
