@@ -5,6 +5,40 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 
 ## Unreleased
 
+- Off by default: the owner can let the agent of one Linux user own its guard. Root lists the
+  uid in `/etc/codex/hooks/self-managed` (same trust rules as `instructions-self-edit`; a
+  missing, malformed or untrusted file lists nobody). For a listed user the managed launcher
+  runs that user's own copy of the bundle, `~/.config/krotov-plugin/codex-hooks.js` in the
+  home the passwd database names (never `HOME` or `CODEX_HOME`), when it is a regular file of
+  that user, not writable by group or others, below directories of the same kind; a copy
+  that crashes, hangs, prints too much or answers anything outside the event's contract falls
+  back to the managed bundle in the same run. A listed user is served in full also when
+  `bridge-uid` names another user. Being listed includes editing the user's own `AGENTS.md`. **This removes a protection:**
+  for a listed user the guard is not a security boundary, and the bridge journal and
+  `/doctor` say so. Users who are not listed get the same answers from the same bundle (while
+  the switch file exists, a hook run also reads it and the launcher's deadline for a
+  PreToolUse run is one second shorter), and a listed user cannot change what runs for
+  anybody else. The launcher
+  `/etc/codex/hooks/run` and the bundle change. An existing installation keeps working with
+  the launcher it has as long as there is no switch file; before you create the file, run
+  `./install.sh --hooks` and the `sudo` line it prints. Read [the risk, the steps and the rollback](codex-hooks/README.md#letting-one-agent-own-its-guard-self-managed)
+  first.
+
+- The owner can let the agent of one Linux user edit its own `AGENTS.md` and
+  `AGENTS.override.md`: root lists the uid in `/etc/codex/hooks/instructions-self-edit`.
+  Without that file, or when it is malformed, a symlink or not root's, the files stay
+  locked as before; deleting the file switches it off. For a listed user the guard changes
+  one answer: a command or patch that names one of those two regular files by its exact
+  path is allowed. The Codex home as a whole, globs, recursive commands and a symlinked
+  `AGENTS.md` stay denied, and the switch adds no deny. The hooks, the switch and other
+  users' files are protected by root ownership and file permissions, not by this check.
+  Only the managed install pins the switch's directory; a user-level install reads it
+  from its caller's environment. `/doctor` and bridge startup no longer ask for
+  `chattr +i` for a listed user. A
+  prompt-injected agent can then rewrite its own rules, and the change survives
+  restarts: read [the risk, install and rollback](codex-hooks/README.md#letting-one-agent-edit-its-own-instruction-files)
+  first.
+
 - `./update.sh` also upgrades Codex CLI installations managed by npm in the user's
   home directory, even when the bridge is current. Use `--no-codex-update` to skip it.
   The updated CLI supplies new models in **/cc → Модель** after a restart. The

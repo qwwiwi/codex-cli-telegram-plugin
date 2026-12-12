@@ -1,0 +1,124 @@
+#!/bin/sh
+# krotov-plugin codex-hooks: root-owned launcher of the managed hooks.
+PATH=/usr/bin:/bin
+LC_ALL=C
+export PATH LC_ALL
+event=${1-}
+stage=
+[ "$event" = PreToolUse ] && [ "${2-}" = judge ] && stage=judge
+T=timeout
+[ -x /usr/bin/timeout ] && T=/usr/bin/timeout
+judged=
+reap() {
+  [ -n "$judged" ] || return 0
+  rm -rf /tmp/codex-hooks."$$".* </dev/null >/dev/null 2>&1 &
+}
+block() {
+  printf '%s%s\n' 'Заблокировано защитой Codex: ' "$1" >&2
+  [ "$stage" = judge ] && exit 10
+  reap
+  exit 2
+}
+fail() {
+  [ "$event" = PreToolUse ] && block "хук защиты Codex не сработал ($1), поэтому вызов инструмента запрещён."
+  exit "$2"
+}
+if [ "$stage" != judge ]; then
+  other() {
+    "$T" -k 1 2 /bin/sh -c 'trusted=$(find "$1" "$2" "$3" -prune \( -type d -o -type f -size -33c \) -user 0 ! -perm /022 2>/dev/null | wc -l) || exit 1
+[ "$trusted" -eq 3 ] || exit 1
+bridge=$(cat "$3") && size=$(wc -c < "$3") && lines=$(wc -l < "$3") && me=$(id -ru) || exit 1
+case $bridge in ""|*[!0-9]*) exit 1;; esac
+case $me in ""|*[!0-9]*) exit 1;; esac
+[ ${#bridge} -le 10 ] && [ "$lines" -le 1 ] && [ $((size - ${#bridge})) -eq "$lines" ] || exit 1
+[ "$bridge" -gt 0 ] && [ "$bridge" -le 4294967294 ] && [ "$bridge" -ne "$me" ]' sh '/etc/codex' '/etc/codex/hooks' '/etc/codex/hooks/bridge-uid' </dev/null >/dev/null 2>&1
+  }
+  other && exit 0
+  if [ "$event" = PreToolUse ]; then
+    judged=1
+    "$T" -k 1 25 '/etc/codex/hooks/run' PreToolUse judge "$$"
+    status=$?
+    case $status in
+      0) reap
+         exit 0;;
+      10) reap
+         exit 2;;
+      124|137) fail "не ответил за 25 с" 1;;
+      *) fail "код выхода $status" 1;;
+    esac
+  fi
+fi
+case ${HOME-} in ""|/*) ;; *) HOME="$PWD/$HOME";; esac
+case ${CODEX_HOME-} in ""|/*) ;; *) CODEX_HOME="$PWD/$CODEX_HOME";; esac
+cd '/etc/codex/hooks' || fail "нет каталога хуков" 1
+hook() {
+  /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="${HOME-}" CODEX_HOME="${CODEX_HOME-}" TMPDIR=/tmp LANG=C.UTF-8 CODEX_HOOKS_MANAGED_DIR='/etc/codex/hooks' "$T" -k 1 20 ./bun --no-env-file --config=./bunfig.toml ./codex-hooks.js "$event" "$@"
+}
+if [ "$stage" != judge ]; then
+  hook
+  exit "$?"
+fi
+owner=${3-}
+case $owner in ""|*[!0-9]*) fail "нет временного каталога" 1;; esac
+tmp=$(mktemp -d "/tmp/codex-hooks.$owner.XXXXXXXXXX") || fail "нет временного каталога" 1
+call=$tmp/call
+out=$tmp/answer
+"$T" -k 1 2 /bin/sh -c 'head -c 4194305 && cat >/dev/null' >"$call" 2>/dev/null
+status=$?
+exec 0</dev/null
+case $status in
+  0) ;;
+  124|137) fail "вызов инструмента не прочитан за 2 с" 1;;
+  *) fail "вызов инструмента не прочитан, код $status" 1;;
+esac
+size=$(wc -c <"$call") || fail "вызов инструмента не прочитан" 1
+case $size in ""|*[!0-9]*) fail "вызов инструмента не прочитан" 1;; esac
+[ "$size" -le 4194304 ] || fail "вызов инструмента длиннее 4194304 байт" 1
+hook launcher-verdict <"$call" >"$out" 2>/dev/null
+status=$?
+case $status in
+  0) ;;
+  3) reason=$(head -c 8192 "$out" | tr '\n\t\r' '   ' | tr -d '\000-\037\177' | sed 's/^ *//;s/ *$//')
+     d0=$(printf '\320')
+     d1=$(printf '\321')
+     case $reason in *[[:graph:]]*|*"$d0"*|*"$d1"*) block "$reason";; esac
+     block 'причина не указана';;
+  124) fail "не ответил за 20 с" 1;;
+  137) fail "убит или не ответил за 20 с" 1;;
+  *) fail "код выхода $status" 1;;
+esac
+size=$(wc -c <"$out") || fail "ответ не прочитан" 1
+case $size in ""|*[!0-9]*) fail "ответ не прочитан" 1;; esac
+[ "$size" -le 65536 ] || fail "ответ длиннее 65536 байт" 1
+plain=$(tr -d '\000-\011\013-\037\177' <"$out" | wc -c) || fail "ответ не прочитан" 1
+case $plain in ""|*[!0-9]*) fail "ответ не прочитан" 1;; esac
+lines=$(wc -l <"$out") || fail "ответ не прочитан" 1
+case $lines in ""|*[!0-9]*) fail "ответ не прочитан" 1;; esac
+[ "$plain" -eq "$size" ] || fail "ответ не в формате хука" 1
+[ "$lines" -ge 1 ] && [ "$lines" -le 2 ] || fail "ответ не в формате хука" 1
+answer=$(head -c 65536 "$out")
+[ "$((size - ${#answer}))" -eq 1 ] || fail "ответ не в формате хука" 1
+newline='
+'
+[ "$answer" = ALLOW ] && exit 0
+case $answer in
+  ALLOW"$newline"*) answer=${answer#ALLOW"$newline"};;
+  *) fail "ответ не в формате хука" 1;;
+esac
+if [ "$answer" = "{}" ]; then
+  printf '{}\n'
+  exit 0
+fi
+pre='{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"'
+post='"}}'
+case $answer in
+  "$pre"*"$post")
+    text=${answer#"$pre"}
+    text=${text%"$post"}
+    case $text in *'"'*|*[[:cntrl:]]*) fail "ответ не в формате хука" 1;; esac
+    rest=$(printf '%s' "$text" | sed 's/\\u[0-9a-f]\{4\}//g') || fail "ответ не в формате хука" 1
+    case $rest in *'\'*) fail "ответ не в формате хука" 1;; esac
+    printf '%s\n' "$answer"
+    exit 0;;
+esac
+fail "ответ не в формате хука" 1

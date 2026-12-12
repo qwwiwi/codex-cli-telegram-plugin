@@ -1,4 +1,5 @@
 // Full access only behind live guards: the sandbox the bridge starts Codex with.
+import type { SelfManagedState } from '../../../codex-hooks/src/install.js'
 import { sandboxFix, sandboxProblem, type SandboxProbe } from './sandbox-probe.js'
 import type { CodexSandboxMode } from './session.js'
 
@@ -25,11 +26,20 @@ export async function startupSandbox(requested: CodexSandboxMode | undefined,
   return result.active ? { sandbox: requested } : { sandbox: 'workspace-write', fallback: result.why }
 }
 
-/** The journal line about the sandbox this start really uses. */
-export function sandboxStartupLine(decision: SandboxDecision): string {
+/** The journal line about the sandbox this start really uses; `selfManaged`: the owner made this user's guard its own. */
+export function sandboxStartupLine(decision: SandboxDecision, selfManaged = false): string {
   const mode = decision.sandbox ?? 'workspace-write'
-  const why = decision.fallback !== undefined ? ' (full access refused)' : mode === 'danger-full-access' ? ' (managed guards active)' : ''
+  const guards = selfManaged ? ' (guard self-managed by this user: not a security boundary)' : ' (managed guards active)'
+  const why = decision.fallback !== undefined ? ' (full access refused)' : mode === 'danger-full-access' ? guards : ''
   return `Codex sandbox at startup: ${mode}${why}`
+}
+
+/** The journal line for a bridge user whose guard the owner made self-managed; nothing for everyone else. */
+export function selfManagedStartupLine(state: SelfManagedState): string | undefined {
+  if (!state.listed) return undefined
+  return 'Codex guard is SELF-MANAGED by this user (root-set switch): the agent can change or disable it, it is NOT a security boundary. ' +
+    (state.problem === undefined ? `Own copy eligible: ${state.copy} (the managed bundle answers when it fails)`
+      : `Own copy not eligible (${state.problem}): the managed bundle runs`)
 }
 
 /** Commands of the bridge user that bring full access back; the first one prints the sudo line when it is needed. */
@@ -47,6 +57,8 @@ export interface SandboxReport {
   info: (text: string) => void
   warn: (text: string) => void
   sendOwner: (text: string) => Promise<unknown>
+  // The owner's self-managed switch for this user (codex-hooks install.ts selfManagedState).
+  selfManaged?: SelfManagedState
 }
 
 /**
@@ -55,7 +67,9 @@ export interface SandboxReport {
  */
 export async function reportSandboxAtStartup(report: SandboxReport): Promise<void> {
   const { decision, warn } = report
-  report.info(sandboxStartupLine(decision))
+  const selfManaged = report.selfManaged ? selfManagedStartupLine(report.selfManaged) : undefined
+  report.info(sandboxStartupLine(decision, selfManaged !== undefined))
+  if (selfManaged) warn(selfManaged)
   if (decision.fallback !== undefined) warn(`Full access refused at startup, Codex runs in workspace-write: ${decision.fallback}`)
   let probe: SandboxProbe
   try {

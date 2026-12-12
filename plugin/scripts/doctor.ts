@@ -8,7 +8,7 @@ import { OWNER_INSTRUCTIONS_CHECK_PREFIX, ownerInstructionChecks, ownerInstructi
 import { CodexRpc, object } from '../src/codex/rpc.js'
 import { probeSandbox, sandboxFix, sandboxProblem, type SandboxProbe } from '../src/codex/sandbox-probe.js'
 import { bridgeUnitName, unitDrift } from '../src/codex/unit-contract.js'
-import { checkHooksPack, defaultPaths, listedHooks, managedCheck, managedProblem, rulesetCheck, type Check, type ListedHook } from '../../codex-hooks/src/install.js'
+import { checkHooksPack, defaultPaths, listedHooks, managedCheck, managedProblem, rulesetCheck, selfManagedCheck, type Check, type ListedHook } from '../../codex-hooks/src/install.js'
 import type { Runner } from '../../codex-hooks/src/types.js'
 
 // A missing executable or other spawn failure is handled like a failed ruleset probe.
@@ -31,6 +31,8 @@ type Probes = {
   listHooks?: (env: NodeJS.ProcessEnv, workspace: string) => Promise<ListedHook[]>
   // Whether the managed (root-owned) guards are installed; default reads /etc/codex.
   managedCheck?: () => Check
+  // The owner's self-managed switch for this user; default reads /etc/codex. Nothing when not listed.
+  selfManagedCheck?: () => Check | undefined
   // Lock status for owner instruction files in the resolved Codex home.
   ownerInstructionChecks?: (codexHome: string) => Check[]
   // Runs one command in the Codex sandbox; not probed when absent.
@@ -378,6 +380,9 @@ export async function runDoctor(
     const ruleset = workspace ? rulesetCheck(spawnRun, workspace) : undefined
     if (ruleset) checks.push(ruleset)
   }
+  // Said plainly, with or without the hook checks and whatever they found: this user's guard is its own.
+  const selfManaged = (probes.selfManagedCheck ?? selfManagedCheck)()
+  if (selfManaged) checks.push(selfManaged)
 
   const token = env.TELEGRAM_BOT_TOKEN
   if (!token || !/^\d+:[\w-]+$/.test(token)) {

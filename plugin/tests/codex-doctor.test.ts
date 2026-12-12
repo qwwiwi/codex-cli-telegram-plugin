@@ -27,7 +27,7 @@ test('doctor verifies ChatGPT login through the configured App Server connection
   expect((await probeProxy(import.meta.dir, process.env, [...command, 'apiKey'])).status).toBe('error')
 })
 
-async function checkInstallation(options: { botId?: number; webhook?: string; omitOwner?: boolean; networkError?: boolean; env?: Record<string, string>; instructionsProtected?: boolean; mutableOverride?: boolean; codexConfig?: string; unit?: { name: string; text: string } } = {}) {
+async function checkInstallation(options: { botId?: number; webhook?: string; omitOwner?: boolean; networkError?: boolean; env?: Record<string, string>; instructionsProtected?: boolean; mutableOverride?: boolean; codexConfig?: string; selfManaged?: { status: 'warning'; message: string }; unit?: { name: string; text: string } } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'krotov-doctor-'))
   try {
     mkdirSync(join(root, 'workspace'))
@@ -46,7 +46,8 @@ async function checkInstallation(options: { botId?: number; webhook?: string; om
     const lockCheck = mock((home: string) => ownerInstructionChecks(home, path => {
       const flags = options.instructionsProtected === false || path === override ? '--------------e-------' : '----i---------e-------'
       return `${flags} ${path}\n`
-    }))
+    // The host's own self-edit switch must not decide this fixture.
+    }, false))
     const calls: string[] = []
     const checks = await runDoctor({
       TELEGRAM_BOT_TOKEN: token,
@@ -62,6 +63,7 @@ async function checkInstallation(options: { botId?: number; webhook?: string; om
       checkCodex: () => ({ status: 'ok', message: 'Codex CLI готов' }),
       listHooks: async () => [],
       managedCheck: () => ({ status: 'ok', message: 'Managed hooks fixture' }),
+      selfManagedCheck: () => options.selfManaged,
       ownerInstructionChecks: lockCheck,
       telegram: async (method) => {
         calls.push(method)
@@ -280,4 +282,16 @@ test('[R17] doctor warns and completes the other checks when gh is missing', asy
   } finally {
     probe.mockRestore()
   }
+})
+
+test('[self-managed] the doctor reports a self-managed guard next to the managed check, and only then', async () => {
+  const note = { status: 'warning' as const, message: 'Хуки Codex: self-managed fixture' }
+  const withSwitch = await checkInstallation({ env: { KROT_CODEX_HOOKS: '1' }, selfManaged: note })
+  const messages = withSwitch.checks.map(check => check.message)
+  expect(messages.indexOf(note.message)).toBeGreaterThan(messages.indexOf('Managed hooks fixture'))
+  // The hook checks may be off: the switch is reported all the same.
+  expect((await checkInstallation({ selfManaged: note })).checks.map(check => check.message)).toContain(note.message)
+  const without = await checkInstallation({ env: { KROT_CODEX_HOOKS: '1' } })
+  expect(without.checks.map(check => check.message)).not.toContain(note.message)
+  expect(without.checks.length).toBe(withSwitch.checks.length - 1)
 })

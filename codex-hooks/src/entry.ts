@@ -8,7 +8,7 @@ import { dispatch } from './dispatch.js'
 import { invokingHome } from './home.js'
 import { createGbrain, mcpUrlFromToml, tokenFromEnvFile } from './mcp.js'
 import { patchText } from './pre.js'
-import { ALLOW_TOKEN, CONTEXT_PREFIX, CONTEXT_SUFFIX, DENY_EXIT, hookScope, type Scope } from './scope.js'
+import { ALLOW_TOKEN, CONTEXT_PREFIX, CONTEXT_SUFFIX, DENY_EXIT, hookScope, instructionsSelfEdit, type Scope } from './scope.js'
 import { knownSecrets, scrub } from './secrets.js'
 import { commandOf, SHELL_TOOLS } from './shell.js'
 import { record, type Gbrain, type HookContext, type HookEvent, type McpClient, type Runner } from './types.js'
@@ -73,7 +73,8 @@ function readableToolCall(parsed: unknown): boolean {
 // scope 'safety' (bridge-uid missing or untrusted): only the PreToolUse safety guard, with
 // the default switchboard, no MCP and no workspace; every other event answers nothing.
 export async function runHook(eventName: string | undefined, stdin: string,
-  env: Record<string, string | undefined>, home: string, run: Runner, scope: Scope = 'full'): Promise<string> {
+  env: Record<string, string | undefined>, home: string, run: Runner, scope: Scope = 'full',
+  selfEditOf: (env: Record<string, string | undefined>) => boolean = instructionsSelfEdit): Promise<string> {
   if (silentFor(eventName, scope)) return ''
   const stateDir = env.CODEX_HOOKS_STATE_DIR ?? join(env.XDG_STATE_HOME ?? join(home, '.local', 'state'), 'krotov-plugin', 'codex-hooks')
   const logFile = join(stateDir, 'hooks.log')
@@ -101,11 +102,14 @@ export async function runHook(eventName: string | undefined, stdin: string,
   const input = record(parsed)
   if (event === 'PreToolUse' && !readableToolCall(parsed)) return unreadable()
   const codexHome = env.CODEX_HOME || join(home, '.codex')
+  // Only the safety guard asks; the switch is read once per PreToolUse run, so a change by root
+  // applies to the next tool call.
+  const selfEditField = event === 'PreToolUse' && selfEditOf(env) ? { selfEdit: true } : {}
   if (scope === 'safety') {
     const ctx: HookContext = {
       event, input, config: DEFAULT_CONFIG, home, codexHome, stateDir, run, log, now: () => Date.now(),
       secrets: knownSecrets(env, []), tmpDirs: [tmpdir(), ...(env.TMPDIR ? [env.TMPDIR] : [])],
-      gbrain: undefined, gbrainOff: 'safety scope', safetyOnly: true,
+      gbrain: undefined, gbrainOff: 'safety scope', safetyOnly: true, ...selfEditField,
     }
     return JSON.stringify(await dispatch(ctx))
   }
@@ -120,6 +124,7 @@ export async function runHook(eventName: string | undefined, stdin: string,
     tmpDirs: [tmpdir(), ...(env.TMPDIR ? [env.TMPDIR] : [])],
     ...(env.TELEGRAM_WORKSPACE_ROOT ? { workspace: env.TELEGRAM_WORKSPACE_ROOT } : {}),
     ...('gbrain' in brain ? { gbrain: brain.gbrain } : { gbrain: undefined, gbrainOff: brain.off }),
+    ...selfEditField,
   }
   return JSON.stringify(await dispatch(ctx))
 }
@@ -159,6 +164,32 @@ export function launcherVerdict(result: MainResult): MainResult {
     return allow(`${CONTEXT_PREFIX}${contextText(output.additionalContext)}${CONTEXT_SUFFIX}`)
   }
   return deny('Заблокировано: ответ хука не в известной форме.')
+}
+
+const CONTEXT_EVENTS: ReadonlySet<string> = new Set<HookEvent>(['SessionStart', 'UserPromptSubmit', 'PostToolUse'])
+const BLOCK_EVENTS: ReadonlySet<string> = new Set<HookEvent>(['UserPromptSubmit', 'PostToolUse', 'Stop'])
+
+// What a self-managed copy answered to an event other than PreToolUse (that one has the verdict
+// above): the answer as one JSON line, '' for no output, or undefined when it is outside the
+// event's output contract (codex-hooks/README.md, "The Codex hook contract").
+export function checkedAnswer(eventName: string | undefined, answer: string): string | undefined {
+  if (!eventName || eventName === 'PreToolUse' || !EVENTS.some(name => name === eventName)) return undefined
+  if (!answer.trim()) return ''
+  let parsed: unknown
+  try { parsed = JSON.parse(answer) } catch { return undefined }
+  if (!plainObject(parsed)) return undefined
+  const blocks = parsed.decision === 'block' && BLOCK_EVENTS.has(eventName) && typeof parsed.reason === 'string' && parsed.reason.trim() !== ''
+  const valid = Object.entries(parsed).every(([key, value]) => {
+    switch (key) {
+      case 'continue': case 'suppressOutput': return typeof value === 'boolean'
+      case 'stopReason': case 'systemMessage': return typeof value === 'string'
+      case 'decision': case 'reason': return blocks
+      case 'hookSpecificOutput': return CONTEXT_EVENTS.has(eventName) && plainObject(value) && value.hookEventName === eventName
+        && typeof value.additionalContext === 'string' && Object.keys(value).length === 2
+      default: return false
+    }
+  })
+  return valid ? JSON.stringify(parsed) : undefined
 }
 
 export function hookFailure(eventName: string | undefined, problem: string, error: unknown,

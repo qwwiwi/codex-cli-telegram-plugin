@@ -254,8 +254,8 @@ test('[fail-closed] an oversized answer or reason is never read whole: the launc
 test('[fail-closed] everything after the uid lookup runs under one watchdog inside the Codex timeout', () => {
   const script = launcherScript(managedDir)
   // The judge (bun, the capped read of its answer, the verdict) is this launcher run again under timeout.
-  expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' PreToolUse judge "$$"`)
-  expect(script.indexOf(`'${managedDir}/run' PreToolUse judge`)).toBeLessThan(script.indexOf('mktemp -d "/tmp/codex-hooks.'))
+  expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' "$event" judge "$$"`)
+  expect(script.indexOf(`'${managedDir}/run' "$event" judge`)).toBeLessThan(script.indexOf('mktemp -d "/tmp/codex-hooks.'))
   // The bundle's output is never read through an unbounded command substitution.
   expect(script).not.toMatch(/\$\(hook\b|\$\(cat "\$(?:out|errors)"/)
   expect(LAUNCHER_BUDGET_S).toBe(29)
@@ -492,7 +492,7 @@ test('[fail-closed] the drained envelope is removed, stdin is closed before bun 
   for (let attempt = 0; attempt < 50 && leftovers().join() !== before.join(); attempt++) await Bun.sleep(100)
   expect(leftovers()).toEqual(before)
   const script = launcherScript(managedDir)
-  const judge = script.indexOf(`'${managedDir}/run' PreToolUse judge "$$"`)
+  const judge = script.indexOf(`'${managedDir}/run' "$event" judge "$$"`)
   const drain = script.indexOf('head -c 4194305')
   const closed = script.indexOf('exec 0</dev/null')
   const bun = script.indexOf('hook launcher-verdict <"$call" >"$out"')
@@ -501,8 +501,9 @@ test('[fail-closed] the drained envelope is removed, stdin is closed before bun 
   expect(closed).toBeGreaterThan(drain)
   expect(bun).toBeGreaterThan(closed)
   // lookup 2+1, judge 25+1 (drain 2+1 and bun 20+1 inside it, the entry deadline of 18 s inside that).
-  expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' PreToolUse judge "$$"`)
-  expect(script).toContain('"$T" -k 1 20 ./bun')
+  expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' "$event" judge "$$"`)
+  expect(script).toContain('limit=20\n')
+  expect(script).toContain('"$T" -k 1 "$limit" ./bun')
   expect(HOOK_DEADLINE_MS).toBe(18_000)
   expect(LAUNCHER_BUDGET_S).toBe(29)
 })

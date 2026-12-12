@@ -105,7 +105,8 @@ const timed = (line: string) => line.trim().startsWith('"$T" -k ')
 const detached = (line: string) => / <\/dev\/null >\/dev\/null 2>&1 &$/.test(line)
 
 test('[hardening2] the outer launcher makes no blocking temporary-file call: only timed children and a detached cleanup', () => {
-  const script = launcherScript(managedDir)
+  // The production directory: the fixture's own path may hold /tmp, and the launcher names it.
+  const script = launcherScript('/etc/codex/hooks')
   const own = outerPart(script).filter(line => !timed(line) && !detached(line))
   expect(own.length).toBeGreaterThan(10)
   for (const line of own) {
@@ -125,14 +126,15 @@ test('[hardening2] the outer launcher makes no blocking temporary-file call: onl
 
 test('[hardening2] one absolute deadline: lookup and the judge are the whole budget, and the judge holds the drain and bun', () => {
   const script = launcherScript(managedDir)
-  expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' PreToolUse judge "$$"`)
+  expect(script).toContain(`"$T" -k 1 25 '${managedDir}/run' "$event" judge "$$"`)
   expect(script).toMatch(/"\$T" -k 1 2 \/bin\/sh -c '[^']*find/)
   // lookup 2 + 1 and the judge 25 + 1; inside the judge the drain 2 + 1 and bun 20 + 1 (the entry's 18 s inside that).
   expect(LAUNCHER_BUDGET_S).toBe(2 + 1 + 25 + 1)
   expect(LAUNCHER_BUDGET_S).toBeLessThan(30)
   const judge = script.slice(outerEnd(script))
   expect(judge).toContain(`"$T" -k 1 2 /bin/sh -c 'head -c 4194305 && cat >/dev/null' >"$call"`)
-  expect(judge).toContain('"$T" -k 1 20 ./bun')
+  expect(judge).toContain('limit=20\n')
+  expect(judge).toContain('"$T" -k 1 "$limit" ./bun')
   expect(2 + 1 + 20 + 1).toBeLessThan(25)
   expect(HOOK_DEADLINE_MS).toBe(18_000)
   // The outer launcher starts exactly two timed children: the lookup and the judge.
