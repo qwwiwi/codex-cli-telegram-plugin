@@ -79,7 +79,7 @@ Manual setup on Ubuntu or Debian: [plugin/docs/quickstart.md](plugin/docs/quicks
 - `bun`, `codex` (0.177.1 or later), `git`, `flock`, `curl`, `jq` in `PATH` (checked by the installer).
 - A ChatGPT account with Codex access. The bridge checks at start that Codex is signed in through ChatGPT.
 - A Telegram bot token from BotFather with no webhook set.
-- Optional: a Groq API key for voice messages.
+- Optional, for voice messages: a Loore API key (recommended) or a Groq API key.
 
 ## Features
 
@@ -98,7 +98,39 @@ Manual setup on Ubuntu or Debian: [plugin/docs/quickstart.md](plugin/docs/quicks
 
 ## Voice messages
 
-Set `GROQ_API_KEY` in `plugin/.env`. A voice message is downloaded and sent to the Groq transcription endpoint (`whisper-large-v3-turbo`, language `ru` by default, files up to 25 MB). Codex receives the text. Without a key, or when transcription fails, Codex receives a note that the transcript is unavailable plus the path to the downloaded file.
+A voice message needs a speech-to-text service. The recommended one is **Loore**, which runs Whisper. Your audio is sent to the service you choose for recognition; Codex receives the text.
+
+### Set up Loore (recommended)
+
+1. Sign up at https://loore.ai/register.
+2. Open https://app.loore.ai/cabinet/management-keys and press «Создать ключ» (create a key). The cabinet is in Russian.
+3. Choose **«Ключ агента»** (agent key), not «Главный ключ» (main key). An API key is the password a program uses to call a service. An agent key starts with `loore_live_`; a main key starts with `loore_mgmt_` and cannot transcribe. Make a separate key for the bot and give it a spending limit.
+4. Copy the key right away: it is shown only once.
+5. In the repository folder on your server, open the settings file with `nano plugin/.env` and add this line with your key instead of the dots. Save with Ctrl+O, Enter and leave with Ctrl+X.
+
+   ```bash
+   LOORE_API_KEY=loore_live_...
+   ```
+
+6. Restart the bot: `systemctl --user restart krotov-telegram.service`.
+7. Send the bot a voice message. It should answer what you said. If transcription fails, Codex gets the reason and can tell you.
+
+Coins are spent from your Loore balance for every started minute, and only when text comes back:
+
+| Model | `voice.model` | Price per started minute |
+|---|---|---|
+| Whisper Large V3 Turbo (default) | `fast` or `whisper-large-v3-turbo` | 1 coin |
+| Whisper Large V3 | `accurate` or `whisper-large-v3` | 2 coins |
+
+Loore accepts up to 30 minutes of audio and files up to 25 MB. The bridge sends the file itself to `mcp.loore.ai`, never a Telegram link. It does not pass its own `LOORE_API_KEY` to Codex: if you use Loore tools inside Codex, set their key in Codex itself.
+
+### Groq (alternative)
+
+Set `GROQ_API_KEY` in `plugin/.env` and restart. The audio goes to the Groq transcription endpoint (`whisper-large-v3-turbo` by default, files up to 25 MB). An existing Groq setup needs no change.
+
+### Which service is used
+
+With the default `voice.provider` `auto`, Loore is used when `LOORE_API_KEY` is set, otherwise Groq when `GROQ_API_KEY` is set. To fix the choice, put `{"voice": {"provider": "groq"}}` (or `loore`, or `none` to switch transcription off) into `config.json` in the state directory. After a failure the bridge neither retries nor sends the audio to the other service. The language is `ru` unless `voice.language` says otherwise. Without a key, or when transcription fails, Codex receives a note that the transcript is unavailable plus the path to the downloaded file.
 
 ## How replies are formatted
 
@@ -135,7 +167,7 @@ Codex writes Markdown. The bridge renders it locally into visible `text` and Tel
 
 - **Single owner.** The bridge refuses to start unless exactly one user ID and the same private chat ID are allowed. Messages from anyone else, from groups and from bots are dropped.
 - **Never root.** The bridge exits when started as root, and the installer refuses to run as root. Run it under a dedicated unprivileged OS user that has no access to your other data.
-- **Secrets stay out of Codex.** Codex gets only an allowlist of environment variables (`PATH`, `HOME`, locale, `CODEX_HOME`, `GH_CONFIG_DIR` and a few system ones). The bot token and the Groq key are not passed and are redacted from logs and messages.
+- **Secrets stay out of Codex.** Codex gets only an allowlist of environment variables (`PATH`, `HOME`, locale, `CODEX_HOME`, `GH_CONFIG_DIR` and a few system ones). The bot token and the Loore and Groq keys are not passed and are redacted from logs and messages.
 - **State outside the workspace.** The state directory must be outside the Codex workspace, so Codex cannot edit the bridge's own files.
 - **Thoughts are redacted.** The reasoning lines in the status message pass the same redaction as tool lines: configured secrets, tokens, keys and similar values are masked, and a word still being streamed is held back until it is complete, so half a secret never shows. They live only in that transient message, which is deleted when the turn ends.
 
@@ -202,7 +234,7 @@ Messages from other agents (the inter-agent webhook) always go into the same que
 
 ## Configuration
 
-Settings live in `plugin/.env` (environment) and an optional `config.json` in the state directory; the environment wins. The installer writes the required ones: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_EXPECTED_BOT_ID`, `TELEGRAM_ALLOWED_USER_IDS`, `TELEGRAM_ALLOWED_CHAT_IDS`, `TELEGRAM_STATE_DIR`, `TELEGRAM_WORKSPACE_ROOT`, `KROT_CODEX_AGENT_NAME`, `KROT_CODEX_APPROVALS`, `KROT_CODEX_APPROVAL_MODE`, `TELEGRAM_STATUS_THOUGHTS`, `KROT_ACK_REACTION=off`. `doctor` prints the active approval mode, whether thoughts are shown and the reaction settings. `KROT_REACTION_PALETTE` sets the emoji the agent may react with (up to 10, default `👍,❤,🔥,🎉,😁,🤔,👏,🙏,💯,🤝`). Commonly added: `TELEGRAM_HUD_ENABLED=1`, `GROQ_API_KEY`, `KROT_CODEX_MODEL`, `KROT_CODEX_SANDBOX`. Every owner turn carries a short Telegram format reminder (paragraphs of 1-3 sentences, headings and list items on their own lines); `KROT_FORMAT_REMINDER=off` turns it off. A final answer that still arrives as one long block without blank lines is split into paragraphs at sentence ends before sending, and short lines separated by single line breaks are grouped into paragraphs of 1-3 sentences (a bold first line becomes a heading); code blocks, lists and links stay as written. `KROT_ERROR_LOG_DAYS` sets how long the [error journal](#error-journal) is kept. Every variable is listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#configuration-and-environment). Restart the service after a change.
+Settings live in `plugin/.env` (environment) and an optional `config.json` in the state directory; the environment wins. The installer writes the required ones: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_EXPECTED_BOT_ID`, `TELEGRAM_ALLOWED_USER_IDS`, `TELEGRAM_ALLOWED_CHAT_IDS`, `TELEGRAM_STATE_DIR`, `TELEGRAM_WORKSPACE_ROOT`, `KROT_CODEX_AGENT_NAME`, `KROT_CODEX_APPROVALS`, `KROT_CODEX_APPROVAL_MODE`, `TELEGRAM_STATUS_THOUGHTS`, `KROT_ACK_REACTION=off`. `doctor` prints the active approval mode, whether thoughts are shown and the reaction settings. `KROT_REACTION_PALETTE` sets the emoji the agent may react with (up to 10, default `👍,❤,🔥,🎉,😁,🤔,👏,🙏,💯,🤝`). Commonly added: `TELEGRAM_HUD_ENABLED=1`, `LOORE_API_KEY` (or `GROQ_API_KEY`), `KROT_CODEX_MODEL`, `KROT_CODEX_SANDBOX`. Every owner turn carries a short Telegram format reminder (paragraphs of 1-3 sentences, headings and list items on their own lines); `KROT_FORMAT_REMINDER=off` turns it off. A final answer that still arrives as one long block without blank lines is split into paragraphs at sentence ends before sending, and short lines separated by single line breaks are grouped into paragraphs of 1-3 sentences (a bold first line becomes a heading); code blocks, lists and links stay as written. `KROT_ERROR_LOG_DAYS` sets how long the [error journal](#error-journal) is kept. Every variable is listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#configuration-and-environment). Restart the service after a change.
 
 ## Update and uninstall
 

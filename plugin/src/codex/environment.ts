@@ -8,7 +8,7 @@ export const updateEnvironment = /^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LC_\w+|TER
 
 // Credentials the bridge reads from its environment; logs and replies redact
 // each exact value (generic patterns miss opaque tokens).
-const secretNames = ['TELEGRAM_BOT_TOKEN', 'GROQ_API_KEY', 'TELEGRAM_WEBHOOK_TOKEN', 'KROT_CODEX_POLICY_TOKEN',
+const secretNames = ['TELEGRAM_BOT_TOKEN', 'LOORE_API_KEY', 'GROQ_API_KEY', 'TELEGRAM_WEBHOOK_TOKEN', 'KROT_CODEX_POLICY_TOKEN',
   'KROT_AGENT_WEBHOOK_TOKEN', 'GBRAIN_BEARER'] as const
 
 /** Exact secret values for redaction, read from the bridge environment. */

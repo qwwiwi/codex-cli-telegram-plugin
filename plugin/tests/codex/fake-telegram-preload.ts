@@ -2,8 +2,11 @@
 // answered here and none leaves the machine. Configuration comes from FAKE_TELEGRAM_DIR:
 //   sent     one JSON line per sendMessage/sendRichMessage payload (written here)
 //   updates  JSON array of updates the next getUpdates returns once (written by the test)
+// Voice tests also use:
+//   loore-answer  {status, body} the Loore transcription address answers with (written by the test)
+//   loore         the request it got: address, authorization header and form part names (written here)
 // Start it with NO_NETWORK in the environment too: a request that got past this file then ends at a closed port.
-import { appendFileSync, existsSync, readFileSync, rmSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { plugin } from 'bun'
 
@@ -14,6 +17,7 @@ let messageId = 100
 async function answer(method: string, body: string): Promise<unknown> {
   if (method === 'getMe') return { id: Number(process.env.TELEGRAM_EXPECTED_BOT_ID), is_bot: true, first_name: 'Test', username: 'test_bot' }
   if (method === 'getWebhookInfo') return { url: '' }
+  if (method === 'getFile') return { file_id: 'voice', file_unique_id: 'unique', file_size: 5, file_path: 'voice/file.oga' }
   if (method === 'getUpdates') {
     const file = join(dir!, 'updates')
     if (existsSync(file)) {
@@ -29,8 +33,17 @@ async function answer(method: string, body: string): Promise<unknown> {
   return { message_id: ++messageId, date: 1, chat: { id: Number(process.env.TELEGRAM_ALLOWED_CHAT_IDS), type: 'private' } }
 }
 
-const fake = async (input: unknown, init?: { body?: unknown }): Promise<Response> => {
+const fake = async (input: unknown, init?: { body?: unknown; headers?: unknown }): Promise<Response> => {
   const url = new URL(input instanceof Request ? input.url : String(input))
+  if (url.hostname === 'mcp.loore.ai') {
+    const headers = new Headers(init?.headers as Record<string, string>)
+    writeFileSync(join(dir!, 'loore'), JSON.stringify({
+      url: url.href, authorization: headers.get('authorization'), fields: [...(init?.body as FormData).keys()],
+    }))
+    const reply = JSON.parse(readFileSync(join(dir!, 'loore-answer'), 'utf8')) as { status: number; body: unknown }
+    return Response.json(reply.body, { status: reply.status })
+  }
+  if (url.hostname === 'api.telegram.org' && url.pathname.startsWith('/file/bot')) return new Response('voice')
   if (url.hostname !== 'api.telegram.org') throw new Error('unexpected request in a test: ' + url.hostname)
   const body = init?.body
   const text = typeof body === 'string' ? body : body ? await new Response(body as BodyInit).text() : ''

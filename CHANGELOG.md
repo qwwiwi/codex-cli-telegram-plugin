@@ -5,6 +5,13 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 
 ## Unreleased
 
+- Voice messages can be transcribed through Loore, now the recommended service: set
+  `LOORE_API_KEY` (an agent key, `loore_live_…`). `voice.provider` gained `auto` (the new
+  default: Loore when its key is set, otherwise Groq) and `loore`. A Groq setup needs no
+  change, unless the bridge already has `LOORE_API_KEY` in its environment: then `auto`
+  picks Loore, and `"provider": "groq"` keeps Groq. A failed request is never retried or
+  sent to the other service.
+
 - Off by default: the owner can let the agent of one Linux user own its guard. Root lists the
   uid in `/etc/codex/hooks/self-managed` (same trust rules as `instructions-self-edit`; a
   missing, malformed or untrusted file lists nobody). For a listed user the managed launcher

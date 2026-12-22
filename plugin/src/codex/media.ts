@@ -62,12 +62,14 @@ export async function prepareMedia(
   if (message.voice) {
     const [voice] = await buildVoiceDescriptor(message.voice, deps)
     if (voice?.kind !== 'voice' || voice.transcriptionStatus !== 'ok') {
-      const { fileId, ...metadata } = voice?.kind === 'voice' ? voice : { fileId: message.voice.file_id }
+      const { fileId, transcriptionReason, ...metadata } = voice?.kind === 'voice'
+        ? voice : { fileId: message.voice.file_id, transcriptionReason: undefined }
       const file = (message.voice.file_size ?? 0) <= TELEGRAM_MAX_DOWNLOAD_BYTES
         ? await deps.downloadFile(fileId).catch(() => undefined) : undefined
       return { kind: 'input', images: [], text: [
         caption,
         'Входящее голосовое Telegram. Автоматическая расшифровка недоступна. Сообщи об этом, если не сможешь обработать файл.',
+        transcriptionReason ? 'Причина: ' + transcriptionReason : '',
         JSON.stringify({ ...metadata, ...(file ? { path: file.path } : {}) }),
       ].filter(Boolean).join('\n\n') }
     }

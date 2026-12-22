@@ -2667,7 +2667,7 @@ async function main(): Promise<void> {
       }
       return prepareInbound(messages, {
         config,
-        env: env.GROQ_API_KEY ? { GROQ_API_KEY: env.GROQ_API_KEY } : {},
+        env: { LOORE_API_KEY: env.LOORE_API_KEY, GROQ_API_KEY: env.GROQ_API_KEY },
         botApi: bot,
         botToken: env.TELEGRAM_BOT_TOKEN,
         inboxDir: paths.inbox,
