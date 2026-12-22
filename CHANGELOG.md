@@ -5,6 +5,10 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
 
 ## Unreleased
 
+## v0.6.4 – 2026-12-22
+
+[Release notes in English and Russian](docs/releases/v0.6.4.md).
+
 - Voice messages can be transcribed through Loore, now the recommended service: set
   `LOORE_API_KEY` (an agent key, `loore_live_…`). `voice.provider` gained `auto` (the new
   default: Loore when its key is set, otherwise Groq) and `loore`. A Groq setup needs no

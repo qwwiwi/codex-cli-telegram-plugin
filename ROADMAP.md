@@ -44,6 +44,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release details. The v0.2.0 and v0.3 change
 - **v0.6.1** improved masking and resumable delivery, and switched tables and widgets to formatted text.
 - **v0.6.2** refreshed masking for queued replies and handled values that span message boundaries.
 - **v0.6.3** kept the origin and Telegram metadata of forwarded posts and kept follow-up questions with their forward.
+- **v0.6.4** added voice transcription through Loore, upgraded Codex CLI together with the bridge, and made sandbox and hook problems visible at startup.
 
 ## Next (v0.7.0)
 
