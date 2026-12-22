@@ -185,7 +185,7 @@ async function withEntityRetry<T>(visible: VisibleText, log: Logger, route: stri
  * @param raw           The underlying TelegramApi (typically createTelegramApi()).
  * @param log           Channel logger.
  * @param extraSecrets  Optional list of exact-substring secrets to mask
- *                      (e.g. webhook token, Groq key). A live list: values
+ *                      (e.g. webhook token, Loore or Groq key). A live list: values
  *                      appended later are masked on the next send.
  * @param richLatch     Optional M1 rich-message capability latch. The bridge
  *                      passes none: rich messages are markup Telegram renders,

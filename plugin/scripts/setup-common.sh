@@ -137,7 +137,7 @@ setup_update_codex() (
 
 setup_clear_bridge_env() {
   local name
-  for name in ${!TELEGRAM_@} ${!KROT_CODEX_@} GROQ_API_KEY; do
+  for name in ${!TELEGRAM_@} ${!KROT_CODEX_@} LOORE_API_KEY GROQ_API_KEY; do
     unset -v "$name"
   done
 }

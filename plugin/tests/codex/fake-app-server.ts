@@ -366,6 +366,16 @@ for await (const line of createInterface({ input: process.stdin })) {
           ...(scenario === 'approval:routine-remote' ? { environmentId: 'remote' } : {}),
         } })
         break
+      } else if (process.env.KROT_FAKE_TURN_GATE && params.input[0].text.includes('hold-this-turn')) {
+        // A main turn that stays steerable until the test opens the gate.
+        const held = activeTurn
+        emit({ method: 'turn/started', params: { threadId, turn: { id: held } } })
+        afterFile(process.env.KROT_FAKE_TURN_GATE, () => {
+          emit({ method: 'item/completed', params: {
+            threadId, turnId: held, item: { type: 'agentMessage', phase: 'final_answer', text: 'held turn done' },
+          } })
+          emit({ method: 'turn/completed', params: { threadId, turn: { id: held, status: 'completed' } } })
+        })
       } else if (params.input[0].text !== 'wait') {
         if (params.input[0].text.startsWith('usage:')) {
           // 'usage:cached' reports cache counters, 'usage:plain' omits them.

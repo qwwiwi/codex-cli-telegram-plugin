@@ -191,7 +191,9 @@ export const AppConfigSchema = z.object({
     flush_ms: z.number().int().positive().default(2000),
   }).default({}),
   voice: z.object({
-    provider: z.enum(['groq', 'none']).default('groq'),
+    // auto: Loore when LOORE_API_KEY is set, otherwise Groq when GROQ_API_KEY is set. loore/groq use only
+    // that service; audio never moves to the other one after a failure.
+    provider: z.enum(['auto', 'loore', 'groq', 'none']).default('auto'),
     language: z.string().default('ru'),
     model: z.string().default('whisper-large-v3-turbo'),
   }).default({}),
@@ -533,6 +535,7 @@ export const RuntimeEnvSchema = z.object({
   // — one knob per channel.env, no second boolean to keep in sync.
   TELEGRAM_OPEN_QUESTION_REMINDER_MS: z.coerce.number().int().nonnegative().optional(),
   TELEGRAM_ALBUM_FLUSH_MS: z.coerce.number().int().positive().optional(),
+  LOORE_API_KEY: z.string().optional(),
   GROQ_API_KEY: z.string().optional(),
   KROT_CODEX_SERVICE_NAME: z.string().regex(BRIDGE_UNIT_NAME).or(z.literal('')).optional(),
   // never: no approval cards at all, even with KROT_CODEX_APPROVALS=1 (codex/approval-mode.ts).

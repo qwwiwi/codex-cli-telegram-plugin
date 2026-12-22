@@ -36,7 +36,7 @@ boot guard use that service.
   The relay uses a root-owned configuration file and the Telegram process runs as its own non-root user.
 - Set `KROT_CODEX_AGENT_ID` to match the destination identifier used by an external service.
   The default is `krotov`. The webhook also accepts a request for the local bridge with `agentId` omitted.
-- Set `GROQ_API_KEY` to enable voice transcription. Photos are sent to Codex as image input. Documents up to 20 MB are stored in the private Telegram inbox. Codex receives the local path and up to 64 KiB of content for UTF-8 text documents.
+- Set `LOORE_API_KEY` (recommended) or `GROQ_API_KEY` to enable voice transcription, see [Voice messages](#voice-messages). Photos are sent to Codex as image input. Documents up to 20 MB are stored in the private Telegram inbox. Codex receives the local path and up to 64 KiB of content for UTF-8 text documents.
 - Telegram albums are collected into one turn using `album.flush_ms`.
   While an owner turn is active, an assembled album can be delivered to that
   turn as a single follow-up. If the original turn ends before the album is
@@ -179,6 +179,26 @@ Server uses its own configuration.
   An agent Telegram action can specify a `request_id`. While the turn can
   accept input, the bridge returns the result and Telegram message IDs to
   that turn as structured feedback.
+
+## Voice messages
+
+Voice messages are turned into text by Whisper. The audio is sent to the service you choose for recognition.
+
+**Loore (recommended), step by step:**
+
+1. Sign up at https://loore.ai/register.
+2. Open https://app.loore.ai/cabinet/management-keys and press «Создать ключ» (create a key).
+3. Choose «Ключ агента» (agent key), not «Главный ключ» (main key). The agent key starts with `loore_live_`; a `loore_mgmt_` key cannot transcribe. Use a separate key for the bot with a spending limit.
+4. Copy the key: it is shown only once.
+5. Put it into `plugin/.env` as `LOORE_API_KEY=loore_live_...` (your key instead of the dots).
+6. Restart: `systemctl --user restart krotov-telegram.service`. If you installed with `--service-name`, put your custom service name into the command instead of `krotov-telegram.service`.
+7. Send the bot a voice message to check.
+
+Coins are spent from the Loore balance for every started minute, only when text comes back: Whisper Large V3 Turbo (`voice.model` `fast`, the default) costs 1 coin, Whisper Large V3 (`accurate`) costs 2 coins. Loore takes up to 30 minutes and 25 MB. Through the hosted Telegram Bot API a bot can download at most 20 MB, so that is the practical limit for a voice message. The bridge does not pass its own `LOORE_API_KEY` to Codex.
+
+**Groq (alternative):** set `GROQ_API_KEY` in `plugin/.env` and restart. An existing Groq setup needs no change.
+
+With `voice.provider` `auto` (the default) Loore wins when both keys are set. `loore` or `groq` in `config.json` uses only that service, `none` switches transcription off. A failed request is not retried and never goes to the other service.
 
 ## Verify
 

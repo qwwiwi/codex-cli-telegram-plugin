@@ -278,3 +278,34 @@ test('[R38] AGENT_INSTALL.md saves the token from a hidden prompt into a fresh p
   expect(install).toBeGreaterThan(-1)
   expect(guide.indexOf('rm -f -- <TOKEN_FILE>')).toBeGreaterThan(install)
 })
+
+test('every setup document recommends Loore for voice, names both models and prices, and keeps Groq', () => {
+  for (const path of ['README.md', 'README.ru.md', 'plugin/docs/install.md', 'plugin/.env.example', 'docs/ARCHITECTURE.md']) {
+    const doc = read(path)
+    expect(doc).toContain('LOORE_API_KEY')
+    expect(doc).toContain('GROQ_API_KEY')
+    expect(doc.indexOf('LOORE_API_KEY')).toBeLessThan(doc.indexOf('GROQ_API_KEY'))
+  }
+  for (const path of ['README.md', 'README.ru.md', 'plugin/docs/install.md']) {
+    const doc = read(path)
+    for (const text of ['https://loore.ai/register', 'https://app.loore.ai/cabinet/management-keys', 'Ключ агента',
+      'Главный ключ', 'Whisper Large V3 Turbo', 'Whisper Large V3']) {
+      expect(doc).toContain(text)
+    }
+    expect(doc).toMatch(/1 (coin|монета)/)
+    expect(doc).toMatch(/2 (coins|монеты)/)
+  }
+})
+
+test('the voice guide states the 20 MB download limit and how a custom service name changes the restart command', () => {
+  for (const [path, limit, name] of [
+    ['README.md', /hosted Telegram Bot API[^\n]*20 MB[^\n]*voice message/, /custom service name[^\n]*instead of `krotov-telegram\.service`/],
+    ['README.ru.md', /Telegram Bot API[^\n]*20 МБ[^\n]*голосового/, /своё имя службы[^\n]*вместо `krotov-telegram\.service`/],
+    ['plugin/docs/install.md', /hosted Telegram Bot API[^\n]*20 MB[^\n]*voice message/, /custom service name[^\n]*instead of `krotov-telegram\.service`/],
+  ] as const) {
+    const doc = read(path)
+    expect(doc).toMatch(limit)
+    expect(doc).toMatch(name)
+  }
+})
+

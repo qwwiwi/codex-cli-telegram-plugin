@@ -170,6 +170,12 @@ export class CodexInbox {
     return this.state.ready.some(group => group.some(message => message.message_id === id))
   }
 
+  /** Whether the message can still run: queued, claimed by the active turn or held for a steer. */
+  holds(id: number): boolean {
+    const is = (message: Message) => message.message_id === id
+    return this.isQueued(id) || !!this.state.active?.messages.some(is) || !!this.state.followUp?.some(is)
+  }
+
   get uncertainFollowUp(): Message | undefined {
     return this.state.followUp?.[0]
   }

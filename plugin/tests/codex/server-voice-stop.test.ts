@@ -9,6 +9,7 @@ import { CodexInbox } from '../../src/codex/inbox.js'
 import type { MediaInput } from '../../src/codex/media.js'
 import { isTelegramForward } from '../../src/telegram/forward.js'
 import { PersistBackoff, requeueRefused } from '../../src/codex/queued-turn.js'
+import { VoiceResults } from '../../src/codex/voice-results.js'
 import { TurnRefusedError } from '../../src/codex/session.js'
 
 // Bind the production server callbacks without starting a Telegram poller.
@@ -24,7 +25,7 @@ const rawBind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transf
   const { message, prepareMessages, stopSide, startTurn, finishInbox, warnError,
     classifyOrigin, ownerOrigin = origin => origin, turnIntent = () => ({}), ownerWords = () => undefined,
     forwardRoute = () => undefined, recordMemory = async () => {}, complete = () => {},
-    journalInput = () => {}, startSideTurn = startTurn, sent = async () => {}, realInbox, isTelegramForward, requeueRefused, persistBackoff,
+    journalInput = () => {}, startSideTurn = startTurn, sent = async () => {}, realInbox, isTelegramForward, requeueRefused, persistBackoff, voiceResults,
     finishOrdinaryReply = async () => {}, forgotten = [], timers = [],
     ownerTurn = (_, parts) => parts.filter(Boolean).join(String.fromCharCode(10)) } = deps
   const noop = () => {}
@@ -80,7 +81,9 @@ const rawBind = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transf
     return task
   }
 `))
-const bind = (deps: Record<string, unknown>): unknown => rawBind({ isTelegramForward, requeueRefused, persistBackoff: new PersistBackoff(), ...deps })
+const bind = (deps: Record<string, unknown>): unknown => rawBind({
+  isTelegramForward, requeueRefused, persistBackoff: new PersistBackoff(), voiceResults: new VoiceResults(), ...deps,
+})
 
 test('/stop prevents a transcribed owner voice from starting a turn', async () => {
   const message: Message.VoiceMessage = {

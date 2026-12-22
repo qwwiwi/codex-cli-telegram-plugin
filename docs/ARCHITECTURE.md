@@ -207,7 +207,7 @@ Shared HTTP helpers for `codex/external.ts` (capped body reads, schema parsing, 
    - a restart request.
    - While busy, an owner message is steered into the running turn with `turn/steer`; one that cannot be steered waits in the queue (see [One thread per chat](#one-thread-per-chat)).
    - Otherwise `acceptInput` saves the message in `codex-inbox.json`, bumps the HUD and calls `startNext`.
-4. **Prepare.** `startNext` takes the next message, starts the status bubble (`work.begin`) and, with `/mirror on`, a mirror message. Media are downloaded, voice is transcribed (Groq), replies and forwards get their context.
+4. **Prepare.** `startNext` takes the next message, starts the status bubble (`work.begin`) and, with `/mirror on`, a mirror message. Media are downloaded, voice is transcribed (Loore or Groq, see [Voice transcription](#voice-transcription)), replies and forwards get their context.
 5. **Thread.** `CodexSession` makes sure app-server runs:
    - `codex app-server --listen stdio://`, then `initialize` and `initialized`,
    - `account/read` to confirm a ChatGPT login,
@@ -442,7 +442,8 @@ Only the variables below are read from the environment by `RuntimeEnvSchema`.
 | `TELEGRAM_STATUS_INTERVAL_MS` | refresh interval of the status bubble (raised to at least 5 s while a goal runs) |
 | `TELEGRAM_OPEN_QUESTION_REMINDER_MS` | delay before a reminder about an unanswered question; `0` turns reminders off |
 | `TELEGRAM_ALBUM_FLUSH_MS` | how long to wait for all parts of a photo album |
-| `GROQ_API_KEY` | Groq key for voice transcription |
+| `LOORE_API_KEY` | Loore agent key (`loore_live_…`) for voice transcription, the recommended service; see [Voice transcription](#voice-transcription) |
+| `GROQ_API_KEY` | Groq key for voice transcription, the alternative service |
 | `KROT_CODEX_APPROVAL_MODE` | `standard` (default when unset), `risky` or `never` (what `install.sh` writes for a new install unless `--approval-mode` says otherwise); `risky` needs `KROT_CODEX_APPROVALS=1`; `never` turns every approval card off even when `KROT_CODEX_APPROVALS=1` (`codex/approval-mode.ts`) |
 | `KROT_CODEX_SANDBOX` | `workspace-write` (default) or `danger-full-access` with verified system-wide managed hooks |
 | `KROT_CODEX_MEMORIES_DEFAULT` | `1` opts in to the native-memory default for the local backend when Brain is off at startup |
@@ -472,6 +473,18 @@ Only the variables below are read from the environment by `RuntimeEnvSchema`.
 | `TELEGRAM_OUTBOX_ENABLED` | turns on the persistent outbox for replies blocked by a long flood-wait (default off) |
 | `TELEGRAM_CONTEXT_WINDOW_TOKENS` | context window size override; parsed into `config.json` value `context_window_tokens`, which no code outside `config.ts` reads |
 | `TELEGRAM_OWNER_CHAT_IDS` | CSV of owner chat IDs for owner-only features; falls back to the allowed user IDs |
+
+### Voice transcription
+
+`telegram/media.ts` (`maybeTranscribeVoice`) sends the downloaded audio to one service for recognition. `voice` in `config.json`: `provider` (`auto`, `loore`, `groq`, `none`; default `auto`), `model` (default `whisper-large-v3-turbo`), `language` (default `ru`).
+
+- `auto`: Loore when `LOORE_API_KEY` is set, otherwise Groq when `GROQ_API_KEY` is set, otherwise the status is `missing_key`. `loore` and `groq` use only that key. No retry and no switch to the other service after a failure.
+- One voice message is one request: `codex/voice-results.ts` keeps the answer in memory until the inbox is done with the message, so a refused steer does not transcribe it again. A restart in between does.
+- A bot can download at most 20 MB from the hosted Telegram Bot API, below either service's 25 MB.
+- Loore: `POST https://mcp.loore.ai/v1/audio-transcribe`, bearer key, multipart `file`, `model` (`fast` or `accurate`), `language` (only when two letters); never `url`, timeout 120 s. `whisper-large-v3-turbo` maps to `fast` (Whisper Large V3 Turbo, 1 coin per started minute), `whisper-large-v3` to `accurate` (Whisper Large V3, 2 coins); another value is an error without a request that lists the accepted ones. A `loore_mgmt_` key is refused without a request.
+- Loore errors: `no_speech` is an empty transcript. 401, 402, 403, 413, 428, 429 and 5xx set status `failed` with a reason the agent receives; 428 (`needs_user_confirmation`) is never confirmed by the bridge. The log gets `loore HTTP <status>` and a short machine code, never the body. A file that cannot be downloaded or read gives a fixed reason, never the exception text.
+- Groq: the OpenAI-compatible transcription endpoint with `voice.model` and `voice.language` as configured.
+- The agent sees the status `ok`, `missing_key`, `failed` or `skipped`.
 
 ### Read directly from `process.env`
 
@@ -515,4 +528,4 @@ The app-server child gets only the variables matching the `codexEnvironment` all
 - `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
 - Windows system variables.
 
-With risky mode it also gets `KROT_CODEX_APPROVAL_MODE=risky`. The bot token, the Groq key and webhook tokens never reach Codex.
+With risky mode it also gets `KROT_CODEX_APPROVAL_MODE=risky`. The bot token, the Loore and Groq keys and webhook tokens never reach Codex. A `LOORE_API_KEY` you configure in Codex itself for Loore tools is separate: the bridge does not pass its own copy.

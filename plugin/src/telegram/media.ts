@@ -11,10 +11,11 @@
 // trivially parseable and never confused with a sentence the user actually
 // typed.
 //
-// Voice transcription is OPTIONAL: missing GROQ_API_KEY does NOT crash the
+// Voice transcription is OPTIONAL: a missing LOORE_API_KEY / GROQ_API_KEY does NOT crash the
 // handler — we emit a `transcription_status="missing_key"` descriptor and
 // let Claude decide whether to ask the user to enable it.
 
+import { z } from 'zod'
 import { escapeHtmlAttr } from '../format/html.js'
 import type { AppConfig } from '../config.js'
 
@@ -54,6 +55,8 @@ export type MediaDescriptor =
       durationSec?: number
       transcript?: string
       transcriptionStatus: 'ok' | 'missing_key' | 'failed' | 'skipped'
+      // Why there is no transcript, in words the agent can pass on to the user.
+      transcriptionReason?: string
     }
   | {
       kind: 'audio'
@@ -184,6 +187,7 @@ export function renderMediaDescriptor(media: MediaDescriptor): string {
       // without inferring it from the absence of `transcript`.
       parts.push(attr('transcript', singleLine(media.transcript)))
       parts.push(attr('transcription_status', media.transcriptionStatus))
+      parts.push(attr('transcription_reason', media.transcriptionReason))
       break
     }
     case 'audio': {
@@ -233,22 +237,44 @@ export function renderMediaDescriptor(media: MediaDescriptor): string {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Voice transcription (Groq Whisper).
+// Voice transcription: Whisper through Loore (recommended) or Groq.
 //
 // Ports gateway.py:904-931. Key differences from the Python version:
 //   - We never write API key into log or error message (gateway.py:927
 //     truncates response body which could include the key on certain
 //     misroutes — we mask it explicitly).
-//   - 25MB hard cap before we even download (Groq's documented limit is
-//     25MB; downloading a 100MB file to discover it cannot be transcribed
-//     wastes bandwidth and disk on the bot host).
+//   - 25MB hard cap before we even download (the documented limit of both
+//     services; downloading a 100MB file to discover it cannot be
+//     transcribed wastes bandwidth and disk on the bot host).
 //   - Returns a discriminated result, never `null` — the descriptor
 //     ALWAYS includes a transcription_status attribute so Claude does
 //     not need to guess "is empty transcript a bug or a silent file?".
+//   - One request to one service: no retry (Loore could charge twice) and
+//     no switch to the other service (the user did not choose it for this
+//     audio).
 // ─────────────────────────────────────────────────────────────────────
 
-// 25MB Groq Whisper limit. Conservative: include HTTP overhead margin.
-const GROQ_MAX_BYTES = 25 * 1024 * 1024
+const VOICE_MAX_BYTES = 25 * 1024 * 1024
+
+const GROQ_URL = 'https://api.groq.com/openai/v1/audio/transcriptions'
+const LOORE_URL = 'https://mcp.loore.ai/v1/audio-transcribe'
+// Up to 30 minutes of audio is accepted, so the answer can take a while.
+const LOORE_TIMEOUT_MS = 120_000
+
+// voice.model values: the Loore names, and the Groq names existing configs carry.
+const LOORE_MODELS: ReadonlyMap<string, 'fast' | 'accurate'> = new Map([
+  ['fast', 'fast'],
+  ['accurate', 'accurate'],
+  ['whisper-large-v3-turbo', 'fast'],
+  ['whisper-large-v3', 'accurate'],
+])
+
+const LooreTranscript = z.object({ status: z.literal('ok'), result: z.object({ text: z.string() }) })
+
+export interface VoiceEnv {
+  LOORE_API_KEY?: string | undefined
+  GROQ_API_KEY?: string | undefined
+}
 
 export interface VoiceTranscriptionInput {
   fileId: string
@@ -263,60 +289,89 @@ export interface VoiceTranscriptionInput {
   fetchImpl?: typeof fetch
   // Optional file-reader override so unit tests can avoid touching disk.
   readFile?: (path: string) => Promise<Uint8Array>
+  // Optional override of the Loore request timeout for tests.
+  timeoutMs?: number
 }
 
 export interface VoiceTranscriptionResult {
   transcript?: string
   status: 'ok' | 'missing_key' | 'failed' | 'skipped'
+  // Diagnostic for the log.
   errorMessage?: string
+  // Plain words for the agent to pass on to the user. Loore only.
+  reason?: string
 }
 
-// Redact any occurrence of the API key from a string, even partial
-// matches. We compare on the full key and also on a "Bearer <key>" form
-// in case an HTTP client embeds it verbatim into an error.
-function redactGroqKey(message: string, key: string): string {
-  if (!key) return message
-  // Escape regex metachars in the key so we can build a global pattern.
-  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const re = new RegExp(escaped, 'g')
-  return message.replace(re, '[REDACTED]')
+interface VoiceService {
+  name: 'loore' | 'groq'
+  key: string
+}
+
+interface VoiceFile {
+  blob: Blob
+  filename: string
+}
+
+// The service this audio goes to, or nothing when its key is missing.
+function voiceService(provider: AppConfig['voice']['provider'], env: VoiceEnv): VoiceService | undefined {
+  const loore = env.LOORE_API_KEY?.trim()
+  if (provider !== 'groq' && loore) return { name: 'loore', key: loore }
+  if (provider !== 'loore' && env.GROQ_API_KEY) return { name: 'groq', key: env.GROQ_API_KEY }
+  return undefined
+}
+
+// Redact any occurrence of the API key from a string. The full key also
+// covers the "Bearer <key>" form an HTTP client may embed into an error.
+function redactKey(message: string, key: string): string {
+  return message.split(key).join('[REDACTED]')
 }
 
 export async function maybeTranscribeVoice(
   input: VoiceTranscriptionInput,
   config: AppConfig,
-  env: { GROQ_API_KEY?: string },
+  env: VoiceEnv,
 ): Promise<VoiceTranscriptionResult> {
-  const key = env.GROQ_API_KEY
-  if (!key) {
-    return { status: 'missing_key' }
-  }
-
   // Voice provider can be disabled in config.json (provider: 'none').
   if (config.voice.provider === 'none') {
     return { status: 'skipped', errorMessage: 'voice provider disabled in config' }
   }
-
-  // Size guard BEFORE download. `input.size` is the Telegram-reported
-  // file size and is reliable for voice/audio attachments.
-  if (input.size !== undefined && input.size > GROQ_MAX_BYTES) {
-    return {
-      status: 'skipped',
-      errorMessage: `file too large for whisper (${input.size} > ${GROQ_MAX_BYTES} bytes)`,
-    }
+  const service = voiceService(config.voice.provider, env)
+  if (!service) {
+    return { status: 'missing_key' }
   }
 
   const fetchFn = input.fetchImpl ?? fetch
+  // The one request this audio will make, fixed before the download: a key only ever goes to its own service.
+  let send: (file: VoiceFile) => Promise<VoiceTranscriptionResult>
+  if (service.name === 'groq') {
+    send = file => transcribeWithGroq(file, service.key, config, fetchFn)
+  } else {
+    if (service.key.startsWith('loore_mgmt_')) {
+      return looreRefusal('В LOORE_API_KEY указан главный ключ (loore_mgmt_): им нельзя расшифровывать голос. ' +
+        'Создай в кабинете Loore «Ключ агента» и впиши его вместо главного.')
+    }
+    const model = LOORE_MODELS.get(config.voice.model)
+    if (!model) {
+      // The value is not echoed: the reason reaches the agent, and the field could hold a misplaced secret.
+      return looreRefusal('Неизвестная модель в voice.model. Для Loore подходят fast, accurate, ' +
+        'whisper-large-v3-turbo и whisper-large-v3.')
+    }
+    send = file => transcribeWithLoore(file, service.key, model, config.voice.language, fetchFn,
+      input.timeoutMs ?? LOORE_TIMEOUT_MS)
+  }
+
+  // Size guard BEFORE download. `input.size` is the Telegram-reported
+  // file size and is reliable for voice/audio attachments.
+  if (input.size !== undefined && input.size > VOICE_MAX_BYTES) {
+    return tooLarge(service, input.size)
+  }
 
   try {
     const downloaded = await input.downloadFile(input.fileId)
 
     // Re-check actual size after download — Telegram metadata can lag.
-    if (downloaded.size !== undefined && downloaded.size > GROQ_MAX_BYTES) {
-      return {
-        status: 'skipped',
-        errorMessage: `file too large for whisper (${downloaded.size} > ${GROQ_MAX_BYTES} bytes)`,
-      }
+    if (downloaded.size !== undefined && downloaded.size > VOICE_MAX_BYTES) {
+      return tooLarge(service, downloaded.size)
     }
 
     // Read bytes — prefer injected reader, otherwise dynamic import of
@@ -330,53 +385,182 @@ export async function maybeTranscribeVoice(
       bytes = await fs.readFile(downloaded.path)
     }
 
-    const form = new FormData()
     // Groq Whisper validates by FILENAME extension and rejects `.oga` even
     // though the bytes are valid Ogg/Opus. Telegram voice messages always
-    // arrive with the `.oga` extension. Normalize to `.ogg` so the server
-    // multipart parser accepts the file.
+    // arrive with the `.oga` extension, so it is sent as `.ogg`.
     const rawName = downloaded.path.split('/').pop() ?? 'voice.ogg'
-    const filename = rawName.replace(/\.oga$/i, '.ogg')
-    const mime = downloaded.mime ?? input.mime ?? 'audio/ogg'
-    form.append('file', new Blob([new Uint8Array(bytes)], { type: mime }), filename)
-    form.append('model', config.voice.model)
-    form.append('language', config.voice.language)
-    form.append('response_format', 'text')
+    const file: VoiceFile = {
+      blob: new Blob([new Uint8Array(bytes)], { type: downloaded.mime ?? input.mime ?? 'audio/ogg' }),
+      filename: rawName.replace(/\.oga$/i, '.ogg'),
+    }
 
-    const res = await fetchFn('https://api.groq.com/openai/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}` },
-      body: form,
-    })
-
-    if (!res.ok) {
-      // Read body for diagnostic but redact the key just in case the
-      // server echoes the Authorization header (some misconfigured proxies
-      // do). Truncate to 200 chars like gateway.py:927.
-      const rawBody = await res.text().catch(() => '')
-      const safeBody = redactGroqKey(rawBody, key).slice(0, 200)
+    return await send(file)
+  } catch (err) {
+    // Loore answers for its own request, so this is the download or the read. The exception text can quote
+    // the Telegram file link, which carries the bot token.
+    if (service.name === 'loore') {
       return {
         status: 'failed',
-        errorMessage: `groq HTTP ${res.status}: ${safeBody}`,
+        errorMessage: 'loore: the voice file could not be downloaded or read',
+        reason: 'Не удалось скачать голосовое из Telegram или прочитать файл. Бот может скачать не больше 20 МБ. ' +
+          'Отправь голосовое ещё раз или покороче.',
       }
     }
-
-    const text = (await res.text()).trim()
-    if (text.length === 0) {
-      // Empty transcript = the audio was silent or unintelligible. Not
-      // a failure of the pipeline — surface it as status=ok with empty
-      // transcript so Claude can mention "I couldn't make out the audio"
-      // instead of pretending the user typed nothing.
-      return { transcript: '', status: 'ok' }
-    }
-    return { transcript: text, status: 'ok' }
-  } catch (err) {
     const raw = err instanceof Error ? err.message : String(err)
     return {
       status: 'failed',
-      errorMessage: redactGroqKey(raw, key),
+      errorMessage: redactKey(raw, service.key),
     }
   }
+}
+
+function looreRefusal(reason: string): VoiceTranscriptionResult {
+  return { status: 'failed', errorMessage: reason, reason }
+}
+
+function tooLarge(service: VoiceService, size: number): VoiceTranscriptionResult {
+  return {
+    status: 'skipped',
+    errorMessage: `file too large for whisper (${size} > ${VOICE_MAX_BYTES} bytes)`,
+    ...(service.name === 'loore' ? { reason: 'Голосовое больше 25 МБ, это предел расшифровки Loore.' } : {}),
+  }
+}
+
+async function transcribeWithGroq(
+  file: VoiceFile,
+  key: string,
+  config: AppConfig,
+  fetchFn: typeof fetch,
+): Promise<VoiceTranscriptionResult> {
+  const form = new FormData()
+  form.append('file', file.blob, file.filename)
+  form.append('model', config.voice.model)
+  form.append('language', config.voice.language)
+  form.append('response_format', 'text')
+
+  const res = await fetchFn(GROQ_URL, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}` },
+    body: form,
+  })
+
+  if (!res.ok) {
+    // Read body for diagnostic but redact the key just in case the
+    // server echoes the Authorization header (some misconfigured proxies
+    // do). Truncate to 200 chars like gateway.py:927.
+    const rawBody = await res.text().catch(() => '')
+    return {
+      status: 'failed',
+      errorMessage: `groq HTTP ${res.status}: ${redactKey(rawBody, key).slice(0, 200)}`,
+    }
+  }
+
+  // Empty transcript = the audio was silent or unintelligible. Not
+  // a failure of the pipeline — surface it as status=ok with empty
+  // transcript so Claude can mention "I couldn't make out the audio"
+  // instead of pretending the user typed nothing.
+  return { transcript: (await res.text()).trim(), status: 'ok' }
+}
+
+async function transcribeWithLoore(
+  file: VoiceFile,
+  key: string,
+  model: 'fast' | 'accurate',
+  language: string,
+  fetchFn: typeof fetch,
+  timeoutMs: number,
+): Promise<VoiceTranscriptionResult> {
+  // Only the file itself: a Telegram file link carries the bot token, so `url` is never sent.
+  const form = new FormData()
+  form.append('file', file.blob, file.filename)
+  form.append('model', model)
+  if (/^[a-z]{2}$/i.test(language)) form.append('language', language)
+
+  let status: number
+  let raw: string
+  try {
+    const res = await fetchFn(LOORE_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}` },
+      body: form,
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    status = res.status
+    // An error answer keeps its status even when its body cannot be read.
+    raw = await res.text().catch((err: unknown) => {
+      if (res.ok) throw err
+      return ''
+    })
+  } catch (err) {
+    const timedOut = err instanceof Error && err.name === 'TimeoutError'
+    return {
+      status: 'failed',
+      errorMessage: `loore request: ${redactKey(err instanceof Error ? err.message : String(err), key)}`,
+      reason: timedOut
+        ? `Loore не ответил за ${Math.round(timeoutMs / 1000)} с. Мост не отправляет голосовое повторно.`
+        : 'Не удалось связаться с Loore. Отправь голосовое позже.',
+    }
+  }
+
+  const body = parseJson(raw)
+  const ok = status >= 200 && status < 300
+  const success = LooreTranscript.safeParse(body)
+  if (ok && success.success) return { status: 'ok', transcript: success.data.result.text.trim() }
+
+  const codes = errorCodes(body)
+  // Silent audio comes as an error; it is the same as an empty transcript.
+  if (silentAudio(body, codes)) return { status: 'ok', transcript: '' }
+
+  // No part of the body is logged: it may hold the owner's words, or the key escaped or split so that
+  // exact-match redaction misses it. A code that is a piece of the key is left out too.
+  const code = [...codes].find(found => MACHINE_CODE.test(found) && !key.includes(found))
+  return {
+    status: 'failed',
+    errorMessage: `loore HTTP ${status}${code ? ` ${code}` : ''}`,
+    reason: looreReason(codes.has('needs_user_confirmation') ? 428 : status),
+  }
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
+const MACHINE_CODE = /^[a-z_]{1,40}$/
+const CODE_FIELDS: ReadonlySet<string> = new Set(['code', 'error', 'error_code', 'reason'])
+
+// Loore puts codes in different places (`error`, `issues[].code`, `details`), so the known field names are
+// searched at any depth. A code mentioned inside a message does not count.
+function errorCodes(value: unknown, depth = 0, found = new Set<string>()): Set<string> {
+  if (depth > 4 || typeof value !== 'object' || value === null) return found
+  for (const [name, item] of Object.entries(value)) {
+    if (typeof item !== 'string') errorCodes(item, depth + 1, found)
+    else if (CODE_FIELDS.has(name)) found.add(item)
+  }
+  return found
+}
+
+// `details` may carry the code itself, alone or in a list; anything else there is free text.
+function silentAudio(body: unknown, codes: ReadonlySet<string>): boolean {
+  if (codes.has('no_speech')) return true
+  if (typeof body !== 'object' || body === null || !('details' in body)) return false
+  return [body.details].flat().includes('no_speech')
+}
+
+function looreReason(status: number): string {
+  if (status === 401) return 'Loore не принял ключ (401): он неверный или отозван. Создай новый ключ агента и впиши его в LOORE_API_KEY.'
+  if (status === 402) return 'В Loore не хватает монет (402). Пополни баланс в Loore и отправь голосовое ещё раз.'
+  if (status === 403) return 'Loore отказал (403): у этого ключа нет права на расшифровку. Проверь права ключа в кабинете Loore.'
+  if (status === 413) return 'Loore не принял файл (413): он слишком большой. Отправь голосовое покороче.'
+  if (status === 428) return 'Loore просит подтвердить этот расход (428). Мост сам ничего не подтверждает; монеты не списаны.'
+  if (status === 429) return 'Слишком много запросов к Loore (429). Отправь голосовое позже.'
+  if (status >= 500) return `Loore вернул ошибку ${status}: сервис расшифровки временно недоступен. Отправь голосовое позже.`
+  if (status >= 200 && status < 300) return 'Loore прислал ответ без расшифровки. Отправь голосовое позже.'
+  return `Loore отклонил запрос (HTTP ${status}).`
 }
 
 // ─────────────────────────────────────────────────────────────────────
