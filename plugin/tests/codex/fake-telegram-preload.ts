@@ -4,9 +4,10 @@
 //   updates  JSON array of updates the next getUpdates returns once (written by the test)
 // Voice tests also use:
 //   loore-answer  {status, body} the Loore transcription address answers with (written by the test)
-//   loore         the request it got: address, authorization header and form part names (written here)
+//   loore         one JSON line per request it got: address, authorization header and form part names (written here)
+//   loore-hold    when present, the answer waits until the test writes loore-release
 // Start it with NO_NETWORK in the environment too: a request that got past this file then ends at a closed port.
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { plugin } from 'bun'
 
@@ -37,9 +38,10 @@ const fake = async (input: unknown, init?: { body?: unknown; headers?: unknown }
   const url = new URL(input instanceof Request ? input.url : String(input))
   if (url.hostname === 'mcp.loore.ai') {
     const headers = new Headers(init?.headers as Record<string, string>)
-    writeFileSync(join(dir!, 'loore'), JSON.stringify({
+    appendFileSync(join(dir!, 'loore'), JSON.stringify({
       url: url.href, authorization: headers.get('authorization'), fields: [...(init?.body as FormData).keys()],
-    }))
+    }) + '\n')
+    while (existsSync(join(dir!, 'loore-hold')) && !existsSync(join(dir!, 'loore-release'))) await Bun.sleep(10)
     const reply = JSON.parse(readFileSync(join(dir!, 'loore-answer'), 'utf8')) as { status: number; body: unknown }
     return Response.json(reply.body, { status: reply.status })
   }

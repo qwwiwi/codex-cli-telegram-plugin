@@ -134,7 +134,7 @@ git clone https://github.com/qwwiwi/codex-cli-telegram-plugin && cd codex-cli-te
    LOORE_API_KEY=loore_live_...
    ```
 
-6. Перезапустите бота: `systemctl --user restart krotov-telegram.service`.
+6. Перезапустите бота: `systemctl --user restart krotov-telegram.service`. Если при установке вы задали своё имя службы (`--service-name`), подставьте его в команду вместо `krotov-telegram.service`.
 7. Отправьте боту голосовое для проверки. Он должен ответить на то, что вы сказали. Если расшифровка не удалась, Codex получит причину и сможет вам её назвать.
 
 Монеты списываются с баланса Loore за каждую начатую минуту и только тогда, когда вернулся текст:
@@ -144,7 +144,7 @@ git clone https://github.com/qwwiwi/codex-cli-telegram-plugin && cd codex-cli-te
 | Whisper Large V3 Turbo (по умолчанию) | `fast` или `whisper-large-v3-turbo` | 1 монета |
 | Whisper Large V3 | `accurate` или `whisper-large-v3` | 2 монеты |
 
-Loore принимает до 30 минут аудио и файлы до 25 МБ. Мост отправляет на `mcp.loore.ai` сам файл, а не ссылку Telegram. Свой `LOORE_API_KEY` мост в Codex не передаёт: если вы пользуетесь инструментами Loore внутри Codex, задайте ключ для них в самом Codex.
+Loore принимает до 30 минут аудио и файлы до 25 МБ. Но через обычный (облачный) Telegram Bot API бот может скачать не больше 20 МБ, поэтому на практике это и есть предел для голосового сообщения. Мост отправляет на `mcp.loore.ai` сам файл, а не ссылку Telegram. Свой `LOORE_API_KEY` мост в Codex не передаёт: если вы пользуетесь инструментами Loore внутри Codex, задайте ключ для них в самом Codex.
 
 ### Groq (альтернатива)
 

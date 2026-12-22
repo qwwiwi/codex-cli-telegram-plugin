@@ -10,7 +10,9 @@ upstream `bb1d1ce`. Per-commit details for the first changes: [CHANGES.md](CHANG
   default: Loore when its key is set, otherwise Groq) and `loore`. A Groq setup needs no
   change, unless the bridge already has `LOORE_API_KEY` in its environment: then `auto`
   picks Loore, and `"provider": "groq"` keeps Groq. A failed request is never retried or
-  sent to the other service.
+  sent to the other service. A voice whose steer is refused is not transcribed (and paid
+  for) a second time, and a failed Loore answer or file download is logged without the
+  response body or the exception text.
 
 - Off by default: the owner can let the agent of one Linux user own its guard. Root lists the
   uid in `/etc/codex/hooks/self-managed` (same trust rules as `instructions-self-edit`; a

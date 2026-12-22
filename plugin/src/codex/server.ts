@@ -125,6 +125,7 @@ import {
   isSubagentWake, recoveredWakeReply, silentWakeReply, SUBAGENT_WAKE_AGENT, subagentWakeMessage, type SubagentFinished,
 } from './subagent-wake.js'
 import { hasMedia, prepareInbound, type MediaInput } from './media.js'
+import { VoiceResults } from './voice-results.js'
 import { CodexMirror } from './mirror.js'
 import { codexAppServerCommand } from './native-memories.js'
 import { HookDenials, multiuserProblems } from './multiuser-readiness.js'
@@ -746,6 +747,8 @@ async function main(): Promise<void> {
     let goalActive = Boolean(controls.goalThread)
     // Retry delays of a queued start whose turn gate record could not be written (queued-turn.ts).
     const persistBackoff = new PersistBackoff()
+    // One paid transcription per voice message (voice-results.ts); startNext drops the finished ones.
+    const voiceResults = new VoiceResults()
     let resetting = false
     let deliveringGoal = false
     let completedGoalNotification: string | undefined
@@ -2673,6 +2676,7 @@ async function main(): Promise<void> {
         inboxDir: paths.inbox,
         downloadFile: fileId => telegram.downloadFile(fileId, paths.inbox),
         log,
+        voiceResults,
       }, { id: bot.botInfo.id, username: bot.botInfo.username ?? '' }, secrets)
     }
 
@@ -2857,6 +2861,7 @@ async function main(): Promise<void> {
     }
 
     function startNext(): void {
+      voiceResults.retain(id => inbox.holds(id))
       // A restart or an update holds the maintenance reservation: messages wait in the inbox.
       if (admission.blocker()) return
       // A start whose write-ahead record could not be written waits for its retry timer (PersistBackoff), not for the

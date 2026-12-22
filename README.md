@@ -112,7 +112,7 @@ A voice message needs a speech-to-text service. The recommended one is **Loore**
    LOORE_API_KEY=loore_live_...
    ```
 
-6. Restart the bot: `systemctl --user restart krotov-telegram.service`.
+6. Restart the bot: `systemctl --user restart krotov-telegram.service`. If you installed with `--service-name`, put your custom service name into the command instead of `krotov-telegram.service`.
 7. Send the bot a voice message. It should answer what you said. If transcription fails, Codex gets the reason and can tell you.
 
 Coins are spent from your Loore balance for every started minute, and only when text comes back:
@@ -122,7 +122,7 @@ Coins are spent from your Loore balance for every started minute, and only when 
 | Whisper Large V3 Turbo (default) | `fast` or `whisper-large-v3-turbo` | 1 coin |
 | Whisper Large V3 | `accurate` or `whisper-large-v3` | 2 coins |
 
-Loore accepts up to 30 minutes of audio and files up to 25 MB. The bridge sends the file itself to `mcp.loore.ai`, never a Telegram link. It does not pass its own `LOORE_API_KEY` to Codex: if you use Loore tools inside Codex, set their key in Codex itself.
+Loore accepts up to 30 minutes of audio and files up to 25 MB. Through the hosted Telegram Bot API a bot can download at most 20 MB, so that is the practical limit for a voice message. The bridge sends the file itself to `mcp.loore.ai`, never a Telegram link. It does not pass its own `LOORE_API_KEY` to Codex: if you use Loore tools inside Codex, set their key in Codex itself.
 
 ### Groq (alternative)
 

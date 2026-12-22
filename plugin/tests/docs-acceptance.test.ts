@@ -296,3 +296,16 @@ test('every setup document recommends Loore for voice, names both models and pri
     expect(doc).toMatch(/2 (coins|монеты)/)
   }
 })
+
+test('the voice guide states the 20 MB download limit and how a custom service name changes the restart command', () => {
+  for (const [path, limit, name] of [
+    ['README.md', /hosted Telegram Bot API[^\n]*20 MB[^\n]*voice message/, /custom service name[^\n]*instead of `krotov-telegram\.service`/],
+    ['README.ru.md', /Telegram Bot API[^\n]*20 МБ[^\n]*голосового/, /своё имя службы[^\n]*вместо `krotov-telegram\.service`/],
+    ['plugin/docs/install.md', /hosted Telegram Bot API[^\n]*20 MB[^\n]*voice message/, /custom service name[^\n]*instead of `krotov-telegram\.service`/],
+  ] as const) {
+    const doc = read(path)
+    expect(doc).toMatch(limit)
+    expect(doc).toMatch(name)
+  }
+})
+

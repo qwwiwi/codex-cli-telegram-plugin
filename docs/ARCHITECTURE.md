@@ -479,8 +479,10 @@ Only the variables below are read from the environment by `RuntimeEnvSchema`.
 `telegram/media.ts` (`maybeTranscribeVoice`) sends the downloaded audio to one service for recognition. `voice` in `config.json`: `provider` (`auto`, `loore`, `groq`, `none`; default `auto`), `model` (default `whisper-large-v3-turbo`), `language` (default `ru`).
 
 - `auto`: Loore when `LOORE_API_KEY` is set, otherwise Groq when `GROQ_API_KEY` is set, otherwise the status is `missing_key`. `loore` and `groq` use only that key. No retry and no switch to the other service after a failure.
-- Loore: `POST https://mcp.loore.ai/v1/audio-transcribe`, bearer key, multipart `file`, `model` (`fast` or `accurate`), `language` (only when two letters); never `url`, timeout 120 s. `whisper-large-v3-turbo` maps to `fast` (Whisper Large V3 Turbo, 1 coin per started minute), `whisper-large-v3` to `accurate` (Whisper Large V3, 2 coins); another value is an error without a request. A `loore_mgmt_` key is refused without a request.
-- Loore errors: `no_speech` is an empty transcript. 401, 402, 403, 413, 428, 429 and 5xx set status `failed` with a reason the agent receives; 428 (`needs_user_confirmation`) is never confirmed by the bridge.
+- One voice message is one request: `codex/voice-results.ts` keeps the answer in memory until the inbox is done with the message, so a refused steer does not transcribe it again. A restart in between does.
+- A bot can download at most 20 MB from the hosted Telegram Bot API, below either service's 25 MB.
+- Loore: `POST https://mcp.loore.ai/v1/audio-transcribe`, bearer key, multipart `file`, `model` (`fast` or `accurate`), `language` (only when two letters); never `url`, timeout 120 s. `whisper-large-v3-turbo` maps to `fast` (Whisper Large V3 Turbo, 1 coin per started minute), `whisper-large-v3` to `accurate` (Whisper Large V3, 2 coins); another value is an error without a request that lists the accepted ones. A `loore_mgmt_` key is refused without a request.
+- Loore errors: `no_speech` is an empty transcript. 401, 402, 403, 413, 428, 429 and 5xx set status `failed` with a reason the agent receives; 428 (`needs_user_confirmation`) is never confirmed by the bridge. The log gets `loore HTTP <status>` and a short machine code, never the body. A file that cannot be downloaded or read gives a fixed reason, never the exception text.
 - Groq: the OpenAI-compatible transcription endpoint with `voice.model` and `voice.language` as configured.
 - The agent sees the status `ok`, `missing_key`, `failed` or `skipped`.
 

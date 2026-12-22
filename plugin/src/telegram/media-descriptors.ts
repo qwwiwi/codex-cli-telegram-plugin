@@ -36,6 +36,7 @@ import {
   downloadFileToInbox,
   downloadPhotoToInbox,
   maybeTranscribeVoice,
+  type VoiceTranscriptionResult,
   type BotApiForDownload,
   type MediaDescriptor,
   type VoiceEnv,
@@ -156,6 +157,8 @@ export interface VoiceTranscribeDeps {
   env: VoiceEnv
   downloadFile: (fileId: string) => Promise<{ path: string; mime?: string; size?: number }>
   log: Logger
+  // Answers a repeated read of one message with its first transcription instead of a second paid request.
+  transcribeOnce?: (transcribe: () => Promise<VoiceTranscriptionResult>) => Promise<VoiceTranscriptionResult>
 }
 
 // Voice — eager: transcribes via Loore or Groq (maybeTranscribeVoice never throws).
@@ -164,7 +167,7 @@ export async function buildVoiceDescriptor(
   deps: VoiceTranscribeDeps,
 ): Promise<MediaDescriptor[]> {
   if (!voice) return []
-  const transcription = await maybeTranscribeVoice(
+  const transcribe = () => maybeTranscribeVoice(
     {
       fileId: voice.file_id,
       ...(voice.duration !== undefined ? { durationSec: voice.duration } : {}),
@@ -175,6 +178,7 @@ export async function buildVoiceDescriptor(
     deps.config,
     deps.env,
   )
+  const transcription = await (deps.transcribeOnce ? deps.transcribeOnce(transcribe) : transcribe())
   if (transcription.status === 'failed' || transcription.status === 'skipped') {
     deps.log.warn('voice transcription failed', {
       status: transcription.status,

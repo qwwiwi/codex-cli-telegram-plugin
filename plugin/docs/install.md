@@ -191,10 +191,10 @@ Voice messages are turned into text by Whisper. The audio is sent to the service
 3. Choose «Ключ агента» (agent key), not «Главный ключ» (main key). The agent key starts with `loore_live_`; a `loore_mgmt_` key cannot transcribe. Use a separate key for the bot with a spending limit.
 4. Copy the key: it is shown only once.
 5. Put it into `plugin/.env` as `LOORE_API_KEY=loore_live_...` (your key instead of the dots).
-6. Restart: `systemctl --user restart krotov-telegram.service`.
+6. Restart: `systemctl --user restart krotov-telegram.service`. If you installed with `--service-name`, put your custom service name into the command instead of `krotov-telegram.service`.
 7. Send the bot a voice message to check.
 
-Coins are spent from the Loore balance for every started minute, only when text comes back: Whisper Large V3 Turbo (`voice.model` `fast`, the default) costs 1 coin, Whisper Large V3 (`accurate`) costs 2 coins. Loore takes up to 30 minutes and 25 MB. The bridge does not pass its own `LOORE_API_KEY` to Codex.
+Coins are spent from the Loore balance for every started minute, only when text comes back: Whisper Large V3 Turbo (`voice.model` `fast`, the default) costs 1 coin, Whisper Large V3 (`accurate`) costs 2 coins. Loore takes up to 30 minutes and 25 MB. Through the hosted Telegram Bot API a bot can download at most 20 MB, so that is the practical limit for a voice message. The bridge does not pass its own `LOORE_API_KEY` to Codex.
 
 **Groq (alternative):** set `GROQ_API_KEY` in `plugin/.env` and restart. An existing Groq setup needs no change.
 

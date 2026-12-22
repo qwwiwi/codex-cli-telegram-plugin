@@ -352,8 +352,9 @@ export async function maybeTranscribeVoice(
     }
     const model = LOORE_MODELS.get(config.voice.model)
     if (!model) {
-      return looreRefusal(`Неизвестная модель в voice.model: «${config.voice.model}». Для Loore подходят fast, ` +
-        'accurate, whisper-large-v3-turbo и whisper-large-v3.')
+      // The value is not echoed: the reason reaches the agent, and the field could hold a misplaced secret.
+      return looreRefusal('Неизвестная модель в voice.model. Для Loore подходят fast, accurate, ' +
+        'whisper-large-v3-turbo и whisper-large-v3.')
     }
     send = file => transcribeWithLoore(file, service.key, model, config.voice.language, fetchFn,
       input.timeoutMs ?? LOORE_TIMEOUT_MS)
@@ -395,6 +396,16 @@ export async function maybeTranscribeVoice(
 
     return await send(file)
   } catch (err) {
+    // Loore answers for its own request, so this is the download or the read. The exception text can quote
+    // the Telegram file link, which carries the bot token.
+    if (service.name === 'loore') {
+      return {
+        status: 'failed',
+        errorMessage: 'loore: the voice file could not be downloaded or read',
+        reason: 'Не удалось скачать голосовое из Telegram или прочитать файл. Бот может скачать не больше 20 МБ. ' +
+          'Отправь голосовое ещё раз или покороче.',
+      }
+    }
     const raw = err instanceof Error ? err.message : String(err)
     return {
       status: 'failed',
@@ -499,13 +510,14 @@ async function transcribeWithLoore(
 
   const codes = errorCodes(body)
   // Silent audio comes as an error; it is the same as an empty transcript.
-  if (codes.has('no_speech')) return { status: 'ok', transcript: '' }
+  if (silentAudio(body, codes)) return { status: 'ok', transcript: '' }
 
-  // A successful answer may hold the owner's words, so only its error codes are logged.
-  const detail = ok ? `unexpected answer ${[...codes].join(' ')}` : raw
+  // No part of the body is logged: it may hold the owner's words, or the key escaped or split so that
+  // exact-match redaction misses it. A code that is a piece of the key is left out too.
+  const code = [...codes].find(found => MACHINE_CODE.test(found) && !key.includes(found))
   return {
     status: 'failed',
-    errorMessage: `loore HTTP ${status}: ${redactKey(detail, key).slice(0, 200)}`,
+    errorMessage: `loore HTTP ${status}${code ? ` ${code}` : ''}`,
     reason: looreReason(codes.has('needs_user_confirmation') ? 428 : status),
   }
 }
@@ -518,15 +530,25 @@ function parseJson(text: string): unknown {
   }
 }
 
-// The Loore contract does not say where its error envelope puts the code, so the usual field names are
+const MACHINE_CODE = /^[a-z_]{1,40}$/
+const CODE_FIELDS: ReadonlySet<string> = new Set(['code', 'error', 'error_code', 'reason'])
+
+// Loore puts codes in different places (`error`, `issues[].code`, `details`), so the known field names are
 // searched at any depth. A code mentioned inside a message does not count.
 function errorCodes(value: unknown, depth = 0, found = new Set<string>()): Set<string> {
   if (depth > 4 || typeof value !== 'object' || value === null) return found
   for (const [name, item] of Object.entries(value)) {
     if (typeof item !== 'string') errorCodes(item, depth + 1, found)
-    else if (name === 'code' || name === 'error' || name === 'error_code') found.add(item)
+    else if (CODE_FIELDS.has(name)) found.add(item)
   }
   return found
+}
+
+// `details` may carry the code itself, alone or in a list; anything else there is free text.
+function silentAudio(body: unknown, codes: ReadonlySet<string>): boolean {
+  if (codes.has('no_speech')) return true
+  if (typeof body !== 'object' || body === null || !('details' in body)) return false
+  return [body.details].flat().includes('no_speech')
 }
 
 function looreReason(status: number): string {

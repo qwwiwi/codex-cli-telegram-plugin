@@ -139,8 +139,11 @@ test.each(['distil-whisper-large-v3-en', 'constructor'])('unknown voice.model %s
   const h = harness()
   const result = await maybeTranscribeVoice(h.input, config({ model }), looreOnly)
   expect(result.status).toBe('failed')
-  expect(result.reason).toContain(model)
-  expect(result.reason).toContain('accurate')
+  // The configured value is not echoed: the reason reaches the agent, and the value could be a misplaced key.
+  expect(`${result.reason} ${result.errorMessage}`).not.toContain(model)
+  for (const accepted of ['fast', 'accurate', 'whisper-large-v3-turbo', 'whisper-large-v3']) {
+    expect(result.reason).toContain(accepted)
+  }
   expect(h.calls).toEqual([])
   expect(h.downloads()).toBe(0)
 })
@@ -197,6 +200,9 @@ test.each([
   [422, { error: 'no_speech' }],
   [422, { detail: { error_code: 'no_speech' } }],
   [400, { status: 'error', result: { error: { code: 'no_speech', message: 'silence' } } }],
+  [422, { status: 'error', error: 'validation', issues: [{ code: 'no_speech' }] }],
+  [422, { status: 'error', error: 'validation', details: 'no_speech' }],
+  [422, { status: 'error', error: 'validation', details: ['no_speech'] }],
 ])('no_speech (HTTP %d, %j) is an empty transcript, not a failure', async (status, body) => {
   const h = harness(json(status, body))
   expect(await maybeTranscribeVoice(h.input, config(), looreOnly)).toEqual({ status: 'ok', transcript: '' })
@@ -224,17 +230,35 @@ test.each([
   const result = await maybeTranscribeVoice(h.input, config(), looreOnly)
   expect(result.status).toBe('failed')
   expect(result.reason).toMatch(reason)
-  // A successful HTTP answer may hold the owner's words, so its body is not logged at all.
-  if (status === 200) expect(result.errorMessage).not.toContain('echo')
-  else expect(result.errorMessage).toContain('[REDACTED]')
+  // The body never reaches the log: only the status and a machine error code.
+  expect(result.errorMessage).toBe(status === 200 ? 'loore HTTP 200 needs_user_confirmation' : `loore HTTP ${status}`)
   expect(JSON.stringify(result)).not.toContain(LOORE_KEY.slice('loore_live_'.length))
   expect(h.calls).toHaveLength(1)
 })
 
-test('the key is redacted before the error body is cut', async () => {
-  const h = harness(() => new Response('x'.repeat(180) + LOORE_KEY, { status: 500 }))
+// A key that comes back escaped or split passes exact-match redaction, so no part of the body is logged.
+const tail = LOORE_KEY.slice('loore_live_'.length)
+const escaped = [...LOORE_KEY].map(char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')).join('')
+
+test.each([
+  [401, '{"status":"error","error":"unauthorized"}', 'loore HTTP 401 unauthorized'],
+  [402, '{"error":{"code":"payment_required","message":"pay"}}', 'loore HTTP 402 payment_required'],
+  [403, '{"error_code":"forbidden"}', 'loore HTTP 403 forbidden'],
+  [422, '{"reason":"rate_limited"}', 'loore HTTP 422 rate_limited'],
+  [500, `{"message":"${escaped}"}`, 'loore HTTP 500'],
+  [500, `{"error":"${escaped}"}`, 'loore HTTP 500'],
+  [500, `{"a":"loore_live_","b":"${tail}"}`, 'loore HTTP 500'],
+  [500, `${LOORE_KEY.slice(0, 20)} ${LOORE_KEY.slice(20)}`, 'loore HTTP 500'],
+  [400, '{"code":"loore_live_"}', 'loore HTTP 400'],
+  [400, `{"code":"${'a'.repeat(41)}"}`, 'loore HTTP 400'],
+  [400, '{"error":"Bad thing happened"}', 'loore HTTP 400'],
+  [400, '{"message":"unauthorized","detail":"private words"}', 'loore HTTP 400'],
+  [200, '{"status":"error","error":"Private words"}', 'loore HTTP 200'],
+])('a failed Loore answer (%d %s) is logged as %s', async (status, body, logged) => {
+  const h = harness(() => new Response(body, { status }))
   const result = await maybeTranscribeVoice(h.input, config(), looreOnly)
-  expect(result.errorMessage).not.toContain('loore_live_')
+  expect(result.status).toBe('failed')
+  expect(result.errorMessage).toBe(logged)
 })
 
 test('a network error carrying the key is redacted', async () => {
@@ -251,6 +275,30 @@ test('a failed download carrying the key is redacted', async () => {
     { ...h.input, downloadFile: async () => { throw new Error('disk ' + LOORE_KEY) } }, config(), looreOnly)
   expect(result.status).toBe('failed')
   expect(JSON.stringify(result)).not.toContain(LOORE_KEY)
+})
+
+// A Telegram file link carries the bot token, and a download error can quote the link.
+const FILE_URL = 'https://api.telegram.org/file/bot123456:SECRET-bot-token/voice/file.oga'
+const broken = async (): Promise<never> => { throw new Error('Unable to connect: ' + FILE_URL) }
+
+test.each([['download', { downloadFile: broken }], ['read', { readFile: broken }]])(
+  'a failed %s on the Loore path gives a fixed reason and no exception text', async (_step, overrides) => {
+    const h = harness()
+    const result = await maybeTranscribeVoice({ ...h.input, ...overrides }, config(), looreOnly)
+    expect(result).toEqual({
+      status: 'failed',
+      errorMessage: 'loore: the voice file could not be downloaded or read',
+      reason: 'Не удалось скачать голосовое из Telegram или прочитать файл. Бот может скачать не больше 20 МБ. ' +
+        'Отправь голосовое ещё раз или покороче.',
+    })
+    expect(h.calls).toEqual([])
+  })
+
+test('a failed download on the Groq path keeps its diagnostic', async () => {
+  const h = harness()
+  const result = await maybeTranscribeVoice(
+    { ...h.input, downloadFile: async () => { throw new Error('gone ' + GROQ_KEY) } }, config(), groqOnly)
+  expect(result).toEqual({ status: 'failed', errorMessage: 'gone [REDACTED]' })
 })
 
 test('a Loore request that never answers times out once', async () => {
